@@ -69,7 +69,7 @@ flowchart LR
 **Goal.** Typed settings, and JSON logs that cannot leak secrets.
 
 **Build.**
-- `Settings` with pydantic-settings and env prefix `PORTLED_`. Every variable is listed in [operations.md](operations.md#environment-variables).
+- `Settings` with pydantic-settings and env prefix `PORTLED_`. It has a field only for a variable that this step's code or tests use by name. Each later step adds the fields it uses. Names and defaults come from [operations.md](operations.md#environment-variables).
 - A JSON log formatter with a redaction filter. It removes `Authorization`, `Cookie` and `Set-Cookie`, `password`, `token`, `_csrf`, and any field marked as document content.
 - A request-ID middleware placeholder.
 
@@ -124,6 +124,7 @@ Two fixtures from [testing.md](testing.md#database-fixtures) need things that la
 - `create_app()`.
 - An error envelope: `{"error": {"reason", "message", "fields": [{"path", "reason"}]}}`. FastAPI's default 422 body is replaced with it ([api.md](api.md#errors)).
 - `GET /health/ready`. It returns `200 {"status":"ready"}` when the database is reachable and `alembic_version` equals the migration head shipped in the package. Otherwise it returns `503 {"status":"starting"}`.
+- The request-ID middleware. It sets `portfolio_ledger.logging.REQUEST_ID`, the placeholder from step 0.2, for each request.
 - The `live_server` test fixture, which runs uvicorn in a background thread on a free port, for concurrency tests.
 
 **Files.** `api/app.py`, `api/errors.py`, `api/health.py`, `tests/integration/conftest.py`

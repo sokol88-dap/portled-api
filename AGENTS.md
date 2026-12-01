@@ -46,6 +46,12 @@ When asked to implement step N.M, follow `.agents/skills/implementing-steps/SKIL
 
 Don't commit, push or open pull requests unless asked.
 
+## Branches
+
+- A branch name says what the work is, in lowercase words joined by hyphens. A step branch starts with the step number: `s<NM>-<short-slug>`, for example `s02-config-log-redaction` for step 0.2.
+- Never add a random or hash suffix, and no tool prefix. `claude/config-log-redaction-1cf18e` is wrong.
+- Some tools create a branch like that for you. Claude Code worktrees, for example, are named `claude/<slug>-<hash>`. Rename the branch before the first push: `git branch -m s<NM>-<short-slug>`.
+
 ## Checks
 
 ```bash
@@ -59,17 +65,27 @@ uv run --locked pytest            # integration tests need Docker or PORTLED_TES
 
 From step 0.6 on, also run `hadolint Dockerfile`. From step 0.7 on, also run `actionlint`.
 
+The pre-commit hook `.githooks/pre-commit` runs these checks before every commit, with `pytest tests/unit` in place of the full suite, so it needs no Docker.
+- Turn it on once per clone: `git config core.hooksPath .githooks`.
+- Never skip it with `--no-verify`. If it fails, fix the problem. `uv run --locked ruff format .` fixes formatting.
+- See [operations.md](docs/operations.md#pre-commit-hook).
+
 ## Engineering practices
 
 The full standard, with its reasons, is in `docs/engineering-practices.md`. In short:
 - **Clean Code.** Names come from the domain. A function does one thing at one level of abstraction. Comments explain why, never what. No dead or commented-out code.
 - **SOLID.** Routes, services, repositories and the pure core each have one job. The core depends on nothing outside it. Narrow `Protocol`s exist only where implementations really vary.
-- **KISS, DRY and YAGNI.** Write the simplest code that meets the **Done when**. Each rule lives in one place. Build nothing for a later step.
+- **KISS, DRY and YAGNI.** Write the simplest code that meets the **Done when**. Each rule lives in one place. Build nothing for a later step, and write no code that nothing uses (see "No unused code" below).
 - **PEP 8.** `ruff format` and `ruff check` decide layout, import order and the common bug patterns. Don't hand-format, and don't review what they already check.
 - **Types.** mypy runs in strict mode. Annotate every function. Avoid `Any`. Every `# type: ignore[code]` carries a reason.
 
 ## Code rules
 
+- **No unused code.**
+  - Write a class, function, constant, field or setting only when this step's application code or tests use it. Code that nothing references doesn't stay.
+  - A use means the name itself appears in application code or a test. A generic loop, `getattr` or a list of names doesn't count. For example, a `Settings` field exists only once some code reads that field by name. A docs table that lists a variable doesn't make its field needed.
+  - Before you report, search for every name you added, fields included (`grep -rnw`). Application code or a test must reference it.
+  - **Never delete a test on your own.** Don't remove code that a test uses either. If you think a test or the code it covers should go, stop and ask first.
 - **Layout.**
   - Follow `docs/architecture.md#source-layout`. Routes parse the request, call one service function and build the response.
   - Add a file or directory only when this step puts code in it. Never add empty modules, packages or directories for later steps.
