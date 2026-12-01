@@ -42,7 +42,7 @@ To run one explicitly, type `/<name>` in Claude Code or Cursor, or `$<name>` in 
 
 ## Implementing a plan step
 
-When asked to implement step N.M, follow `.agents/skills/implementing-steps/SKILL.md`. In short: run the checks, read the step and the docs it links to, write the **Done when** tests first, build only what the step lists, run every check, update the affected docs, then stop and report.
+When asked to implement step N.M, follow `.agents/skills/implementing-steps/SKILL.md`. In short: name the branch `s<NM>-<short-slug>`, run the checks, read the step and the docs it links to, write the **Done when** tests first, build only what the step lists, run every check, update the affected docs, then stop and report.
 
 Don't commit, push or open pull requests unless asked.
 
@@ -50,7 +50,12 @@ Don't commit, push or open pull requests unless asked.
 
 - A branch name says what the work is, in lowercase words joined by hyphens. A step branch starts with the step number: `s<NM>-<short-slug>`, for example `s02-config-log-redaction` for step 0.2.
 - Never add a random or hash suffix, and no tool prefix. `claude/config-log-redaction-1cf18e` is wrong.
-- Some tools create a branch like that for you. Claude Code worktrees, for example, are named `claude/<slug>-<hash>`. Rename the branch before the first push: `git branch -m s<NM>-<short-slug>`.
+- **Fix the name before anything else.** Some tools create a branch like that before you read the task. A Claude Code worktree session, for example, starts on `claude/<slug>-<hash>`, and no app setting removes the prefix or the hash. So the first thing you do in a session is check the name, and rename the branch if it breaks these rules:
+  ```bash
+  git branch --show-current
+  git branch -m s<NM>-<short-slug>
+  ```
+  Don't wait for the commit or the push, because the wrong name then shows up in reports, worktree lists and the user's view of the session.
 
 ## Checks
 

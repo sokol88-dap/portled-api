@@ -9,16 +9,17 @@ Do one step per session, and one pull request per step. The step's **Done when**
 
 ## Procedure
 
-1. **Run the checks first.** From step 0.2 on, run the checks in `AGENTS.md` before changing anything. If they fail, stop and report, because you would be building on a broken base.
-2. **Read.** Read the step in `docs/development-plan.md`, the doc sections it links to, and the sections the prompt names. In long docs, read only the relevant sections.
-3. **Plan.** Use the `planning-work` skill. If the prompt says **Plan first**, wait for an OK.
-4. **Write the tests first.** Write the tests from the step's **Done when**, run them, and see them fail for the reason you expect. A missing name or a failing assertion is the right reason. A typo or an import error in the test is not. See the `writing-tests` skill.
-5. **Implement.** Write the smallest code that makes the tests pass, following the `writing-python` skill. Run the tests after each change. Once they pass, refactor and keep them passing.
-6. **Stay in scope.** Build only what this step lists. If work from a later step seems necessary, stop and say so instead of building it. Add no placeholder files, and no library that only a later step needs. Everything you add is used by application code or a test. Never delete a test, or code a test uses, without asking first ("No unused code" in `AGENTS.md`).
-7. **Verify.** Use the `verifying-work` skill. Run every check and every manual Done when command (Compose, curl, hadolint), fresh.
-8. **Update the docs.** If the design changed while you implemented it, update the affected doc in the same change (`writing-docs`). Record every version you looked up in `docs/operations.md#pinned-tool-versions`.
-9. **Review your own diff.** Run the `reviewing-code` checklist over it, and fix what it finds.
-10. **Stop and report.** Don't start the next step. Don't commit, push or open a pull request unless asked.
+1. **Name the branch first.** Run `git branch --show-current` before anything else. If the name isn't `s<NM>-<short-slug>`, rename it now with `git branch -m s<NM>-<short-slug>`. A Claude Code worktree session starts on `claude/<slug>-<hash>`, which is always wrong here ("Branches" in `AGENTS.md`).
+2. **Run the checks.** From step 0.2 on, run the checks in `AGENTS.md` before changing any file. If they fail, stop and report, because you would be building on a broken base.
+3. **Read.** Read the step in `docs/development-plan.md`, the doc sections it links to, and the sections the prompt names. In long docs, read only the relevant sections.
+4. **Plan.** Use the `planning-work` skill. If the prompt says **Plan first**, wait for an OK.
+5. **Write the tests first.** Write the tests from the step's **Done when**, run them, and see them fail for the reason you expect. A missing name or a failing assertion is the right reason. A typo or an import error in the test is not. See the `writing-tests` skill.
+6. **Implement.** Write the smallest code that makes the tests pass, following the `writing-python` skill. Run the tests after each change. Once they pass, refactor and keep them passing.
+7. **Stay in scope.** Build only what this step lists. If work from a later step seems necessary, stop and say so instead of building it. Add no placeholder files, and no library that only a later step needs. Everything you add is used by application code or a test. Never delete a test, or code a test uses, without asking first ("No unused code" in `AGENTS.md`).
+8. **Verify.** Use the `verifying-work` skill. Run every check and every manual Done when command (Compose, curl, hadolint), fresh.
+9. **Update the docs.** If the design changed while you implemented it, update the affected doc in the same change (`writing-docs`). Record every version you looked up in `docs/operations.md#pinned-tool-versions`.
+10. **Review your own diff.** Run the `reviewing-code` checklist over it, and fix what it finds.
+11. **Stop and report.** Don't start the next step. Don't commit, push or open a pull request unless asked.
 
 ## Report
 
