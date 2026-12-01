@@ -1,0 +1,61 @@
+---
+name: writing-python
+description: The coding standard for Python in portfolio-ledger. It covers Clean Code, SOLID, KISS, DRY, YAGNI, PEP 8, PEP 257 and mypy-strict annotations, applied to this repo's layers, Decimal money and owner-scoped database access. Use whenever you write, change, refactor or generate Python in src/ or tests/.
+---
+
+# Writing Python
+
+The full standard, with its reasons, is in `docs/engineering-practices.md`. This skill is the working checklist.
+
+## Before writing
+
+- Find the layer for the code (`docs/architecture.md#source-layout`): route, service, repository, core or adapter. Domain rules and arithmetic go in `core/`. SQL goes in `repository.py`. Transactions open in `service.py`.
+- Search for an existing function, type or reason code before adding one (`grep -rn`), and reuse it.
+- Write the failing test first (`writing-tests`).
+
+## While writing
+
+- **Names** come from the domain glossary (`docs/README.md#glossary`). A function name says what it calculates, checks or posts.
+- **Functions** are small and do one thing. Put guard clauses first. Don't take a boolean flag that switches behaviour. With more than four parameters, group them into a frozen dataclass.
+- **Types.** Annotate everything:
+  - `NewType` for IDs
+  - `Literal` or `Enum` for closed sets
+  - frozen dataclasses with `slots=True` for records
+  - `Protocol` only where implementations really vary
+
+  Avoid `Any`. Use `cast` and `# type: ignore[code]` only with a comment that gives the reason.
+- **Numbers** are `Decimal`, computed in `common.decimals.LEDGER_CONTEXT`. Never use `float` or `float(...)`.
+- **Database.**
+  - Get sessions only from `owner_transaction(owner_id)` or `system_transaction()`.
+  - The owner ID comes from the identity or from the job record, never from the client.
+  - Use bound parameters only.
+- **Postings** go only through `ledger/posting_handler.py`.
+- **Errors.** Raise the project's own error types, with a reason code. Only `api/` builds HTTP responses. Never swallow an exception.
+- **Comments** explain why and link to the doc section that owns the rule. Leave no commented-out code.
+- **Docstrings.** Every module gets a one-line docstring. A function gets one when its name and types don't say everything. Write it in the imperative.
+- **Imports** are absolute (`from portfolio_ledger.… import …`). Inside `common/` and `core/`, import only the stdlib, `common` and other `core` packages.
+- **Nothing speculative.** No empty modules, unused parameters, TODO stubs or libraries for later steps.
+
+## After writing
+
+Run these in order, and fix everything they report:
+
+```bash
+uv run --locked ruff format .
+uv run --locked ruff check .
+uv run --locked mypy src
+uv run --locked pytest
+```
+
+Then reread the diff as a reviewer would (`reviewing-code`). Remove anything the tests don't need.
+
+## Red flags
+
+| If you are about to… | Do this instead |
+|---|---|
+| add a helper "just in case" | Wait for the third use (DRY), or for a real second implementation. |
+| write a comment that separates the parts of a function | Split it into named functions. |
+| catch `Exception` to make a test pass | Find the root cause (`debugging-issues`). |
+| add `# type: ignore` | Fix the type, or give the error code and the reason. |
+| build SQL with an f-string | Use SQLAlchemy constructs or bound parameters. |
+| add a library | Check the "Dependencies" rules in `AGENTS.md` first. |

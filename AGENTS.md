@@ -1,0 +1,103 @@
+# portled-api
+
+These are the standing rules for every AI coding agent working in this repo: Claude Code, Codex, Cursor and any other tool that reads `AGENTS.md`. They apply to people too.
+
+This repo is the Portfolio Ledger service: a FastAPI API, a document-import worker and PostgreSQL 18 with row-level security.
+
+- **Requirements:** `portfolio-ledger-spec-en.md` (the spec).
+- **Design:** `docs/`. Start with `docs/README.md`.
+- **How code is written here:** `docs/engineering-practices.md`.
+- **Build order:** `docs/development-plan.md`. The work is done one step at a time.
+- **Prompts for each step:** `docs/build-prompts.md`.
+
+## Sources of truth
+
+- The spec decides over the docs, and the docs decide over your own preferences. If two of them contradict each other, stop and ask. Don't pick one silently.
+- When the docs don't cover a detail, choose the simplest option that fits them. List it under "Decisions I made" in your report.
+- Use the defaults in the plan's "Open decisions" table unless the prompt overrides one.
+- Never edit an accepted ADR in `docs/decisions/`. A new decision gets a new ADR, and a reversal gets one that supersedes the old ADR.
+
+## Skills
+
+The workflows live in `.agents/skills/<name>/SKILL.md`, in the [Agent Skills](https://agentskills.io/specification) format. When a task matches a skill's description, follow that skill. If your tool hasn't loaded it, read the file.
+
+| Skill | Use it to |
+|---|---|
+| `planning-work` | Plan a step or a change before writing code |
+| `implementing-steps` | Implement step N.M of the plan, end to end |
+| `writing-python` | Write or change Python to the standard in `docs/engineering-practices.md` |
+| `writing-tests` | Write the failing test first, in the right layer |
+| `debugging-issues` | Find the root cause of a failure before changing code |
+| `reviewing-code` | Review a diff, or act on review feedback |
+| `verifying-work` | Prove that work is done with fresh check output before saying so |
+| `writing-docs` | Update `docs/` in the same change, and write ADRs |
+
+To run one explicitly, type `/<name>` in Claude Code or Cursor, or `$<name>` in Codex.
+
+**Adding or changing a skill:**
+- Edit only `.agents/skills/`. Codex and Cursor read it directly.
+- Claude Code reads `.claude/skills/`, which holds one symlink per skill. For a new skill, run `ln -s ../../.agents/skills/<name> .claude/skills/<name>`.
+- The frontmatter has only `name` and `description`. `name` uses lowercase letters, digits and hyphens, and matches the folder. `description` says what the skill does and when to use it, in at most 1,024 characters. Tool-specific keys break the other tools.
+- Keep a skill short and specific to this repo. Link to the docs instead of copying them.
+
+## Implementing a plan step
+
+When asked to implement step N.M, follow `.agents/skills/implementing-steps/SKILL.md`. In short: run the checks, read the step and the docs it links to, write the **Done when** tests first, build only what the step lists, run every check, update the affected docs, then stop and report.
+
+Don't commit, push or open pull requests unless asked.
+
+## Checks
+
+```bash
+uv lock --check
+uv sync --locked --group dev
+uv run --locked ruff check .
+uv run --locked ruff format --check .
+uv run --locked mypy src
+uv run --locked pytest            # integration tests need Docker or PORTLED_TEST_DATABASE_URL
+```
+
+From step 0.6 on, also run `hadolint Dockerfile`. From step 0.7 on, also run `actionlint`.
+
+## Engineering practices
+
+The full standard, with its reasons, is in `docs/engineering-practices.md`. In short:
+- **Clean Code.** Names come from the domain. A function does one thing at one level of abstraction. Comments explain why, never what. No dead or commented-out code.
+- **SOLID.** Routes, services, repositories and the pure core each have one job. The core depends on nothing outside it. Narrow `Protocol`s exist only where implementations really vary.
+- **KISS, DRY and YAGNI.** Write the simplest code that meets the **Done when**. Each rule lives in one place. Build nothing for a later step.
+- **PEP 8.** `ruff format` and `ruff check` decide layout, import order and the common bug patterns. Don't hand-format, and don't review what they already check.
+- **Types.** mypy runs in strict mode. Annotate every function. Avoid `Any`. Every `# type: ignore[code]` carries a reason.
+
+## Code rules
+
+- **Layout.**
+  - Follow `docs/architecture.md#source-layout`. Routes parse the request, call one service function and build the response.
+  - Add a file or directory only when this step puts code in it. Never add empty modules, packages or directories for later steps.
+- **Dependencies.**
+  - Add a library only when this step's code, tests or checks use it. Leave out anything a later step will need.
+  - Before you lock, check that it publishes wheels for Python 3.14 ([ADR-0001](docs/decisions/0001-python-3-14.md)).
+  - Pin every direct dependency with `==`: runtime, the `dev` group and the build backend. `uv.lock` pins the transitive ones.
+- **Pure core.** Code in `common/` and in `core/` packages imports only the stdlib, `common` and other `core` packages. `imports/core` may also use pydantic. `tests/unit/test_architecture.py` enforces this ([architecture.md](docs/architecture.md#layering-and-the-purity-rule)).
+- **Numbers.**
+  - Money, quantities, prices and rates are `Decimal`, computed in `common.decimals.LEDGER_CONTEXT`.
+  - The database type is `NUMERIC(38,18)`. The API uses decimal strings.
+  - Never use `float`.
+- **Owner context.** Every database session comes from `owner_transaction(owner_id)` or `system_transaction()`.
+  - Never set `app.owner_id` any other way.
+  - Never take an owner ID from the client.
+- **Private tables.** Each one has `owner_id`, `UNIQUE (owner_id, id)` and composite foreign keys. Its migration calls `enable_owner_rls()` and `grant_runtime()`.
+- **Postings.** Every ledger posting goes through `ledger/posting_handler.py`.
+- **IDs.** Use UUIDv7 (`common.ids.new_id`).
+- **Migrations.** Each schema change is one Alembic revision with a working downgrade. RLS, grants and functions are hand-written DDL.
+- **Tests.**
+  - Routes, RLS and concurrency are tested against real PostgreSQL under the runtime roles. Never use SQLite or mocks for them.
+  - Write each acceptance test, `tests/acceptance/test_aNN_*.py`, at the step that first delivers its behaviour.
+  - Tests never call a real model. Use the controlled model or `TestModel`.
+- **Privacy.**
+  - Never log secrets, document text or model output.
+  - Never commit real statements. `tests/fixtures/private/` is git-ignored.
+- **Versions.** Never write an action SHA or a version number from memory. Look it up, then record it in `docs/operations.md#pinned-tool-versions`.
+
+## Status
+
+When every step in a stage passes its **Done when** in CI, update the stage's row in the status table in `docs/README.md`.

@@ -221,3 +221,6 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Real statements are never committed (CLAUDE.md, docs/testing.md#fixtures)
+tests/fixtures/private/
