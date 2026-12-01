@@ -78,11 +78,18 @@ flowchart TD
     H --> P
 ```
 
-Spec §7 asks for balance and lot calculations that do not depend on FastAPI, SQLAlchemy, file storage or model calls ([SOLID](../portfolio-ledger-spec-en.md#code-readability)). `tests/unit/test_architecture.py` enforces this by parsing the AST of every module in `portfolio_ledger.common.*` and `portfolio_ledger.*.core.*`. The test fails if any of these modules imports:
+Spec §7 asks for balance and lot calculations that do not depend on FastAPI, SQLAlchemy, file storage or model calls ([SOLID](../portfolio-ledger-spec-en.md#code-readability)). `tests/unit/test_architecture.py` enforces this by parsing the AST of every module in `portfolio_ledger.common.*` and `portfolio_ledger.*.core.*`. The test fails if any of these modules imports anything other than:
+- the standard library
+- `portfolio_ledger.common` or a `portfolio_ledger.*.core` package
+- `pydantic`, in `imports/core` only (see the table above)
+
+It checks every import statement, including those inside functions and `if TYPE_CHECKING:` blocks. Because it is an allow-list, it also rejects indirect routes such as importing `portfolio_ledger.db`. It rejects these in particular:
 
 ```
 fastapi, starlette, sqlalchemy, psycopg, alembic, pydantic_ai, anthropic, docling, openpyxl, xlrd
 ```
+
+It also rejects float literals and `float(...)` calls ([coding conventions](#coding-conventions)).
 
 The same test enforces two more rules:
 - The pre-authentication lookup functions (`auth_find_login`, `auth_resolve_session`, `auth_resolve_token`) are referenced only in `auth/repository.py`.

@@ -118,6 +118,7 @@ The `Dockerfile` has several stages ([Docker multi-stage builds](https://docs.do
   - `.git/`
   - `**/__pycache__/`
   - `.mypy_cache/`, `.ruff_cache/`, `.pytest_cache/`
+  - `.agents/`, `.claude/` and `.cursor/` (agent skills and settings)
   - `tests/fixtures/private/`
   - `*.dump`
   - any local statements directory
@@ -163,12 +164,14 @@ Pin these at step 0.1 or 0.7, using the release that is current at that time. Th
 
 | Tool | Where pinned | Version |
 |---|---|---|
-| Python | `.python-version`, Docker base image | 3.14 |
-| uv | `[tool.uv] required-version`, `astral-sh/setup-uv` `version:`, Dockerfile `COPY --from=ghcr.io/astral-sh/uv:<x.y.z>` | *(record at 0.1)* |
+| Python | `.python-version`, `requires-python` in `pyproject.toml`, the Ruff and mypy targets, Docker base image | 3.14 |
+| uv | `[tool.uv] required-version`, the `uv_build` pin in `[build-system]`, `astral-sh/setup-uv` `version:`, Dockerfile `COPY --from=ghcr.io/astral-sh/uv:<x.y.z>` | 0.13.10 (released 2026-11-24) |
 | PostgreSQL | Compose `db` image digest, CI service image | 18 |
 | actionlint | CI step | *(record at 0.7)* |
 | hadolint | CI step | *(record at 0.7)* |
 | GitHub Actions | `ci.yml`, pinned by SHA | *(record at 0.7)* |
+
+`required-version` makes every other uv refuse to run in this project. Install the pinned release with `brew upgrade uv`, `uv self update 0.13.10` or the [installer](https://docs.astral.sh/uv/getting-started/installation/). To move to a new uv, change every place in the uv row in one commit.
 
 ## Model selection
 
