@@ -125,6 +125,20 @@ The `Dockerfile` has several stages ([Docker multi-stage builds](https://docs.do
   - `*.dump`
   - any local statements directory
 
+## Pre-commit hook
+
+`.githooks/pre-commit` stops a commit that would fail the [CI checks](#ci-workflow) that need no Docker. Turn it on once per clone:
+
+```bash
+git config core.hooksPath .githooks
+```
+
+- **What it runs.** In order: `uv lock --check`, `ruff check`, `ruff format --check`, `mypy src` and `pytest tests/unit`. It stops at the first one that fails.
+- **What it leaves to CI.** The integration and acceptance tests need PostgreSQL, so only CI runs them.
+- **What it checks.** The working tree, not only the staged files, so an unstaged change can make it fail.
+- **Formatting.** It only checks formatting. Run `uv run --locked ruff format .` to fix it, then stage the result.
+- **Local uv.** It calls `uv`, which must be the [pinned version](#pinned-tool-versions). Another version refuses to run.
+
 ## CI workflow
 
 `.github/workflows/ci.yml` runs on `pull_request` and `push`, with `permissions: contents: read`. Every external action is pinned by commit SHA, and the version is noted in a comment, for example `uses: actions/checkout@<sha> # v5.x.y`.

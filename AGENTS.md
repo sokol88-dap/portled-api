@@ -65,6 +65,11 @@ uv run --locked pytest            # integration tests need Docker or PORTLED_TES
 
 From step 0.6 on, also run `hadolint Dockerfile`. From step 0.7 on, also run `actionlint`.
 
+The pre-commit hook `.githooks/pre-commit` runs these checks before every commit, with `pytest tests/unit` in place of the full suite, so it needs no Docker.
+- Turn it on once per clone: `git config core.hooksPath .githooks`.
+- Never skip it with `--no-verify`. If it fails, fix the problem. `uv run --locked ruff format .` fixes formatting.
+- See [operations.md](docs/operations.md#pre-commit-hook).
+
 ## Engineering practices
 
 The full standard, with its reasons, is in `docs/engineering-practices.md`. In short:
