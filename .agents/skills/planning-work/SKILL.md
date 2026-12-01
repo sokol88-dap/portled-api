@@ -37,6 +37,7 @@ Use this shape. Leave out a section only when it would be empty.
 
 - **Be exact.** Name real paths, functions and signatures. "Handle edge cases", "add validation" and "TBD" are not plan items. Say which case, and which test covers it.
 - **Make the smallest plan that meets the Done when.** Plan nothing for later steps, no library this step's code doesn't use, and no empty files (`docs/engineering-practices.md#yagni`).
+- **Plan no unused code.** Every class, function, constant, field and setting in the plan is used by name in the step's application code or its tests. Plan no test deletion without asking.
 - **Fit the layers.** Say which layer each piece lives in (`docs/architecture.md#source-layout`). A rule that does arithmetic belongs in `core/`.
 - **Keep it shorter than the code.** A plan longer than the code it describes is a transcript, not a plan.
 - **Ask one question at a time.** If you need the user, ask the single question that unblocks the most, and give your recommended answer.

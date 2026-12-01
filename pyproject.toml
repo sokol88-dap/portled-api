@@ -8,6 +8,8 @@ license-files = ["LICENSE"]
 # One supported minor version everywhere (ADR-0001).
 requires-python = ">=3.14,<3.15"
 dependencies = [
+    "pydantic==2.14.4",
+    "pydantic-settings==2.16.3",
     "typer==0.29.3",
 ]
 

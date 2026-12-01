@@ -50,7 +50,7 @@ Commit the planning docs:
 
 ```text
 Ship step <N.M>:
-1. If I'm on main, create the branch step/<N.M>-<short-slug>.
+1. If I'm on main, create the branch s<NM>-<short-slug>, for example s02-config-log-redaction. If I'm on a branch with another name, such as a worktree branch claude/<slug>-<hash>, rename it to that with git branch -m. No hash suffix and no prefix (see "Branches" in AGENTS.md).
 2. Run the checks from AGENTS.md. Stop if any of them fails.
 3. Show me git status. Commit this step's changes with the message "Step <N.M>: <title>". In the body, list each Done when item and how it was proved.
 4. Push the branch and open a pull request with gh. Title: the commit subject. Body: what the step delivers, the Done when checklist with results, "Decisions I made", and follow-ups.
@@ -153,7 +153,7 @@ Implement step 0.2 (Configuration and redacting logs) from docs/development-plan
 Read: docs/operations.md#environment-variables, docs/operations.md#observability, docs/security.md#logging-and-secrets.
 
 Focus:
-- Settings has every variable in the operations.md table, with the same names and defaults. Secrets are SecretStr and have no default.
+- Settings has a field only for a variable that this step's code or tests use by name, with the name and default from the operations.md table. Secrets are SecretStr | None with no default value.
 - Redaction matches keys without regard to case. It works on nested dicts and lists, and on fields passed through extra.
 - Write one test for each value the step lists, plus one for a nested value.
 - Log records use the field names in operations.md#observability.

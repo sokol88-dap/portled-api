@@ -48,6 +48,7 @@ How each principle maps onto the [layers](architecture.md#layering-and-the-purit
 ### YAGNI
 
 - Build only what the current step lists. No placeholder files or directories, and no library before the step that uses it ([AGENTS.md](../AGENTS.md#code-rules)).
+- No unused code. A class, function, constant, field or setting exists only when application code or a test uses it by name. A generic loop or `getattr` over a list of names is not a use. Never delete a test, or code a test uses, without asking first ([AGENTS.md](../AGENTS.md#code-rules)).
 - An abstraction is allowed only when it removes duplication that already exists, or enables a substitution the design needs ([spec §7](../portfolio-ledger-spec-en.md#code-readability)).
 - No configuration option, flag or extension point without a current caller.
 
