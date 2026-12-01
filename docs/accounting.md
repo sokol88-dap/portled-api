@@ -1,0 +1,340 @@
+# Accounting design
+
+This document turns [spec §4](../portfolio-ledger-spec-en.md#4-accounting-rules) into a concrete ledger model. Everything in it is implemented as pure functions under `ledger/core/` and `portfolio/core/`. Those functions are tested with `Decimal` values alone, with no database ([architecture.md](architecture.md#layering-and-the-purity-rule)).
+
+## Model
+
+```mermaid
+flowchart LR
+    OP["Operation<br/>(type, status, current_revision)"] --> REV["Revision<br/>(original, replace or void,<br/>reason, payload, source)"]
+    REV --> MV["Movements<br/>(holder, asset, bucket,<br/>signed quantity, effective_on)"]
+    MV --> LA["Lot allocations<br/>(lot, signed quantity)"]
+    REV --> CMP["Components<br/>(gross, withholding, fee)"]
+```
+
+- **Operation.** One real-world event, such as a transfer, an FX conversion or an interest credit. It has a stable ID and an ordered list of revisions.
+- **Revision.** An immutable version of the operation's facts. Corrections add revisions and never overwrite one ([Corrections](#corrections)).
+- **Movement.** One signed leg on a cell made of *(holder, asset, bucket)*, booked on its own `effective_on` date.
+  - A **holder** is either an account or the **transit holder** of a specific transfer.
+  - A **bucket** is one of `available`, `blocked` or `in_transit`.
+- **Component.** A disclosed part of an amount that is not booked as its own movement: gross income, withholding, fees inside an income credit.
+- **Lot allocation.** The portion of an acquisition lot carried by a movement ([Lots and cost lineage](#lots-and-cost-lineage)).
+
+Balances and positions are **calculated** from the anchor and the movements. They are never stored ([ADR-0005](decisions/0005-derived-balances.md)).
+
+## Operation variants
+
+The `type` in `POST /operations` selects one of twelve variants ([spec: operation types](../portfolio-ledger-spec-en.md#operation-types)). Each variant maps to exactly one plan function, `ledger/core/posting.py::plan_<type>`. In the table, `q` is the quantity and all legs use the `available` bucket unless another bucket is stated.
+
+| `type` | Required inputs | Movements produced |
+|---|---|---|
+| `cash_in` | `account_id`, `asset_id` or `currency`, `quantity`, `booked_on` | `+q` at the account |
+| `cash_out` | same as `cash_in` | `−q` at the account |
+| `transfer` | `from_account_id`, `to_account_id`, `asset_id`, `quantity`, `sent_on`, `received_on` (optional), `lots[]` (optional), `fees[]` (optional) | **Same day** (`received_on == sent_on`): `−q` at `from` and `+q` at `to`.<br/>**Different day, or receipt unknown:** on `sent_on`, `−q` at `from` and `+q` at transit (bucket `in_transit`). On `received_on`, `−q` at transit and `+q` at `to`. Until the transfer is received, the last two legs do not exist.<br/>**Fees:** each fee is a `−fee` leg at its own account in its own asset, booked on `sent_on`. The fee asset may be a third asset. |
+| `fx` | `debit {account_id, asset_id, amount, booked_on}`, `credit {account_id, asset_id, amount, booked_on}`, `fees[]` | `−amount` debit leg and `+amount` credit leg. Each leg keeps its own account, currency, amount and date. This holds for a multicurrency account too. Reference quotes are not used. |
+| `buy` | `custody_account_id`, `asset_id`, `units`, `cash_account_id`, `trade_amount`, `trade_currency`, `trade_on`, `settle_on` (optional), `fees[]` | `+units` at custody, which **opens a lot**. `−trade_amount` at the cash account. `−fee` for each itemised fee. |
+| `sell` | `custody_account_id`, `asset_id`, `units`, `cash_account_id`, `proceeds`, `currency`, `trade_on`, `lots[]` (optional), `fees[]` | `−units` at custody, with negative lot allocations. `+proceeds` at the cash account. `−fee` legs. |
+| `interest`, `dividend` | `account_id`, `asset_id` of the credit, `net_amount`, `booked_on`, `related_asset_id` (optional), `components {gross, withholding[], fees[]}` | One `+net` leg. Components are stored and linked to the leg. The net amount is posted **once**. |
+| `fee`, `tax_withheld` | `account_id`, `asset_id`, `amount`, `booked_on`, `related_operation_id` (optional) | One `−amount` leg. If `related_operation_id` is given, an `operation_links` row is written and the matching component is marked `booked_by_operation_id`. |
+| `restrict` | `account_id`, `asset_id`, `quantity`, `on`, `evidence` | `−q` available and `+q` blocked at the same account. Total units do not change. |
+| `release` | same as `restrict` | `−q` blocked and `+q` available |
+
+Every leg records three dates:
+- the `document_date` of the source, on the revision
+- its own `effective_on`
+- the revision's `recorded_at` (`timestamptz`)
+
+## Transfers and transit
+
+- One transfer is **one operation**, even when two different statements document its two legs ([spec](../portfolio-ledger-spec-en.md#operation-types)).
+- While units are in transit, they are counted **once**, under the transfer's own transit holder. Positions list them under the owner's in-transit holdings, together with `from_account_id`, `to_account_id` and `sent_on`.
+- **Completing a pending transfer.** A pending transfer is completed by a correction that adds `received_on`. The correction can come from a receiving statement during import review. It is checked against the transfer's revision ([import-pipeline.md](import-pipeline.md#ledger-matching)).
+
+## Lots and cost lineage
+
+- A `buy` creates a lot with these fields:
+  - `acquired_on`
+  - `original_quantity`
+  - `cost_amount` and `cost_currency`, equal to the actual trade amount
+  - `fee_amount`, kept separately
+  - `cost_status = known`
+
+  An opening balance of a security creates no lot, so the cost status of those units is `unknown`.
+- **Lots are never split** ([ADR-0007](decisions/0007-unsplit-lots-with-allocations.md)). Every security movement carries lot allocations, which move portions of the **same lot** between holders. For any lot L, holder H and date D, the portion of L at H on D is the sum of the allocation quantities on L across current movements at H with `effective_on ≤ D`.
+- **Attributable cost** of a portion is `cost_amount × portion / original_quantity`. It is computed at precision 50 and rounded only for display. A partial transfer keeps the lineage of both portions: both still point to the same original lot and the same purchase.
+- **Attribution order** when a transfer or sale needs lots:
+  1. `lots[]` given explicitly in the command: basis `explicit`.
+  2. Exactly one candidate lot with enough units at the source holder: basis `single_candidate`.
+  3. Anything else: the movement is still posted, with `lot_status = unresolved`. `GET /lots` reports the unattributed quantity along with a reason. A later correction that supplies `lots[]` resolves it.
+
+  The service never guesses the order (there is no FIFO), because the choice matters for future tax calculations.
+
+## Availability
+
+| Reported field | Source |
+|---|---|
+| `available` | The stored `available` bucket, minus the contractual and pension portions below |
+| `blocked` | The stored `blocked` bucket, changed only by `restrict` and `release` |
+| `contractually_restricted` | Derived from the stored `available` quantity in a `term_deposit` account, when the deposit terms in effect on the date say early withdrawal is not allowed before maturity |
+| `pension_restricted` | Derived from the whole quantity of a `pension` account |
+| `in_transit` | The stored `in_transit` bucket, held by transit holders |
+
+Contractual and pension restrictions come from catalog facts, so they are derived instead of stored. A priced blocked asset counts **once** in `known_total`. Its restriction lowers only `available_known_total` ([spec: valuation](../portfolio-ledger-spec-en.md#4-accounting-rules)).
+
+## Balances
+
+Every account has a tracking mode: `ledger` or `snapshot`.
+
+### Ledger mode
+
+1. **Choose the anchor** for each (account, asset), in this order (`select_anchor`):
+   1. The **active `opening` snapshot**, if there is one. There can be at most one.
+   2. Otherwise, if `opened_on` is known, an implicit zero at the end of `opened_on − 1 day`.
+   3. Otherwise there is no anchor. Balances start from zero over all movements and carry `history_status: "unanchored"`, which signals incomplete history.
+2. **Compute the balance at `as_of`** (`balance_as_of`). It is the anchor quantity plus the sum of current movements with `anchor_date < effective_on ≤ as_of`, computed separately for each bucket. `as_of` includes the whole business day.
+3. **Before the anchor date**, the balance is `quantity: null` with `history_status: "before_first_anchor"`.
+4. **Movements on or before the anchor date** are kept and appear in history, but they do not change the balance. The anchor already includes them. They count again if an earlier anchor is adopted.
+
+### Statement checkpoints
+
+Each active `statement` snapshot is a reconciliation checkpoint (`reconcile_checkpoint`). It reports three values:
+
+```json
+{"observed_on": "2026-10-01", "calculated": "120", "stated": "125", "difference": "5"}
+```
+
+- `difference = stated − calculated`.
+- When the statement gives a bucket breakdown, each bucket is reconciled separately.
+- A discrepancy is reported, not enforced.
+- A stated blocked balance **does not** create a `restrict` operation, because the statement does not say when the units became blocked.
+
+A statement says "opening balance at the start of period S". The import maps this to a snapshot dated **S − 1 day**, end of day, so it lines up with the end-of-day convention.
+
+### Adopting an earlier opening (backfill)
+
+When older history is added, the owner can adopt an earlier opening. They do this with `POST /balance-snapshots`, passing `purpose: "opening"` and `adopt_as_opening: true` with a date earlier than the current opening. In one transaction, the service:
+1. inserts the new opening, and
+2. inserts a `statement` snapshot that repeats the old opening's quantity and date, with `supersedes_id` pointing at the old opening and `reason: "demoted_by_backfill"`.
+
+After this the old opening is a checkpoint and the new one is the anchor. If `adopt_as_opening` is not set, a second opening is rejected with `409 opening_exists`.
+
+### Snapshot mode
+
+Pension savings use snapshot mode (`snapshot_mode_balance`):
+- The balance is the latest active observation with `observed_on ≤ as_of`. It carries `observed_on`, `document_date` and its source.
+- Before the first observation, the balance is `quantity: null`, with reason `unknown_quantity`.
+- No operation is ever created from the difference between two statements ([spec](../portfolio-ledger-spec-en.md#4-accounting-rules)).
+- Operations can still be posted to a snapshot-mode account for record keeping, but they do not affect its balance.
+
+## Corrections
+
+`POST /operations/{id}/corrections` takes `expected_revision`, `reason`, and either `replace` (the full replacement payload) or `void`.
+
+1. Lock the operation row. If `expected_revision ≠ current_revision`, return `409 stale_revision` with the current revision.
+2. Plan the new movements from the replacement. The type may change. A `void` plans none.
+3. Lock the accounts and lots that the old and new revisions touch, in [lock order](#concurrency-and-locking).
+4. Set `is_current = false` on the old revision's movements. Insert the new revision and its movements.
+5. Find the earliest changed date, the minimum of the old and new effective dates (`earliest_changed_date`). Re-run the [invariants](#invariants) from that date onwards.
+6. Respond with:
+   - the new revision
+   - the revision history
+   - the affected balances, before and after
+
+Since balances are derived, **restating** a balance just means checking it again. The original revision, its reason, its source and its evidence links stay attached and visible.
+
+## Invariants
+
+The invariants are checked after the writes, inside the same transaction, from the earliest affected date onwards (`ledger/core/invariants.py`):
+
+| Invariant | Violation |
+|---|---|
+| The end-of-day quantity is ≥ 0 for every (holder, asset, bucket). Fiat is exempt when the account has `allow_negative`. | `409 insufficient_quantity`, with holder, asset, bucket, date and shortfall |
+| The end-of-day portion of every (lot, holder) is ≥ 0 | `409 lot_not_available` |
+| A correction or void must not remove units that later lot allocations depend on | `409 lot_allocation_conflict`, listing the dependent operation IDs |
+
+Only end-of-day values are checked, so the order of movements within a day never matters.
+
+## Concurrency and locking
+
+- Isolation level is **READ COMMITTED**, with explicit row locks taken in one **global order**:
+
+  `import_jobs → operations (by id) → accounts (by id) → lots (by id)`
+
+- Locks use `SELECT … ORDER BY id FOR NO KEY UPDATE`. This does not conflict with the `KEY SHARE` locks that foreign-key checks take.
+- Two writers that touch the same account are serialised on that account's lock. The second writer re-reads the committed state before it checks invariants. Of two debits that together exceed the available units, one succeeds and the other gets `409` (A09).
+- An import commit computes up front the union of everything it will touch, and locks it all in the same order. That rules out deadlocks between an import commit and manual posting.
+
+## Idempotency
+
+`Idempotency-Key` is supported on `POST /operations`, `POST /operations/{id}/corrections` and `POST /imports/{id}/commit` ([ADR-0013](decisions/0013-idempotency-in-write-transaction.md)).
+
+1. At the start of the write transaction:
+
+   `INSERT INTO idempotency_keys (owner_id, method, resource, key, fingerprint) … ON CONFLICT DO NOTHING`
+
+   The resource is the method plus the concrete path, for example `POST /operations/0193…/corrections`. The fingerprint is the SHA-256 of the canonical JSON body.
+2. **If the row was inserted**, the command runs. Its status and response body are written to the same row before `COMMIT`.
+3. **If the row already existed**, compare fingerprints:
+   - Same body: replay the stored status and body, with the header `Idempotent-Replayed: true`.
+   - Different body: return `409 idempotency_key_reused`.
+4. **Concurrent identical requests.** The second insert waits on the unique index until the first transaction finishes. It then sees the conflict and replays the stored response. The two requests produce one record.
+5. **Rollback.** If the first transaction rolls back, its key row disappears with it. A retry then runs the command normally.
+
+Keys are scoped by owner, because `owner_id` is part of the primary key. Alice and Boris can use the same key without affecting each other (A12).
+
+## Valuation and report currency
+
+The valuation logic lives in `portfolio/core/valuation.py`. For each position `(holder, asset, quantity)` and a report currency `R`:
+
+1. If the quantity is `null`, add the position to `unvalued` with `unknown_quantity`.
+2. If the quantity is `0`, its value is `0`. No price is needed.
+3. If the asset is the fiat currency `R`, the factor is `1`.
+4. Otherwise, take the latest quote for the asset with `quoted_on ≤ as_of`. A quote in `R` is preferred. On ties, the latest `recorded_at` wins. If no quote exists, add the position to `unvalued` with `missing_price`.
+5. If that quote is in currency `C ≠ R`, convert `C → R` using the latest dated FX quote on or before `as_of`. Either a direct quote (fiat `C` priced in `R`) or an inverse one (fiat `R` priced in `C`) works. If neither exists, add the position to `unvalued` with `missing_fx_rate`.
+
+   v1 has one FX step at most and no multi-hop triangulation.
+
+The response contains:
+- `known_total`: the sum of every valued position, including blocked, restricted and in-transit value.
+- `available_known_total`: the value of the `available` portion only.
+- `coverage`: `complete` when `unvalued` is empty, otherwise `partial`.
+- `quotes_used`: each quote applied, deduplicated, as `{asset_id, quote_currency, price, date, source}`. This includes any FX step from a security's quote currency.
+- Rounding to the minor units of `R` (`ROUND_HALF_EVEN`) happens only when the response is built.
+
+**Report currency.**
+- `?currency=XXX` overrides the default for one request. Otherwise the owner's saved `display_currency` is used.
+- An unknown code returns `422 unknown_currency`.
+- `PATCH /settings {"display_currency": …}` changes the default for every later request, including reports on past dates. Those are valued with quotes as of the requested date.
+- Original quantities and currencies, `spending_currency` and `goal_currency` never change because of a report.
+
+## Worked examples
+
+All amounts and dates are synthetic fixtures from [spec §8](../portfolio-ledger-spec-en.md#8-acceptance-criteria).
+
+### A01 — Bank of Georgia
+
+**Setup.**
+- Institution: Bank of Georgia (GE).
+- Accounts:
+  - *Current*: kind `bank`, currencies USD and GEL.
+  - *Deposit 41*: kind `term_deposit`, GEL, `opened_on` 2026-10-02.
+- Openings on 2026-09-30: Current/USD 1000 and Current/GEL 0.
+- Deposit terms version effective 2026-10-02, with an expected payment of **80 GEL** in `deposit_expected_payments`.
+
+| Operation | Holder | Asset | Quantity | `effective_on` |
+|---|---|---|---|---|
+| `fx` | Current | USD | −1000 | 2026-10-01 |
+| `fx` | Current | GEL | +2700 | 2026-10-01 |
+| `transfer` (same day) | Current | GEL | −2000 | 2026-10-02 |
+| `transfer` | Deposit 41 | GEL | +2000 | 2026-10-02 |
+| `interest` | Deposit 41 | GEL | +20 | 2026-10-31 |
+
+The deposit's anchor is an implicit zero at the end of 2026-10-01.
+
+**Result as of 2026-10-31.**
+- Current/USD: 1000 − 1000 = **0**
+- Current/GEL: 0 + 2700 − 2000 = **700**
+- Deposit/GEL: 0 + 2000 + 20 = **2020**
+
+`GET /portfolio/summary?as_of=2026-10-31&currency=GEL` returns `known_total: "2720.00"`:
+- USD has quantity zero, so no quote is needed.
+- GEL has a factor of 1.
+
+The ledger holds exactly one FX conversion, one internal transfer and 20 GEL of income. The 80 GEL is stored only with the terms.
+
+### A02 — VTB → Alfa → T-Bank
+
+**Setup.**
+- A `cash_in` of RUB at VTB.
+- A `buy` of 10 shares X at VTB on 2024-06-03 for 1000 RUB, with no fees. This creates lot **L1** (10 units, cost 1000 RUB).
+- A transfer VTB → Alfa, sent 2024-06-05 and received 2024-06-10. L1 is attributed as the only candidate.
+- **T2**: a transfer of 4 units Alfa → T-Bank, `sent_on` 2024-06-11, `received_on` 2024-06-13, `lots: [{L1, 4}]`.
+- A `restrict` of 2 units at Alfa on 2024-06-14.
+
+| Movement | Date | Alfa available | Alfa blocked | Transit (T2) | T-Bank |
+|---|---|---|---|---|---|
+| state after 06-10 | | 10 | 0 | 0 | 0 |
+| T2: −4 Alfa, +4 transit | 06-11 | 6 | 0 | 4 | 0 |
+| **end of 06-12** | | **6** | 0 | **4** | **0** |
+| T2: −4 transit, +4 T-Bank | 06-13 | 6 | 0 | 0 | 4 |
+| restrict: −2 available, +2 blocked | 06-14 | **4** | **2** | 0 | **4** |
+
+**Result.**
+- The total is 10 on every date.
+- `GET /lots?as_of=2024-06-14&asset_id=X` returns L1 twice:
+  - at Alfa: 6 units, attributable cost 600 RUB
+  - at T-Bank: 4 units, attributable cost **1000 × 4 / 10 = 400 RUB**
+
+  Both portions point to the original `buy` operation on 2024-06-03.
+
+### A03 — Pension (snapshot mode)
+
+**Setup.**
+- A `pension` account with no institution and no balance, `tracking_mode: snapshot`.
+- Statements: **75,000 RUB** on 2026-03-31 and **78,000 RUB** on 2026-09-30.
+
+| `as_of` | Result |
+|---|---|
+| 2026-02-28 | `quantity: null` and `reason: unknown_quantity`. The summary shows `coverage: partial`. |
+| 2026-06-30 | 75,000 RUB, `observed_on` 2026-03-31, with its source |
+| 2026-10-31 | 78,000 RUB, `observed_on` 2026-09-30, with its source |
+
+`GET /operations?account_id=<pension>` returns nothing. The difference of 3,000 RUB does not create income.
+
+### A04 — Crypto transfer with network fee
+
+**Setup.**
+- Wallet A has an opening of 1 ETH.
+- A same-day `transfer` sends 0.400 ETH from A to B, with `fees: [{account_id: A, asset_id: ETH, quantity: "0.005"}]`.
+
+| Holder | Legs | Balance |
+|---|---|---|
+| A | +1 (opening), −0.400, −0.005 (fee) | **0.595** |
+| B | +0.400 | **0.400** |
+
+**Result.**
+- The total is **0.995 ETH**.
+- `PATCH /accounts/B {"label": "Cold wallet"}` changes only the label. B keeps its ID.
+- `GET /operations?account_id=B` still returns the transfer, with its fee leg.
+
+### A05 — Backfill and adopting an earlier anchor
+
+1. Record an opening **S1** of 100 GEL at 2026-09-30, then a `cash_in` of +20 GEL on 2026-10-01. The balance at 10-01 is 100 + 20 = **120**.
+2. Bring in the older history: a zero balance at 2026-08-31, and the original +100 GEL credit on 2026-09-15.
+   - The +100 credit is posted first. It falls on or before S1's date, so it does not change the balance: S1 already includes it.
+   - The zero balance is recorded with `adopt_as_opening: true`. This creates the new opening **S2** (0 at 08-31) and a checkpoint **S1′** (100 at 09-30, superseding S1, reason `demoted_by_backfill`).
+3. After adoption, the balance at 10-01 is 0 + 100 + 20 = **120**. S1′ reconciles: calculated 100, stated 100, difference 0.
+4. A statement of **125** dated 2026-10-01 reports calculated **120**, stated 125, difference **+5**.
+
+### A06 — Changing the display currency
+
+**Setup.**
+- Alice holds 100 USD and 270 GEL, plus a pension account whose balance is unknown.
+- There is a quote for USD priced in GEL at **2.70**, dated 2026-10-31. A later quote of 2.75, dated 2026-11-01, is also present and must be excluded.
+- Alice's settings: display USD, goal USD, spending RUB.
+- Boris displays CAD.
+
+| Request on 2026-10-31 | Calculation | `known_total` |
+|---|---|---|
+| Default, before the change (USD) | 100 + 270 / 2.70 (inverse of the USD→GEL quote) | **200.00 USD** |
+| `PATCH /settings {"display_currency":"GEL"}`, then sign in again, then the default request (GEL) | 100 × 2.70 + 270 | **540.00 GEL** |
+| `?currency=USD` | same as the first row | **200.00 USD** |
+| Default request again | still GEL | **540.00 GEL** |
+
+**Result.**
+- Every report has `coverage: partial` and lists the pension account in `unvalued` with `unknown_quantity`.
+- `available_known_total` equals `known_total`.
+- These stay unchanged: the native balances (100 USD and 270 GEL), the goal currency USD, the spending currency RUB, and Boris's CAD preference.
+
+## Pure core functions
+
+| Module | Function | Used by |
+|---|---|---|
+| `ledger/core/posting.py` | `plan_cash_in`, `plan_cash_out`, `plan_transfer`, `plan_fx`, `plan_buy`, `plan_sell`, `plan_interest`, `plan_dividend`, `plan_fee`, `plan_tax_withheld`, `plan_restrict`, `plan_release` | `posting_handler.post_operation` |
+| `ledger/core/balances.py` | `select_anchor`, `balance_as_of`, `reconcile_checkpoint`, `snapshot_mode_balance`, `adopt_earlier_opening` | positions, snapshots, import checks |
+| `ledger/core/lots.py` | `attribute_lots`, `attributable_cost`, `lot_portions_as_of` | posting, `GET /lots` |
+| `ledger/core/invariants.py` | `first_negative_end_of_day`, `lot_conflicts` | posting, corrections |
+| `ledger/core/corrections.py` | `earliest_changed_date` | corrections |
+| `portfolio/core/availability.py` | `availability_breakdown` | `GET /positions`, summary |
+| `portfolio/core/valuation.py` | `value_positions`, `select_quote`, `fx_factor` | `GET /portfolio/summary` |
+| `portfolio/core/grouping.py` | `group_valuations` | `group_by` |
