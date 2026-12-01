@@ -8,7 +8,7 @@ from portfolio_ledger.config import Settings
 # The fields Settings has, written as docs/operations.md#environment-variables
 # shows them.
 DOCUMENTED_DEFAULTS = {"PORTLED_MAX_UPLOAD_BYTES": "26214400"}
-SECRETS = ["ANTHROPIC_API_KEY"]
+SECRETS = ["PORTLED_MIGRATION_DATABASE_URL", "ANTHROPIC_API_KEY"]
 NOT_A_REAL_SECRET = "not-a-real-secret"
 
 
@@ -61,7 +61,9 @@ def test_secret_has_no_default(variable: str) -> None:
     assert getattr(Settings(), field_name(variable)) is None
 
 
-def test_empty_secret_counts_as_not_set(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_empty_secret_counts_as_not_set(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setenv("ANTHROPIC_API_KEY", "")
 
     assert Settings().anthropic_api_key is None

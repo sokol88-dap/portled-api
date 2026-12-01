@@ -21,7 +21,14 @@ Two shared reference tables carry no owner and no RLS. Runtime roles can only re
 - `ref_currencies (code, name, minor_units)`
 - `ref_countries (code, name)`
 
-The baseline migration seeds both from the ISO 4217 and ISO 3166-1 lists.
+The baseline migration seeds both from CSV files shipped inside the package (`portfolio_ledger/migrations/data/`), so a migration never needs the network:
+
+| Table | Source | Rows |
+|---|---|---|
+| `ref_currencies` | ISO 4217 list one, published 2026-09-17 by SIX Group, the maintenance agency. `minor_units` is `NULL` where the list says "N.A.", as for gold (`XAU`). | 178 |
+| `ref_countries` | ISO 3166-1 alpha-2 codes and short names from Debian `iso-codes` v4.20.1 (`data/iso_3166-1.json`). | 249 |
+
+These files belong to the baseline revision. A newer list arrives in a new revision; the files are never edited in place.
 
 ## Tables
 
@@ -134,12 +141,19 @@ Login roles are global to the cluster and have passwords, so they are created **
 
 The two function-owner roles are granted to the migrator with `WITH INHERIT FALSE, SET TRUE`. That lets the migrator run `ALTER FUNCTION … OWNER TO` without inheriting their privileges. The bootstrap also runs `REVOKE ALL ON DATABASE portled FROM PUBLIC` and grants `CONNECT` to the two runtime roles.
 
+What the bootstrap does on each run:
+- It stops before changing anything if `migrator_password`, `api_password` or `worker_password` is missing or empty. The passwords arrive only as psql variables, never as literals in the file.
+- It creates each role only if it is missing. Attributes are given once, at creation. A non-superuser admin on managed PostgreSQL cannot re-assert `NOSUPERUSER` or `NOBYPASSRLS`, and the baseline migration catches a role that has them.
+- It sets the three passwords.
+- It creates database `portled` if it is missing, then makes `portled_migrator` its owner. Compose creates the database as the superuser, so the owner is set either way.
+
 The first migration checks that the runtime roles exist and have neither `rolsuper` nor `rolbypassrls`. If either check fails, the migration stops with an error.
 
 **Grant matrix.** Every grant is listed explicitly in the migrations. `tests/integration/db/test_role_privileges.py` compares `information_schema.role_table_grants` against this matrix:
 
 | Object group | `portled_api` | `portled_worker` |
 |---|---|---|
+| Schema `portled` | USAGE | USAGE |
 | `ref_*` | SELECT | SELECT |
 | `users`, `owner_settings`, `sessions`, `api_tokens` | SELECT, INSERT, UPDATE | — |
 | `login_throttle` | SELECT, INSERT, UPDATE, DELETE | — |
@@ -147,7 +161,7 @@ The first migration checks that the runtime roles exist and have neither `rolsup
 | Ledger tables (`operations` … `quotes`) | SELECT, INSERT, UPDATE (UPDATE only for `operations.current_revision`/`status` and `movements.is_current`) | SELECT (for matching) |
 | `idempotency_keys` | SELECT, INSERT, UPDATE | — |
 | Import tables | SELECT, INSERT, UPDATE | SELECT, INSERT, UPDATE |
-| `alembic_version` | SELECT (readiness) | — |
+| `alembic_version` (schema `public`) | SELECT (readiness) | — |
 | `auth_find_login`, `auth_resolve_session`, `auth_resolve_token` | EXECUTE | — |
 | `claim_import_job` | — | EXECUTE |
 
@@ -194,6 +208,11 @@ def system_transaction(self) -> Iterator[Session]:
 ## Migration conventions
 
 - Alembic scripts ship inside the package (`portfolio_ledger/migrations`). This lets the readiness check compare the database head with the packaged head.
+  - `alembic.ini` at the repository root sets `script_location = portfolio_ledger:migrations`, so Alembic loads the scripts from the installed package.
+  - `migrations/env.py` connects with `PORTLED_MIGRATION_DATABASE_URL`, as `portled_migrator`. No URL is written in `alembic.ini`.
+- `alembic_version` stays in schema `public`. Alembic creates it before the first revision runs, so it cannot live in schema `portled`, which the baseline creates and its downgrade drops. The migrator can create it there: since PostgreSQL 15, `public` belongs to `pg_database_owner`, and the migrator owns the database.
+- Revision IDs are sequential four-digit numbers. Create the next one with `alembic revision --rev-id 0002 -m "<what it adds>"`. The file is then `versions/0002_<slug>.py`.
+- Constraint and index names come from the naming convention in `db/base.py`, for example `uq_accounts_owner_id_id` and `fk_movements_owner_id_account_id_accounts`.
 - RLS, policies, functions and grants are written as hand-written DDL in the migration that creates each table. Autogenerate is used only as a starting point.
 - Every new private table calls `enable_owner_rls(...)` and `grant_runtime(...)` in the same migration.
 - Downgrades are supported for development. Production upgrades are forward-only ([operations.md](operations.md#upgrading-an-existing-database)).

@@ -48,6 +48,10 @@ The roles and their grants are described in [data-model.md](data-model.md#roles-
        -f deploy/postgres/bootstrap-roles.sql
   ```
   The script is idempotent. Running it again updates the passwords and leaves the attributes unchanged.
+- **Rules for running it.**
+  - Each of the three variables must be given and must not be empty. Otherwise the script stops before it changes anything.
+  - Don't pass `--single-transaction`. The script creates database `portled` if it is missing, and `CREATE DATABASE` cannot run inside a transaction block.
+  - The script turns off psql's statement echo, so `-a` or `-e` cannot copy a password into a log.
 
 ## Compose
 

@@ -16,6 +16,7 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="PORTLED_", env_ignore_empty=True)
 
     max_upload_bytes: int = 26_214_400
+    migration_database_url: SecretStr | None = None
     anthropic_api_key: SecretStr | None = Field(
         default=None, validation_alias="ANTHROPIC_API_KEY"
     )
