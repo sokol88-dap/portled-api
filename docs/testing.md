@@ -1,0 +1,144 @@
+# Testing
+
+This document explains how the checks in [spec §7](../portfolio-ledger-spec-en.md#environment-and-checks) and the acceptance criteria in [spec §8](../portfolio-ledger-spec-en.md#8-acceptance-criteria) are automated.
+
+## Test layers
+
+| Layer | Directory | Runs against | Purpose |
+|---|---|---|---|
+| Unit | `tests/unit/` | No database and no network | Accounting rules on `Decimal` values, readers on fixture files, checks, matching, rediff, logging redaction, architecture rules |
+| Integration | `tests/integration/` | Real PostgreSQL, under the runtime roles | Routes, RLS, grants, definer functions, leases, idempotency, concurrent transactions |
+| Acceptance | `tests/acceptance/` | The HTTP API (TestClient or `live_server`) plus an in-process worker | One file per scenario A01–A14, plus the stage demos |
+| Smoke | `tests/smoke/` | A running Compose stack built from the real image | A15, and the PDF/OCR readers inside the image |
+
+Fast tests cover the accounting rules. Routes, RLS and concurrency always use real PostgreSQL. **They never use SQLite or mocks.**
+
+## Markers
+
+| Marker | Meaning | Default |
+|---|---|---|
+| `ocr` | Needs Tesseract and the Docling models | Skipped locally when Tesseract is missing. In CI, `PORTLED_REQUIRE_OCR_TESTS=1` turns a skip into a failure. |
+| `smoke` | Needs `PORTLED_SMOKE_BASE_URL` pointing at a running stack | Excluded by `addopts = "-m 'not smoke'"`. The CI `image` job runs these. |
+
+## Database fixtures
+
+`tests/integration/conftest.py` sets up the database ([ADR-0004](decisions/0004-rls-roles-and-definer-functions.md)):
+
+1. **Server.**
+   - It uses `PORTLED_TEST_DATABASE_URL`, a superuser URL. CI sets it for its `postgres:18` service.
+   - If the variable is unset, the session starts `postgres:18` through **testcontainers**, so `uv run pytest` works on any machine with Docker running.
+2. **Roles.** It runs `deploy/postgres/bootstrap-roles.sql` once per session. This is the same script that production uses.
+3. **Database per xdist worker.** It creates `portled_test_<worker>` and runs `alembic upgrade head` on it as `portled_migrator`.
+4. **Engines per role.** It provides `migrator_engine`, `api_engine` and `worker_engine`. Application code under test always uses the runtime-role engines. The superuser URL is used only for bootstrap and teardown.
+5. **Isolation by owner, not by truncation.** Every test creates fresh users with random logins (`make_user("alice")` returns a user named `alice-<random>`). Row policies keep their data apart. xdist workers never collide, and tables are not truncated between tests.
+6. **`live_server`.** Concurrency tests need real parallel connections, so this fixture starts uvicorn in a background thread on a free port.
+7. **Worker in process.** `run_worker_until(stage, job_id)` runs the worker loop in a thread with the controlled model, until the job reaches the given stage.
+
+## Running the tests
+
+```bash
+uv sync --locked --group dev
+
+uv run --locked pytest tests/unit                       # fast, no Docker needed
+uv run --locked pytest                                  # everything except smoke (needs Docker or PORTLED_TEST_DATABASE_URL)
+uv run --locked pytest -n auto                          # in parallel
+uv run --locked pytest tests/acceptance/test_a01_bank_of_georgia.py -v
+
+# smoke, against the real image
+docker compose -f compose.yaml -f compose.ci.yaml up --build -d
+PORTLED_SMOKE_BASE_URL=http://127.0.0.1:8000 uv run --locked pytest -m smoke tests/smoke
+```
+
+CI runs the same commands ([operations.md](operations.md#ci-workflow)).
+
+## Acceptance matrix
+
+The steps that deliver each scenario are listed in [development-plan.md](development-plan.md#acceptance-matrix).
+
+| ID | Test | What it checks |
+|---|---|---|
+| A01 | `tests/acceptance/test_a01_bank_of_georgia.py` | Final balances of 0 USD, 700 GEL and 2,020 GEL. Known total 2,720 GEL. One FX conversion, one transfer and 20 GEL of income. The 80 GEL is stored only with the terms. |
+| A02 | `tests/acceptance/test_a02_securities_transit_lots.py` | 12 June: 6 / 4 / 0. 14 June: 4 available + 2 blocked at Alfa, 4 at T-Bank. Total 10. The transferred lot links to the purchase, with a cost of 400 RUB. |
+| A03 | `tests/acceptance/test_a03_pension_snapshots.py` | Unknown with partial coverage before the first statement, then 75,000, then 78,000, each with its source and date. No income is created. |
+| A04 | `tests/acceptance/test_a04_crypto_transfer_fee.py` | A = 0.595, B = 0.400, total 0.995. The fee can be traced. B keeps its ID after the rename. |
+| A05 | `tests/acceptance/test_a05_backfill_adoption.py` | 120 on 1 October. The old opening becomes a checkpoint. A 125 statement shows +5. Manual and import variants. |
+| A06 | `tests/acceptance/test_a06_display_currency.py` | 200.00 USD, then 540.00 GEL, then 200.00 USD with the override, then GEL by default again. Partial coverage. The later quote is excluded. Other preferences are unchanged. |
+| A07 | `tests/acceptance/test_a07_unfamiliar_layouts.py` (+ `tests/smoke/test_pdf_ocr_in_image.py`) | All five formats. No bank hint. Two accounts. Repeated headers. An ambiguous currency that can be reviewed. The opening balance persists. Unreadable files get a specific reason. |
+| A08 | `tests/acceptance/test_a08_duplicates.py` | A reupload, an overlapping statement and the receiving leg each give one transfer with two pieces of evidence. A repeated commit is a no-op. Two genuine same-day entries stay separate. |
+| A09 | `tests/acceptance/test_a09_concurrency_rollback.py` | Same key and payload sent concurrently give one record. A changed payload gets `409`. Concurrent over-debits leave the units correct. A failure injected into a commit leads to a clean retry. |
+| A10 | `tests/acceptance/test_a10_corrections_recovery.py` | A correction or void keeps the original and its reason. A stale revision gets `409`. A worker killed after a chunk resumes without duplicates. |
+| A11 | `tests/acceptance/test_a11_closed_account_access.py` | The history of a closed account. An older statement can be attached. A request without credentials gets `401`. Another owner gets `404`. |
+| A12 | `tests/acceptance/test_a12_api_worker_isolation.py` | Identical bytes and identical keys from two owners are independent. Foreign IDs and references return `404`. An owner override returns `422`. Lists, candidates and summaries contain only the caller's records. |
+| A13 | `tests/acceptance/test_a13_access_lifecycle.py` | Form sign-in. Two tokens. A missing CSRF token or a Bearer token on token creation gets `403`. An ended session, an expired token or a revoked token gets `401`. The other token keeps working. Secrets are never listed. |
+| A14 | `tests/acceptance/test_a14_postgres_isolation.py` | A `SELECT` without `WHERE` returns only the owner's rows. A foreign reference is rejected. With no owner, there are zero rows and writes fail. A pooled connection is reused safely. The worker processes consecutive jobs for two owners. |
+| A15 | `tests/smoke/test_a15_compose_smoke.py` + `.github/workflows/ci.yml` | Every check passes. Migrations run before the API and the worker. Readiness, sign-in, a token request, a statement reaching review, and persistence across a restart. |
+
+### Concurrency tests
+
+A09 and A14 use real threads, each with its own connection, against `live_server` or the role engines. They are not simulated.
+- A `threading.Barrier` releases the requests at the same moment.
+- Each test repeats the race 20 times, to make an ordering it would otherwise miss more likely.
+- The assertions are about end state, such as how many rows exist and the final balance. They do not depend on timing.
+
+### Failure injection
+
+- **Commit (A09).** A fixture monkeypatches `posting_handler.post_operation` so that it raises on the N-th call. The test checks that no movements, evidence links or idempotency rows exist afterwards, that the import is still in `review`, and that the next commit succeeds.
+- **Worker (A10).** A hook in the pipeline after chunk *k* is saved raises `SystemExit` in the worker thread. The test lets the lease expire using a `FixedClock`, starts a second worker, and checks:
+  - the chunk rows
+  - evidence counts equal to an uninterrupted run
+  - no duplicate draft items
+
+## Fixtures
+
+- **Synthetic statements** live in `tests/fixtures/statements/`. They are **synthetic or anonymised only**, and are generated by `tests/fixtures/statements/generate.py`:
+  - the CSV and XLSX files are generated directly
+  - the text PDF is made with fpdf2
+  - the scanned PDF is a rasterised page made with Pillow and saved as a PDF
+  - the `.xls` file is committed once, with a note on how it was produced
+- **Controlled model responses** live in `tests/fixtures/model_responses/<sha256>/<chunk>.json`. They are checked against `DocumentDraft` in a unit test, so a schema change cannot leave stale fixtures behind.
+- **Private real documents** are never committed. `tests/fixtures/private/` is git-ignored and excluded from Docker builds.
+
+## Extraction quality evaluation
+
+The controlled model only proves that the pieces are wired together. Extraction quality is measured separately against a real model, as [spec §8](../portfolio-ledger-spec-en.md#8-acceptance-criteria) requires.
+
+**Dataset.**
+- A held-out set of anonymised statements, with labelled facts and their source locations (`eval/dataset/<doc>/{file, labels.json}`).
+- Layouts in this set are never used as examples in the model's instructions.
+- Each label records kind, type, account ref, dates, amount, currency and the evidence locator.
+
+**Procedure.** `scripts/evaluate_extraction.py`:
+1. Run the real pipeline (reading, extraction, checks) with the configured model, without committing.
+2. Match the extracted items to the labels on (kind, account, date, amount, currency).
+3. Compute the metrics below.
+
+**Metrics in the report.**
+- Dataset size: documents, pages or sheets, labelled facts.
+- Model identifier and effort.
+- Missed items (recall) and spurious items (precision).
+- Accuracy per field: amount, date, currency and type.
+- Evidence accuracy: the share of cited locators that contain the value.
+- Manual edits a reviewer would need: the number of blocking issues plus field corrections.
+- Duration per document, and tokens and cost per document where available.
+
+**Report template** (`docs/reports/extraction-eval-<date>.md`):
+
+```markdown
+# Extraction evaluation — <date>
+- Commit: <sha> · Model: <id> · Effort: <level> · Instructions: v<n> · Schema: v<n>
+- Dataset: <n> documents (<formats>), <n> labelled facts; held-out layouts: <n>
+
+| Metric | Value |
+|---|---|
+| Recall / precision | … / … |
+| Amount / date / currency / type accuracy | … / … / … / … |
+| Evidence accuracy | … |
+| Manual edits per document (median) | … |
+| Duration per document (median) | … s |
+| Cost per document (median) | … |
+
+## Observations
+- …
+## Checks that used a controlled response vs. a real model call
+- …
+```

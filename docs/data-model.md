@@ -1,0 +1,209 @@
+# Data model and isolation
+
+This document defines the physical PostgreSQL schema that implements the logical entities in [spec §3](../portfolio-ledger-spec-en.md#3-data-model). It also defines the owner isolation required by [How PostgreSQL separates portfolios](../portfolio-ledger-spec-en.md#how-postgresql-separates-portfolios).
+
+## Conventions
+
+| Topic | Rule |
+|---|---|
+| Schema | Every table lives in schema `portled`, which the migrator owns. SQLAlchemy uses schema-qualified names, so runtime roles need no `search_path`. |
+| IDs | `uuid` values in UUIDv7 format, generated in Python with `uuid.uuid7()`. The column default is `uuidv7()`. They are time-ordered, so they also work as the cursor tie-breaker ([ADR-0003](decisions/0003-uuidv7-ids.md)). |
+| Ownership | Every table that holds private data has `owner_id uuid NOT NULL REFERENCES users(id)`, `UNIQUE (owner_id, id)`, and row policies. |
+| References | References between private tables are **composite**. For example, `FOREIGN KEY (owner_id, account_id) REFERENCES accounts (owner_id, id)`. This applies to both legs of a transfer, to lot allocations and to evidence links. |
+| Indexes | Secondary indexes start with `owner_id`. The one documented exception is the worker claim index on `import_jobs (stage, lease_expires_at)`. |
+| Quantities, amounts, prices | `NUMERIC(38,18)`: 20 integer digits and 18 decimals, which covers ETH down to wei. The API rejects input that would need more precision (`422 scale_exceeded`). Without that check, PostgreSQL would silently round it. |
+| Rates | `NUMERIC(12,8)` together with an explicit `rate_unit`. |
+| Dates | Business dates are `date`, the calendar date stated in the source. Timestamps are `timestamptz`, stored in UTC. |
+| Immutability | Ledger history is append-only. Revisions, movements and balance snapshots are never updated in place, except for the `is_current` flag on movements. The API role has no `DELETE` on ledger tables. |
+| Unknown values | Stored as `NULL`, together with a status column (for example `cost_status = 'unknown'`). A known zero is stored as `0`. |
+
+Two shared reference tables carry no owner and no RLS. Runtime roles can only read them:
+- `ref_currencies (code, name, minor_units)`
+- `ref_countries (code, name)`
+
+The baseline migration seeds both from the ISO 4217 and ISO 3166-1 lists.
+
+## Tables
+
+### Authentication
+
+| Table | Key columns | Notes |
+|---|---|---|
+| `users` | `id`, `login`, `login_normalized` UNIQUE, `password_hash`, `status` (`active` \| `disabled`), `created_at`, `disabled_at` | `id` is the `owner_id`. The RLS policy compares `id`. |
+| `sessions` | `owner_id`, `id`, `secret_digest bytea` UNIQUE, `created_at`, `expires_at`, `last_seen_at`, `revoked_at` | Stores the SHA-256 of the cookie secret, never the secret itself. |
+| `api_tokens` | `owner_id`, `id`, `name`, `secret_digest bytea` UNIQUE, `created_at`, `expires_at`, `revoked_at`, `last_used_at` | The secret is shown once and only its digest is stored. |
+| `login_throttle` | PK `(scope, key_digest)`, `window_started_at`, `failures`, `blocked_until` | `scope` is `login` or `ip`. The key is stored as a digest. This is not owner data, so the table has no RLS; only the API role can change it. |
+
+### Catalog
+
+| Table | Key columns | Notes |
+|---|---|---|
+| `owner_settings` | `owner_id` PK, `display_currency`, `goal_currency`, `spending_currency`, `spending_country`, `allow_cloud_processing`, `updated_at` | One row per owner, created by `users create`. Currency columns reference `ref_currencies`. |
+| `institutions` | `owner_id`, `id`, `name`, `type` (`bank` \| `broker` \| `exchange` \| `pension_provider` \| `other`), `country_code` | |
+| `accounts` | `owner_id`, `id`, `institution_id` NULL, `kind` (`bank` \| `term_deposit` \| `wallet` \| `exchange` \| `brokerage` \| `pension`), `label`, `tracking_mode` (`ledger` \| `snapshot`), `custody_country` NULL, `opened_on` NULL, `closed_on` NULL, `allow_negative` | `institution_id` may be NULL for a self-custody wallet, or for a pension account whose provider is unknown. Renaming changes only `label`. |
+| `account_currencies` | `owner_id`, `account_id`, `currency_code` | Holds the currencies of a multicurrency account. |
+| `assets` | `owner_id`, `id`, `asset_class` (`fiat` \| `security` \| `crypto`), `name`, `fiat_code` NULL, `display_scale` | A partial unique index on `(owner_id, fiat_code)` means each owner gets one fiat asset per currency, created automatically on first use. |
+| `asset_identifiers` | `owner_id`, `id`, `asset_id`, `scheme` (`isin` \| `ticker` \| `cusip` \| `figi` \| `contract`), `value_normalized`, `exchange` NULL, `network` NULL | Unique per owner on `(scheme, value_normalized, exchange, network)`. A display name is never used to merge assets. |
+| `deposit_terms` | `owner_id`, `id`, `account_id`, `effective_on`, `maturity_on`, `rate`, `rate_unit`, `compounding`, `top_ups`, `renewal`, `early_withdrawal`, `notes`, `source_kind` | Unique on `(owner_id, account_id, effective_on)`. The version in effect on date D is the latest one with `effective_on ≤ D`. |
+| `deposit_expected_payments` | `owner_id`, `id`, `terms_id`, `due_on`, `amount`, `currency_code`, `kind`, `source` | Expected payments stated in the contract, such as A01's 80 GEL. **These never create movements.** |
+
+### Ledger
+
+| Table | Key columns | Notes |
+|---|---|---|
+| `operations` | `owner_id`, `id`, `type`, `current_revision`, `status` (`active` \| `voided`), `occurred_on` | `occurred_on` is the chronological sort key, with `id` as the tie-breaker. |
+| `operation_revisions` | `owner_id`, `id`, `operation_id`, `revision`, `kind` (`original` \| `replace` \| `void`), `type`, `payload jsonb`, `reason`, `document_date`, `recorded_at timestamptz`, `source_kind` (`manual` \| `import`), `import_job_id` NULL | Unique on `(owner_id, operation_id, revision)`. The original revision is never altered. |
+| `movements` | `owner_id`, `id`, `operation_id`, `revision_id`, `leg_no`, `holder_kind` (`account` \| `transit`), `account_id` NULL, `asset_id`, `bucket` (`available` \| `blocked` \| `in_transit`), `quantity` (signed), `effective_on`, `role`, `is_current`, `lot_status` | CHECK `(holder_kind = 'account') = (account_id IS NOT NULL)`. Partial index on `(owner_id, account_id, asset_id, effective_on) WHERE is_current`. Has composite FKs to accounts, assets and revisions. |
+| `operation_components` | `owner_id`, `id`, `revision_id`, `component` (`gross` \| `withholding` \| `fee`), `amount`, `asset_id`, `account_id` NULL, `booked_movement_id` NULL, `booked_by_operation_id` NULL | The disclosed breakdown of income, kept alongside the single net posting. |
+| `operation_links` | `owner_id`, `id`, `operation_id`, `related_operation_id`, `relation` | Links a separately booked `fee` or `tax_withheld` to its related operation. |
+| `operation_sources` | `owner_id`, `id`, `operation_id`, `account_id`, `source_system`, `external_id` | Unique on `(owner_id, account_id, source_system, external_id)`. These stable external IDs drive matching. |
+| `lots` | `owner_id`, `id`, `asset_id`, `origin_operation_id`, `acquired_on`, `original_quantity`, `cost_amount` NULL, `cost_currency` NULL, `fee_amount` NULL, `cost_status` (`known` \| `unknown` \| `partial`) | A lot is never split. See [ADR-0007](decisions/0007-unsplit-lots-with-allocations.md). |
+| `lot_allocations` | `owner_id`, `id`, `movement_id`, `lot_id`, `quantity` (signed), `basis` (`explicit` \| `single_candidate` \| `import`) | Moves part of a lot between holders. Composite FKs point to the movement and to the lot. |
+| `balance_snapshots` | `owner_id`, `id`, `account_id`, `asset_id`, `observed_on`, `quantity`, `available`, `blocked`, `restricted`, `in_transit` (each NULL when not stated), `purpose` (`opening` \| `statement`), `document_date`, `source_kind`, `supersedes_id` NULL UNIQUE, `reason`, `recorded_at`, `import_job_id` NULL | Immutable. A row counts as *active* while no other row supersedes it. A partial unique index allows at most one active `opening` per (account, asset). |
+| `quotes` | `owner_id`, `id`, `asset_id`, `quote_currency`, `quoted_on`, `price`, `source`, `recorded_at` | `price` is the price of one unit of `asset_id`, expressed in `quote_currency`. FX rates follow the same direction. |
+| `idempotency_keys` | PK `(owner_id, method, resource, key)`, `fingerprint bytea`, `status_code`, `response jsonb`, `created_at` | Written in the same transaction as the command ([ADR-0013](decisions/0013-idempotency-in-write-transaction.md)). |
+
+### Imports
+
+| Table | Key columns | Notes |
+|---|---|---|
+| `stored_files` | `owner_id`, `id`, `sha256 bytea`, `size_bytes`, `content_type`, `detected_format`, `original_filename`, `storage_key` | Unique on `(owner_id, sha256)`. Two owners who upload identical bytes get independent rows. |
+| `import_jobs` | `owner_id`, `id`, `file_id`, `account_hint_id` NULL, `language`, `stage`, `revision`, `failure_reason`, `failure_detail`, `duplicate_of_id` NULL, `lease_owner`, `lease_token`, `lease_expires_at`, `claim_count`, `next_attempt_at`, `current_attempt_id`, `committed_at`, `commit_result jsonb` | The claim index is on `(stage, lease_expires_at)`. |
+| `import_attempts` | `owner_id`, `id`, `job_id`, `attempt_no`, `file_id`, `schema_version`, `instruction_version`, `reader_version`, `model_identifier`, `started_at`, `finished_at`, `outcome`, `reason_code`, `coverage jsonb`, `usage jsonb` | Records what [spec §6](../portfolio-ledger-spec-en.md#failure-recovery-revisions-and-privacy) requires for every attempt. |
+| `import_chunks` | `owner_id`, `id`, `attempt_id`, `chunk_no`, `locator`, `status`, `carry_in jsonb`, `result jsonb` | Unique on `(owner_id, attempt_id, chunk_no)`. This is what lets a worker resume after a crash. |
+| `document_fragments` | `owner_id`, `id`, `job_id`, `reader_version`, `ref`, `page`, `bbox jsonb`, `sheet`, `cell_range`, `row_start`, `row_end`, `text`, `ocr`, `ocr_confidence` | The citable units of the source document. |
+| `import_account_refs` | `owner_id`, `id`, `job_id`, `ref`, `label`, `inferred jsonb`, `mapped_account_id` NULL | Maps an `account_ref` in the document to a real account. |
+| `draft_items` | `owner_id`, `id`, `job_id`, `attempt_id`, `seq`, `fingerprint`, `section_ref`, `kind`, `type`, `account_ref`, `fields jsonb`, `edits jsonb`, `issues jsonb`, `candidates jsonb`, `proposed_decision jsonb`, `decision`, `decision_target_id`, `decision_reason`, `decided_revision`, `status`, `result_target_id` | Unique on `(owner_id, attempt_id, seq)`. |
+| `evidence_refs` | `owner_id`, `id`, `file_id`, `job_id`, `draft_item_id`, `fragment_id`, `fields text[]`, `page`, `bbox`, `sheet`, `cell_range`, `row_start`, `row_end`, `excerpt` | Several evidence refs can support one item. |
+| `evidence_links` | `owner_id`, `id`, `evidence_ref_id`, `target_kind`, `operation_id` NULL, `movement_id` NULL, `balance_snapshot_id` NULL, `deposit_terms_id` NULL | Connects committed facts to their evidence. Has composite FKs to every possible target. |
+
+### Core relationships
+
+```mermaid
+erDiagram
+    users ||--o{ accounts : owns
+    institutions |o--o{ accounts : "provides (optional)"
+    accounts ||--o{ movements : "holds legs"
+    assets ||--o{ movements : "denominates"
+    operations ||--|{ operation_revisions : "has revisions"
+    operation_revisions ||--o{ movements : "produces"
+    movements ||--o{ lot_allocations : "allocates"
+    lots ||--o{ lot_allocations : "is allocated by"
+    accounts ||--o{ balance_snapshots : "observed in"
+    accounts ||--o{ deposit_terms : "versioned terms"
+    import_jobs ||--o{ draft_items : "drafts"
+    draft_items ||--o{ evidence_refs : "cites"
+    evidence_refs ||--o{ evidence_links : "supports"
+    evidence_links }o--o| operations : "links to"
+```
+
+## Row-level security
+
+Each private table gets the same policy. The migration helper `migrations/helpers/rls.py::enable_owner_rls(table)` generates it:
+
+```sql
+CREATE FUNCTION portled.current_owner_id() RETURNS uuid
+  LANGUAGE sql STABLE PARALLEL SAFE
+  AS $$ SELECT nullif(current_setting('app.owner_id', true), '')::uuid $$;
+
+ALTER TABLE portled.movements ENABLE ROW LEVEL SECURITY;
+ALTER TABLE portled.movements FORCE ROW LEVEL SECURITY;
+CREATE POLICY owner_isolation ON portled.movements FOR ALL TO PUBLIC
+  USING (owner_id = portled.current_owner_id())
+  WITH CHECK (owner_id = portled.current_owner_id());
+```
+
+- When the context is absent or empty, `current_owner_id()` returns `NULL`. `owner_id = NULL` is never true, so the session sees **zero private rows** and **every write fails**. The spec requires exactly this.
+- The `users` table compares `id` instead of `owner_id`.
+- `tests/integration/db/test_rls_coverage.py` checks every table that has an `owner_id` column. Each one must have `relrowsecurity`, `relforcerowsecurity` and an `owner_isolation` policy. A new table cannot skip this by accident.
+
+## Roles, bootstrap and grants
+
+Login roles are global to the cluster and have passwords, so they are created **outside** Alembic. They are created by `deploy/postgres/bootstrap-roles.sql`, which is idempotent and runs as superuser. It runs in three places:
+- the Compose `db` initdb script, on the first start only
+- the pytest session fixture
+- by hand on an existing cluster ([operations.md](operations.md#database-roles))
+
+| Role | Attributes | Purpose |
+|---|---|---|
+| `portled_migrator` | LOGIN, NOSUPERUSER, NOCREATEROLE, NOBYPASSRLS. Owns database `portled` and schema `portled`. | Runs Alembic. It is the only role that owns tables. |
+| `portled_api` | LOGIN, NOSUPERUSER, NOBYPASSRLS, owns nothing | The API process and the CLI. |
+| `portled_worker` | LOGIN, NOSUPERUSER, NOBYPASSRLS, owns nothing | The import worker. |
+| `portled_auth_lookup` | NOLOGIN | Owns the three `auth_*` definer functions. |
+| `portled_job_dispatch` | NOLOGIN | Owns `claim_import_job`. |
+
+The two function-owner roles are granted to the migrator with `WITH INHERIT FALSE, SET TRUE`. That lets the migrator run `ALTER FUNCTION … OWNER TO` without inheriting their privileges. The bootstrap also runs `REVOKE ALL ON DATABASE portled FROM PUBLIC` and grants `CONNECT` to the two runtime roles.
+
+The first migration checks that the runtime roles exist and have neither `rolsuper` nor `rolbypassrls`. If either check fails, the migration stops with an error.
+
+**Grant matrix.** Every grant is listed explicitly in the migrations. `tests/integration/db/test_role_privileges.py` compares `information_schema.role_table_grants` against this matrix:
+
+| Object group | `portled_api` | `portled_worker` |
+|---|---|---|
+| `ref_*` | SELECT | SELECT |
+| `users`, `owner_settings`, `sessions`, `api_tokens` | SELECT, INSERT, UPDATE | — |
+| `login_throttle` | SELECT, INSERT, UPDATE, DELETE | — |
+| Catalog tables | SELECT, INSERT, UPDATE | SELECT (for matching and catalog search) |
+| Ledger tables (`operations` … `quotes`) | SELECT, INSERT, UPDATE (UPDATE only for `operations.current_revision`/`status` and `movements.is_current`) | SELECT (for matching) |
+| `idempotency_keys` | SELECT, INSERT, UPDATE | — |
+| Import tables | SELECT, INSERT, UPDATE | SELECT, INSERT, UPDATE |
+| `alembic_version` | SELECT (readiness) | — |
+| `auth_find_login`, `auth_resolve_session`, `auth_resolve_token` | EXECUTE | — |
+| `claim_import_job` | — | EXECUTE |
+
+## SECURITY DEFINER functions
+
+Some lookups have to happen before an owner context exists: finding the user at login, resolving a session cookie or a Bearer token, and claiming the next job. They are done through narrow definer functions, not through a role with `BYPASSRLS` ([ADR-0004](decisions/0004-rls-roles-and-definer-functions.md)).
+
+| Function | Returns | Rules inside |
+|---|---|---|
+| `auth_find_login(login_normalized text)` | `user_id, password_hash, status` | Exact match only, so it cannot be used to list users. |
+| `auth_resolve_session(digest bytea)` | `session_id, owner_id, expires_at` | Rejects a session that is revoked, past its absolute expiry or idle timeout, or whose user has `status <> 'active'`. |
+| `auth_resolve_token(digest bytea)` | `token_id, owner_id` | Rejects a token that is revoked or expired, or whose user is not active. |
+| `claim_import_job(worker text, lease_seconds int)` | `job_id, owner_id, lease_token, lease_expires_at` | `FOR UPDATE SKIP LOCKED` on claimable stages whose lease has expired ([import-pipeline.md](import-pipeline.md#jobs-leases-and-retries)). |
+
+Every definer function is hardened the same way:
+- `SET search_path = pg_catalog, portled`.
+- `EXECUTE` is revoked from `PUBLIC` and granted only to the calling role.
+- Its owner role has column-level `SELECT`, plus a permissive policy that names only that role. For example, `CREATE POLICY auth_lookup ON users FOR SELECT TO portled_auth_lookup USING (true)`.
+
+The auth functions need the secret's digest, so they cannot list users. The `users.status` check is what makes **disabling a user end all of their sessions and tokens** right away.
+
+Only `auth/repository.py` calls the auth functions, which keeps all pre-authentication lookups inside the authentication module. The architecture test enforces this.
+
+## Owner context per transaction
+
+```python
+@contextmanager
+def owner_transaction(self, owner_id: OwnerId) -> Iterator[Session]:
+    with self._sessionmaker() as session, session.begin():
+        session.execute(select(func.set_config("app.owner_id", str(owner_id), True)))
+        yield session
+
+@contextmanager
+def system_transaction(self) -> Iterator[Session]:
+    with self._sessionmaker() as session, session.begin():
+        session.execute(select(func.set_config("app.owner_id", "", True)))
+        yield session
+```
+
+- Because `is_local = true`, the setting disappears at `COMMIT` or `ROLLBACK`. A pooled connection that is reused cannot carry one owner's context into the next transaction. This also stays correct behind PgBouncer in transaction mode.
+- These two context managers are the only way to get a session. There is no global session and no `SET` (session-level) anywhere.
+- `tests/integration/db/test_pool_context_reuse.py` runs with `pool_size=1`. On the same connection it runs a transaction as Alice, then one as Boris, then one with no owner. It checks what each one can see.
+
+## Migration conventions
+
+- Alembic scripts ship inside the package (`portfolio_ledger/migrations`). This lets the readiness check compare the database head with the packaged head.
+- RLS, policies, functions and grants are written as hand-written DDL in the migration that creates each table. Autogenerate is used only as a starting point.
+- Every new private table calls `enable_owner_rls(...)` and `grant_runtime(...)` in the same migration.
+- Downgrades are supported for development. Production upgrades are forward-only ([operations.md](operations.md#upgrading-an-existing-database)).
+
+## Legacy data procedure
+
+A new installation has no legacy data. If a database ever holds records without an owner, [spec §3.5](../portfolio-ledger-spec-en.md#how-postgresql-separates-portfolios) requires this procedure:
+
+1. Add `owner_id` as a nullable column. Do not enforce RLS yet.
+2. Fill it in from an explicitly designated user, or from a verified mapping, such as account → owner.
+3. **Reconcile** before enforcing anything. Compare row counts per table, and balances per (account, asset), before and after.
+4. If a mapping is ambiguous, keep the rows, set `owner_id` to a quarantine user, and list the items that need an owner in a report.
+5. Only then add `NOT NULL`, the composite keys and the policies, all in one migration.
