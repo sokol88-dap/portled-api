@@ -35,6 +35,8 @@ This document covers configuration, local runtime, the Docker image, upgrades an
 
 Each process receives only the database URL for its own role. In Compose, `api` never gets the worker or migrator credentials, and the other services are set up the same way.
 
+`portfolio_ledger.config.Settings` reads these variables. It has a field for a variable only once code uses that field by name, so each step adds the fields it uses. A secret has no default. A secret that a process is not given, or is given empty, is `None`, and the code that uses it fails.
+
 ## Database roles
 
 The roles and their grants are described in [data-model.md](data-model.md#roles-bootstrap-and-grants). They are created by `deploy/postgres/bootstrap-roles.sql`:
@@ -123,6 +125,20 @@ The `Dockerfile` has several stages ([Docker multi-stage builds](https://docs.do
   - `*.dump`
   - any local statements directory
 
+## Pre-commit hook
+
+`.githooks/pre-commit` stops a commit that would fail the [CI checks](#ci-workflow) that need no Docker. Turn it on once per clone:
+
+```bash
+git config core.hooksPath .githooks
+```
+
+- **What it runs.** In order: `uv lock --check`, `ruff check`, `ruff format --check`, `mypy src` and `pytest tests/unit`. It stops at the first one that fails.
+- **What it leaves to CI.** The integration and acceptance tests need PostgreSQL, so only CI runs them.
+- **What it checks.** The working tree, not only the staged files, so an unstaged change can make it fail.
+- **Formatting.** It only checks formatting. Run `uv run --locked ruff format .` to fix it, then stage the result.
+- **Local uv.** It calls `uv`, which must be the [pinned version](#pinned-tool-versions). Another version refuses to run.
+
 ## CI workflow
 
 `.github/workflows/ci.yml` runs on `pull_request` and `push`, with `permissions: contents: read`. Every external action is pinned by commit SHA, and the version is noted in a comment, for example `uses: actions/checkout@<sha> # v5.x.y`.
@@ -194,4 +210,7 @@ Commit the reviewed report to `docs/reports/extraction-eval-<date>.md` by hand.
 
 - **Logs.** Structured JSON goes to stdout, and Docker collects it.
 - **Fields.** `ts`, `level`, `event`, `request_id`, `route`, `status`, `duration_ms`, `owner_id`, `import_id`, `stage`, `reason`, and `usage` for model calls.
+  - Every line has `ts` (ISO 8601, UTC), `level` and `event`.
+  - `request_id` comes from the request being served (`portfolio_ledger.logging.REQUEST_ID`). The other fields are passed with `extra=`.
+  - The formatter is `portfolio_ledger.logging.JsonFormatter`. It writes no tracebacks, because exception messages can quote document text. A failure is logged with its `reason` code.
 - **What is never logged.** Secrets, document text and model output ([security.md](security.md#logging-and-secrets)).

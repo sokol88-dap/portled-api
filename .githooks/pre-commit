@@ -1,0 +1,21 @@
+#!/bin/sh
+# Runs the checks from AGENTS.md that need no Docker, so a commit that CI would
+# reject stops here. Turn it on once per clone:
+#   git config core.hooksPath .githooks
+# It checks the working tree, so unstaged changes count too.
+
+set -eu
+
+run() {
+    echo "pre-commit: $*"
+    if ! "$@"; then
+        echo "pre-commit: '$*' failed, so the commit was stopped." >&2
+        exit 1
+    fi
+}
+
+run uv lock --check
+run uv run --locked ruff check .
+run uv run --locked ruff format --check .
+run uv run --locked mypy src
+run uv run --locked pytest --quiet tests/unit

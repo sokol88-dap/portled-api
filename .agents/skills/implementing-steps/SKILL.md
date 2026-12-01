@@ -14,7 +14,7 @@ Do one step per session, and one pull request per step. The step's **Done when**
 3. **Plan.** Use the `planning-work` skill. If the prompt says **Plan first**, wait for an OK.
 4. **Write the tests first.** Write the tests from the step's **Done when**, run them, and see them fail for the reason you expect. A missing name or a failing assertion is the right reason. A typo or an import error in the test is not. See the `writing-tests` skill.
 5. **Implement.** Write the smallest code that makes the tests pass, following the `writing-python` skill. Run the tests after each change. Once they pass, refactor and keep them passing.
-6. **Stay in scope.** Build only what this step lists. If work from a later step seems necessary, stop and say so instead of building it. Add no placeholder files, and no library that only a later step needs.
+6. **Stay in scope.** Build only what this step lists. If work from a later step seems necessary, stop and say so instead of building it. Add no placeholder files, and no library that only a later step needs. Everything you add is used by application code or a test. Never delete a test, or code a test uses, without asking first ("No unused code" in `AGENTS.md`).
 7. **Verify.** Use the `verifying-work` skill. Run every check and every manual Done when command (Compose, curl, hadolint), fresh.
 8. **Update the docs.** If the design changed while you implemented it, update the affected doc in the same change (`writing-docs`). Record every version you looked up in `docs/operations.md#pinned-tool-versions`.
 9. **Review your own diff.** Run the `reviewing-code` checklist over it, and fix what it finds.

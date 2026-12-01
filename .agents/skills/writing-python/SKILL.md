@@ -35,6 +35,7 @@ The full standard, with its reasons, is in `docs/engineering-practices.md`. This
 - **Docstrings.** Every module gets a one-line docstring. A function gets one when its name and types don't say everything. Write it in the imperative.
 - **Imports** are absolute (`from portfolio_ledger.… import …`). Inside `common/` and `core/`, import only the stdlib, `common` and other `core` packages.
 - **Nothing speculative.** No empty modules, unused parameters, TODO stubs or libraries for later steps.
+- **Nothing unused.** Every class, function, constant, field and setting you add is used by name in application code or in a test. A `getattr` loop over a list of names is not a use. Never delete a test, or code a test uses, without asking first ("No unused code" in `AGENTS.md`).
 
 ## After writing
 
