@@ -124,7 +124,11 @@ Error bodies contain only details about objects the current owner can see.
 ## Logging and secrets
 
 - Logs are JSON, one line per event. They contain the request ID, the route template (never the raw query string), the status, the duration, `owner_id` once authenticated, and reason codes.
-- A redaction filter removes values from `Authorization`, `Cookie` and `Set-Cookie`, and from fields named `password`, `token`, `secret`, `_csrf` or `api_key`. A unit test checks this ([development-plan.md](development-plan.md#02-configuration-and-redacting-logs)).
+- A redaction filter (`redact` in `logging.py`) writes `[redacted]` in place of:
+  - the `Authorization`, `Cookie`, `Set-Cookie` and `X-CSRF-Token` headers
+  - fields named `password`, `token`, `secret`, `_csrf` or `api_key`
+  - any value wrapped in `DocumentContent`, also when it is formatted into the message
+- Names match whole and without regard to case, at any depth of nested dicts and lists, including fields passed through `extra=`. They are not matched as substrings, because that would also hide `usage.input_tokens`. `tests/unit/test_logging_redaction.py` checks each one ([development-plan.md](development-plan.md#02-configuration-and-redacting-logs)).
 - Secrets never appear in URLs. Tokens travel only in headers, and passwords only in form bodies.
 - The worker logs import IDs, stages, timings, reason codes and token usage. It **never** logs document text or model outputs ([spec §6](../portfolio-ledger-spec-en.md#failure-recovery-revisions-and-privacy)).
 

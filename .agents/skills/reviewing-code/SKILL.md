@@ -31,6 +31,7 @@ A review finds the problems that matter, and backs each one with evidence. It is
    - Layering: routes are thin, services own transactions, repositories own SQL, rules live in the pure `core/`, and postings go only through `posting_handler`.
    - SOLID, KISS and DRY: each unit has one job, no rule is duplicated, and no abstraction exists without a second use or a needed substitution.
    - YAGNI: no placeholders, no unused dependencies, nothing for later steps. Direct dependencies are pinned with `==`.
+   - No unused code: every new class, function, constant, field and setting is referenced by name in application code or in a test. A `getattr` loop over a list of names doesn't count. Search for each name, fields included (`grep -rnw`). No test was deleted without the user's OK.
 6. **Readability.** Domain names, small functions, comments that explain why, docstrings where they're needed, precise types, no `Any`, and no `type: ignore` without a reason.
 7. **Docs.** Affected docs are updated, versions were looked up and recorded, and no accepted ADR was edited.
 
