@@ -37,7 +37,7 @@ A test that passes on its first run proves nothing. Make it fail first. If the c
 - **Properties over `Decimal` values** use Hypothesis, with at most 18 decimal places.
 - **Isolation** is by owner, not by truncating tables. Create fresh users with `make_user` (added in step 1.1).
 - **Concurrency tests** use real threads, a `threading.Barrier` and 20 repetitions, and assert on the end state. Never `sleep`.
-- **Fixtures** are synthetic or anonymised. Never commit real statements. `tests/fixtures/private/` is git-ignored.
+- **Fixtures** are synthetic or anonymised. Never commit real statements. `tests/fixtures/private/` is git-ignored. Institutions have fictional names such as `Bank A` and `Broker B`, never a real bank, broker or exchange.
 - **Markers:** `ocr` for tests that need Tesseract and Docling, `smoke` for tests that need a running stack. pytest runs in strict mode, so an unknown marker fails.
 - **Annotations:** annotate test functions and fixtures, including `-> None`.
 

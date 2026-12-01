@@ -57,6 +57,14 @@ Don't commit, push or open pull requests unless asked.
   ```
   Don't wait for the commit or the push, because the wrong name then shows up in reports, worktree lists and the user's view of the session.
 
+## Pull requests
+
+- Every pull request is merged with **Squash and merge**. The repository allows no other merge method. GitHub deletes the branch when the pull request merges.
+- The pull request title becomes the commit title on `main`. A step's title is `Step N.M: <step title>`, for example `Step 0.3: Database bootstrap and baseline migration`.
+- An agent never merges a pull request or turns on auto-merge. The user merges it after approving it.
+- Commits and pull requests carry no AI attribution: no `Co-Authored-By` line for an AI tool and no "Generated with" footer. A co-author line puts the tool's account in the repository's Contributors list. `.claude/settings.json` turns Claude Code's attribution off.
+- After the merge, remove the worktree before you delete the local branch ([operations.md](docs/operations.md#merging-and-cleaning-up)).
+
 ## Checks
 
 ```bash
@@ -65,7 +73,7 @@ uv sync --locked --group dev
 uv run --locked ruff check .
 uv run --locked ruff format --check .
 uv run --locked mypy src
-uv run --locked pytest            # integration tests need Docker or PORTLED_TEST_DATABASE_URL
+uv run --locked pytest            # integration tests need Docker, or PORTLED_TEST_DATABASE_URL and psql
 ```
 
 From step 0.6 on, also run `hadolint Dockerfile`. From step 0.7 on, also run `actionlint`.
@@ -117,6 +125,7 @@ The full standard, with its reasons, is in `docs/engineering-practices.md`. In s
 - **Privacy.**
   - Never log secrets, document text or model output.
   - Never commit real statements. `tests/fixtures/private/` is git-ignored.
+  - Never name a real bank, broker, exchange or pension fund in code, tests, fixtures, examples or docs. Use fictional names made of a role and a letter, such as `Bank A` and `Broker B`.
 - **Versions.** Never write an action SHA or a version number from memory. Look it up, then record it in `docs/operations.md#pinned-tool-versions`.
 
 ## Status

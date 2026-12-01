@@ -426,7 +426,7 @@ Focus:
 - The request body is a discriminated union on type. Each variant maps to one core command dataclass.
 - An account, asset or lot the caller can't see gets 404. RLS already hides it, so don't special-case it.
 - GET /operations?account_id= includes transfers that the account sent or received.
-- Write test_a04_crypto_transfer_fee.py in full, and the balance assertions of test_a01_bank_of_georgia.py.
+- Write test_a04_crypto_transfer_fee.py in full, and the balance assertions of test_a01_fx_deposit_interest.py.
 
 Plan first: before writing code, show me your plan (files, tables, functions, tests) and wait for my OK.
 ```
@@ -531,7 +531,7 @@ Focus:
 - Round to minor units only when the response is built.
 - A missing input goes to unvalued with its reason, and coverage becomes partial.
 - known_total and available_known_total are reported separately. quotes_used is deduplicated.
-- Finish test_a01_bank_of_georgia.py (a known total of 2720.00 GEL), add the coverage assertions to test_a03, and write test_a06_display_currency.py.
+- Finish test_a01_fx_deposit_interest.py (a known total of 2720.00 GEL), add the coverage assertions to test_a03, and write test_a06_display_currency.py.
 ```
 
 #### 2.11 Closed accounts, cross-owner checks and the Stage 2 demo

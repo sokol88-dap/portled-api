@@ -2,7 +2,7 @@
 
 This is the ordered build plan for the Portfolio Ledger service. The behaviour it implements is defined in the [specification](../portfolio-ledger-spec-en.md). The design decisions behind each step are in the other documents in this folder.
 
-- **Spec version:** 1.1, 27 November 2026
+- **Spec version:** 1.2, 1 December 2026
 - **Plan status:** not started
 
 ## How to use this plan
@@ -410,7 +410,7 @@ See [accounting.md](accounting.md#operation-variants).
 
 **Done when.** These pass over HTTP:
 - `tests/acceptance/test_a04_crypto_transfer_fee.py`
-- the balance assertions in `test_a01_bank_of_georgia.py`
+- the balance assertions in `test_a01_fx_deposit_interest.py`
 
 The A01 total is added in step 2.10.
 
@@ -442,7 +442,7 @@ See [accounting.md](accounting.md#concurrency-and-locking).
 
 **Files.** `ledger/core/posting.py`, `ledger/core/lots.py`, `ledger/routes.py`, `portfolio/routes.py`
 
-**Done when.** `test_a02_securities_transit_lots.py` passes its assertions for the end of 12 June (Alfa 6, in transit 4, T-Bank 0) and for the 400 RUB lot cost.
+**Done when.** `test_a02_securities_transit_lots.py` passes its assertions for the end of 12 June (Broker C 6, in transit 4, Broker D 0) and for the 400 RUB lot cost.
 
 ### 2.7 Restrictions and the full positions view
 **Goal.** Positions are reported per location with their availability breakdown.
@@ -502,7 +502,7 @@ See [accounting.md](accounting.md#concurrency-and-locking).
 **Files.** `portfolio/core/valuation.py`, `portfolio/core/grouping.py`, `portfolio/*`
 
 **Done when.** These pass:
-- `test_a01_bank_of_georgia.py` in full, with a known total of 2,720.00 GEL
+- `test_a01_fx_deposit_interest.py` in full, with a known total of 2,720.00 GEL
 - the coverage assertions in `test_a03_pension_snapshots.py`
 - `test_a06_display_currency.py`
 
@@ -814,7 +814,7 @@ export TOKEN=plt_...    # shown once on the page
 API=http://127.0.0.1:8000/api/v1
 curl -sS -H "Authorization: Bearer $TOKEN" "$API/auth/me"
 curl -sS -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-  -d '{"name":"Bank of Georgia","type":"bank","country":"GE"}' "$API/institutions"
+  -d '{"name":"Bank A","type":"bank","country":"GE"}' "$API/institutions"
 curl -sS -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
   -d '{"kind":"term_deposit","label":"Term deposit 41","tracking_mode":"ledger","institution_id":"<id>","currencies":["GEL"]}' \
   "$API/accounts"
@@ -854,8 +854,8 @@ Every criterion in [spec §8](../portfolio-ledger-spec-en.md#8-acceptance-criter
 
 | ID | Scenario | Delivered by steps | Test | Layer |
 |---|---|---|---|---|
-| A01 | Bank of Georgia: FX, deposit, interest | 2.4, 2.10 | `tests/acceptance/test_a01_bank_of_georgia.py` | HTTP + PostgreSQL |
-| A02 | VTB → Alfa → T-Bank: transit, lots, restriction | 2.6, 2.7 | `tests/acceptance/test_a02_securities_transit_lots.py` | HTTP |
+| A01 | Bank A: FX, deposit, interest | 2.4, 2.10 | `tests/acceptance/test_a01_fx_deposit_interest.py` | HTTP + PostgreSQL |
+| A02 | Broker B → Broker C → Broker D: transit, lots, restriction | 2.6, 2.7 | `tests/acceptance/test_a02_securities_transit_lots.py` | HTTP |
 | A03 | Pension snapshots | 2.8, 2.10 | `tests/acceptance/test_a03_pension_snapshots.py` | HTTP |
 | A04 | Crypto transfer with fee, rename | 1.6, 2.4 | `tests/acceptance/test_a04_crypto_transfer_fee.py` | HTTP |
 | A05 | Backfill and adopting an earlier anchor | 2.8, 3.11 | `tests/acceptance/test_a05_backfill_adoption.py` | HTTP + worker |

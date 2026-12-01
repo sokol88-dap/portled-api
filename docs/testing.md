@@ -25,11 +25,14 @@ Fast tests cover the accounting rules. Routes, RLS and concurrency always use re
 `tests/integration/conftest.py` sets up the database ([ADR-0004](decisions/0004-rls-roles-and-definer-functions.md)):
 
 1. **Server.**
-   - It uses `PORTLED_TEST_DATABASE_URL`, a superuser URL. CI sets it for its `postgres:18` service.
-   - If the variable is unset, the session starts `postgres:18` through **testcontainers**, so `uv run pytest` works on any machine with Docker running.
-2. **Roles.** It runs `deploy/postgres/bootstrap-roles.sql` once per session. This is the same script that production uses.
-3. **Database per xdist worker.** It creates `portled_test_<worker>` and runs `alembic upgrade head` on it as `portled_migrator`.
-4. **Engines per role.** It provides `migrator_engine`, `api_engine` and `worker_engine`. Application code under test always uses the runtime-role engines. The superuser URL is used only for bootstrap and teardown.
+   - It uses `PORTLED_TEST_DATABASE_URL`, a superuser URL such as `postgresql://postgres:…@localhost:5432/postgres`. CI sets it for its `postgres:18` service. In this mode the bootstrap runs `psql` from `PATH`, so the host needs the PostgreSQL client.
+   - If the variable is unset, each pytest process starts its own `postgres:18` container through **testcontainers** and runs `psql` inside it. So `uv run pytest` works on any machine with Docker running. Under xdist, each worker gets its own container.
+   - Point the variable only at a throwaway server. The run creates the `portled_*` roles there and resets their passwords.
+2. **Roles.** It runs `deploy/postgres/bootstrap-roles.sql` through `psql` once per session, which means once per xdist worker. This is the same script that production uses.
+   - Workers that share a server take turns, under a PostgreSQL advisory lock. Two runs at once can both find a role missing and both try to create it.
+   - Every role gets the run's ID (`testrun_uid`) as its password. All xdist workers share that ID, so a worker that reruns the bootstrap leaves the other workers' passwords unchanged.
+3. **Database per xdist worker.** It creates `portled_test_<worker>`, or `portled_test_master` without `-n`. The database gets the same owner and `CONNECT` grants that the bootstrap gives `portled`. Then the fixture runs `alembic upgrade head` on it as `portled_migrator`, in a subprocess, as the Compose `migrate` service does. The database is dropped when the session ends. A database left behind by a crashed run is dropped before the new one is created.
+4. **Engines per role.** It provides `api_engine` and `worker_engine`. Application code under test always uses these runtime-role engines. The superuser URL is used only for setup and teardown, and no fixture exposes it.
 5. **Isolation by owner, not by truncation.** Every test creates fresh users with random logins (`make_user("alice")` returns a user named `alice-<random>`). Row policies keep their data apart. xdist workers never collide, and tables are not truncated between tests.
 6. **`live_server`.** Concurrency tests need real parallel connections, so this fixture starts uvicorn in a background thread on a free port.
 7. **Worker in process.** `run_worker_until(stage, job_id)` runs the worker loop in a thread with the controlled model, until the job reaches the given stage.
@@ -42,7 +45,9 @@ uv sync --locked --group dev
 uv run --locked pytest tests/unit                       # fast, no Docker needed
 uv run --locked pytest                                  # everything except smoke (needs Docker or PORTLED_TEST_DATABASE_URL)
 uv run --locked pytest -n auto                          # in parallel
-uv run --locked pytest tests/acceptance/test_a01_bank_of_georgia.py -v
+PORTLED_TEST_DATABASE_URL=postgresql://postgres:…@localhost:5432/postgres \
+  uv run --locked pytest                                # on an existing throwaway server (needs psql)
+uv run --locked pytest tests/acceptance/test_a01_fx_deposit_interest.py -v
 
 # smoke, against the real image
 docker compose -f compose.yaml -f compose.ci.yaml up --build -d
@@ -57,8 +62,8 @@ The steps that deliver each scenario are listed in [development-plan.md](develop
 
 | ID | Test | What it checks |
 |---|---|---|
-| A01 | `tests/acceptance/test_a01_bank_of_georgia.py` | Final balances of 0 USD, 700 GEL and 2,020 GEL. Known total 2,720 GEL. One FX conversion, one transfer and 20 GEL of income. The 80 GEL is stored only with the terms. |
-| A02 | `tests/acceptance/test_a02_securities_transit_lots.py` | 12 June: 6 / 4 / 0. 14 June: 4 available + 2 blocked at Alfa, 4 at T-Bank. Total 10. The transferred lot links to the purchase, with a cost of 400 RUB. |
+| A01 | `tests/acceptance/test_a01_fx_deposit_interest.py` | Final balances of 0 USD, 700 GEL and 2,020 GEL. Known total 2,720 GEL. One FX conversion, one transfer and 20 GEL of income. The 80 GEL is stored only with the terms. |
+| A02 | `tests/acceptance/test_a02_securities_transit_lots.py` | 12 June: 6 / 4 / 0. 14 June: 4 available + 2 blocked at Broker C, 4 at Broker D. Total 10. The transferred lot links to the purchase, with a cost of 400 RUB. |
 | A03 | `tests/acceptance/test_a03_pension_snapshots.py` | Unknown with partial coverage before the first statement, then 75,000, then 78,000, each with its source and date. No income is created. |
 | A04 | `tests/acceptance/test_a04_crypto_transfer_fee.py` | A = 0.595, B = 0.400, total 0.995. The fee can be traced. B keeps its ID after the rename. |
 | A05 | `tests/acceptance/test_a05_backfill_adoption.py` | 120 on 1 October. The old opening becomes a checkpoint. A 125 statement shows +5. Manual and import variants. |
@@ -95,6 +100,7 @@ A09 and A14 use real threads, each with its own connection, against `live_server
   - the text PDF is made with fpdf2
   - the scanned PDF is a rasterised page made with Pillow and saved as a PDF
   - the `.xls` file is committed once, with a note on how it was produced
+- **Institutions** in statements, fixtures and tests have fictional names made of a role and a letter: `Bank A` in A01, and `Broker B`, `Broker C` and `Broker D` in A02. A real bank, broker, exchange or pension fund is never named.
 - **Controlled model responses** live in `tests/fixtures/model_responses/<sha256>/<chunk>.json`. They are checked against `DocumentDraft` in a unit test, so a schema change cannot leave stale fixtures behind.
 - **Private real documents** are never committed. `tests/fixtures/private/` is git-ignored and excluded from Docker builds.
 

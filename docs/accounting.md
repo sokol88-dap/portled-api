@@ -211,10 +211,10 @@ The response contains:
 
 All amounts and dates are synthetic fixtures from [spec §8](../portfolio-ledger-spec-en.md#8-acceptance-criteria).
 
-### A01 — Bank of Georgia
+### A01 — Bank A
 
 **Setup.**
-- Institution: Bank of Georgia (GE).
+- Institution: Bank A (GE).
 - Accounts:
   - *Current*: kind `bank`, currencies USD and GEL.
   - *Deposit 41*: kind `term_deposit`, GEL, `opened_on` 2026-10-02.
@@ -242,28 +242,28 @@ The deposit's anchor is an implicit zero at the end of 2026-10-01.
 
 The ledger holds exactly one FX conversion, one internal transfer and 20 GEL of income. The 80 GEL is stored only with the terms.
 
-### A02 — VTB → Alfa → T-Bank
+### A02 — Broker B → Broker C → Broker D
 
 **Setup.**
-- A `cash_in` of RUB at VTB.
-- A `buy` of 10 shares X at VTB on 2024-06-03 for 1000 RUB, with no fees. This creates lot **L1** (10 units, cost 1000 RUB).
-- A transfer VTB → Alfa, sent 2024-06-05 and received 2024-06-10. L1 is attributed as the only candidate.
-- **T2**: a transfer of 4 units Alfa → T-Bank, `sent_on` 2024-06-11, `received_on` 2024-06-13, `lots: [{L1, 4}]`.
-- A `restrict` of 2 units at Alfa on 2024-06-14.
+- A `cash_in` of RUB at Broker B.
+- A `buy` of 10 shares X at Broker B on 2024-06-03 for 1000 RUB, with no fees. This creates lot **L1** (10 units, cost 1000 RUB).
+- A transfer Broker B → Broker C, sent 2024-06-05 and received 2024-06-10. L1 is attributed as the only candidate.
+- **T2**: a transfer of 4 units Broker C → Broker D, `sent_on` 2024-06-11, `received_on` 2024-06-13, `lots: [{L1, 4}]`.
+- A `restrict` of 2 units at Broker C on 2024-06-14.
 
-| Movement | Date | Alfa available | Alfa blocked | Transit (T2) | T-Bank |
+| Movement | Date | Broker C available | Broker C blocked | Transit (T2) | Broker D |
 |---|---|---|---|---|---|
 | state after 06-10 | | 10 | 0 | 0 | 0 |
-| T2: −4 Alfa, +4 transit | 06-11 | 6 | 0 | 4 | 0 |
+| T2: −4 Broker C, +4 transit | 06-11 | 6 | 0 | 4 | 0 |
 | **end of 06-12** | | **6** | 0 | **4** | **0** |
-| T2: −4 transit, +4 T-Bank | 06-13 | 6 | 0 | 0 | 4 |
+| T2: −4 transit, +4 Broker D | 06-13 | 6 | 0 | 0 | 4 |
 | restrict: −2 available, +2 blocked | 06-14 | **4** | **2** | 0 | **4** |
 
 **Result.**
 - The total is 10 on every date.
 - `GET /lots?as_of=2024-06-14&asset_id=X` returns L1 twice:
-  - at Alfa: 6 units, attributable cost 600 RUB
-  - at T-Bank: 4 units, attributable cost **1000 × 4 / 10 = 400 RUB**
+  - at Broker C: 6 units, attributable cost 600 RUB
+  - at Broker D: 4 units, attributable cost **1000 × 4 / 10 = 400 RUB**
 
   Both portions point to the original `buy` operation on 2024-06-03.
 

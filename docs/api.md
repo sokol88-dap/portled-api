@@ -157,12 +157,12 @@ Every error uses the same envelope. FastAPI's default `422` body is replaced wit
 POST /api/v1/operations
 Authorization: Bearer plt_…
 Content-Type: application/json
-Idempotency-Key: example-alfa-tbank-04
+Idempotency-Key: example-broker-c-broker-d-04
 
 {
   "type": "transfer",
-  "from_account_id": "0193a6c1-…-alfa",
-  "to_account_id": "0193a6c1-…-tbank",
+  "from_account_id": "0193a6c1-…-broker-c",
+  "to_account_id": "0193a6c1-…-broker-d",
   "asset_id": "0193a6c1-…-share",
   "quantity": "4",
   "sent_on": "2024-06-11",
@@ -177,10 +177,10 @@ Idempotency-Key: example-alfa-tbank-04
   "revision": 1,
   "type": "transfer",
   "movements": [
-    {"leg_no": 1, "holder": {"kind": "account", "account_id": "…-alfa"}, "asset_id": "…-share", "bucket": "available", "quantity": "-4", "effective_on": "2024-06-11", "role": "transfer_out", "lots": [{"lot_id": "…-lot1", "quantity": "-4"}]},
+    {"leg_no": 1, "holder": {"kind": "account", "account_id": "…-broker-c"}, "asset_id": "…-share", "bucket": "available", "quantity": "-4", "effective_on": "2024-06-11", "role": "transfer_out", "lots": [{"lot_id": "…-lot1", "quantity": "-4"}]},
     {"leg_no": 2, "holder": {"kind": "transit", "operation_id": "0193a6d0-…"}, "asset_id": "…-share", "bucket": "in_transit", "quantity": "4", "effective_on": "2024-06-11", "role": "transit_in", "lots": [{"lot_id": "…-lot1", "quantity": "4"}]},
     {"leg_no": 3, "holder": {"kind": "transit", "operation_id": "0193a6d0-…"}, "asset_id": "…-share", "bucket": "in_transit", "quantity": "-4", "effective_on": "2024-06-13", "role": "transit_out", "lots": [{"lot_id": "…-lot1", "quantity": "-4"}]},
-    {"leg_no": 4, "holder": {"kind": "account", "account_id": "…-tbank"}, "asset_id": "…-share", "bucket": "available", "quantity": "4", "effective_on": "2024-06-13", "role": "transfer_in", "lots": [{"lot_id": "…-lot1", "quantity": "4"}]}
+    {"leg_no": 4, "holder": {"kind": "account", "account_id": "…-broker-d"}, "asset_id": "…-share", "bucket": "available", "quantity": "4", "effective_on": "2024-06-13", "role": "transfer_in", "lots": [{"lot_id": "…-lot1", "quantity": "4"}]}
   ]
 }
 ```
@@ -194,14 +194,14 @@ Idempotency-Key: example-alfa-tbank-04
   "as_of": "2024-06-14",
   "positions": [
     {
-      "holder": {"kind": "account", "account_id": "…-alfa"},
+      "holder": {"kind": "account", "account_id": "…-broker-c"},
       "asset_id": "…-share",
       "quantity": "6",
       "availability": {"available": "4", "blocked": "2", "contractually_restricted": "0", "pension_restricted": "0", "in_transit": "0"},
       "history_status": "anchored"
     },
     {
-      "holder": {"kind": "account", "account_id": "…-tbank"},
+      "holder": {"kind": "account", "account_id": "…-broker-d"},
       "asset_id": "…-share",
       "quantity": "4",
       "availability": {"available": "4", "blocked": "0", "contractually_restricted": "0", "pension_restricted": "0", "in_transit": "0"},
