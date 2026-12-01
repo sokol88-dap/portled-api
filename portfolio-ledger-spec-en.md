@@ -1,6 +1,6 @@
 # Portfolio Ledger API — implementation specification
 
-Version 1.1 · 27 November 2026 · Service `portfolio-ledger` · UI section “Asset ledger” · API base path `/api/v1`
+Version 1.2 · 1 December 2026 · Service `portfolio-ledger` · UI section “Asset ledger” · API base path `/api/v1`
 
 ## 1. Assignment for the coding agent
 
@@ -184,17 +184,17 @@ Identifiers in this example are illustrative. An integration test substitutes ID
 POST /api/v1/operations
 Authorization: Bearer <personal-token>
 Content-Type: application/json
-Idempotency-Key: example-alfa-tbank-04
+Idempotency-Key: example-broker-c-broker-d-04
 
 {
   "type": "transfer",
-  "from_account_id": "acc-alfa",
-  "to_account_id": "acc-tbank",
+  "from_account_id": "acc-broker-c",
+  "to_account_id": "acc-broker-d",
   "asset_id": "asset-example",
   "quantity": "4",
   "sent_on": "2024-06-11",
   "received_on": "2024-06-13",
-  "lots": [{"lot_id": "lot-vtb-01", "quantity": "4"}]
+  "lots": [{"lot_id": "lot-broker-b-01", "quantity": "4"}]
 }
 ```
 
@@ -300,8 +300,8 @@ All amounts and dates below are synthetic fixtures. For access tests, provision 
 
 | ID | Scenario | Expected result |
 |---|---|---|
-| A01 | **Bank of Georgia.** Start with 1,000 USD and zero GEL balances. Exchange 1,000 USD for 2,700 GEL, move 2,000 GEL to a term deposit, and credit 20 GEL in interest. The contract quotes 80 GEL expected interest. | 0 USD, 700 GEL in the current account and 2,020 GEL on deposit. Known total is 2,720 GEL. The ledger contains an FX conversion, an internal transfer and 20 GEL income. The 80 GEL is stored with the terms. |
-| A02 | **VTB → Alfa → T-Bank.** Buy 10 shares at 100 RUB each without fees. By 10 June 2024 all 10 have moved to Alfa. Send 4 on 11 June, receive them at T-Bank on 13 June and restrict 2 at Alfa on 14 June. | At the end of 12 June, 6 at Alfa, 4 in transit, 0 at T-Bank. At the end of 14 June, 4 available and 2 blocked at Alfa, 4 available at T-Bank. Total 10. The 4 transferred shares link to the original purchase and its attributable cost of 400 RUB. |
+| A01 | **Bank A (Georgia).** Start with 1,000 USD and zero GEL balances. Exchange 1,000 USD for 2,700 GEL, move 2,000 GEL to a term deposit, and credit 20 GEL in interest. The contract quotes 80 GEL expected interest. | 0 USD, 700 GEL in the current account and 2,020 GEL on deposit. Known total is 2,720 GEL. The ledger contains an FX conversion, an internal transfer and 20 GEL income. The 80 GEL is stored with the terms. |
+| A02 | **Broker B → Broker C → Broker D.** Buy 10 shares at 100 RUB each without fees. By 10 June 2024 all 10 have moved to Broker C. Send 4 on 11 June, receive them at Broker D on 13 June and restrict 2 at Broker C on 14 June. | At the end of 12 June, 6 at Broker C, 4 in transit, 0 at Broker D. At the end of 14 June, 4 available and 2 blocked at Broker C, 4 available at Broker D. Total 10. The 4 transferred shares link to the original purchase and its attributable cost of 400 RUB. |
 | A03 | **Pension.** Create a retirement account with unknown provider and balance. Enter statements of 75,000 and 78,000 RUB on different dates. | Before the first statement, quantity is unknown and coverage is partial. Between dates, report 75,000 RUB. After the second, report 78,000 RUB, each with its source and date. The difference of 3,000 RUB alone does not create income. |
 | A04 | **Crypto.** Wallet A holds 1 ETH. Transfer 0.400 ETH to B, paying a 0.005 ETH network fee from A. Rename B. | A = 0.595 ETH, B = 0.400 ETH, total 0.995 ETH. The transfer and fee can be traced, and wallet B retains its ID and history. |
 | A05 | **Backfill.** Start from a 100 GEL closing balance on 30 September. Receive another 20 GEL on 1 October. Import an earlier zero opening on 31 August and the original 100 GEL September credit. The owner adopts the earlier anchor. | The 1 October balance is 120 GEL. The former 100 GEL opening on 30 September becomes a checkpoint. If a 1 October statement shows 125 GEL, return a calculated 120 GEL and a +5 GEL discrepancy. |

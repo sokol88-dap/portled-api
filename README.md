@@ -3,7 +3,7 @@ Portfolio Ledger API
 
 ## Documentation
 
-- [Specification](portfolio-ledger-spec-en.md): the requirements (v1.1)
+- [Specification](portfolio-ledger-spec-en.md): the requirements (v1.2)
 - [docs/](docs/README.md): architecture, data model, security, accounting, API, import pipeline, operations, testing and ADRs
 - [Development plan](docs/development-plan.md): the step-by-step build plan, with a "Done when" check for each step and the A01–A15 acceptance matrix
 - [Engineering practices](docs/engineering-practices.md): how code is written and reviewed (Clean Code, SOLID, KISS, DRY, PEP 8, Ruff and mypy)

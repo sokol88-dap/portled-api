@@ -143,6 +143,20 @@ git config core.hooksPath .githooks
 - **Formatting.** It only checks formatting. Run `uv run --locked ruff format .` to fix it, then stage the result.
 - **Local uv.** It calls `uv`, which must be the [pinned version](#pinned-tool-versions). Another version refuses to run.
 
+## Merging and cleaning up
+
+- **Merge method.** The GitHub repository allows only **Squash and merge**. Each pull request lands on `main` as one commit, titled after the pull request.
+- **Remote branch.** GitHub deletes it when the pull request merges ("Automatically delete head branches").
+- **Worktree.** A Claude Code session works in a git worktree under `.claude/worktrees/`. Git refuses to delete a branch while any worktree has it checked out, wherever that worktree lives, so remove the worktree first. Archiving the session in the Claude app also removes a worktree that holds no uncommitted changes, but it moves the session out of the main session list.
+- **Local branch.** Delete it from the main checkout once its worktree is gone:
+  ```bash
+  git worktree list
+  git worktree remove .claude/worktrees/<worktree-name>   # only if it is still listed
+  git fetch --prune
+  git branch -D <branch>
+  ```
+  Use `-D`, not `-d`. A squash merge puts new commits on `main`, so git reports the branch's own commits as unmerged.
+
 ## CI workflow
 
 `.github/workflows/ci.yml` runs on `pull_request` and `push`, with `permissions: contents: read`. Every external action is pinned by commit SHA, and the version is noted in a comment, for example `uses: actions/checkout@<sha> # v5.x.y`.
@@ -186,7 +200,7 @@ Pin these at step 0.1 or 0.7, using the release that is current at that time. Th
 |---|---|---|
 | Python | `.python-version`, `requires-python` in `pyproject.toml`, the Ruff and mypy targets, Docker base image | 3.14 |
 | uv | `[tool.uv] required-version`, the `uv_build` pin in `[build-system]`, `astral-sh/setup-uv` `version:`, Dockerfile `COPY --from=ghcr.io/astral-sh/uv:<x.y.z>` | 0.13.10 (released 2026-11-24) |
-| PostgreSQL | Compose `db` image digest, CI service image | 18 |
+| PostgreSQL | Compose `db` image digest, CI service image, `SERVER_IMAGE` in `tests/integration/conftest.py` | 18 |
 | actionlint | CI step | *(record at 0.7)* |
 | hadolint | CI step | *(record at 0.7)* |
 | GitHub Actions | `ci.yml`, pinned by SHA | *(record at 0.7)* |
