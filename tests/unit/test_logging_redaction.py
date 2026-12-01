@@ -40,9 +40,7 @@ def write_log(
         pytest.param(
             "Authorization", "Bearer plt_not-a-real-token", id="authorization"
         ),
-        pytest.param(
-            "Cookie", "portled_session=not-a-real-session", id="cookie"
-        ),
+        pytest.param("Cookie", "portled_session=not-a-real-session", id="cookie"),
         pytest.param(
             "Set-Cookie",
             "__Host-portled_session=not-a-real-session; HttpOnly",
