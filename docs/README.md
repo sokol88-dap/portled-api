@@ -34,7 +34,8 @@ Update this table when a stage's *Done when* checks pass in CI.
 | 7 | [import-pipeline.md](import-pipeline.md) | Stages, leases, intake, readers, chunking, the PydanticAI agent, model configuration, checks, matching, review, commit and re-extraction |
 | 8 | [operations.md](operations.md) | Environment variables, Compose, upgrades, backups, the image, CI and model selection |
 | 9 | [testing.md](testing.md) | Test layers, database fixtures, running the tests, the A01–A15 matrix and the extraction evaluation |
-| 10 | [build-prompts.md](build-prompts.md) | The Claude Code prompt for each step, plus the ship, review, CI-fix and stage-gate prompts. The standing rules are in [`CLAUDE.md`](../CLAUDE.md). |
+| 10 | [engineering-practices.md](engineering-practices.md) | How code is written and reviewed: Clean Code, SOLID, KISS, DRY, YAGNI, PEP 8, docstrings, type annotations, and which tool enforces each practice |
+| 11 | [build-prompts.md](build-prompts.md) | The prompt for each step, plus the ship, review, CI-fix and stage-gate prompts. The standing rules for every AI agent are in [`AGENTS.md`](../AGENTS.md), and the agent skills are in `.agents/skills/`. |
 
 ## Architecture decision records
 

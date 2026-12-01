@@ -50,7 +50,7 @@ flowchart LR
   - mypy config: `strict = true` for `src`
   - pytest config: markers `ocr` and `smoke`, and `addopts = "-m 'not smoke'"`
 - `.python-version` set to `3.14` ([ADR-0001](decisions/0001-python-3-14.md)). Add `[tool.uv] required-version` so everyone uses the same uv.
-- An `src/portfolio_ledger/` package tree, laid out as in [architecture.md](architecture.md#source-layout).
+- The `src/portfolio_ledger/` package, with only the modules this step uses. Each later step adds its modules where [architecture.md](architecture.md#source-layout) puts them.
 - `portfolio-ledger --version`.
 - `tests/unit/test_architecture.py`: the purity rule for `core/` packages (see [architecture.md](architecture.md#layering-and-the-purity-rule)).
 - `uv.lock`.

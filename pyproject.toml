@@ -1,0 +1,56 @@
+[project]
+name = "portfolio-ledger"
+version = "0.1.0"
+description = "Portfolio Ledger service: a FastAPI API, a document-import worker and a PostgreSQL ledger"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+# One supported minor version everywhere (ADR-0001).
+requires-python = ">=3.14,<3.15"
+dependencies = [
+    "typer==0.29.3",
+]
+
+[project.scripts]
+portfolio-ledger = "portfolio_ledger.cli.main:app"
+document-import-worker = "portfolio_ledger.worker.main:main"
+
+[dependency-groups]
+dev = [
+    "mypy==2.4.1",
+    "pytest==9.2.0",
+    "ruff==0.17.6",
+]
+
+[build-system]
+requires = ["uv_build==0.13.10"]
+build-backend = "uv_build"
+
+[tool.uv]
+# Recorded in docs/operations.md#pinned-tool-versions.
+required-version = "==0.13.10"
+
+[tool.ruff]
+target-version = "py314"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+extend-select = ["I", "B", "UP"]
+
+[tool.ruff.format]
+# Python blocks in the docs are compact design sketches, not code to format.
+exclude = ["*.md"]
+
+[tool.mypy]
+python_version = "3.14"
+strict = true
+mypy_path = "src"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-m 'not smoke'"
+strict = true
+markers = [
+    "ocr: needs Tesseract and the Docling models",
+    "smoke: needs PORTLED_SMOKE_BASE_URL pointing at a running stack",
+]

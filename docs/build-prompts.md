@@ -1,8 +1,8 @@
 # Build prompts
 
-These are ready-to-paste Claude Code prompts for running the [development plan](development-plan.md) one step at a time.
+These are ready-to-paste prompts for running the [development plan](development-plan.md) one step at a time. They are written for Claude Code, and they work the same way in Codex and Cursor.
 
-The standing rules live in [`CLAUDE.md`](../CLAUDE.md) at the repo root, which Claude Code loads at the start of every session. They cover how to do a step, which checks to run, the code rules and what to report. That keeps each prompt below short: it names the step, the doc sections to read, and the places where the step is easy to get wrong.
+The standing rules live in [`AGENTS.md`](../AGENTS.md) at the repo root. Codex and Cursor read it directly, and Claude Code reads it through `CLAUDE.md`, which imports it. The rules cover how to do a step, which checks to run, the code rules and what to report. The workflows (planning, implementing, testing, reviewing, debugging, verifying and docs) are [agent skills](../AGENTS.md#skills) in `.agents/skills/`. That keeps each prompt below short: it names the step, the doc sections to read, and the places where the step is easy to get wrong.
 
 ## Before you start
 
@@ -22,15 +22,15 @@ Do these once:
 
 | # | You do | How |
 |---|---|---|
-| 1 | Start a fresh session | Type `/clear`. `CLAUDE.md` reloads by itself. One step per session keeps the context focused. |
+| 1 | Start a fresh session | In Claude Code, type `/clear`. In Codex or Cursor, start a new chat. `AGENTS.md` reloads by itself. One step per session keeps the context focused. |
 | 2 | Paste the step prompt | It is in [Step prompts](#step-prompts) below. For a **Plan first** step, Claude shows a plan and waits. Reply "OK", or correct the plan. |
 | 3 | Read the report | Every *Done when* item should name the command that proved it. Do any manual check the report asks for. |
-| 4 | Review | Type `/code-review`. If it finds real problems, paste the [Fix review findings](#fix-review-findings) prompt. |
+| 4 | Review | Run the `reviewing-code` skill: `/reviewing-code` in Claude Code or Cursor, `$reviewing-code` in Codex. In Claude Code, `/code-review` works too. If the review finds real problems, paste the [Fix review findings](#fix-review-findings) prompt. |
 | 5 | Ship | Paste the [Ship the step](#ship-the-step) prompt, or type `/ship`, which also watches CI. |
 | 6 | Merge | When CI is green, merge the pull request. Then run `git checkout main && git pull`. |
 | 7 | Close the stage | After the last step of a stage, paste the [Stage gate](#stage-gate) prompt. Then ship that as well. |
 
-Before step 0.7 there is no CI. Until then, "green" means the local checks in `CLAUDE.md` pass.
+Before step 0.7 there is no CI. Until then, "green" means the local checks in `AGENTS.md` pass.
 
 ## Session prompts
 
@@ -51,7 +51,7 @@ Commit the planning docs:
 ```text
 Ship step <N.M>:
 1. If I'm on main, create the branch step/<N.M>-<short-slug>.
-2. Run the checks from CLAUDE.md. Stop if any of them fails.
+2. Run the checks from AGENTS.md. Stop if any of them fails.
 3. Show me git status. Commit this step's changes with the message "Step <N.M>: <title>". In the body, list each Done when item and how it was proved.
 4. Push the branch and open a pull request with gh. Title: the commit subject. Body: what the step delivers, the Done when checklist with results, "Decisions I made", and follow-ups.
 5. Give me the URL. Don't merge it.
@@ -61,27 +61,27 @@ Ship step <N.M>:
 
 ```text
 Fix these review findings for step <N.M>: <paste the findings, or say "all findings above">.
-For each one, write or extend a test that fails because of it, then fix the code. If you think a finding is wrong, say why and leave that one alone. Run the checks from CLAUDE.md and report what changed.
+For each one, write or extend a test that fails because of it, then fix the code. If you think a finding is wrong, say why and leave that one alone. Run the checks from AGENTS.md and report what changed.
 ```
 
 ### Fix CI
 
 ```text
-CI failed on the pull request for step <N.M>. Use gh to find the failing job and read its log. Reproduce the failure locally if you can, fix the cause, run the checks from CLAUDE.md, then commit and push.
+CI failed on the pull request for step <N.M>. Use gh to find the failing job and read its log. Reproduce the failure locally if you can, fix the cause, run the checks from AGENTS.md, then commit and push.
 Don't skip, weaken or delete a test to make it pass. If a test itself is wrong, explain why before you change it. Tell me what failed and why.
 ```
 
 ### Resume an unfinished step
 
 ```text
-Step <N.M> was started in an earlier session and isn't finished. Read git status and git diff, and compare the work with the step in docs/development-plan.md. Tell me what is done and what is left. Then finish the step, following CLAUDE.md.
+Step <N.M> was started in an earlier session and isn't finished. Read git status and git diff, and compare the work with the step in docs/development-plan.md. Tell me what is done and what is left. Then finish the step, following AGENTS.md.
 ```
 
 ### Stage gate
 
 ```text
 Stage <N> is finished. Check it before I close it:
-1. On an up-to-date main, run the checks from CLAUDE.md and every Done when test of the steps in Stage <N>. List each one as pass or fail.
+1. On an up-to-date main, run the checks from AGENTS.md and every Done when test of the steps in Stage <N>. List each one as pass or fail.
 2. Rebuild and restart the Compose stack with docker compose up --build -d. Run the Stage <N> demo from docs/development-plan.md#stage-demos and show me the output. Stages 0 and 4 have no demo: for those, show the readiness check instead. For Stage 3, use PORTLED_EXTRACTION_MODEL=controlled unless I say otherwise. If the demo users already exist, use new logins. Never run docker compose down -v: it deletes the database.
 3. Compare the docs with what was built. Fix every doc that is now wrong, and list the fixes.
 4. Set the stage's row in the docs/README.md status table to "Done", and update "Plan status" in docs/development-plan.md.
@@ -104,7 +104,7 @@ Show me the doc diff.
 
 ```text
 Bug: <what you did, what you expected, what happened, with the request and response if you have them>.
-First write a test that reproduces it and fails. Then fix it. Check whether the docs describe the correct behaviour, and fix them if they don't. Run the checks from CLAUDE.md.
+First write a test that reproduces it and fails. Then fix it. Check whether the docs describe the correct behaviour, and fix them if they don't. Run the checks from AGENTS.md.
 ```
 
 ## Step prompts
@@ -139,8 +139,8 @@ Read: docs/architecture.md#source-layout, docs/architecture.md#layering-and-the-
 
 Focus:
 - Before you lock, check that every runtime dependency publishes wheels for Python 3.14. If one doesn't, stop and tell me which one and what the options are.
-- Add only the dependencies that Stages 0 and 1 need. pydantic-ai, Docling and the spreadsheet readers come in Stage 3.
-- Create the package tree from architecture.md as empty modules. Write no feature code.
+- Add only the dependencies that this step's code, tests and checks use, pinned with ==. Each later step adds its own.
+- Create only the modules this step uses: the package, the CLI and the worker entry point. No empty modules or directories for later steps. Write no feature code.
 - The architecture test must fail on a core/ module that imports sqlalchemy, contains a float literal, or calls float(...). Prove it with a test that runs the checker on modules written to tmp_path.
 - Look up the current uv release. Pin it in [tool.uv] required-version, and record it in docs/operations.md#pinned-tool-versions.
 ```
