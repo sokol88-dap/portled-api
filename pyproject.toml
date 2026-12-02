@@ -19,8 +19,8 @@ dependencies = [
 ]
 
 [project.scripts]
-portfolio-ledger = "portfolio_ledger.cli.main:app"
-document-import-worker = "portfolio_ledger.worker.main:main"
+portfolio-ledger = "src.cli.main:app"
+document-import-worker = "src.worker.main:main"
 
 [dependency-groups]
 dev = [
@@ -40,9 +40,14 @@ build-backend = "uv_build"
 # Recorded in docs/operations.md#pinned-tool-versions.
 required-version = "==0.13.10"
 
+[tool.uv.build-backend]
+# The modules sit directly in src/, which is the import package (ADR-0014).
+module-root = ""
+module-name = "src"
+
 [tool.ruff]
 target-version = "py314"
-src = ["src", "tests"]
+src = [".", "tests"]
 
 [tool.ruff.lint]
 extend-select = ["I", "B", "UP"]
@@ -56,7 +61,7 @@ python_version = "3.14"
 strict = true
 # tests/integration lets a test name a fixture's type from its conftest, such as
 # WorkerDatabase, even when mypy checks that one file, as an editor does.
-mypy_path = "src:tests/integration"
+mypy_path = "tests/integration"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

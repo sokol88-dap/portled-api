@@ -54,7 +54,7 @@ PORTLED_TEST_DATABASE_URL=postgresql://postgres:…@localhost:5432/postgres \
 uv run --locked pytest tests/acceptance/test_a01_fx_deposit_interest.py -v
 
 # smoke, against the real image
-docker compose -f compose.yaml -f compose.ci.yaml up --build -d
+docker compose --env-file .env -f deploy/docker/compose.yaml -f deploy/docker/compose.ci.yaml up --build -d
 PORTLED_SMOKE_BASE_URL=http://127.0.0.1:8000 uv run --locked pytest -m smoke tests/smoke
 ```
 

@@ -4,7 +4,7 @@ from typing import Annotated
 
 import typer
 
-from portfolio_ledger import __version__
+from src import __version__
 
 app = typer.Typer(no_args_is_help=True)
 

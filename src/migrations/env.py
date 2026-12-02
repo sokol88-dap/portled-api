@@ -5,10 +5,10 @@ import sys
 
 from alembic import context
 
-from portfolio_ledger.config import MigrationSettings
-from portfolio_ledger.db.base import Base
-from portfolio_ledger.db.engine import create_database_engine
-from portfolio_ledger.logging import JsonFormatter
+from src.config import MigrationSettings
+from src.db.base import Base
+from src.db.engine import create_database_engine
+from src.logging import JsonFormatter
 
 
 def log_progress_as_json() -> None:

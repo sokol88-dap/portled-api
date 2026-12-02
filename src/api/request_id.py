@@ -3,8 +3,8 @@
 
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from portfolio_ledger.common.ids import new_id
-from portfolio_ledger.logging import REQUEST_ID
+from src.common.ids import new_id
+from src.logging import REQUEST_ID
 
 
 def assign_request_id(app: ASGIApp) -> ASGIApp:

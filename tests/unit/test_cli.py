@@ -4,7 +4,7 @@ from importlib.metadata import distribution
 
 from typer.testing import CliRunner
 
-from portfolio_ledger.cli.main import app
+from src.cli.main import app
 
 
 def test_version_prints_the_installed_version() -> None:

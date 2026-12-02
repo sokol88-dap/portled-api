@@ -7,9 +7,9 @@ from uuid import UUID
 import pytest
 from fastapi.testclient import TestClient
 
-from portfolio_ledger.api.app import create_app
-from portfolio_ledger.config import ApiSettings
-from portfolio_ledger.logging import REQUEST_ID
+from src.api.app import create_app
+from src.config import ApiSettings
+from src.logging import REQUEST_ID
 
 
 @pytest.fixture

@@ -1,6 +1,6 @@
 """The purity rule (docs/architecture.md#layering-and-the-purity-rule).
 
-The pure modules are ``portfolio_ledger.common.*`` and ``portfolio_ledger.*.core.*``.
+The pure modules are ``src.common.*`` and ``src.*.core.*``.
 They hold the domain rules that spec §7 wants free of FastAPI, SQLAlchemy, file
 storage and model calls. The checker parses each one and reports:
 
@@ -10,7 +10,7 @@ storage and model calls. The checker parses each one and reports:
 - a call to ``float(...)``.
 
 It is an allow-list, not a deny-list, so it also catches indirect routes such as
-``from portfolio_ledger.db import engine``, which would pull in SQLAlchemy.
+``from src.db import engine``, which would pull in SQLAlchemy.
 """
 
 import ast
@@ -21,10 +21,10 @@ from pathlib import Path
 
 import pytest
 
-import portfolio_ledger
+import src
 
-PACKAGE = "portfolio_ledger"
-PACKAGE_ROOT = Path(portfolio_ledger.__file__).parent
+PACKAGE = "src"
+PACKAGE_ROOT = Path(src.__file__).parent
 
 # Named in docs/architecture.md. The allow-list rejects them; the tests prove it.
 ADAPTER_LIBRARIES = [
@@ -49,7 +49,7 @@ def module_name(package_root: Path, path: Path) -> str:
 
 
 def is_pure(name: str) -> bool:
-    """Whether ``name`` is in ``portfolio_ledger.common`` or a ``<feature>.core``."""
+    """Whether ``name`` is in ``src.common`` or a ``<feature>.core``."""
     parts = name.split(".")
     return parts[0] == PACKAGE and (parts[1:2] == ["common"] or parts[2:3] == ["core"])
 
@@ -66,7 +66,7 @@ def is_allowed_import(importer: str, imported: str) -> bool:
 def imported_names(tree: ast.Module, package: str) -> Iterator[tuple[int, str]]:
     """Yield ``(line, dotted name)`` for every import, wherever it appears.
 
-    ``from X import Y`` yields ``X.Y``, so ``from portfolio_ledger import common``
+    ``from X import Y`` yields ``X.Y``, so ``from src import common``
     is judged by what it actually brings in. Relative imports are resolved
     against ``package``.
     """
@@ -152,7 +152,7 @@ def test_a_core_module_that_imports_an_adapter_library_fails(
 ) -> None:
     write(package, "ledger/core/posting.py", f"import {library}\n")
     assert check_package(package) == [
-        f"portfolio_ledger/ledger/core/posting.py:1: imports {library}"
+        f"src/ledger/core/posting.py:1: imports {library}"
     ]
 
 
@@ -178,9 +178,9 @@ def test_a_core_module_that_imports_sqlalchemy_in_any_form_fails(
 @pytest.mark.parametrize(
     "source, imported",
     [
-        ("from portfolio_ledger.db import engine\n", "portfolio_ledger.db.engine"),
-        ("from portfolio_ledger import ledger\n", "portfolio_ledger.ledger"),
-        ("from .. import repository\n", "portfolio_ledger.ledger.repository"),
+        ("from src.db import engine\n", "src.db.engine"),
+        ("from src import ledger\n", "src.ledger"),
+        ("from .. import repository\n", "src.ledger.repository"),
         ("from pydantic import BaseModel\n", "pydantic.BaseModel"),
         ("import requests\n", "requests"),
     ],
@@ -197,7 +197,7 @@ def test_a_core_module_that_imports_outside_the_pure_layer_fails(
 ) -> None:
     write(package, "ledger/core/posting.py", source)
     assert check_package(package) == [
-        f"portfolio_ledger/ledger/core/posting.py:1: imports {imported}"
+        f"src/ledger/core/posting.py:1: imports {imported}"
     ]
 
 
@@ -214,16 +214,14 @@ def test_a_core_module_that_uses_float_fails(
     package: Path, source: str, problem: str
 ) -> None:
     write(package, "ledger/core/posting.py", source)
-    assert check_package(package) == [
-        f"portfolio_ledger/ledger/core/posting.py:{problem}"
-    ]
+    assert check_package(package) == [f"src/ledger/core/posting.py:{problem}"]
 
 
 def test_common_modules_are_checked_too(package: Path) -> None:
     write(package, "common/decimals.py", "import sqlalchemy\nHALF = 0.5\n")
     assert check_package(package) == [
-        "portfolio_ledger/common/decimals.py:1: imports sqlalchemy",
-        "portfolio_ledger/common/decimals.py:2: float literal 0.5",
+        "src/common/decimals.py:1: imports sqlalchemy",
+        "src/common/decimals.py:2: float literal 0.5",
     ]
 
 
@@ -242,9 +240,9 @@ def test_a_core_module_within_the_rules_passes(package: Path) -> None:
         from dataclasses import dataclass
         from decimal import Decimal
 
-        from portfolio_ledger import common
-        from portfolio_ledger.catalog.core import maturity
-        from portfolio_ledger.common.decimals import LEDGER_CONTEXT
+        from src import common
+        from src.catalog.core import maturity
+        from src.common.decimals import LEDGER_CONTEXT
 
         from . import commands
         from .lots import Lot

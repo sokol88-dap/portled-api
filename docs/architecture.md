@@ -9,7 +9,7 @@ Every process runs from **one Docker image**. They differ only in the command th
 | Process | Command | Database role | Responsibility |
 |---|---|---|---|
 | `migrate` (one-shot) | `alembic upgrade head` | `portled_migrator` | Creates and upgrades the schema, the row policies, the functions and the grants. |
-| `api` | `uvicorn portfolio_ledger.api.app:create_app --factory --host 0.0.0.0 --port 8000` | `portled_api` | Serves the HTTP API, `/login` and `/health/ready`. Accepts uploads, records review decisions, commits imports. |
+| `api` | `uvicorn src.api.app:create_app --factory --host 0.0.0.0 --port 8000` | `portled_api` | Serves the HTTP API, `/login` and `/health/ready`. Accepts uploads, records review decisions, commits imports. |
 | `worker` | `document-import-worker` | `portled_worker` | Claims import jobs. Reads, extracts, checks and matches documents, then saves drafts. Never posts to the ledger. |
 | CLI | `portfolio-ledger …` | `portled_api` | Runs admin tasks: `users create`, `users disable`, `users list`, `files sweep-orphans` and `db check`. |
 
@@ -29,10 +29,10 @@ PostgreSQL holds all of the state that the API and the worker coordinate through
 
 ## Source layout
 
-There is one package, `src/portfolio_ledger/`. It is divided **by feature**. Inside each feature, a pure `core/` package is surrounded by adapters.
+There is one package, `src/`, and its import name is `src` ([ADR-0014](decisions/0014-modules-directly-in-src.md)). It is divided **by feature**. Inside each feature, a pure `core/` package is surrounded by adapters.
 
 ```
-src/portfolio_ledger/
+src/
   common/          PURE: ids (NewTypes, new_id = uuid7), decimals (context, parse, format), dates, errors, clock
   config.py        one settings class per process, made of groups such as DatabaseSettings
   logging.py       JSON formatter + redaction filter
@@ -78,12 +78,12 @@ flowchart TD
     H --> P
 ```
 
-Spec §7 asks for balance and lot calculations that do not depend on FastAPI, SQLAlchemy, file storage or model calls ([SOLID](../portfolio-ledger-spec-en.md#code-readability)). `tests/unit/test_architecture.py` enforces this by parsing the AST of every module in `portfolio_ledger.common.*` and `portfolio_ledger.*.core.*`. The test fails if any of these modules imports anything other than:
+Spec §7 asks for balance and lot calculations that do not depend on FastAPI, SQLAlchemy, file storage or model calls ([SOLID](../portfolio-ledger-spec-en.md#code-readability)). `tests/unit/test_architecture.py` enforces this by parsing the AST of every module in `src.common.*` and `src.*.core.*`. The test fails if any of these modules imports anything other than:
 - the standard library
-- `portfolio_ledger.common` or a `portfolio_ledger.*.core` package
+- `src.common` or a `src.*.core` package
 - `pydantic`, in `imports/core` only (see the table above)
 
-It checks every import statement, including those inside functions and `if TYPE_CHECKING:` blocks. Because it is an allow-list, it also rejects indirect routes such as importing `portfolio_ledger.db`. It rejects these in particular:
+It checks every import statement, including those inside functions and `if TYPE_CHECKING:` blocks. Because it is an allow-list, it also rejects indirect routes such as importing `src.db`. It rejects these in particular:
 
 ```
 fastapi, starlette, sqlalchemy, psycopg, alembic, pydantic_ai, anthropic, docling, openpyxl, xlrd
@@ -185,4 +185,4 @@ Readers are chosen by format, through a small registry. They are plain functions
 
 ## Configuration overview
 
-All settings come from environment variables prefixed with `PORTLED_`. Each process reads its own settings class, and is given the database user and password of its own role. Provider credentials such as `ANTHROPIC_API_KEY` are configured outside the image. The full list is in [operations.md](operations.md#environment-variables).
+All settings come from environment variables prefixed with `PORTLED_`. Each process reads its own settings class, and signs in as its own database role. In Compose the three login roles share one password ([operations.md](operations.md#environment-variables)). Provider credentials such as `ANTHROPIC_API_KEY` are configured outside the image. The full list is in [operations.md](operations.md#environment-variables).

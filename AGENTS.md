@@ -76,7 +76,7 @@ uv run --locked mypy src
 uv run --locked pytest            # integration tests need Docker, or PORTLED_TEST_DATABASE_URL and psql
 ```
 
-From step 0.6 on, also run `hadolint Dockerfile`. From step 0.7 on, also run `actionlint`.
+From step 0.6 on, also run `hadolint deploy/docker/Dockerfile`. From step 0.7 on, also run `actionlint`.
 
 The pre-commit hook `.githooks/pre-commit` runs these checks before every commit, with `pytest tests/unit` in place of the full suite, so it needs no Docker.
 - Turn it on once per clone: `git config core.hooksPath .githooks`.

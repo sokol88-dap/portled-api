@@ -19,7 +19,7 @@ depends_on: str | Sequence[str] | None = None
 
 # Package data, so migrating never needs the network. These files belong to this
 # revision: a newer ISO list arrives in a new revision, never as an edit here.
-REFERENCE_DATA = files("portfolio_ledger") / "migrations" / "data"
+REFERENCE_DATA = files("src") / "migrations" / "data"
 
 # docs/data-model.md#roles-bootstrap-and-grants: stop unless the bootstrap has
 # created both runtime roles, and neither can bypass row-level security.

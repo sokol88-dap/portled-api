@@ -8,9 +8,9 @@ from fastapi.testclient import TestClient
 from pydantic import SecretStr
 from sqlalchemy import text
 
-from portfolio_ledger.api.app import create_app
-from portfolio_ledger.config import ApiSettings, DatabaseSettings
-from portfolio_ledger.db.engine import create_database_engine
+from src.api.app import create_app
+from src.config import ApiSettings, DatabaseSettings
+from src.db.engine import create_database_engine
 
 if TYPE_CHECKING:
     from conftest import WorkerDatabase

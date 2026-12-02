@@ -4,7 +4,7 @@ from the environment."""
 import pytest
 from pydantic import ValidationError
 
-from portfolio_ledger.api.app import create_app
+from src.api.app import create_app
 
 
 def test_app_needs_the_database_role_it_signs_in_as(

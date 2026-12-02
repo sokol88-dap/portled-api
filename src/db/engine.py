@@ -2,7 +2,7 @@
 
 from sqlalchemy import URL, Engine, create_engine
 
-from portfolio_ledger.config import DatabaseSettings
+from src.config import DatabaseSettings
 
 
 def create_database_engine(database: DatabaseSettings) -> Engine:

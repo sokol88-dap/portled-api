@@ -12,9 +12,9 @@ import pytest
 from fastapi.testclient import TestClient
 from pydantic import BaseModel, ConfigDict
 
-from portfolio_ledger.api.app import create_app
-from portfolio_ledger.config import ApiSettings
-from portfolio_ledger.logging import JsonFormatter
+from src.api.app import create_app
+from src.config import ApiSettings
+from src.logging import JsonFormatter
 
 # Stands for text from an owner's document, which no log may show.
 STATEMENT_LINE = "31.10.2026 | Interest credited | 20.00 | GEL"
@@ -58,7 +58,7 @@ def json_log_lines() -> Generator[io.StringIO]:
     lines = io.StringIO()
     handler = logging.StreamHandler(lines)
     handler.setFormatter(JsonFormatter())
-    logger = logging.getLogger("portfolio_ledger")
+    logger = logging.getLogger("src")
     logger.addHandler(handler)
     try:
         yield lines

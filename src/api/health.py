@@ -9,7 +9,7 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import Engine, text
 from sqlalchemy.exc import DBAPIError
 
-PACKAGED_MIGRATIONS = files("portfolio_ledger") / "migrations"
+PACKAGED_MIGRATIONS = files("src") / "migrations"
 
 # Alembic keeps its table in schema public (docs/data-model.md#migration-conventions).
 SCHEMA_VERSIONS = text("SELECT version_num FROM public.alembic_version")

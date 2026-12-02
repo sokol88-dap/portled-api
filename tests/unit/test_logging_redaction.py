@@ -10,7 +10,7 @@ from uuid import UUID
 
 import pytest
 
-from portfolio_ledger.logging import REQUEST_ID, DocumentContent, JsonFormatter
+from src.logging import REQUEST_ID, DocumentContent, JsonFormatter
 
 REDACTED = "[redacted]"
 STATEMENT_LINE = "31.10.2026 | Interest credited | 20.00 | GEL"
