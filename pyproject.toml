@@ -9,11 +9,13 @@ license-files = ["LICENSE"]
 requires-python = ">=3.14,<3.15"
 dependencies = [
     "alembic==1.20.1",
+    "fastapi==0.165.0",
     "psycopg[binary]==3.3.9",
     "pydantic==2.14.4",
     "pydantic-settings==2.16.3",
     "sqlalchemy==2.1.9",
     "typer==0.29.3",
+    "uvicorn==0.55.0",
 ]
 
 [project.scripts]
@@ -22,6 +24,7 @@ document-import-worker = "portfolio_ledger.worker.main:main"
 
 [dependency-groups]
 dev = [
+    "httpx2==2.17.0",
     "mypy==2.4.1",
     "pytest==9.2.0",
     "pytest-xdist==3.8.0",
@@ -51,7 +54,9 @@ exclude = ["*.md"]
 [tool.mypy]
 python_version = "3.14"
 strict = true
-mypy_path = "src"
+# tests/integration lets a test name a fixture's type from its conftest, such as
+# WorkerDatabase, even when mypy checks that one file, as an editor does.
+mypy_path = "src:tests/integration"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

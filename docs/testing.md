@@ -32,9 +32,13 @@ Fast tests cover the accounting rules. Routes, RLS and concurrency always use re
    - Workers that share a server take turns, under a PostgreSQL advisory lock. Two runs at once can both find a role missing and both try to create it.
    - Every role gets the run's ID (`testrun_uid`) as its password. All xdist workers share that ID, so a worker that reruns the bootstrap leaves the other workers' passwords unchanged.
 3. **Database per xdist worker.** It creates `portled_test_<worker>`, or `portled_test_master` without `-n`. The database gets the same owner and `CONNECT` grants that the bootstrap gives `portled`. Then the fixture runs `alembic upgrade head` on it as `portled_migrator`, in a subprocess, as the Compose `migrate` service does. The database is dropped when the session ends. A database left behind by a crashed run is dropped before the new one is created.
+   - `unmigrated_database` gives one test a database of its own, as the bootstrap leaves `portled` before the first migration: no schema and no `alembic_version`. The test can migrate it with `migrate()`. The readiness test uses it to see `503` before migrations and `200` after.
+   - `database_server` creates and drops these databases. It keeps the superuser engine to itself.
 4. **Engines per role.** It provides `api_engine` and `worker_engine`. Application code under test always uses these runtime-role engines. The superuser URL is used only for setup and teardown, and no fixture exposes it.
 5. **Isolation by owner, not by truncation.** Every test creates fresh users with random logins (`make_user("alice")` returns a user named `alice-<random>`). Row policies keep their data apart. xdist workers never collide, and tables are not truncated between tests.
-6. **`live_server`.** Concurrency tests need real parallel connections, so this fixture starts uvicorn in a background thread on a free port.
+6. **The app.** `api_settings` points the API at this worker's database as `portled_api`. A route test builds the app with `create_app(api_settings)` and calls it through `TestClient`.
+   - **`live_server`.** Concurrency tests need real parallel connections, so this fixture starts uvicorn in a background thread on a free port, and returns the base URL.
+   - The socket listens before the thread starts. A request sent at once waits in the backlog until uvicorn accepts it, so nothing polls for startup.
 7. **Worker in process.** `run_worker_until(stage, job_id)` runs the worker loop in a thread with the controlled model, until the job reaches the given stage.
 
 ## Running the tests

@@ -1,13 +1,23 @@
-"""Engines. Each process builds one from the URL of its own role."""
+"""Engines. Each process builds one for its own role."""
 
-from pydantic import SecretStr
-from sqlalchemy import Engine, create_engine
+from sqlalchemy import URL, Engine, create_engine
+
+from portfolio_ledger.config import DatabaseSettings
 
 
-def create_database_engine(url: SecretStr) -> Engine:
-    """Build the engine for the role that ``url`` signs in as.
+def create_database_engine(database: DatabaseSettings) -> Engine:
+    """Build the engine for the role that ``database`` signs in as.
 
+    ``URL.create`` quotes every part, so a password may hold any character.
     Bound parameters are hidden from SQLAlchemy's error messages, because they
     can hold secrets or document text (docs/security.md#logging-and-secrets).
     """
-    return create_engine(url.get_secret_value(), hide_parameters=True)
+    url = URL.create(
+        "postgresql+psycopg",
+        username=database.user,
+        password=database.password.get_secret_value(),
+        host=database.host,
+        port=database.port,
+        database=database.name,
+    )
+    return create_engine(url, hide_parameters=True)

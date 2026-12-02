@@ -3,24 +3,29 @@
 The server is the one ``PORTLED_TEST_DATABASE_URL`` names, a superuser URL, or a
 ``postgres:18`` container that testcontainers starts. The superuser only sets up
 and tears down: it runs the production bootstrap, then creates and drops this
-xdist worker's database. Tests get the runtime-role engines.
+xdist worker's databases. Tests get the runtime-role engines.
 
 Tables are never truncated. Tests keep apart by creating fresh users.
 """
 
 import os
+import socket
 import subprocess
 import sys
+import threading
 from collections.abc import Generator, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
+import uvicorn
 from pydantic import SecretStr
-from sqlalchemy import URL, Connection, Engine, make_url, text
+from sqlalchemy import URL, Connection, Engine, create_engine, make_url, text
 from testcontainers.community.postgres import PostgresContainer
 
+from portfolio_ledger.api.app import create_app
+from portfolio_ledger.config import ApiSettings, DatabaseSettings
 from portfolio_ledger.db.engine import create_database_engine
 
 REPO_ROOT = Path(__file__).parents[2]
@@ -39,17 +44,74 @@ class Server:
 
 @dataclass(frozen=True)
 class WorkerDatabase:
-    """This xdist worker's database, and the password every portled role has.
+    """One of this xdist worker's databases, and the password every portled role has.
 
     It holds no superuser credentials, so no test can sign in as the superuser.
     """
 
-    url: URL  # the server's address and this database, with no user
+    host: str
+    port: int
+    name: str
     role_password: str
 
-    def url_for(self, role: str) -> SecretStr:
-        signed_in = self.url.set(username=role, password=self.role_password)
-        return SecretStr(signed_in.render_as_string(hide_password=False))
+    def settings_for(self, role: str) -> DatabaseSettings:
+        """The settings a process of ``role`` is given for this database."""
+        return DatabaseSettings(
+            host=self.host,
+            port=self.port,
+            name=self.name,
+            user=role,
+            password=SecretStr(self.role_password),
+        )
+
+    def migrate(self) -> None:
+        """``alembic upgrade head`` as ``portled_migrator``, in its own process as
+        the Compose ``migrate`` service runs it. That also keeps Alembic's logging
+        setup out of pytest."""
+        subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "alembic",
+                f"--config={ALEMBIC_INI}",
+                "upgrade",
+                "head",
+            ],
+            env={
+                **os.environ,
+                "PORTLED_DATABASE__HOST": self.host,
+                "PORTLED_DATABASE__PORT": str(self.port),
+                "PORTLED_DATABASE__NAME": self.name,
+                "PORTLED_DATABASE__USER": "portled_migrator",
+                "PORTLED_DATABASE__PASSWORD": self.role_password,
+            },
+            check=True,
+        )
+
+
+@dataclass(frozen=True)
+class DatabaseServer:
+    """Creates and drops this xdist worker's databases.
+
+    It keeps the superuser engine to itself. Tests get the databases it creates,
+    which they reach only as a portled role.
+    """
+
+    _superuser: Engine
+    role_password: str
+
+    @contextmanager
+    def database(self, name: str) -> Generator[WorkerDatabase]:
+        """``name``, created for the ``with`` block and dropped after it."""
+        create_database(self._superuser, name)
+        server = self._superuser.url
+        # Every engine a test makes connects by these parts, so the server's
+        # address has a host and a port, never only a socket path.
+        assert server.host is not None and server.port is not None
+        try:
+            yield WorkerDatabase(server.host, server.port, name, self.role_password)
+        finally:
+            drop_database(self._superuser, name)
 
 
 @contextmanager
@@ -122,55 +184,44 @@ def drop_database(superuser: Engine, name: str) -> None:
         connection.execute(text(f"DROP DATABASE {database} WITH (FORCE)"))
 
 
-def migrate(migrator_url: SecretStr) -> None:
-    """``alembic upgrade head``, in its own process as the Compose ``migrate``
-    service runs it. That also keeps Alembic's logging setup out of pytest."""
-    subprocess.run(
-        [sys.executable, "-m", "alembic", f"--config={ALEMBIC_INI}", "upgrade", "head"],
-        env={
-            **os.environ,
-            "PORTLED_MIGRATION_DATABASE_URL": migrator_url.get_secret_value(),
-        },
-        check=True,
-    )
-
-
 @pytest.fixture(scope="session")
-def worker_database(worker_id: str, testrun_uid: str) -> Iterator[WorkerDatabase]:
-    """``portled_test_<worker>``, migrated to head as ``portled_migrator``."""
+def database_server(testrun_uid: str) -> Iterator[DatabaseServer]:
+    """The test server, with the production bootstrap run on it."""
     with postgres_server() as server:
-        superuser_url = SecretStr(
-            server.superuser_url.render_as_string(hide_password=False)
-        )
-        superuser = create_database_engine(superuser_url)
+        superuser = create_engine(server.superuser_url, hide_parameters=True)
         # Workers on one server share the run's ID as the role password, so a
         # worker that reruns the bootstrap leaves the others' passwords valid.
         bootstrap_roles(server, superuser, role_password=testrun_uid)
-        name = f"portled_test_{worker_id}"
-        create_database(superuser, name)
-        address = server.superuser_url
-        database = WorkerDatabase(
-            URL.create(
-                address.drivername,
-                host=address.host,
-                port=address.port,
-                database=name,
-                query=address.query,
-            ),
-            role_password=testrun_uid,
-        )
-        migrate(database.url_for("portled_migrator"))
 
+        yield DatabaseServer(superuser, role_password=testrun_uid)
+
+        superuser.dispose()
+
+
+@pytest.fixture(scope="session")
+def worker_database(
+    database_server: DatabaseServer, worker_id: str
+) -> Iterator[WorkerDatabase]:
+    """``portled_test_<worker>``, migrated to head as ``portled_migrator``."""
+    with database_server.database(f"portled_test_{worker_id}") as database:
+        database.migrate()
         yield database
 
-        drop_database(superuser, name)
-        superuser.dispose()
+
+@pytest.fixture
+def unmigrated_database(
+    database_server: DatabaseServer, worker_id: str
+) -> Iterator[WorkerDatabase]:
+    """A database for one test, as the bootstrap leaves ``portled`` before the
+    first ``alembic upgrade head``: no schema and no ``alembic_version``."""
+    with database_server.database(f"portled_test_{worker_id}_unmigrated") as database:
+        yield database
 
 
 @pytest.fixture(scope="session")
 def api_engine(worker_database: WorkerDatabase) -> Iterator[Engine]:
     """Signs in as ``portled_api``, as the API and the CLI do."""
-    engine = create_database_engine(worker_database.url_for("portled_api"))
+    engine = create_database_engine(worker_database.settings_for("portled_api"))
     yield engine
     engine.dispose()
 
@@ -178,6 +229,35 @@ def api_engine(worker_database: WorkerDatabase) -> Iterator[Engine]:
 @pytest.fixture(scope="session")
 def worker_engine(worker_database: WorkerDatabase) -> Iterator[Engine]:
     """Signs in as ``portled_worker``, as the import worker does."""
-    engine = create_database_engine(worker_database.url_for("portled_worker"))
+    engine = create_database_engine(worker_database.settings_for("portled_worker"))
     yield engine
     engine.dispose()
+
+
+@pytest.fixture(scope="session")
+def api_settings(worker_database: WorkerDatabase) -> ApiSettings:
+    """The API's settings: it signs in as ``portled_api`` to this worker's database."""
+    return ApiSettings(database=worker_database.settings_for("portled_api"))
+
+
+@pytest.fixture
+def live_server(api_settings: ApiSettings) -> Iterator[str]:
+    """The base URL of the app, served by uvicorn in a background thread.
+
+    Concurrency tests need real parallel connections, which TestClient doesn't
+    give. The socket listens on a free port before the thread starts, so a request
+    sent at once waits in the backlog until uvicorn accepts it: nothing has to
+    poll for startup.
+    """
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        host, port = listener.getsockname()
+        # log_config=None leaves pytest's logging setup alone.
+        config = uvicorn.Config(create_app(api_settings), log_config=None)
+        server = uvicorn.Server(config)
+        thread = threading.Thread(target=server.run, kwargs={"sockets": [listener]})
+        thread.start()
+
+        yield f"http://{host}:{port}"
+
+        server.should_exit = True
+        thread.join()

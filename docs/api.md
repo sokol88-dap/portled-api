@@ -50,7 +50,11 @@ Every error uses the same envelope. FastAPI's default `422` body is replaced wit
 ```
 
 - `reason` is machine-readable and stable. `message` is meant for people and may change.
-- `fields[].path` uses dotted paths with list indexes, for example `lots.0.quantity`.
+- `fields[].path` uses dotted paths with list indexes, for example `lots.0.quantity`. It leaves out where the field was sent (body, query string or path). An empty path means the whole body.
+- `fields[].reason` is a field-level reason from the [table below](#reason-codes), or else Pydantic's error type, such as `string_type`. A body that is not valid JSON gives one field with an empty path and the reason `json_invalid`.
+- Errors that the framework raises, and exceptions that nothing handles, are named after their HTTP status: `not_found`, `method_not_allowed` or `internal_server_error`. A `405` keeps its `Allow` header.
+- An unhandled exception gets `500 internal_server_error` with a generic message. Its log line names the route and the exception's class, never its message or the request body ([operations.md](operations.md#observability)).
+- An error body never echoes a submitted value, which can be a password or document text.
 - Errors include only details of objects the current owner can see.
 
 ### Reason codes
@@ -63,7 +67,8 @@ Every error uses the same envelope. FastAPI's default `422` body is replaced wit
 | 401 | `invalid_session` | The session cookie is unknown, expired, idle too long or revoked. |
 | 403 | `csrf_invalid` | A cookie-authenticated unsafe request has a missing or wrong CSRF token. |
 | 403 | `session_required` | A valid Bearer token was used on a session-only endpoint. |
-| 404 | `not_found` | The resource is missing or belongs to another owner, including references inside a command. |
+| 404 | `not_found` | The resource is missing or belongs to another owner, including references inside a command. Also an unknown route. |
+| 405 | `method_not_allowed` | The route exists, but not for this method. The `Allow` header lists the methods it takes. |
 | 409 | `idempotency_key_reused` | The same key was sent with a different body. |
 | 409 | `stale_revision` | `expected_revision` is behind the current revision. |
 | 409 | `insufficient_quantity` | The change would make an end-of-day balance negative. |
@@ -78,6 +83,7 @@ Every error uses the same envelope. FastAPI's default `422` body is replaced wit
 | 413 | `file_too_large` | The upload is larger than `PORTLED_MAX_UPLOAD_BYTES`. |
 | 422 | `validation_error` | Wraps field-level reasons: `missing`, `extra_forbidden`, `invalid_decimal`, `scale_exceeded`, `invalid_date`, `unknown_currency`, `owner_override_forbidden`, `account_closed`, `expires_at_out_of_range`, `empty_file`, `invalid_variant`. |
 | 429 | `rate_limited` | Too many failed sign-ins. The response includes `Retry-After`. |
+| 500 | `internal_server_error` | An exception that nothing handled. |
 | 503 | — | `/health/ready` while startup is incomplete. The body is `{"status":"starting"}`. |
 
 ## Authentication per endpoint
