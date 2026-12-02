@@ -73,8 +73,11 @@ uv sync --locked --group dev
 uv run --locked ruff check .
 uv run --locked ruff format --check .
 uv run --locked mypy src
-uv run --locked pytest            # integration tests need Docker, or PORTLED_TEST_DATABASE_URL and psql
+uv run --locked pyright           # strict, on src and tests: the problems Pylance shows in the editor
+uv run --locked pytest            # integration tests need Docker, or PORTLED_TEST_DATABASE__* and psql
 ```
+
+Don't finish with a Pyright error, even in a test file. `pyproject.toml` (`[tool.pyright]`) configures both the command and Pylance, so a clean run means the editor shows no type problems either.
 
 From step 0.6 on, also run `hadolint deploy/docker/Dockerfile`. From step 0.7 on, also run `actionlint`.
 
@@ -90,7 +93,7 @@ The full standard, with its reasons, is in `docs/engineering-practices.md`. In s
 - **SOLID.** Routes, services, repositories and the pure core each have one job. The core depends on nothing outside it. Narrow `Protocol`s exist only where implementations really vary.
 - **KISS, DRY and YAGNI.** Write the simplest code that meets the **Done when**. Each rule lives in one place. Build nothing for a later step, and write no code that nothing uses (see "No unused code" below).
 - **PEP 8.** `ruff format` and `ruff check` decide layout, import order and the common bug patterns. Don't hand-format, and don't review what they already check.
-- **Types.** mypy runs in strict mode. Annotate every function. Avoid `Any`. Every `# type: ignore[code]` carries a reason.
+- **Types.** mypy (on `src`) and Pyright (on `src` and `tests`) run in strict mode. Annotate every function, and every empty collection a test fills. Avoid `Any`. Every `# type: ignore[code]` carries a reason.
 
 ## Code rules
 

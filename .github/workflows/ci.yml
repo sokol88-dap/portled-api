@@ -31,7 +31,9 @@ jobs:
     env:
       # A throwaway server: the tests create the portled roles on it
       # (docs/testing.md#database-fixtures).
-      PORTLED_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
+      # The port, database and user are the postgres image's defaults.
+      PORTLED_TEST_DATABASE__HOST: localhost
+      PORTLED_TEST_DATABASE__PASSWORD: postgres
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -44,6 +46,7 @@ jobs:
       - run: uv run --locked ruff check .
       - run: uv run --locked ruff format --check .
       - run: uv run --locked mypy src
+      - run: uv run --locked pyright
       - run: uv run --locked pytest -n auto
       - name: actionlint
         run: >-

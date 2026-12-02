@@ -11,6 +11,10 @@ storage and model calls. The checker parses each one and reports:
 
 It is an allow-list, not a deny-list, so it also catches indirect routes such as
 ``from src.db import engine``, which would pull in SQLAlchemy.
+
+A second checker keeps the owner context in one place: only ``src/db/uow.py``
+opens sessions or sets ``app.owner_id``
+(docs/data-model.md#owner-context-per-transaction).
 """
 
 import ast
@@ -263,3 +267,137 @@ def test_modules_outside_the_pure_layer_are_not_checked(package: Path) -> None:
     write(package, "ledger/posting_handler.py", "rate = float('0.5')\n")
     write(package, "api/app.py", "import fastapi\n")
     assert check_package(package) == []
+
+
+# The unit of work
+
+
+UNIT_OF_WORK = "src/db/uow.py"
+# Its current_owner_id() reads the owner context. Only the unit of work sets it.
+BASELINE_MIGRATION = "src/migrations/versions/0001_baseline.py"
+OWNER_CONTEXT = "app.owner_id"
+SESSION_FACTORIES = {"sessionmaker", "scoped_session"}
+
+
+def opens_a_session(node: ast.expr | ast.alias) -> bool:
+    """A session factory, named anywhere, or a ``Session(...)`` call. A ``Session``
+    annotation is allowed, because a repository receives an open session."""
+    match node:
+        case ast.alias(name=name) | ast.Name(id=name) | ast.Attribute(attr=name):
+            return name in SESSION_FACTORIES
+        case ast.Call(func=ast.Name(id="Session") | ast.Attribute(attr="Session")):
+            return True
+        case _:
+            return False
+
+
+def sets_the_owner_context(node: ast.expr | ast.alias) -> bool:
+    """``set_config`` through SQLAlchemy, or SQL that names it or the setting. That
+    covers ``SET``, ``SET SESSION``, ``SET LOCAL`` and a ``-c`` connect option."""
+    match node:
+        case ast.Name(id="set_config") | ast.Attribute(attr="set_config"):
+            return True
+        case ast.Constant(value=str(value)):
+            return OWNER_CONTEXT in value or "set_config" in value
+        case _:
+            return False
+
+
+def unit_of_work_problems(package_root: Path, path: Path) -> list[str]:
+    where = path.relative_to(package_root.parent).as_posix()
+    if where == UNIT_OF_WORK:
+        return []
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    problems: list[str] = []
+    # Every node either rule looks for is an expression or an imported name.
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.expr | ast.alias):
+            continue
+        if opens_a_session(node):
+            problems.append(f"{where}:{node.lineno}: opens a session")
+        elif sets_the_owner_context(node) and where != BASELINE_MIGRATION:
+            problems.append(f"{where}:{node.lineno}: sets the owner context")
+    return problems
+
+
+def check_unit_of_work(package_root: Path) -> list[str]:
+    return [
+        problem
+        for path in sorted(package_root.rglob("*.py"))
+        for problem in unit_of_work_problems(package_root, path)
+    ]
+
+
+def test_only_the_unit_of_work_opens_sessions_and_sets_the_owner_context() -> None:
+    assert check_unit_of_work(PACKAGE_ROOT) == []
+
+
+@pytest.mark.parametrize(
+    "source, problem",
+    [
+        ("from sqlalchemy.orm import sessionmaker\n", "1: opens a session"),
+        (
+            "from sqlalchemy import orm\n\nFACTORY = orm.scoped_session\n",
+            "3: opens a session",
+        ),
+        (
+            (
+                "from sqlalchemy.orm import Session\n\n\ndef open_session(engine):\n"
+                "    return Session(engine)\n"
+            ),
+            "5: opens a session",
+        ),
+        (
+            "from sqlalchemy import func, select\n\nSET_OWNER = select(func.set_config)\n",
+            "3: sets the owner context",
+        ),
+        (
+            "SET_OWNER = \"SET SESSION app.owner_id = 'x'\"\n",
+            "1: sets the owner context",
+        ),
+    ],
+    ids=[
+        "sessionmaker",
+        "scoped-session",
+        "session-call",
+        "set-config",
+        "set-statement",
+    ],
+)
+def test_a_module_that_opens_a_session_or_sets_the_owner_context_fails(
+    package: Path, source: str, problem: str
+) -> None:
+    write(package, "ledger/repository.py", source)
+    assert check_unit_of_work(package) == [f"src/ledger/repository.py:{problem}"]
+
+
+@pytest.mark.parametrize(
+    "relative, source",
+    [
+        (
+            "db/uow.py",
+            (
+                "from sqlalchemy import func\nfrom sqlalchemy.orm import Session, sessionmaker\n\n"
+                "FACTORY = sessionmaker()\nSESSION = Session()\n"
+                "SET_OWNER = func.set_config('app.owner_id', '', True)\n"
+            ),
+        ),
+        (
+            "ledger/repository.py",
+            (
+                "from sqlalchemy.orm import Session\n\n\n"
+                "def find_accounts(session: Session) -> None:\n    pass\n"
+            ),
+        ),
+        (
+            "migrations/versions/0001_baseline.py",
+            "READ_OWNER = \"current_setting('app.owner_id', true)\"\n",
+        ),
+    ],
+    ids=["unit-of-work", "session-annotation", "baseline-reads-the-owner"],
+)
+def test_allowed_uses_of_sessions_and_the_owner_context_pass(
+    package: Path, relative: str, source: str
+) -> None:
+    write(package, relative, source)
+    assert check_unit_of_work(package) == []

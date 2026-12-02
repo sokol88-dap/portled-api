@@ -109,7 +109,7 @@ flowchart LR
 - Run the bootstrap as superuser.
 - Create one database per xdist worker and migrate it as the migrator.
 - Provide per-role engines: `api_engine` and `worker_engine`.
-- Read `PORTLED_TEST_DATABASE_URL`. If it is unset, start `postgres:18` through testcontainers.
+- Read `PORTLED_TEST_DATABASE__*`. If none is set, start `postgres:18` through testcontainers.
 
 Two fixtures from [testing.md](testing.md#database-fixtures) need things that later steps build, so they are added there: `live_server` in step 0.5, once `create_app` exists, and the `make_user` factory in step 1.1, once the `users` table exists.
 
@@ -163,7 +163,7 @@ Two fixtures from [testing.md](testing.md#database-fixtures) need things that la
 - Job `checks` runs against a `postgres:18` service:
   - uv: `uv lock --check`, then `uv sync --locked --group dev`
   - ruff and mypy
-  - pytest with `PORTLED_TEST_DATABASE_URL`
+  - pytest with `PORTLED_TEST_DATABASE__*`
   - actionlint and hadolint, both at pinned versions
 - Job `image`:
   - builds the image
@@ -187,10 +187,10 @@ See [operations.md](operations.md#ci-workflow).
 **Build.**
 - `db/uow.py`, with `owner_transaction(owner_id)` and `system_transaction()`. They run `set_config('app.owner_id', …, true)` at the start of each transaction. There is no other way to get a session.
 - `migrations/helpers/rls.py::enable_owner_rls(table)` and `migrations/helpers/grants.py`.
-- The tables `users` (its policy compares `id`) and `owner_settings`.
+- The tables `users` (its policy compares `id`) and `owner_settings`, with only the columns this step uses: `users (id, login)` and `owner_settings (owner_id)`. Later steps add the rest ([data-model.md](data-model.md#tables)).
 - The `make_user` test factory, which creates fresh users with random logins.
 
-**Files.** `db/uow.py`, `migrations/helpers/*`, `auth/tables.py`, `catalog/tables.py`, `tests/integration/conftest.py`
+**Files.** `db/uow.py`, `migrations/helpers/*`, `auth/tables.py`, `catalog/tables.py`, `tests/conftest.py`
 
 **Done when.** These tests pass:
 - `tests/integration/db/test_rls_coverage.py`: every table with an `owner_id` column has RLS enabled and forced, plus an `owner_isolation` policy.
@@ -209,8 +209,9 @@ This is the groundwork for A14.
   - It creates the default `owner_settings` row. `--display-currency` and `--goal-currency` default to `USD`. `--spending-currency` and `--spending-country` are optional.
 - `users disable <login>`.
 - `users list`.
+- A migration that adds the columns these commands use: `login_normalized`, `password_hash`, `status`, `created_at` and `disabled_at` to `users`, and the four currency and country columns to `owner_settings`.
 
-**Files.** `auth/passwords.py`, `auth/service.py`, `cli/main.py`
+**Files.** `auth/passwords.py`, `auth/service.py`, `cli/main.py`, a new migration
 
 **Done when.**
 - `docker compose exec api portfolio-ledger users create alice` prompts without echoing the password and creates the user.
@@ -326,9 +327,9 @@ See [security.md](security.md).
 - `PATCH /accounts/{id}` with `terms` and `effective_on` adds a new version of the terms.
 - `GET /accounts/{id}?as_of=` returns the terms in effect on that date.
 - `GET /accounts` gains a filter on deposit maturity range.
-- `GET /settings` and `PATCH /settings`. An unknown currency code returns `422`.
+- `GET /settings` and `PATCH /settings`. An unknown currency code returns `422`. A migration adds `allow_cloud_processing` and `updated_at` to `owner_settings`.
 
-**Files.** `catalog/core/deposit_terms.py`, `catalog/*`
+**Files.** `catalog/core/deposit_terms.py`, `catalog/*`, a new migration
 
 **Done when.** `tests/acceptance/test_stage1_identity_catalog.py` passes. It reproduces the spec's Stage 1 outcome: two people sign in separately, create and close accounts, change preferences and version deposit terms. The [Stage 1 demo](#stage-1-demo) also works by hand.
 

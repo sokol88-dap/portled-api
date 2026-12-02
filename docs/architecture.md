@@ -91,7 +91,8 @@ fastapi, starlette, sqlalchemy, psycopg, alembic, pydantic_ai, anthropic, doclin
 
 It also rejects float literals and `float(...)` calls ([coding conventions](#coding-conventions)).
 
-The same test enforces two more rules:
+The same test enforces three more rules:
+- Only `db/uow.py` opens sessions or names `app.owner_id` ([data-model.md](data-model.md#owner-context-per-transaction)).
 - The pre-authentication lookup functions (`auth_find_login`, `auth_resolve_session`, `auth_resolve_token`) are referenced only in `auth/repository.py`.
 - The worker claim function `claim_import_job` is referenced only in `imports/jobs.py`.
 

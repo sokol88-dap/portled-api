@@ -18,4 +18,5 @@ run uv lock --check
 run uv run --locked ruff check .
 run uv run --locked ruff format --check .
 run uv run --locked mypy src
+run uv run --locked pyright
 run uv run --locked pytest --quiet tests/unit
