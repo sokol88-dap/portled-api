@@ -93,10 +93,11 @@ flowchart LR
 - **Health checks.**
   - `db` runs `pg_isready` over TCP (`--host=127.0.0.1`). While the initdb script runs, the server listens only on its socket, so `db` turns healthy only after the roles exist.
   - `api` has a container healthcheck that calls `/health/ready`.
-- **CI override.** `deploy/docker/compose.ci.yaml` changes three things:
+- **CI override.** `deploy/docker/compose.ci.yaml` changes two things:
   - It sets `PORTLED_EXTRACTION_MODEL=controlled`.
   - It mounts `tests/fixtures/model_responses` read-only.
-  - It uses the image built earlier in the job instead of building a new one.
+
+  The override doesn't change the image. The CI `image` job starts the stack with `docker compose up --no-build`, so Compose runs the image the job built ([CI workflow](#ci-workflow)).
 
 ### First run
 
@@ -201,6 +202,13 @@ flowchart LR
 | Build files | `actionlint` and `hadolint deploy/docker/Dockerfile` at pinned versions |
 | Image | `docker build`, a Compose smoke test, a restart, and a persistence check |
 
+- **Runner.** Both jobs run on the [pinned](#pinned-tool-versions) `ubuntu-26.04` image, never on `ubuntu-latest`, so GitHub can't move the build to a new Ubuntu release unannounced.
+  - Its PostgreSQL 18 client is the `psql` the integration tests run the role bootstrap with ([testing.md](testing.md#database-fixtures)).
+  - actionlint 1.7.12 predates that label and reports it as unknown. `.github/actionlint.yaml` lists it, which is actionlint's way to accept a label it doesn't know.
+- **Test database.** The `checks` job starts the pinned `postgres:18` image as a service and points `PORTLED_TEST_DATABASE_URL` at it. The service's superuser password exists only in the workflow, and nothing outlives the job.
+- **Linters.** actionlint and hadolint run from their Docker images, pinned by tag and digest. The actionlint image includes shellcheck, so it checks the `run:` scripts too.
+- **One image.** The `image` job runs `docker build` once, then `docker compose up --no-build`, so Compose runs that image. Then `curl --retry` waits for `/health/ready`.
+- **Secrets in CI.** The `image` job copies `.env.example` to `.env` and replaces every `change-me` with a random value. A secret that `.env.example` gains later needs no change to the workflow.
 - **OCR in CI.** The `checks` job installs Tesseract and its language packs with apt. It caches the Docling models with `actions/cache`, keyed on the Docling version.
 - **On failure.** The `image` job prints `docker compose logs` when it fails.
 - **Every check is required.** Any failing step fails the workflow.
@@ -215,11 +223,14 @@ Pin these at step 0.1, 0.6 or 0.7, using the release that is current at that tim
 | Python | `.python-version`, `requires-python` in `pyproject.toml`, the Ruff and mypy targets, Docker base image | 3.14. Image `python:3.14.10-slim-trixie@sha256:f57c4c23b985d95deea5bc5249e2f9c8a512b4cc9d5d3fd31900cbd2f5f0a604` (looked up 2026-12-02) |
 | uv | `[tool.uv] required-version`, the `uv_build` pin in `[build-system]`, `astral-sh/setup-uv` `version:`, `deploy/docker/Dockerfile` `COPY --from=ghcr.io/astral-sh/uv:<x.y.z>@<digest>` | 0.13.10 (released 2026-11-24). Image `ghcr.io/astral-sh/uv:0.13.10@sha256:a3ea1357342c1a4bf9a0c53a3deb1b55379aefa037338d8113d5771efa01774f` |
 | PostgreSQL | Compose `db` image, CI service image, `SERVER_IMAGE` in `tests/integration/conftest.py` | 18.7. Image `postgres:18.7-trixie@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328` (looked up 2026-12-02) |
-| actionlint | CI step | *(record at 0.7)* |
-| hadolint | CI step | *(record at 0.7)* |
-| GitHub Actions | `ci.yml`, pinned by SHA | *(record at 0.7)* |
+| GitHub runner | `runs-on` of both jobs in `ci.yml`, `self-hosted-runner.labels` in `.github/actionlint.yaml` | `ubuntu-26.04`. Image version 20261122.9.1 ships PostgreSQL 18.7 (looked up 2026-12-02). |
+| actionlint | `ci.yml`, `checks` job | 1.7.12 (released 2026-03-30). Image `rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667` (looked up 2026-12-02) |
+| hadolint | `ci.yml`, `checks` job | 2.15.1 (released 2026-07-31). Image `hadolint/hadolint:v2.15.1@sha256:32dac94127fd60b7b7e3fbfc65e1383b9b5e25c9bfd7b8536de7a539fe68a12d` (looked up 2026-12-02). The image is amd64 only, so on an Apple silicon Mac add `--platform linux/amd64`. |
+| GitHub Actions | `ci.yml`, pinned by commit SHA | `actions/checkout` v7.0.1 at `3d3c42e5aac5ba805825da76410c181273ba90b1`. `astral-sh/setup-uv` v10.4.1 at `2a39bcff78b189a5800d31cfcf0205c7a3e8381e`. Both looked up 2026-12-02. |
 
 `required-version` makes every other uv refuse to run in this project. Install the pinned release with `brew upgrade uv`, `uv self update 0.13.10` or the [installer](https://docs.astral.sh/uv/getting-started/installation/). To move to a new uv, change every place in the uv row in one commit.
+
+To move an action to a new release, look up the release's commit, never its tag object. `gh api repos/<owner>/<repo>/commits/<tag> --jq .sha` dereferences an annotated tag. Write that SHA in `uses:` and the tag in the trailing comment.
 
 ## Model selection
 
