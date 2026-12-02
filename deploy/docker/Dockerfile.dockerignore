@@ -1,0 +1,14 @@
+# The build context is the repository root, and it holds only what the
+# Dockerfile copies (docs/operations.md#docker-image). BuildKit reads this file
+# because it sits beside the Dockerfile with the Dockerfile's name. Paths start
+# from the context. Everything else stays out: .env and any other secret, .venv,
+# .git, caches, agent settings, and every statement, wherever it was saved.
+*
+!pyproject.toml
+!uv.lock
+!README.md
+!LICENSE
+!alembic.ini
+!src/
+**/__pycache__/
+**/.DS_Store

@@ -8,7 +8,7 @@ from alembic.config import Config
 from alembic.script import ScriptDirectory
 
 REPO_ROOT = Path(__file__).parents[2]
-PACKAGED_MIGRATIONS = files("portfolio_ledger") / "migrations"
+PACKAGED_MIGRATIONS = files("src") / "migrations"
 
 
 def read_packaged_csv(name: str) -> dict[str, dict[str, str]]:

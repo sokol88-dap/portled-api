@@ -6,7 +6,7 @@ from collections.abc import Mapping
 import pytest
 from pydantic import BaseModel, ValidationError
 
-from portfolio_ledger.config import (
+from src.config import (
     ApiSettings,
     MigrationSettings,
     ProcessSettings,

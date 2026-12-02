@@ -4,17 +4,20 @@ This document covers configuration, local runtime, the Docker image, upgrades an
 
 ## Environment variables
 
-`.env.example` documents every variable and uses placeholders for secrets. To set up a local environment, copy it to `.env` and fill in the secrets. `.env` is git-ignored and excluded from the Docker build context.
+`.env.example`, in the repository root, lists every variable that `deploy/docker/compose.yaml` reads, with placeholders for secrets. To set up a local environment, copy it to `.env` and fill in the secrets. `.env` is git-ignored and excluded from the Docker build context.
+
+- **Run `docker compose` from the repository root.** `.env` sets `COMPOSE_FILE=deploy/docker/compose.yaml`, so a plain `docker compose up --build -d` finds the stack. From another folder Compose finds no configuration.
+- **With `-f`, add `--env-file .env`.** Compose then looks for `.env` beside the first file, in `deploy/docker/`, and finds no secrets there.
+- Compose reads `.env` only to find and fill in `deploy/docker/compose.yaml`. No service reads the file whole, so a variable reaches a container only when `compose.yaml` passes it on.
+- A variable joins `.env.example` and `deploy/docker/compose.yaml` in the step whose code first reads it. The table below lists them all.
 
 | Variable | Used by | Default / example | Secret |
 |---|---|---|---|
 | `POSTGRES_PASSWORD` | `db` (superuser, used only for initdb) | `change-me` | yes |
-| `PORTLED_MIGRATOR_PASSWORD` | `db` bootstrap, `migrate` | `change-me` | yes |
-| `PORTLED_API_DB_PASSWORD` | `db` bootstrap, `api` | `change-me` | yes |
-| `PORTLED_WORKER_DB_PASSWORD` | `db` bootstrap, `worker` | `change-me` | yes |
+| `PORTLED_DB_PASSWORD` | `db` bootstrap, `migrate`, `api`, `worker` | `change-me`. The one password of `portled_migrator`, `portled_api` and `portled_worker`. | yes |
 | `PORTLED_DATABASE__HOST` / `__PORT` / `__NAME` | `migrate`, `api`, CLI, `worker` | `db` / `5432` / `portled` | no |
 | `PORTLED_DATABASE__USER` | `migrate`, `api`, CLI, `worker` | The process's own role: `portled_migrator`, `portled_api` or `portled_worker`. No default. | no |
-| `PORTLED_DATABASE__PASSWORD` | `migrate`, `api`, CLI, `worker` | That role's password. Compose sets it from `PORTLED_MIGRATOR_PASSWORD`, `PORTLED_API_DB_PASSWORD` or `PORTLED_WORKER_DB_PASSWORD`. No default. | yes |
+| `PORTLED_DATABASE__PASSWORD` | `migrate`, `api`, CLI, `worker` | That role's password. Compose sets it from `PORTLED_DB_PASSWORD`. No default. | yes |
 | `PORTLED_SECRET_KEY` | `api` | 32+ random bytes, base64. Generate with `python -c "import secrets;print(secrets.token_urlsafe(48))"` | yes |
 | `PORTLED_PUBLIC_URL` | `api` | `http://127.0.0.1:8000`. A loopback HTTP URL turns on local mode. | no |
 | `PORTLED_TRUSTED_PROXIES` | `api` | empty | no |
@@ -33,9 +36,14 @@ This document covers configuration, local runtime, the Docker image, upgrades an
 | `PORTLED_WORKER_LEASE_SECONDS` / `_POLL_SECONDS` / `_MAX_ATTEMPTS` | `worker` | `120` / `2` / `3` | no |
 | `PORTLED_LOG_LEVEL` | all | `INFO` | no |
 
-Every process reads the same `PORTLED_DATABASE__*` variables, and each one is given the user and password of its own role. In Compose, `api` never gets the worker or migrator password, and the other services are set up the same way. Options such as `sslmode` come from libpq's own variables, for example `PGSSLMODE`.
+Every process reads the same `PORTLED_DATABASE__*` variables, and each one signs in as its own role. In Compose the three login roles share one password, `PORTLED_DB_PASSWORD`, so `.env` holds only two secrets: that one and the superuser's.
 
-Each process reads its own settings class in `portfolio_ledger.config`: `MigrationSettings`, `ApiSettings` or `WorkerSettings`.
+- **The cost.** `api` and `worker` hold a password that also signs in as `portled_migrator`, which owns the tables and could turn off row-level security. RLS still stops a bug in application code, because each process connects as its own role. It doesn't stop someone who has taken over the `api` or `worker` container.
+- **Separate passwords** stay possible. The bootstrap still takes one password per role, so a cluster set up by hand can be given three ([Database roles](#database-roles)).
+
+Options such as `sslmode` come from libpq's own variables, for example `PGSSLMODE`.
+
+Each process reads its own settings class in `src.config`: `MigrationSettings`, `ApiSettings` or `WorkerSettings`.
 - A class is made of groups, and each group is a class of its own, such as `DatabaseSettings`. A group's variables are named `PORTLED_<GROUP>__<FIELD>`.
 - A class has a field only once code uses that field by name, so each step adds the fields it uses.
 - A setting without a default must be given. A process that lacks one stops at start, and a value given empty counts as not given. The error names the missing field, but never quotes a value it was given.
@@ -45,7 +53,8 @@ Each process reads its own settings class in `portfolio_ledger.config`: `Migrati
 
 The roles and their grants are described in [data-model.md](data-model.md#roles-bootstrap-and-grants). They are created by `deploy/postgres/bootstrap-roles.sql`:
 
-- **New Compose volume.** The script runs automatically from `/docker-entrypoint-initdb.d/10-bootstrap-roles.sh`, which passes in the passwords from the environment.
+- **New Compose volume.** The script runs automatically from `/docker-entrypoint-initdb.d/10-bootstrap-roles.sh`, which passes `PORTLED_DB_PASSWORD` from the environment as all three passwords. Compose mounts the script at `/opt/portled/bootstrap-roles.sql`.
+  - The postgres image runs initdb scripts only when it creates a new cluster. To change a password in `.env` later, run the bootstrap again as below.
 - **Existing cluster, or managed PostgreSQL.** Run it once as a superuser or admin:
   ```bash
   psql "$ADMIN_URL" -v migrator_password=… -v api_password=… -v worker_password=… \
@@ -68,18 +77,23 @@ flowchart LR
 
 | Service | Image | Command | Volumes | Ports |
 |---|---|---|---|---|
-| `db` | `postgres:18` (pinned by digest) | default | `pgdata:/var/lib/postgresql`, `./deploy/postgres/initdb:/docker-entrypoint-initdb.d:ro` | none published |
+| `db` | `postgres:18` (pinned by digest) | default | `pgdata:/var/lib/postgresql`, `deploy/postgres/initdb:/docker-entrypoint-initdb.d:ro`, `deploy/postgres/bootstrap-roles.sql:/opt/portled/bootstrap-roles.sql:ro` | none published |
 | `migrate` | project image | `alembic upgrade head` | — | — |
-| `api` | project image | `uvicorn portfolio_ledger.api.app:create_app --factory --host 0.0.0.0 --port 8000` | `originals:/var/lib/portled/files` | `127.0.0.1:8000:8000` |
-| `worker` | project image | `document-import-worker` | `originals:/var/lib/portled/files` | — |
+| `api` | project image | the image's default: `uvicorn src.api.app:create_app --factory --host 0.0.0.0 --port 8000` | `originals:/var/lib/portled/files` | `127.0.0.1:8000:8000` |
+| `worker` | project image | `document-import-worker`. Until step 3.2 it is a placeholder, `sleep infinity`, under `init: true` so that it stops at once. | `originals:/var/lib/portled/files` | — |
+
+- **Files.** The stack is `deploy/docker/compose.yaml`. Its relative paths start from its own folder, so it writes the mounts above as `../postgres/…` and the build context as `../..`, the repository root.
+- **Project and image names.** `deploy/docker/compose.yaml` sets `name: portled`, so the volumes are `portled_pgdata` and `portled_originals`. The project image is `portfolio-ledger:local`, built from `deploy/docker/Dockerfile`.
 
 - **PostgreSQL 18 volume path.** Mount the volume at `/var/lib/postgresql`, not `/var/lib/postgresql/data`. The PG 18 image keeps its data in a versioned subdirectory. Mounting the old path silently creates an empty cluster.
 - **Start order.**
   - `api` and `worker` both depend on `migrate` with `condition: service_completed_successfully`.
   - `migrate` depends on `db` with `condition: service_healthy`.
   - Docker reference: [Compose startup order](https://docs.docker.com/compose/how-tos/startup-order/).
-- **Health check.** `api` has a container healthcheck that calls `/health/ready`.
-- **CI override.** `compose.ci.yaml` changes three things:
+- **Health checks.**
+  - `db` runs `pg_isready` over TCP (`--host=127.0.0.1`). While the initdb script runs, the server listens only on its socket, so `db` turns healthy only after the roles exist.
+  - `api` has a container healthcheck that calls `/health/ready`.
+- **CI override.** `deploy/docker/compose.ci.yaml` changes three things:
   - It sets `PORTLED_EXTRACTION_MODEL=controlled`.
   - It mounts `tests/fixtures/model_responses` read-only.
   - It uses the image built earlier in the job instead of building a new one.
@@ -113,25 +127,19 @@ Production upgrades only go forward. Downgrade scripts exist for development, bu
 
 ## Docker image
 
-The `Dockerfile` has several stages ([Docker multi-stage builds](https://docs.docker.com/build/building/multi-stage/)):
+`deploy/docker/Dockerfile` has several stages, built with the repository root as the context ([Docker multi-stage builds](https://docs.docker.com/build/building/multi-stage/)):
 
 | Stage | Base | Does |
 |---|---|---|
-| `builder` | `python:3.14-slim` (pinned by digest) + uv from `ghcr.io/astral-sh/uv:<pinned>` | Runs `uv sync --locked --no-dev --no-install-project`, then copies the source and runs `uv sync --locked --no-dev`. Torch comes from the PyTorch CPU index. Downloads the Docling layout and TableFormer models into a model cache. |
-| `runtime` | `python:3.14-slim` (pinned by digest) | Installs `tesseract-ocr`, `tesseract-ocr-eng`, `tesseract-ocr-rus` and `tesseract-ocr-kat` with apt, using `--no-install-recommends`. Copies `.venv`, the application, Alembic and the model cache from `builder`. Creates the user `portled` (uid 10001). Sets `HF_HUB_OFFLINE=1` and `OMP_NUM_THREADS`. Runs as `USER portled`. |
+| `builder` | `python:3.14.10-slim-trixie` (pinned by digest) + uv from `ghcr.io/astral-sh/uv:<pinned>` | Runs `uv sync --locked --no-dev --no-install-project`, then copies the source and runs `uv sync --locked --no-dev --no-editable`. The project is installed as a package, so `.venv` holds the application and its migrations. Torch comes from the PyTorch CPU index. Downloads the Docling layout and TableFormer models into a model cache. |
+| `runtime` | `python:3.14.10-slim-trixie` (pinned by digest) | Installs `tesseract-ocr`, `tesseract-ocr-eng`, `tesseract-ocr-rus` and `tesseract-ocr-kat` with apt, using `--no-install-recommends`. Copies `.venv` and the model cache from `builder`, and `alembic.ini` from the build context. Creates the user `portled` (uid 10001) and `/var/lib/portled/files`, owned by it, so a new `originals` volume is writable. Sets `HF_HUB_OFFLINE=1` and `OMP_NUM_THREADS`. Runs as `USER 10001:10001`. The default command serves the API. |
 
 - **One image.** The same image runs `migrate`, `api`, `worker` and the CLI. Only the command differs.
 - **Size budget.** The target is under 2.5 GB, driven by CPU torch and the OCR models. Step 4.1 records the measured size here.
-- **Build context.** `.dockerignore` excludes:
-  - `.env*` (but not `.env.example`)
-  - `.venv/`
-  - `.git/`
-  - `**/__pycache__/`
-  - `.mypy_cache/`, `.ruff_cache/`, `.pytest_cache/`
-  - `.agents/`, `.claude/` and `.cursor/` (agent skills and settings)
-  - `tests/fixtures/private/`
-  - `*.dump`
-  - any local statements directory
+- **Build context.** `deploy/docker/Dockerfile.dockerignore` excludes everything (`*`), then lets in only what the Dockerfile copies: `pyproject.toml`, `uv.lock`, `README.md`, `LICENSE`, `alembic.ini` and `src/`, without `__pycache__/`. `uv_build` needs the README and the license to build the package.
+  - So `.env`, `.venv/`, `.git/`, the caches, the agent settings, `tests/fixtures/private/`, dumps and any statement saved anywhere in the checkout stay out.
+  - BuildKit reads an ignore file that sits beside the Dockerfile and carries its name, so the repository root needs no `.dockerignore`. Its paths start from the build context.
+  - A new `COPY` in the Dockerfile needs its path let in there too.
 
 ## Pre-commit hook
 
@@ -173,7 +181,7 @@ flowchart LR
         A["uv lock --check<br/>uv sync --locked --group dev"] --> B["ruff check<br/>ruff format --check"]
         B --> C["mypy src"]
         C --> D["pytest<br/>(unit, integration, acceptance,<br/>PORTLED_REQUIRE_OCR_TESTS=1)"]
-        D --> E["actionlint<br/>hadolint Dockerfile"]
+        D --> E["actionlint<br/>hadolint deploy/docker/Dockerfile"]
     end
     subgraph image["job: image"]
         F["docker build"] --> G["compose up (built image,<br/>compose.ci.yaml)"]
@@ -190,7 +198,7 @@ flowchart LR
 | Lint and format | `uv run --locked ruff check .` and `uv run --locked ruff format --check .` |
 | Types | `uv run --locked mypy src` |
 | Behaviour | `uv run --locked pytest` (PostgreSQL service, `-n auto`) |
-| Build files | `actionlint` and `hadolint Dockerfile` at pinned versions |
+| Build files | `actionlint` and `hadolint deploy/docker/Dockerfile` at pinned versions |
 | Image | `docker build`, a Compose smoke test, a restart, and a persistence check |
 
 - **OCR in CI.** The `checks` job installs Tesseract and its language packs with apt. It caches the Docling models with `actions/cache`, keyed on the Docling version.
@@ -200,13 +208,13 @@ flowchart LR
 
 ### Pinned tool versions
 
-Pin these at step 0.1 or 0.7, using the release that is current at that time. Then record them here.
+Pin these at step 0.1, 0.6 or 0.7, using the release that is current at that time. Then record them here. An image is pinned by its tag and its index digest, which covers every platform. `docker buildx imagetools inspect <image>:<tag>` prints it.
 
 | Tool | Where pinned | Version |
 |---|---|---|
-| Python | `.python-version`, `requires-python` in `pyproject.toml`, the Ruff and mypy targets, Docker base image | 3.14 |
-| uv | `[tool.uv] required-version`, the `uv_build` pin in `[build-system]`, `astral-sh/setup-uv` `version:`, Dockerfile `COPY --from=ghcr.io/astral-sh/uv:<x.y.z>` | 0.13.10 (released 2026-11-24) |
-| PostgreSQL | Compose `db` image digest, CI service image, `SERVER_IMAGE` in `tests/integration/conftest.py` | 18 |
+| Python | `.python-version`, `requires-python` in `pyproject.toml`, the Ruff and mypy targets, Docker base image | 3.14. Image `python:3.14.10-slim-trixie@sha256:f57c4c23b985d95deea5bc5249e2f9c8a512b4cc9d5d3fd31900cbd2f5f0a604` (looked up 2026-12-02) |
+| uv | `[tool.uv] required-version`, the `uv_build` pin in `[build-system]`, `astral-sh/setup-uv` `version:`, `deploy/docker/Dockerfile` `COPY --from=ghcr.io/astral-sh/uv:<x.y.z>@<digest>` | 0.13.10 (released 2026-11-24). Image `ghcr.io/astral-sh/uv:0.13.10@sha256:a3ea1357342c1a4bf9a0c53a3deb1b55379aefa037338d8113d5771efa01774f` |
+| PostgreSQL | Compose `db` image, CI service image, `SERVER_IMAGE` in `tests/integration/conftest.py` | 18.7. Image `postgres:18.7-trixie@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328` (looked up 2026-12-02) |
 | actionlint | CI step | *(record at 0.7)* |
 | hadolint | CI step | *(record at 0.7)* |
 | GitHub Actions | `ci.yml`, pinned by SHA | *(record at 0.7)* |
@@ -235,7 +243,7 @@ Commit the reviewed report to `docs/reports/extraction-eval-<date>.md` by hand.
 - **Logs.** Structured JSON goes to stdout, and Docker collects it.
 - **Fields.** `ts`, `level`, `event`, `request_id`, `route`, `status`, `duration_ms`, `owner_id`, `import_id`, `stage`, `reason`, `exception`, and `usage` for model calls.
   - Every line has `ts` (ISO 8601, UTC), `level` and `event`.
-  - `request_id` comes from the request being served (`portfolio_ledger.logging.REQUEST_ID`). The other fields are passed with `extra=`.
-  - The formatter is `portfolio_ledger.logging.JsonFormatter`. It writes no tracebacks, because exception messages can quote document text. A failure is logged with its `reason` code.
+  - `request_id` comes from the request being served (`src.logging.REQUEST_ID`). The other fields are passed with `extra=`.
+  - The formatter is `src.logging.JsonFormatter`. It writes no tracebacks, because exception messages can quote document text. A failure is logged with its `reason` code.
   - An exception that no handler catches is logged as `request.failed`, with `route`, `status` `500`, `reason` `internal_server_error` and the exception's class name in `exception`. The API answers it itself, so the server never logs a traceback for it.
 - **What is never logged.** Secrets, document text and model output ([security.md](security.md#logging-and-secrets)).

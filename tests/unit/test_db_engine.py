@@ -3,8 +3,8 @@
 from pydantic import SecretStr
 from sqlalchemy import make_url
 
-from portfolio_ledger.config import DatabaseSettings
-from portfolio_ledger.db.engine import create_database_engine
+from src.config import DatabaseSettings
+from src.db.engine import create_database_engine
 
 
 def test_engine_hides_bound_parameters() -> None:

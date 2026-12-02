@@ -21,7 +21,7 @@ Two shared reference tables carry no owner and no RLS. Runtime roles can only re
 - `ref_currencies (code, name, minor_units)`
 - `ref_countries (code, name)`
 
-The baseline migration seeds both from CSV files shipped inside the package (`portfolio_ledger/migrations/data/`), so a migration never needs the network:
+The baseline migration seeds both from CSV files shipped inside the package (`src/migrations/data/`), so a migration never needs the network:
 
 | Table | Source | Rows |
 |---|---|---|
@@ -207,8 +207,8 @@ def system_transaction(self) -> Iterator[Session]:
 
 ## Migration conventions
 
-- Alembic scripts ship inside the package (`portfolio_ledger/migrations`). This lets the readiness check compare the database head with the packaged head.
-  - `alembic.ini` at the repository root sets `script_location = portfolio_ledger:migrations`, so Alembic loads the scripts from the installed package.
+- Alembic scripts ship inside the package (`src/migrations`). This lets the readiness check compare the database head with the packaged head.
+  - `alembic.ini` at the repository root sets `script_location = src:migrations`, so Alembic loads the scripts from the installed package.
   - `migrations/env.py` connects with `MigrationSettings`: the `PORTLED_DATABASE__*` variables, given the user and password of `portled_migrator`. No connection setting is written in `alembic.ini`.
 - `alembic_version` stays in schema `public`. Alembic creates it before the first revision runs, so it cannot live in schema `portled`, which the baseline creates and its downgrade drops. The migrator can create it there: since PostgreSQL 15, `public` belongs to `pg_database_owner`, and the migrator owns the database.
 - Revision IDs are sequential four-digit numbers. Create the next one with `alembic revision --rev-id 0002 -m "<what it adds>"`. The file is then `versions/0002_<slug>.py`.

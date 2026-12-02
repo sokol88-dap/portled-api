@@ -65,7 +65,7 @@ How each principle maps onto the [layers](architecture.md#layering-and-the-purit
 | Constant | `UPPER_SNAKE_CASE` | `LEDGER_CONTEXT` |
 | Private to a module | leading underscore | `_print_version` |
 
-- Use absolute imports (`from portfolio_ledger.ledger.core import posting`), as PEP 8 recommends. Ruff `I` sorts them.
+- Use absolute imports (`from src.ledger.core import posting`), as PEP 8 recommends. Ruff `I` sorts them.
 - Each module has one clear purpose, stated in its first-line docstring.
 
 ### Docstrings (PEP 257)

@@ -10,12 +10,12 @@ from sqlalchemy import Engine
 from starlette.exceptions import HTTPException
 from starlette.middleware import Middleware
 
-from portfolio_ledger import __version__
-from portfolio_ledger.api import errors
-from portfolio_ledger.api.health import readiness_router
-from portfolio_ledger.api.request_id import assign_request_id
-from portfolio_ledger.config import ApiSettings
-from portfolio_ledger.db.engine import create_database_engine
+from src import __version__
+from src.api import errors
+from src.api.health import readiness_router
+from src.api.request_id import assign_request_id
+from src.config import ApiSettings
+from src.db.engine import create_database_engine
 
 
 def create_app(settings: ApiSettings | None = None) -> FastAPI:

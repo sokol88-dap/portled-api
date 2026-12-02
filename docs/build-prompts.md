@@ -216,7 +216,7 @@ Focus:
 - Look up and pin the uv image version, the Python base image and the postgres:18 digest. Record them in docs/operations.md#pinned-tool-versions.
 - No Docling or Tesseract yet. They come in step 3.4.
 - Create .env from .env.example with random local secrets, and confirm that git ignores .env.
-- Run the Done when yourself: build, start, curl the readiness check, and run hadolint (use docker run --rm -i hadolint/hadolint < Dockerfile if it isn't installed). Leave the stack running.
+- Run the Done when yourself: build, start, curl the readiness check, and run hadolint (use docker run --rm -i hadolint/hadolint < deploy/docker/Dockerfile if it isn't installed). Leave the stack running.
 ```
 
 #### 0.7 CI workflow skeleton
@@ -759,7 +759,7 @@ Implement step 4.2 (Compose smoke test and restart persistence) from docs/develo
 Read: docs/testing.md#running-the-tests, the A15 row of docs/testing.md#acceptance-matrix, docs/operations.md#ci-workflow, the spec's §7 section "Image, Compose and GitHub Actions", and A15 in §8.
 
 Focus:
-- compose.ci.yaml switches on the controlled model and mounts the fixtures and the recorded responses. It needs no secrets other than the ones CI generates.
+- deploy/docker/compose.ci.yaml switches on the controlled model and mounts the fixtures and the recorded responses. It needs no secrets other than the ones CI generates.
 - The smoke test drives the stack only through HTTP and docker compose, as an operator would.
 - The restart check runs docker compose down without -v, then up, then fetches the same account and the same original file.
 - The CI image job runs the smoke test and writes the commit SHA and the tested image ID to the job summary.

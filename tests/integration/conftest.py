@@ -24,14 +24,15 @@ from pydantic import SecretStr
 from sqlalchemy import URL, Connection, Engine, create_engine, make_url, text
 from testcontainers.community.postgres import PostgresContainer
 
-from portfolio_ledger.api.app import create_app
-from portfolio_ledger.config import ApiSettings, DatabaseSettings
-from portfolio_ledger.db.engine import create_database_engine
+from src.api.app import create_app
+from src.config import ApiSettings, DatabaseSettings
+from src.db.engine import create_database_engine
 
 REPO_ROOT = Path(__file__).parents[2]
 BOOTSTRAP = REPO_ROOT / "deploy" / "postgres" / "bootstrap-roles.sql"
 ALEMBIC_INI = REPO_ROOT / "alembic.ini"
-SERVER_IMAGE = "postgres:18"
+# The same image as the Compose db service (docs/operations.md#pinned-tool-versions).
+SERVER_IMAGE = "postgres:18.7-trixie@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328"
 
 
 @dataclass(frozen=True)

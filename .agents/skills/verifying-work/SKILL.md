@@ -17,7 +17,7 @@ For every claim:
 
 ## What to run
 
-- Every check in `AGENTS.md` ("Checks"), in order. From step 0.6 on, also `hadolint Dockerfile`. From step 0.7 on, also `actionlint`.
+- Every check in `AGENTS.md` ("Checks"), in order. From step 0.6 on, also `hadolint deploy/docker/Dockerfile`. From step 0.7 on, also `actionlint`.
 - Every manual Done when command in the step, such as Compose, curl or a browser flow.
 - When the step touches packaging or dependencies, run the checks on a clean checkout. Copy the tracked and new files (`git ls-files -co --exclude-standard`) to a temporary directory without `.venv`, and run the checks there.
 - For a bug fix, revert the fix and see the regression test fail. Then restore the fix and see the test pass.

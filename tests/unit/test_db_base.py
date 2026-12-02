@@ -14,7 +14,7 @@ from sqlalchemy import (
     Uuid,
 )
 
-from portfolio_ledger.db.base import Base, Quantity
+from src.db.base import Base, Quantity
 
 
 @pytest.fixture

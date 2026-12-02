@@ -50,12 +50,12 @@ flowchart LR
   - mypy config: `strict = true` for `src`
   - pytest config: markers `ocr` and `smoke`, and `addopts = "-m 'not smoke'"`
 - `.python-version` set to `3.14` ([ADR-0001](decisions/0001-python-3-14.md)). Add `[tool.uv] required-version` so everyone uses the same uv.
-- The `src/portfolio_ledger/` package, with only the modules this step uses. Each later step adds its modules where [architecture.md](architecture.md#source-layout) puts them.
+- The `src/` package, with only the modules this step uses. Each later step adds its modules where [architecture.md](architecture.md#source-layout) puts them.
 - `portfolio-ledger --version`.
 - `tests/unit/test_architecture.py`: the purity rule for `core/` packages (see [architecture.md](architecture.md#layering-and-the-purity-rule)).
 - `uv.lock`.
 
-**Files.** `pyproject.toml`, `uv.lock`, `.python-version`, `src/portfolio_ledger/cli/main.py`, `tests/unit/test_architecture.py`
+**Files.** `pyproject.toml`, `uv.lock`, `.python-version`, `src/cli/main.py`, `tests/unit/test_architecture.py`
 
 **Done when.** All of these succeed on a clean checkout:
 - `uv lock --check`
@@ -98,7 +98,7 @@ flowchart LR
   - an assertion that the runtime roles exist and have neither `rolsuper` nor `rolbypassrls`
   - `SELECT` on `alembic_version` for `portled_api`
 
-**Files.** `deploy/postgres/bootstrap-roles.sql`, `src/portfolio_ledger/db/*`, `src/portfolio_ledger/migrations/*`
+**Files.** `deploy/postgres/bootstrap-roles.sql`, `src/db/*`, `src/migrations/*`
 
 **Done when.** On a fresh `postgres:18` container, running the bootstrap as superuser and then `alembic upgrade head` as `portled_migrator` both succeed. `alembic downgrade base` also works.
 
@@ -124,7 +124,7 @@ Two fixtures from [testing.md](testing.md#database-fixtures) need things that la
 - `create_app()`.
 - An error envelope: `{"error": {"reason", "message", "fields": [{"path", "reason"}]}}`. FastAPI's default 422 body is replaced with it ([api.md](api.md#errors)).
 - `GET /health/ready`. It returns `200 {"status":"ready"}` when the database is reachable and `alembic_version` equals the migration head shipped in the package. Otherwise it returns `503 {"status":"starting"}`.
-- The request-ID middleware. It sets `portfolio_ledger.logging.REQUEST_ID`, the placeholder from step 0.2, for each request.
+- The request-ID middleware. It sets `src.logging.REQUEST_ID`, the placeholder from step 0.2, for each request.
 - The `live_server` test fixture, which runs uvicorn in a background thread on a free port, for concurrency tests.
 
 **Files.** `api/app.py`, `api/errors.py`, `api/health.py`, `api/request_id.py`, `common/ids.py`, `tests/integration/conftest.py`
@@ -135,12 +135,12 @@ Two fixtures from [testing.md](testing.md#database-fixtures) need things that la
 **Goal.** One image and a Compose stack that starts in the right order.
 
 **Build.**
-- A multi-stage `Dockerfile`:
+- A multi-stage `deploy/docker/Dockerfile`:
   - uv is pinned
   - dependencies install with `uv sync --locked --no-dev`
   - the runtime user is non-root (uid 10001)
-- `.dockerignore`. It excludes `.env`, `.venv`, caches, `tests/fixtures/private/` and any statements.
-- `compose.yaml` with these services:
+- `deploy/docker/Dockerfile.dockerignore`. It excludes `.env`, `.venv`, caches, `tests/fixtures/private/` and any statements.
+- `deploy/docker/compose.yaml` with these services:
   - `db`: a health check, plus an initdb script that runs the role bootstrap
   - `migrate`: `alembic upgrade head`
   - `api`
@@ -149,12 +149,12 @@ Two fixtures from [testing.md](testing.md#database-fixtures) need things that la
   `api` and `worker` wait with `depends_on: migrate: condition: service_completed_successfully`. `migrate` waits for `db` with `service_healthy`. Volumes: `pgdata` and `originals`. Ports are published on `127.0.0.1:8000` only.
 - `.env.example`, with placeholders for every secret.
 
-**Files.** `Dockerfile`, `.dockerignore`, `compose.yaml`, `.env.example`, `deploy/postgres/initdb/10-bootstrap-roles.sh`
+**Files.** `deploy/docker/Dockerfile`, `deploy/docker/Dockerfile.dockerignore`, `deploy/docker/compose.yaml`, `.env.example`, `deploy/postgres/initdb/10-bootstrap-roles.sh`
 
 **Done when.**
 - `cp .env.example .env`, fill in the secrets, then `docker compose up --build -d`.
 - `curl -fsS http://127.0.0.1:8000/health/ready` returns `{"status":"ready"}`.
-- `hadolint Dockerfile` is clean.
+- `hadolint deploy/docker/Dockerfile` is clean.
 
 ### 0.7 CI workflow skeleton
 **Goal.** Every check in the [spec's check table](../portfolio-ledger-spec-en.md#environment-and-checks) runs on every push and pull request.
@@ -593,7 +593,7 @@ See [import-pipeline.md](import-pipeline.md#jobs-leases-and-retries).
 - Install Tesseract and the language packs in the image, and download the Docling models at build time.
 - The pytest marker `ocr`.
 
-**Files.** `imports/readers/pdf_reader.py`, `pyproject.toml`, `Dockerfile`
+**Files.** `imports/readers/pdf_reader.py`, `pyproject.toml`, `deploy/docker/Dockerfile`
 
 **Done when.** The text-PDF and scanned-PDF fixtures produce page and bbox fragments in two places:
 - in CI, where `PORTLED_REQUIRE_OCR_TESTS=1` turns a skip into a failure
@@ -740,10 +740,10 @@ Per [spec §6](../portfolio-ledger-spec-en.md#failure-recovery-revisions-and-pri
 - A non-root user.
 - A cleanup pass on the image layers.
 
-**Files.** `Dockerfile`, `compose.yaml`
+**Files.** `deploy/docker/Dockerfile`, `deploy/docker/compose.yaml`
 
 **Done when.**
-- `hadolint Dockerfile` is clean.
+- `hadolint deploy/docker/Dockerfile` is clean.
 - The same image runs `api`, `migrate` and `worker`.
 - The image size is recorded in [operations.md](operations.md#docker-image).
 
@@ -751,7 +751,7 @@ Per [spec §6](../portfolio-ledger-spec-en.md#failure-recovery-revisions-and-pri
 **Goal.** CI checks the built image the way an operator would use it.
 
 **Build.**
-- `compose.ci.yaml` switches on the controlled model and mounts the fixtures.
+- `deploy/docker/compose.ci.yaml` switches on the controlled model and mounts the fixtures.
 - `tests/smoke/test_a15_compose_smoke.py` covers:
   - readiness
   - form sign-in
@@ -759,7 +759,7 @@ Per [spec §6](../portfolio-ledger-spec-en.md#failure-recovery-revisions-and-pri
   - a synthetic statement that reaches `review`
   - `docker compose down` without `-v`, then `up`, after which the same account and original file can still be fetched
 
-**Files.** `compose.ci.yaml`, `tests/smoke/*`, `.github/workflows/ci.yml`
+**Files.** `deploy/docker/compose.ci.yaml`, `tests/smoke/*`, `.github/workflows/ci.yml`
 
 **Done when.** The CI `image` job passes these steps, and the job summary shows the commit SHA and the tested image ID. This is A15.
 

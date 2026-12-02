@@ -1,0 +1,73 @@
+# The local stack (docs/operations.md#compose). Run docker compose from the
+# repository root: the .env there, a copy of .env.example, points Compose at this
+# file with COMPOSE_FILE and holds the secrets. No service reads .env as a whole:
+# each one gets only the variables listed here. Relative paths start from this
+# file's folder.
+
+name: portled
+
+x-app: &app
+  build:
+    context: ../..
+    dockerfile: deploy/docker/Dockerfile
+  image: portfolio-ledger:local
+
+services:
+  db:
+    image: postgres:18.7-trixie@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?see .env.example}
+      # Read by the initdb script, which runs only on a new volume.
+      PORTLED_DB_PASSWORD: ${PORTLED_DB_PASSWORD:?see .env.example}
+    volumes:
+      # PostgreSQL 18 keeps its data in a versioned directory below this path.
+      # A volume at /var/lib/postgresql/data would not hold it.
+      - pgdata:/var/lib/postgresql
+      - ../postgres/initdb:/docker-entrypoint-initdb.d:ro
+      - ../postgres/bootstrap-roles.sql:/opt/portled/bootstrap-roles.sql:ro
+    healthcheck:
+      # Over TCP, because the server listens only on its socket while the initdb
+      # script runs. So the check passes once the roles exist.
+      test: ["CMD", "pg_isready", "--host=127.0.0.1", "--username=postgres", "--dbname=portled"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  migrate:
+    <<: *app
+    command: ["alembic", "upgrade", "head"]
+    environment:
+      PORTLED_DATABASE__USER: portled_migrator
+      PORTLED_DATABASE__PASSWORD: ${PORTLED_DB_PASSWORD:?see .env.example}
+    depends_on:
+      db:
+        condition: service_healthy
+
+  api:
+    <<: *app
+    environment:
+      PORTLED_DATABASE__USER: portled_api
+      PORTLED_DATABASE__PASSWORD: ${PORTLED_DB_PASSWORD:?see .env.example}
+    volumes:
+      - originals:/var/lib/portled/files
+    ports:
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  worker:
+    <<: *app
+    # A placeholder until step 3.2 adds the worker loop. Under an init process,
+    # sleep stops at once on SIGTERM.
+    command: ["sleep", "infinity"]
+    init: true
+    volumes:
+      - originals:/var/lib/portled/files
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+volumes:
+  pgdata:
+  originals:
