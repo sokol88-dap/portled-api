@@ -1,0 +1,92 @@
+# Runs every check in spec §7 on every push and pull request
+# (docs/operations.md#ci-workflow). Actions are pinned by commit SHA, and
+# images by tag and digest (docs/operations.md#pinned-tool-versions).
+
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    # Its PostgreSQL 18 client runs the role bootstrap against the service.
+    runs-on: ubuntu-26.04
+    services:
+      postgres:
+        # The same image as the Compose db service.
+        image: postgres:18.7-trixie@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready --username=postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      # A throwaway server: the tests create the portled roles on it
+      # (docs/testing.md#database-fixtures).
+      PORTLED_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
+        with:
+          version: "0.13.10"
+      - run: uv lock --check
+      - run: uv sync --locked --group dev
+      - run: uv run --locked ruff check .
+      - run: uv run --locked ruff format --check .
+      - run: uv run --locked mypy src
+      - run: uv run --locked pytest -n auto
+      - name: actionlint
+        run: >-
+          docker run --rm --volume "$PWD:/repo" --workdir /repo
+          rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
+      - name: hadolint
+        run: >-
+          docker run --rm --interactive
+          hadolint/hadolint:v2.15.1@sha256:32dac94127fd60b7b7e3fbfc65e1383b9b5e25c9bfd7b8536de7a539fe68a12d
+          < deploy/docker/Dockerfile
+
+  image:
+    needs: checks
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the image
+        run: docker build --file deploy/docker/Dockerfile --tag portfolio-ledger:local .
+      - name: Fill in .env with random secrets
+        # Every change-me placeholder, so a secret that .env.example gains
+        # later needs no change here.
+        run: |
+          cp .env.example .env
+          sed -n 's/=change-me$//p' .env.example | while read -r name; do
+            sed -i "s/^$name=change-me$/$name=$(openssl rand -hex 32)/" .env
+          done
+      - name: Start the stack on the built image
+        run: docker compose up --detach --no-build
+      - name: Wait for readiness
+        run: >-
+          curl --fail --silent --show-error --max-time 5
+          --retry 30 --retry-delay 2 --retry-all-errors
+          http://127.0.0.1:8000/health/ready
+      - name: Record the tested commit and image
+        run: |
+          image_id="$(docker image inspect --format '{{.Id}}' portfolio-ledger:local)"
+          {
+            echo "| Commit | Image ID |"
+            echo "|---|---|"
+            echo "| \`$GITHUB_SHA\` | \`$image_id\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Show the stack's logs
+        if: failure()
+        run: docker compose logs --no-color
