@@ -5,7 +5,7 @@ description: Reviews a diff, branch or pull request in portfolio-ledger, and han
 
 # Reviewing code
 
-A review finds the problems that matter, and backs each one with evidence. It is not a style pass: Ruff and mypy already check style and types.
+A review finds the problems that matter, and backs each one with evidence. It is not a style pass: Ruff, mypy and Pyright already check style and types.
 
 ## Giving a review
 

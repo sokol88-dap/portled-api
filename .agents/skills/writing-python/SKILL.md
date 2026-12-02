@@ -45,6 +45,7 @@ Run these in order, and fix everything they report:
 uv run --locked ruff format .
 uv run --locked ruff check .
 uv run --locked mypy src
+uv run --locked pyright
 uv run --locked pytest
 ```
 

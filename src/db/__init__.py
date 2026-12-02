@@ -1,1 +1,1 @@
-"""Database access: engines per role and the declarative base."""
+"""Database access: engines per role, the unit of work and the declarative base."""

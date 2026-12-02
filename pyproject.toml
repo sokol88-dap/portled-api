@@ -26,6 +26,7 @@ document-import-worker = "src.worker.main:main"
 dev = [
     "httpx2==2.17.0",
     "mypy==2.4.1",
+    "pyright[nodejs]==1.1.414",
     "pytest==9.2.0",
     "pytest-xdist==3.8.0",
     "ruff==0.17.6",
@@ -59,9 +60,20 @@ exclude = ["*.md"]
 [tool.mypy]
 python_version = "3.14"
 strict = true
-# tests/integration lets a test name a fixture's type from its conftest, such as
+# tests lets a test name a fixture's type from its conftest, such as
 # WorkerDatabase, even when mypy checks that one file, as an editor does.
-mypy_path = "tests/integration"
+mypy_path = "tests"
+
+[tool.pyright]
+# Pylance reads this table too, so the editor and `uv run --locked pyright`
+# report the same problems (docs/engineering-practices.md#type-annotations-pep-484-and-later).
+include = ["src", "tests"]
+typeCheckingMode = "strict"
+pythonVersion = "3.14"
+venvPath = "."
+venv = ".venv"
+# As mypy_path: a test can name a fixture's type from tests/conftest.py.
+extraPaths = ["tests"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -150,12 +150,13 @@ Production upgrades only go forward. Downgrade scripts exist for development, bu
 git config core.hooksPath .githooks
 ```
 
-- **What it runs.** In order: `uv lock --check`, `ruff check`, `ruff format --check`, `mypy src` and `pytest tests/unit`. It stops at the first one that fails.
+- **What it runs.** In order: `uv lock --check`, `ruff check`, `ruff format --check`, `mypy src`, `pyright` and `pytest tests/unit`. It stops at the first one that fails.
 - **What it leaves to CI.** The integration and acceptance tests need PostgreSQL, so only CI runs them.
 - **What it checks.** The working tree, not only the staged files, so an unstaged change can make it fail.
 - **Formatting.** It only checks formatting. Run `uv run --locked ruff format .` to fix it, then stage the result.
   - In VS Code and Cursor, `.vscode/settings.json` makes the Ruff extension (`charliermarsh.ruff`) format Python and sort its imports on save. It reads `pyproject.toml`, so a saved file already passes the check. It overrides a user-level formatter such as Black, whose layout differs.
   - The same file makes the Ruff and Mypy extensions run the versions in `.venv`, which `uv.lock` pins, instead of the copies they bundle. A bundled mypy can be older than Python 3.14's standard library and report, for example, that `uuid.uuid7` doesn't exist.
+  - Pylance reads `[tool.pyright]` in `pyproject.toml`, which sets strict mode, overriding a user-level `python.analysis.typeCheckingMode`. Its bundled Pyright can be a few releases behind the pinned `pyright`, so the command is what decides.
 - **Local uv.** It calls `uv`, which must be the [pinned version](#pinned-tool-versions). Another version refuses to run.
 
 ## Merging and cleaning up
@@ -180,7 +181,7 @@ git config core.hooksPath .githooks
 flowchart LR
     subgraph checks["job: checks (ubuntu, postgres:18 service)"]
         A["uv lock --check<br/>uv sync --locked --group dev"] --> B["ruff check<br/>ruff format --check"]
-        B --> C["mypy src"]
+        B --> C["mypy src<br/>pyright"]
         C --> D["pytest<br/>(unit, integration, acceptance,<br/>PORTLED_REQUIRE_OCR_TESTS=1)"]
         D --> E["actionlint<br/>hadolint deploy/docker/Dockerfile"]
     end
@@ -197,7 +198,7 @@ flowchart LR
 |---|---|
 | Dependencies | `uv lock --check`, then `uv sync --locked --group dev` |
 | Lint and format | `uv run --locked ruff check .` and `uv run --locked ruff format --check .` |
-| Types | `uv run --locked mypy src` |
+| Types | `uv run --locked mypy src` and `uv run --locked pyright` |
 | Behaviour | `uv run --locked pytest` (PostgreSQL service, `-n auto`) |
 | Build files | `actionlint` and `hadolint deploy/docker/Dockerfile` at pinned versions |
 | Image | `docker build`, a Compose smoke test, a restart, and a persistence check |
@@ -205,7 +206,7 @@ flowchart LR
 - **Runner.** Both jobs run on the [pinned](#pinned-tool-versions) `ubuntu-26.04` image, never on `ubuntu-latest`, so GitHub can't move the build to a new Ubuntu release unannounced.
   - Its PostgreSQL 18 client is the `psql` the integration tests run the role bootstrap with ([testing.md](testing.md#database-fixtures)).
   - actionlint 1.7.12 predates that label and reports it as unknown. `.github/actionlint.yaml` lists it, which is actionlint's way to accept a label it doesn't know.
-- **Test database.** The `checks` job starts the pinned `postgres:18` image as a service and points `PORTLED_TEST_DATABASE_URL` at it. The service's superuser password exists only in the workflow, and nothing outlives the job.
+- **Test database.** The `checks` job starts the pinned `postgres:18` image as a service and points `PORTLED_TEST_DATABASE__HOST` and `__PASSWORD` at it. The service's superuser password exists only in the workflow, and nothing outlives the job.
 - **Linters.** actionlint and hadolint run from their Docker images, pinned by tag and digest. The actionlint image includes shellcheck, so it checks the `run:` scripts too.
 - **One image.** The `image` job runs `docker build` once, then `docker compose up --no-build`, so Compose runs that image. Then `curl --retry` waits for `/health/ready`.
 - **Secrets in CI.** The `image` job copies `.env.example` to `.env` and replaces every `change-me` with a random value. A secret that `.env.example` gains later needs no change to the workflow.
@@ -222,7 +223,8 @@ Pin these at step 0.1, 0.6 or 0.7, using the release that is current at that tim
 |---|---|---|
 | Python | `.python-version`, `requires-python` in `pyproject.toml`, the Ruff and mypy targets, Docker base image | 3.14. Image `python:3.14.10-slim-trixie@sha256:f57c4c23b985d95deea5bc5249e2f9c8a512b4cc9d5d3fd31900cbd2f5f0a604` (looked up 2026-12-02) |
 | uv | `[tool.uv] required-version`, the `uv_build` pin in `[build-system]`, `astral-sh/setup-uv` `version:`, `deploy/docker/Dockerfile` `COPY --from=ghcr.io/astral-sh/uv:<x.y.z>@<digest>` | 0.13.10 (released 2026-11-24). Image `ghcr.io/astral-sh/uv:0.13.10@sha256:a3ea1357342c1a4bf9a0c53a3deb1b55379aefa037338d8113d5771efa01774f` |
-| PostgreSQL | Compose `db` image, CI service image, `SERVER_IMAGE` in `tests/integration/conftest.py` | 18.7. Image `postgres:18.7-trixie@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328` (looked up 2026-12-02) |
+| PostgreSQL | Compose `db` image, CI service image, `SERVER_IMAGE` in `tests/conftest.py` | 18.7. Image `postgres:18.7-trixie@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328` (looked up 2026-12-02) |
+| Pyright | `pyright[nodejs]` in the `dev` group of `pyproject.toml`, locked in `uv.lock` | 1.1.414 (released 2026-09-10, looked up 2026-12-02). The `nodejs` extra installs Node.js from `nodejs-wheel-binaries` 24.19.0, so no system Node.js is needed. Pylance 2026.4.1 bundles its own, older copy. |
 | GitHub runner | `runs-on` of both jobs in `ci.yml`, `self-hosted-runner.labels` in `.github/actionlint.yaml` | `ubuntu-26.04`. Image version 20261122.9.1 ships PostgreSQL 18.7 (looked up 2026-12-02). |
 | actionlint | `ci.yml`, `checks` job | 1.7.12 (released 2026-03-30). Image `rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667` (looked up 2026-12-02) |
 | hadolint | `ci.yml`, `checks` job | 2.15.1 (released 2026-07-31). Image `hadolint/hadolint:v2.15.1@sha256:32dac94127fd60b7b7e3fbfc65e1383b9b5e25c9bfd7b8536de7a539fe68a12d` (looked up 2026-12-02). The image is amd64 only, so on an Apple silicon Mac add `--platform linux/amd64`. |

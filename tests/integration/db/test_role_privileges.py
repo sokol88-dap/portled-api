@@ -1,4 +1,4 @@
-"""Roles and ownership (docs/data-model.md#roles-bootstrap-and-grants)."""
+"""Roles, ownership and table grants (docs/data-model.md#roles-bootstrap-and-grants)."""
 
 from sqlalchemy import Engine, text
 
@@ -36,3 +36,42 @@ def test_the_migrator_owns_schema_portled(api_engine: Engine) -> None:
         )
 
     assert owner == "portled_migrator"
+
+
+# The grants of the role an engine signs in as. role_table_grants shows only the
+# grants of enabled roles, so each runtime role is checked through its own engine.
+TABLE_GRANTS = text(
+    """
+    SELECT table_schema || '.' || table_name,
+           string_agg(privilege_type, ', ' ORDER BY privilege_type)
+      FROM information_schema.role_table_grants
+     WHERE grantee = current_user
+     GROUP BY table_schema, table_name
+    """
+)
+
+
+def table_grants(engine: Engine) -> dict[str, str]:
+    with engine.connect() as connection:
+        return {
+            table: privileges for table, privileges in connection.execute(TABLE_GRANTS)
+        }
+
+
+def test_the_api_has_exactly_the_documented_table_grants(api_engine: Engine) -> None:
+    assert table_grants(api_engine) == {
+        "portled.ref_countries": "SELECT",
+        "portled.ref_currencies": "SELECT",
+        "portled.users": "INSERT, SELECT, UPDATE",
+        "portled.owner_settings": "INSERT, SELECT, UPDATE",
+        "public.alembic_version": "SELECT",
+    }
+
+
+def test_the_worker_has_exactly_the_documented_table_grants(
+    worker_engine: Engine,
+) -> None:
+    assert table_grants(worker_engine) == {
+        "portled.ref_countries": "SELECT",
+        "portled.ref_currencies": "SELECT",
+    }

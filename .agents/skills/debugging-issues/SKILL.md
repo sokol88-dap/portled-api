@@ -37,6 +37,6 @@ State the hypothesis, for example "the owner context is missing because the sess
 | A `Decimal` result is off in the last digits | Arithmetic outside `LEDGER_CONTEXT`, a `float` that crept in, or rounding before the response is built. |
 | A concurrency test is flaky | A timing assumption or a `sleep`. Release the threads with a `Barrier` and assert on the end state instead. |
 | `uv` refuses to run | The installed uv isn't the version in `[tool.uv] required-version`. |
-| Integration tests can't start | Docker isn't running, and `PORTLED_TEST_DATABASE_URL` is unset. |
+| Integration tests can't start | Docker isn't running, and no `PORTLED_TEST_DATABASE__*` variable is set. A `test_database` validation error means only some are set: give at least `__HOST` and `__PASSWORD`. |
 
 Never weaken a test, add a broad `except`, or add a `# type: ignore` to make a failure go away.

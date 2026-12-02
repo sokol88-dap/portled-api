@@ -186,7 +186,7 @@ Read: docs/testing.md#test-layers, docs/testing.md#markers, docs/testing.md#data
 Focus:
 - The fixture runs the same deploy/postgres/bootstrap-roles.sql that production uses.
 - Code under test gets only the runtime-role engines. The superuser URL is used for setup and teardown only.
-- Prove both server modes: once with PORTLED_TEST_DATABASE_URL pointing at a container you start, and once with testcontainers. Also run with -n 2 to prove there is one database per xdist worker.
+- Prove both server modes: once with PORTLED_TEST_DATABASE__* pointing at a container you start, and once with testcontainers. Also run with -n 2 to prove there is one database per xdist worker.
 - Tables are never truncated between tests. Isolation comes from fresh users; the make_user factory arrives in step 1.1.
 ```
 
@@ -229,7 +229,7 @@ Read: docs/operations.md#ci-workflow, docs/operations.md#pinned-tool-versions, a
 Focus:
 - Resolve each action's current release tag to its full commit SHA with gh api, dereferencing annotated tags. Never write a SHA from memory. Put the tag in a trailing comment.
 - Set permissions: contents: read at the workflow level.
-- The checks job runs pytest against a postgres:18 service, through PORTLED_TEST_DATABASE_URL.
+- The checks job runs pytest against a postgres:18 service, through PORTLED_TEST_DATABASE__*.
 - The image job builds the image once and runs Compose with that image. It waits for /health/ready, prints docker compose logs on failure, and writes the commit SHA and the image ID to $GITHUB_STEP_SUMMARY.
 - Run actionlint locally. Record the actionlint, hadolint and action versions in docs/operations.md#pinned-tool-versions.
 - The Done when needs a real CI run. Tell me when the workflow is ready, and I will ship it.

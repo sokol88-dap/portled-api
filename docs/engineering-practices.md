@@ -76,14 +76,14 @@ How each principle maps onto the [layers](architecture.md#layering-and-the-purit
 
 ### Type annotations (PEP 484 and later)
 
-mypy runs with `strict = true` on `src` ([spec](../portfolio-ledger-spec-en.md#environment-and-checks)).
+mypy runs with `strict = true` on `src` ([spec](../portfolio-ledger-spec-en.md#environment-and-checks)). Pyright runs in strict mode on `src` and `tests`. Pylance, the VS Code Python extension, is built on Pyright and reads the same `[tool.pyright]` table in `pyproject.toml`, so `uv run --locked pyright` reports what the editor shows.
 - Annotate every function, parameter and return, including `-> None`.
 - Use precise types. IDs are `NewType`s, closed sets are `Literal` or `Enum`, records are frozen dataclasses, and interfaces are `Protocol`s.
 - Parameters take abstract collection types from `collections.abc`, such as `Sequence` and `Mapping`. Return values use concrete types.
 - Write `X | None`, not `Optional[X]`. Use built-in generics such as `list[int]`.
 - Avoid `Any`. It is acceptable only at an untyped boundary, with a comment.
 - `cast()` and `# type: ignore[code]` each need a comment with the reason. A bare `# type: ignore` is never accepted.
-- Tests are annotated too, even though mypy checks only `src`.
+- Tests are annotated too. mypy checks only `src`, and Pyright checks the tests as well. Annotate an empty collection that a test fills (`seen: list[str] = []`), and end a `match` that isn't exhaustive with `case _:`.
 
 ### Python 3.14
 
@@ -124,7 +124,7 @@ Tests are written first and run against real PostgreSQL wherever the database ma
 | Import order | `ruff check`: `I` |
 | Common bug patterns, such as mutable defaults and `except` misuse | `ruff check`: `B` |
 | Modern syntax for Python 3.14 | `ruff check`: `UP` |
-| Complete and consistent annotations | `mypy` (strict) |
+| Complete and consistent annotations | `mypy` (strict, on `src`) and `pyright` (strict, on `src` and `tests`) |
 | Pure core, no `float` in core | `tests/unit/test_architecture.py` |
 | Behaviour | `pytest` |
 | Domain names, SOLID, KISS, DRY, YAGNI, comments, docstrings | Review, with the `reviewing-code` skill |
@@ -136,5 +136,5 @@ The spec fixes the Ruff selection at the default groups plus `I`, `B` and `UP`. 
 - [PEP 8](https://peps.python.org/pep-0008/) (style), [PEP 257](https://peps.python.org/pep-0257/) (docstrings), [PEP 484](https://peps.python.org/pep-0484/) (type hints), [PEP 649](https://peps.python.org/pep-0649/) (deferred annotations) and [PEP 695](https://peps.python.org/pep-0695/) (type parameter syntax)
 - Robert C. Martin, *Clean Code*, and his SOLID principles
 - Andrew Hunt and David Thomas, *The Pragmatic Programmer* (DRY)
-- The [Ruff rules](https://docs.astral.sh/ruff/rules/) and the [mypy configuration](https://mypy.readthedocs.io/en/stable/config_file.html) reference
+- The [Ruff rules](https://docs.astral.sh/ruff/rules/), the [mypy configuration](https://mypy.readthedocs.io/en/stable/config_file.html) and the [Pyright configuration](https://microsoft.github.io/pyright/#/configuration) reference
 - The agent skills adapt ideas from [obra/superpowers](https://github.com/obra/superpowers) (MIT) and Anthropic's [skill-authoring guidance](https://github.com/anthropics/skills). Their text is written for this repo.

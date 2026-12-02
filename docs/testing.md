@@ -22,12 +22,21 @@ Fast tests cover the accounting rules. Routes, RLS and concurrency always use re
 
 ## Database fixtures
 
-`tests/integration/conftest.py` sets up the database ([ADR-0004](decisions/0004-rls-roles-and-definer-functions.md)):
+`tests/conftest.py` sets up the database ([ADR-0004](decisions/0004-rls-roles-and-definer-functions.md)):
 
 1. **Server.**
-   - It uses `PORTLED_TEST_DATABASE_URL`, a superuser URL such as `postgresql://postgres:…@localhost:5432/postgres`. CI sets it for its `postgres:18` service. In this mode the bootstrap runs `psql` from `PATH`, so the host needs the PostgreSQL client.
-   - If the variable is unset, each pytest process starts its own `postgres:18` container through **testcontainers** and runs `psql` inside it. So `uv run pytest` works on any machine with Docker running. Under xdist, each worker gets its own container.
-   - Point the variable only at a throwaway server. The run creates the `portled_*` roles there and resets their passwords.
+   - It uses the server that `PORTLED_TEST_DATABASE__*` names, and signs in as its superuser. CI sets them for its `postgres:18` service. In this mode the bootstrap runs `psql` from `PATH`, so the host needs the PostgreSQL client.
+
+     | Variable | Default |
+     |---|---|
+     | `PORTLED_TEST_DATABASE__HOST` | none |
+     | `PORTLED_TEST_DATABASE__PASSWORD` | none |
+     | `PORTLED_TEST_DATABASE__PORT` / `__NAME` / `__USER` | `5432` / `postgres` / `postgres`, as in the `postgres` image |
+
+   - They follow the app's `PORTLED_DATABASE__*` pattern under their own prefix. The app's variables name a runtime role, never a superuser, and a shell that holds them must never aim this run at the app's database.
+   - Setting any of them selects this mode. The host and the password are then required, so a partial setup stops the run instead of reaching some other server.
+   - If none is set, each pytest process starts its own `postgres:18` container through **testcontainers** and runs `psql` inside it. So `uv run pytest` works on any machine with Docker running. Under xdist, each worker gets its own container.
+   - Point them only at a throwaway server. The run creates the `portled_*` roles there and resets their passwords.
 2. **Roles.** It runs `deploy/postgres/bootstrap-roles.sql` through `psql` once per session, which means once per xdist worker. This is the same script that production uses.
    - Workers that share a server take turns, under a PostgreSQL advisory lock. Two runs at once can both find a role missing and both try to create it.
    - Every role gets the run's ID (`testrun_uid`) as its password. All xdist workers share that ID, so a worker that reruns the bootstrap leaves the other workers' passwords unchanged.
@@ -35,7 +44,9 @@ Fast tests cover the accounting rules. Routes, RLS and concurrency always use re
    - `unmigrated_database` gives one test a database of its own, as the bootstrap leaves `portled` before the first migration: no schema and no `alembic_version`. The test can migrate it with `migrate()`. The readiness test uses it to see `503` before migrations and `200` after.
    - `database_server` creates and drops these databases. It keeps the superuser engine to itself.
 4. **Engines per role.** It provides `api_engine` and `worker_engine`. Application code under test always uses these runtime-role engines. The superuser URL is used only for setup and teardown, and no fixture exposes it.
-5. **Isolation by owner, not by truncation.** Every test creates fresh users with random logins (`make_user("alice")` returns a user named `alice-<random>`). Row policies keep their data apart. xdist workers never collide, and tables are not truncated between tests.
+   - `api_uow` is a `UnitOfWork` on `api_engine`.
+   - `single_connection_engine` signs in as `portled_api` with a pool of one connection, so consecutive transactions share one server session. The pool-reuse tests use it.
+5. **Isolation by owner, not by truncation.** Every test creates fresh users with random logins. `make_user("alice")` creates a user named `alice-<random>`, with its `owner_settings` row, and returns its `OwnerId`. It writes the rows in the new user's own owner context, as the `users` policy requires. Row policies keep the users' data apart. xdist workers never collide, and tables are not truncated between tests.
 6. **The app.** `api_settings` points the API at this worker's database as `portled_api`. A route test builds the app with `create_app(api_settings)` and calls it through `TestClient`.
    - **`live_server`.** Concurrency tests need real parallel connections, so this fixture starts uvicorn in a background thread on a free port, and returns the base URL.
    - The socket listens before the thread starts. A request sent at once waits in the backlog until uvicorn accepts it, so nothing polls for startup.
@@ -47,9 +58,9 @@ Fast tests cover the accounting rules. Routes, RLS and concurrency always use re
 uv sync --locked --group dev
 
 uv run --locked pytest tests/unit                       # fast, no Docker needed
-uv run --locked pytest                                  # everything except smoke (needs Docker or PORTLED_TEST_DATABASE_URL)
+uv run --locked pytest                                  # everything except smoke (needs Docker or PORTLED_TEST_DATABASE__*)
 uv run --locked pytest -n auto                          # in parallel
-PORTLED_TEST_DATABASE_URL=postgresql://postgres:…@localhost:5432/postgres \
+PORTLED_TEST_DATABASE__HOST=localhost PORTLED_TEST_DATABASE__PASSWORD=… \
   uv run --locked pytest                                # on an existing throwaway server (needs psql)
 uv run --locked pytest tests/acceptance/test_a01_fx_deposit_interest.py -v
 

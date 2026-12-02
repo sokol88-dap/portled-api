@@ -1,7 +1,7 @@
 """Real PostgreSQL 18 under the runtime roles (docs/testing.md#database-fixtures).
 
-The server is the one ``PORTLED_TEST_DATABASE_URL`` names, a superuser URL, or a
-``postgres:18`` container that testcontainers starts. The superuser only sets up
+The server is the one ``PORTLED_TEST_DATABASE__*`` names, or a ``postgres:18``
+container that testcontainers starts. The superuser only sets up
 and tears down: it runs the production bootstrap, then creates and drops this
 xdist worker's databases. Tests get the runtime-role engines.
 
@@ -9,30 +9,67 @@ Tables are never truncated. Tests keep apart by creating fresh users.
 """
 
 import os
+import secrets
 import socket
 import subprocess
 import sys
 import threading
-from collections.abc import Generator, Iterator
+from collections.abc import Callable, Generator, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
 import uvicorn
-from pydantic import SecretStr
-from sqlalchemy import URL, Connection, Engine, create_engine, make_url, text
+from pydantic import BaseModel, ConfigDict, SecretStr
+from sqlalchemy import URL, Connection, Engine, create_engine, insert, make_url, text
 from testcontainers.community.postgres import PostgresContainer
 
 from src.api.app import create_app
-from src.config import ApiSettings, DatabaseSettings
+from src.auth.tables import users
+from src.catalog.tables import owner_settings
+from src.common.ids import OwnerId, new_id
+from src.config import ApiSettings, DatabaseSettings, ProcessSettings
 from src.db.engine import create_database_engine
+from src.db.uow import UnitOfWork
 
-REPO_ROOT = Path(__file__).parents[2]
+REPO_ROOT = Path(__file__).parents[1]
 BOOTSTRAP = REPO_ROOT / "deploy" / "postgres" / "bootstrap-roles.sql"
 ALEMBIC_INI = REPO_ROOT / "alembic.ini"
 # The same image as the Compose db service (docs/operations.md#pinned-tool-versions).
 SERVER_IMAGE = "postgres:18.7-trixie@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328"
+
+type MakeUser = Callable[[str], OwnerId]
+
+
+class SuperuserSettings(BaseModel):
+    """A throwaway PostgreSQL server, reached as its superuser. The run creates the
+    ``portled_*`` roles there and resets their passwords.
+
+    The defaults are those of the ``postgres`` image. The host and the password
+    have none, so a partial setup stops the run instead of reaching some server.
+    """
+
+    # A validation error would otherwise quote the values it was given,
+    # the password among them.
+    model_config = ConfigDict(hide_input_in_errors=True)
+
+    host: str
+    port: int = 5432
+    name: str = "postgres"
+    user: str = "postgres"
+    password: SecretStr
+
+
+class PytestSettings(ProcessSettings):
+    """The variables of the test run (docs/testing.md#database-fixtures).
+
+    ``PORTLED_TEST_DATABASE__HOST`` and the rest follow the ``PORTLED_DATABASE__*``
+    pattern under their own prefix, so the app's own settings can never point
+    this run at the app's database.
+    """
+
+    test_database: SuperuserSettings | None = None
 
 
 @dataclass(frozen=True)
@@ -117,9 +154,17 @@ class DatabaseServer:
 
 @contextmanager
 def postgres_server() -> Generator[Server]:
-    """The server ``PORTLED_TEST_DATABASE_URL`` names, or a new container."""
-    if url := os.environ.get("PORTLED_TEST_DATABASE_URL"):
-        superuser_url = make_url(url).set(drivername="postgresql+psycopg")
+    """The server ``PORTLED_TEST_DATABASE__*`` names, or a new container."""
+    if server := PytestSettings().test_database:
+        # URL.create quotes every part, so the password may hold any character.
+        superuser_url = URL.create(
+            "postgresql+psycopg",
+            username=server.user,
+            password=server.password.get_secret_value(),
+            host=server.host,
+            port=server.port,
+            database=server.name,
+        )
         libpq_url = superuser_url.set(drivername="postgresql")
         psql_target = f"--dbname={libpq_url.render_as_string(hide_password=False)}"
         yield Server(superuser_url, ("psql", psql_target))
@@ -233,6 +278,43 @@ def worker_engine(worker_database: WorkerDatabase) -> Iterator[Engine]:
     engine = create_database_engine(worker_database.settings_for("portled_worker"))
     yield engine
     engine.dispose()
+
+
+@pytest.fixture(scope="session")
+def api_uow(api_engine: Engine) -> UnitOfWork:
+    """Transactions as ``portled_api``, opened as the API and the CLI open them."""
+    return UnitOfWork(api_engine)
+
+
+@pytest.fixture(scope="session")
+def single_connection_engine(api_engine: Engine) -> Iterator[Engine]:
+    """Signs in as ``portled_api`` with a pool of one connection, so consecutive
+    transactions run on the same server session."""
+    engine = create_engine(
+        api_engine.url, pool_size=1, max_overflow=0, hide_parameters=True
+    )
+    yield engine
+    engine.dispose()
+
+
+@pytest.fixture
+def make_user(api_uow: UnitOfWork) -> MakeUser:
+    """Create a user with a random login: ``make_user("alice")`` makes
+    ``alice-<random>``, with its ``owner_settings`` row, and returns its ID.
+
+    The rows are written in the new user's own owner context, because the
+    ``users`` policy lets a transaction write only its owner's row.
+    """
+
+    def make(name: str) -> OwnerId:
+        owner = OwnerId(new_id())
+        login = f"{name}-{secrets.token_hex(4)}"
+        with api_uow.owner_transaction(owner) as session:
+            session.execute(insert(users).values(id=owner, login=login))
+            session.execute(insert(owner_settings).values(owner_id=owner))
+        return owner
+
+    return make
 
 
 @pytest.fixture(scope="session")

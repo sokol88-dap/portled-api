@@ -32,6 +32,8 @@ These files belong to the baseline revision. A newer list arrives in a new revis
 
 ## Tables
 
+The tables below show the full design. A table is created with only the columns its first step uses. Each later step adds the columns it needs in its own migration ([development-plan.md](development-plan.md)).
+
 ### Authentication
 
 | Table | Key columns | Notes |
@@ -106,7 +108,7 @@ erDiagram
 
 ## Row-level security
 
-Each private table gets the same policy. The migration helper `migrations/helpers/rls.py::enable_owner_rls(table)` generates it:
+Each private table gets the same policy. The migration helper `migrations/helpers/rls.py::enable_owner_rls(table)` generates it from the `Table` that `op.create_table` returns:
 
 ```sql
 CREATE FUNCTION portled.current_owner_id() RETURNS uuid
@@ -121,8 +123,9 @@ CREATE POLICY owner_isolation ON portled.movements FOR ALL TO PUBLIC
 ```
 
 - When the context is absent or empty, `current_owner_id()` returns `NULL`. `owner_id = NULL` is never true, so the session sees **zero private rows** and **every write fails**. The spec requires exactly this.
-- The `users` table compares `id` instead of `owner_id`.
-- `tests/integration/db/test_rls_coverage.py` checks every table that has an `owner_id` column. Each one must have `relrowsecurity`, `relforcerowsecurity` and an `owner_isolation` policy. A new table cannot skip this by accident.
+- The `users` table compares `id` instead of `owner_id`: `enable_owner_rls(users, owner_column="id")`.
+- Before it runs any DDL, the helper refuses a table outside schema `portled`, a table without the owner column, and an owner column that may be `NULL`.
+- `tests/integration/db/test_rls_coverage.py` finds every table that has an `owner_id` column in the catalog. Each one must have `relrowsecurity`, `relforcerowsecurity`, and exactly one permissive policy that reaches `PUBLIC` or a runtime role: `owner_isolation`, with the expression above in both `USING` and `WITH CHECK`. A new table cannot skip this by accident, and a second, looser policy cannot open it. The test checks the `users` policy the same way.
 
 ## Roles, bootstrap and grants
 
@@ -149,7 +152,7 @@ What the bootstrap does on each run:
 
 The first migration checks that the runtime roles exist and have neither `rolsuper` nor `rolbypassrls`. If either check fails, the migration stops with an error.
 
-**Grant matrix.** Every grant is listed explicitly in the migrations. `tests/integration/db/test_role_privileges.py` compares `information_schema.role_table_grants` against this matrix:
+**Grant matrix.** Every grant is listed explicitly in the migrations, through `migrations/helpers/grants.py::grant_runtime(table, api=[...], worker=[...])`. Both roles are named on every call, so each table states what the worker may do, even when that is nothing (`worker=[]`). `tests/integration/db/test_role_privileges.py` compares `information_schema.role_table_grants` against this matrix, through each runtime role's own engine:
 
 | Object group | `portled_api` | `portled_worker` |
 |---|---|---|
@@ -202,8 +205,8 @@ def system_transaction(self) -> Iterator[Session]:
 ```
 
 - Because `is_local = true`, the setting disappears at `COMMIT` or `ROLLBACK`. A pooled connection that is reused cannot carry one owner's context into the next transaction. This also stays correct behind PgBouncer in transaction mode.
-- These two context managers are the only way to get a session. There is no global session and no `SET` (session-level) anywhere.
-- `tests/integration/db/test_pool_context_reuse.py` runs with `pool_size=1`. On the same connection it runs a transaction as Alice, then one as Boris, then one with no owner. It checks what each one can see.
+- These two context managers, on `db/uow.py::UnitOfWork`, are the only way to get a session. There is no global session and no `SET` (session-level) anywhere. `tests/unit/test_architecture.py` enforces this: only `db/uow.py` opens sessions or names `app.owner_id`.
+- `tests/integration/db/test_pool_context_reuse.py` runs with `pool_size=1`. On the same connection it runs a transaction as Alice, then one as Boris, then one with no owner. It checks what each one can see, and that the one with no owner cannot write. It also checks that a connection back in the pool has no owner.
 
 ## Migration conventions
 
@@ -214,7 +217,8 @@ def system_transaction(self) -> Iterator[Session]:
 - Revision IDs are sequential four-digit numbers. Create the next one with `alembic revision --rev-id 0002 -m "<what it adds>"`. The file is then `versions/0002_<slug>.py`.
 - Constraint and index names come from the naming convention in `db/base.py`, for example `uq_accounts_owner_id_id` and `fk_movements_owner_id_account_id_accounts`.
 - RLS, policies, functions and grants are written as hand-written DDL in the migration that creates each table. Autogenerate is used only as a starting point.
-- Every new private table calls `enable_owner_rls(...)` and `grant_runtime(...)` in the same migration.
+- Every new private table calls `enable_owner_rls(...)` and `grant_runtime(...)` in the same migration ([row-level security](#row-level-security), [grants](#roles-bootstrap-and-grants)).
+- A feature's `tables.py` lists the columns that queries use. The migration owns the constraints, the defaults and the row policy.
 - Downgrades are supported for development. Production upgrades are forward-only ([operations.md](operations.md#upgrading-an-existing-database)).
 
 ## Legacy data procedure
