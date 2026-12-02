@@ -279,7 +279,7 @@ Read: docs/security.md (all of it), docs/data-model.md#security-definer-function
 
 Focus:
 - An unknown login and a wrong password get the same status, the same body, and similar timing (verify against a dummy hash).
-- Harden the definer functions as data-model.md says: search_path, EXECUTE grants and the owner-role policy. Extend the architecture test so that only auth/repository.py references them.
+- Harden auth_resolve_session as data-model.md says, like the step 1.2 functions: search_path, EXECUTE grants and the owner-role policy. Add it to the expectation in tests/integration/db/test_definer_functions.py. The architecture test already keeps calls to the auth functions in auth/repository.py.
 - The throttle counts failures in the database, per login and per IP, using the Clock. Tests use FixedClock and never sleep.
 - Cookie flags, local HTTP mode and the security headers follow security.md exactly.
 - When you are done, give me the exact steps to check sign-in and sign-out in the browser.

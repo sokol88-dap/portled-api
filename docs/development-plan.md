@@ -209,9 +209,15 @@ This is the groundwork for A14.
   - It creates the default `owner_settings` row. `--display-currency` and `--goal-currency` default to `USD`. `--spending-currency` and `--spending-country` are optional.
 - `users disable <login>`.
 - `users list`.
-- A migration that adds the columns these commands use: `login_normalized`, `password_hash`, `status`, `created_at` and `disabled_at` to `users`, and the four currency and country columns to `owner_settings`.
+- When stdin is not a terminal, `users create` reads the password from its first line instead of prompting. The password never goes in argv ([operations.md](operations.md#managing-users)).
+- A migration that adds:
+  - the columns these commands use: `login_normalized`, `password_hash`, `status`, `created_at` and `disabled_at` to `users`, and the four currency and country columns to `owner_settings`
+  - the definer functions `auth_find_login`, which `users disable` uses, and `auth_list_users`, which `users list` uses as `portled_migrator` ([ADR-0015](decisions/0015-user-administration-lookups.md))
+  - for users that already exist: their normalised login, a password nobody knows and the `disabled` status, and `USD` settings for their owners ([operations.md](operations.md#upgrading-an-existing-database))
+- The architecture test keeps calls to the `portled.auth_*` functions in `auth/repository.py`.
+- The `make_user` fixture calls the same user service.
 
-**Files.** `auth/passwords.py`, `auth/service.py`, `cli/main.py`, a new migration
+**Files.** `auth/passwords.py`, `auth/repository.py`, `auth/service.py`, `catalog/core/settings.py`, `catalog/repository.py`, `cli/main.py`, a new migration
 
 **Done when.**
 - `docker compose exec api portfolio-ledger users create alice` prompts without echoing the password and creates the user.
@@ -223,7 +229,7 @@ This is the groundwork for A14.
 
 **Build.**
 - Tables `sessions` and `login_throttle`.
-- The definer functions `auth_find_login` and `auth_resolve_session` ([data-model.md](data-model.md#security-definer-functions)).
+- The definer function `auth_resolve_session` ([data-model.md](data-model.md#security-definer-functions)). `auth_find_login` exists from step 1.2.
 - `GET /login`: the form plus a pre-session CSRF cookie.
 - `POST /api/v1/auth/login`, which returns:
   - `303` with `Location: /login` on success

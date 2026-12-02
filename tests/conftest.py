@@ -22,13 +22,13 @@ from pathlib import Path
 import pytest
 import uvicorn
 from pydantic import BaseModel, ConfigDict, SecretStr
-from sqlalchemy import URL, Connection, Engine, create_engine, insert, make_url, text
+from sqlalchemy import URL, Connection, Engine, create_engine, make_url, text
 from testcontainers.community.postgres import PostgresContainer
 
 from src.api.app import create_app
-from src.auth.tables import users
-from src.catalog.tables import owner_settings
-from src.common.ids import OwnerId, new_id
+from src.auth.service import create_user
+from src.catalog.core.settings import OwnerSettings
+from src.common.ids import OwnerId
 from src.config import ApiSettings, DatabaseSettings, ProcessSettings
 from src.db.engine import create_database_engine
 from src.db.uow import UnitOfWork
@@ -102,10 +102,10 @@ class WorkerDatabase:
             password=SecretStr(self.role_password),
         )
 
-    def migrate(self) -> None:
-        """``alembic upgrade head`` as ``portled_migrator``, in its own process as
-        the Compose ``migrate`` service runs it. That also keeps Alembic's logging
-        setup out of pytest."""
+    def migrate(self, revision: str = "head") -> None:
+        """``alembic upgrade <revision>`` as ``portled_migrator``, in its own process
+        as the Compose ``migrate`` service runs it. That also keeps Alembic's
+        logging setup out of pytest."""
         subprocess.run(
             [
                 sys.executable,
@@ -113,7 +113,7 @@ class WorkerDatabase:
                 "alembic",
                 f"--config={ALEMBIC_INI}",
                 "upgrade",
-                "head",
+                revision,
             ],
             env={
                 **os.environ,
@@ -300,19 +300,20 @@ def single_connection_engine(api_engine: Engine) -> Iterator[Engine]:
 @pytest.fixture
 def make_user(api_uow: UnitOfWork) -> MakeUser:
     """Create a user with a random login: ``make_user("alice")`` makes
-    ``alice-<random>``, with its ``owner_settings`` row, and returns its ID.
+    ``alice-<random>``, with a random password and the default ``owner_settings``,
+    and returns its ID.
 
-    The rows are written in the new user's own owner context, because the
-    ``users`` policy lets a transaction write only its owner's row.
+    It goes through ``create_user``, the service behind ``users create``, so
+    every test user is made as an administrator makes one.
     """
 
     def make(name: str) -> OwnerId:
-        owner = OwnerId(new_id())
-        login = f"{name}-{secrets.token_hex(4)}"
-        with api_uow.owner_transaction(owner) as session:
-            session.execute(insert(users).values(id=owner, login=login))
-            session.execute(insert(owner_settings).values(owner_id=owner))
-        return owner
+        return create_user(
+            api_uow,
+            f"{name}-{secrets.token_hex(4)}",
+            secrets.token_urlsafe(),
+            OwnerSettings(),
+        )
 
     return make
 
