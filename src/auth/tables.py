@@ -1,6 +1,6 @@
 """The authentication tables (docs/data-model.md#authentication)."""
 
-from sqlalchemy import Column, Table, Text, Uuid
+from sqlalchemy import TIMESTAMP, Column, Table, Text, Uuid
 
 from src.db.base import Base
 
@@ -10,4 +10,8 @@ users = Table(
     Base.metadata,
     Column("id", Uuid, primary_key=True),
     Column("login", Text, nullable=False),
+    Column("login_normalized", Text, nullable=False),
+    Column("password_hash", Text, nullable=False),
+    Column("status", Text, nullable=False),
+    Column("disabled_at", TIMESTAMP(timezone=True)),
 )

@@ -55,6 +55,7 @@ Update this table when a stage's *Done when* checks pass in CI.
 | [0012](decisions/0012-controlled-model-in-ci.md) | Controlled model responses in CI, real model run separately |
 | [0013](decisions/0013-idempotency-in-write-transaction.md) | Idempotency keys inside the write transaction |
 | [0014](decisions/0014-modules-directly-in-src.md) | The modules sit directly in `src/`, which is the package |
+| [0015](decisions/0015-user-administration-lookups.md) | User administration through definer functions |
 
 **Writing a new ADR.** Copy the shape of an existing one: Status, Spec reference, Context, Decision, Consequences, and Alternatives considered where there were any. Give it the next number. Never rewrite an accepted ADR. Add a new one that supersedes it.
 

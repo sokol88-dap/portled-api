@@ -136,10 +136,10 @@ Login roles are global to the cluster and have passwords, so they are created **
 
 | Role | Attributes | Purpose |
 |---|---|---|
-| `portled_migrator` | LOGIN, NOSUPERUSER, NOCREATEROLE, NOBYPASSRLS. Owns database `portled` and schema `portled`. | Runs Alembic. It is the only role that owns tables. |
-| `portled_api` | LOGIN, NOSUPERUSER, NOBYPASSRLS, owns nothing | The API process and the CLI. |
+| `portled_migrator` | LOGIN, NOSUPERUSER, NOCREATEROLE, NOBYPASSRLS. Owns database `portled` and schema `portled`. | Runs Alembic and `users list`. It is the only role that owns tables. |
+| `portled_api` | LOGIN, NOSUPERUSER, NOBYPASSRLS, owns nothing | The API process, `users create` and `users disable`. |
 | `portled_worker` | LOGIN, NOSUPERUSER, NOBYPASSRLS, owns nothing | The import worker. |
-| `portled_auth_lookup` | NOLOGIN | Owns the three `auth_*` definer functions. |
+| `portled_auth_lookup` | NOLOGIN | Owns the `auth_*` definer functions. |
 | `portled_job_dispatch` | NOLOGIN | Owns `claim_import_job`. |
 
 The two function-owner roles are granted to the migrator with `WITH INHERIT FALSE, SET TRUE`. That lets the migrator run `ALTER FUNCTION … OWNER TO` without inheriting their privileges. The bootstrap also runs `REVOKE ALL ON DATABASE portled FROM PUBLIC` and grants `CONNECT` to the two runtime roles.
@@ -168,23 +168,29 @@ The first migration checks that the runtime roles exist and have neither `rolsup
 | `auth_find_login`, `auth_resolve_session`, `auth_resolve_token` | EXECUTE | — |
 | `claim_import_job` | — | EXECUTE |
 
+Neither runtime role may execute `auth_list_users`. Only `portled_migrator` may ([ADR-0015](decisions/0015-user-administration-lookups.md)).
+
 ## SECURITY DEFINER functions
 
-Some lookups have to happen before an owner context exists: finding the user at login, resolving a session cookie or a Bearer token, and claiming the next job. They are done through narrow definer functions, not through a role with `BYPASSRLS` ([ADR-0004](decisions/0004-rls-roles-and-definer-functions.md)).
+Some lookups have to happen before an owner context exists: finding the user at login, resolving a session cookie or a Bearer token, claiming the next job, and the administrator's `users disable` and `users list`. They are done through narrow definer functions, not through a role with `BYPASSRLS` ([ADR-0004](decisions/0004-rls-roles-and-definer-functions.md), [ADR-0015](decisions/0015-user-administration-lookups.md)).
 
 | Function | Returns | Rules inside |
 |---|---|---|
-| `auth_find_login(login_normalized text)` | `user_id, password_hash, status` | Exact match only, so it cannot be used to list users. |
+| `auth_find_login(login_normalized text)` | `user_id, password_hash, status` | Exact match only, so it cannot be used to list users. `users disable` and sign-in use it. |
+| `auth_list_users()` | `login, status, created_at, disabled_at` | Every user, ordered by `login_normalized`, for `users list`. Never the password hash. Only `portled_migrator` may call it. |
 | `auth_resolve_session(digest bytea)` | `session_id, owner_id, expires_at` | Rejects a session that is revoked, past its absolute expiry or idle timeout, or whose user has `status <> 'active'`. |
 | `auth_resolve_token(digest bytea)` | `token_id, owner_id` | Rejects a token that is revoked or expired, or whose user is not active. |
 | `claim_import_job(worker text, lease_seconds int)` | `job_id, owner_id, lease_token, lease_expires_at` | `FOR UPDATE SKIP LOCKED` on claimable stages whose lease has expired ([import-pipeline.md](import-pipeline.md#jobs-leases-and-retries)). |
 
 Every definer function is hardened the same way:
 - `SET search_path = pg_catalog, portled`.
-- `EXECUTE` is revoked from `PUBLIC` and granted only to the calling role.
+- `EXECUTE` is revoked from `PUBLIC` and granted only to the calling role. The owner role grants it after the hand-over: a grant the migrator gave itself would pass to the new owner along with the function.
 - Its owner role has column-level `SELECT`, plus a permissive policy that names only that role. For example, `CREATE POLICY auth_lookup ON users FOR SELECT TO portled_auth_lookup USING (true)`.
+- Its owner role holds `CREATE` on schema `portled` only while the migration hands it the function. PostgreSQL requires that for `ALTER FUNCTION … OWNER TO`, and the migration revokes it in the same transaction.
 
-The auth functions need the secret's digest, so they cannot list users. The `users.status` check is what makes **disabling a user end all of their sessions and tokens** right away.
+`tests/integration/db/test_definer_functions.py` finds every definer function in the catalog by its full signature, so an overload counts as a function of its own. It checks each one's owner, `search_path` and `EXECUTE` grants.
+
+Only `auth_list_users` lists users. It returns no hash, and only `portled_migrator` may call it: `portled_api` can read the hash of any login it names through `auth_find_login`, so a list would give it every hash. The other auth functions need an exact login or a secret's digest. The `users.status` check is what makes **disabling a user end all of their sessions and tokens** right away.
 
 Only `auth/repository.py` calls the auth functions, which keeps all pre-authentication lookups inside the authentication module. The architecture test enforces this.
 

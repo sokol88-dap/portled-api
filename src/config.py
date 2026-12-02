@@ -48,13 +48,15 @@ class ProcessSettings(BaseSettings):
 
 
 class MigrationSettings(ProcessSettings):
-    """The ``migrate`` service, which signs in as ``portled_migrator``."""
+    """The ``migrate`` service and ``users list``, which sign in as
+    ``portled_migrator``."""
 
     database: DatabaseSettings = Field(default=...)
 
 
 class ApiSettings(ProcessSettings):
-    """The ``api`` service and the CLI, which sign in as ``portled_api``."""
+    """The ``api`` service, ``users create`` and ``users disable``, which sign in
+    as ``portled_api``."""
 
     database: DatabaseSettings = Field(default=...)
     max_upload_bytes: int = 26_214_400

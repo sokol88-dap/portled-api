@@ -15,7 +15,7 @@ This document describes how the service implements [Owner accounts and access](.
 
 ## Passwords
 
-- Users are provisioned only through the CLI. `portfolio-ledger users create <login>` prompts twice for the password, with hidden input (`getpass`).
+- Users are provisioned only through the CLI. `portfolio-ledger users create <login>` prompts twice for the password, with hidden input (`getpass`). When stdin is not a terminal, it reads the first line of stdin instead. The password never goes in argv ([operations.md](operations.md#managing-users)).
 - The login is normalised with NFKC, case folding and trimming, and must match `[a-z0-9._-]{3,64}`. `login_normalized` is unique.
 - Passwords are hashed with **Argon2id** through `argon2-cffi` `PasswordHasher()` using the library's maintained defaults. Each hash has its own salt. If `check_needs_rehash` reports an outdated hash after a successful login, the password is re-hashed.
 - An unknown login is still checked against a fixed dummy hash, so the response time does not reveal whether the user exists. An unknown login and a wrong password both get the same `401 invalid_credentials` body.
@@ -130,6 +130,7 @@ Error bodies contain only details about objects the current owner can see.
   - any value wrapped in `DocumentContent`, also when it is formatted into the message
 - Names match whole and without regard to case, at any depth of nested dicts and lists, including fields passed through `extra=`. They are not matched as substrings, because that would also hide `usage.input_tokens`. `tests/unit/test_logging_redaction.py` checks each one ([development-plan.md](development-plan.md#02-configuration-and-redacting-logs)).
 - Secrets never appear in URLs. Tokens travel only in headers, and passwords only in form bodies.
+- The CLI's tracebacks never show local variables (`pretty_exceptions_show_locals=False` in `cli/main.py`), so a crash can't print a password. `tests/unit/test_cli.py` runs a failing `users create` and checks that its output doesn't contain the password.
 - The worker logs import IDs, stages, timings, reason codes and token usage. It **never** logs document text or model outputs ([spec §6](../portfolio-ledger-spec-en.md#failure-recovery-revisions-and-privacy)).
 
 ## File privacy

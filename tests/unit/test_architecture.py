@@ -15,9 +15,14 @@ It is an allow-list, not a deny-list, so it also catches indirect routes such as
 A second checker keeps the owner context in one place: only ``src/db/uow.py``
 opens sessions or sets ``app.owner_id``
 (docs/data-model.md#owner-context-per-transaction).
+
+A third keeps pre-authentication lookups in the authentication module: only
+``src/auth/repository.py`` calls the ``portled.auth_*`` definer functions
+(docs/data-model.md#security-definer-functions).
 """
 
 import ast
+import re
 import sys
 import textwrap
 from collections.abc import Iterator
@@ -401,3 +406,91 @@ def test_allowed_uses_of_sessions_and_the_owner_context_pass(
 ) -> None:
     write(package, relative, source)
     assert check_unit_of_work(package) == []
+
+
+# The auth definer functions
+
+
+# Only the authentication module looks users up before an owner context exists
+# (docs/data-model.md#security-definer-functions). The migrations create them.
+AUTH_REPOSITORY = "src/auth/repository.py"
+MIGRATION_VERSIONS = "src/migrations/versions/"
+# The runtime roles have no search_path for schema portled, so every call names it.
+AUTH_FUNCTION_IN_SQL = re.compile(r"\bportled\.auth_\w+")
+
+
+def names_an_auth_function(node: ast.expr) -> bool:
+    """SQL text that names one, or ``func.portled.auth_...``."""
+    match node:
+        case ast.Constant(value=str(value)):
+            return AUTH_FUNCTION_IN_SQL.search(value) is not None
+        case ast.Attribute(attr=name, value=ast.Attribute(attr="portled")):
+            return name.startswith("auth_")
+        case _:
+            return False
+
+
+def auth_function_problems(package_root: Path, path: Path) -> list[str]:
+    where = path.relative_to(package_root.parent).as_posix()
+    if where == AUTH_REPOSITORY or where.startswith(MIGRATION_VERSIONS):
+        return []
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    return [
+        f"{where}:{node.lineno}: calls an auth function"
+        for node in ast.walk(tree)
+        if isinstance(node, ast.expr) and names_an_auth_function(node)
+    ]
+
+
+def check_auth_functions(package_root: Path) -> list[str]:
+    return [
+        problem
+        for path in sorted(package_root.rglob("*.py"))
+        for problem in auth_function_problems(package_root, path)
+    ]
+
+
+def test_only_the_auth_repository_calls_the_auth_functions() -> None:
+    assert check_auth_functions(PACKAGE_ROOT) == []
+
+
+@pytest.mark.parametrize(
+    "source, problem",
+    [
+        (
+            'FIND = "SELECT user_id FROM portled.auth_find_login(:login)"\n',
+            "1: calls an auth function",
+        ),
+        (
+            "from sqlalchemy import func\n\nFIND = func.portled.auth_find_login\n",
+            "3: calls an auth function",
+        ),
+    ],
+    ids=["sql-text", "sqlalchemy-func"],
+)
+def test_a_module_that_calls_an_auth_function_fails(
+    package: Path, source: str, problem: str
+) -> None:
+    write(package, "auth/service.py", source)
+    assert check_auth_functions(package) == [f"src/auth/service.py:{problem}"]
+
+
+@pytest.mark.parametrize(
+    "relative",
+    ["auth/repository.py", "migrations/versions/0003_users.py"],
+    ids=["auth-repository", "migration"],
+)
+def test_the_auth_repository_and_the_migrations_may_name_auth_functions(
+    package: Path, relative: str
+) -> None:
+    write(package, relative, 'SQL = "SELECT * FROM portled.auth_list_users()"\n')
+    assert check_auth_functions(package) == []
+
+
+def test_other_names_that_start_with_auth_pass(package: Path) -> None:
+    write(
+        package,
+        "migrations/helpers/grants.py",
+        'ROLE = "portled_auth_lookup"\nPOLICY = "auth_lookup"\n',
+    )
+    assert check_auth_functions(package) == []

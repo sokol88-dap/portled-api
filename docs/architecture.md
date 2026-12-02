@@ -11,7 +11,7 @@ Every process runs from **one Docker image**. They differ only in the command th
 | `migrate` (one-shot) | `alembic upgrade head` | `portled_migrator` | Creates and upgrades the schema, the row policies, the functions and the grants. |
 | `api` | `uvicorn src.api.app:create_app --factory --host 0.0.0.0 --port 8000` | `portled_api` | Serves the HTTP API, `/login` and `/health/ready`. Accepts uploads, records review decisions, commits imports. |
 | `worker` | `document-import-worker` | `portled_worker` | Claims import jobs. Reads, extracts, checks and matches documents, then saves drafts. Never posts to the ledger. |
-| CLI | `portfolio-ledger …` | `portled_api` | Runs admin tasks: `users create`, `users disable`, `users list`, `files sweep-orphans` and `db check`. |
+| CLI | `portfolio-ledger …` | `portled_api`; `portled_migrator` for `users list` | Runs admin tasks: `users create`, `users disable`, `users list`, `files sweep-orphans` and `db check`. `users list` runs in the `migrate` service ([ADR-0015](decisions/0015-user-administration-lookups.md)). |
 
 ```mermaid
 flowchart LR
@@ -40,7 +40,7 @@ src/
   migrations/      Alembic env, versions, helpers (enable_owner_rls, grants)
   auth/            passwords, sessions, tokens, CSRF, rate limiting, login page, identity dependencies
   catalog/         institutions, accounts, assets, deposit terms, owner settings
-    core/          PURE: terms in effect, maturity
+    core/          PURE: owner settings, terms in effect, maturity
   ledger/          operations, movements, lots, balance snapshots, corrections, idempotency
     core/          PURE: commands, posting plans, balances, lots, invariants, corrections
     posting_handler.py   the single posting path (manual entry and import commit)

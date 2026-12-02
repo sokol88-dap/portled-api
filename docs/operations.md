@@ -111,6 +111,36 @@ open http://127.0.0.1:8000/login   # sign in, issue a personal token
 curl -H "Authorization: Bearer plt_…" http://127.0.0.1:8000/api/v1/auth/me
 ```
 
+### Managing users
+
+`users create` and `users disable` run in the `api` container and sign in as `portled_api`. `users list` runs in the `migrate` service and signs in as `portled_migrator`, the only role that may list users ([ADR-0015](decisions/0015-user-administration-lookups.md)):
+
+```bash
+docker compose run --rm migrate portfolio-ledger users list
+```
+
+| Command | What it does |
+|---|---|
+| `users create <login>` | Creates an active user and its `owner_settings` row, then prints the normalised login ([security.md](security.md#passwords)). `--display-currency` and `--goal-currency` default to `USD`. `--spending-currency` and `--spending-country` are optional. It names any code that is missing from the ISO lists and creates nothing. |
+| `users disable <login>` | Sets `status` to `disabled`. Disabling a disabled user keeps the first `disabled_at`. |
+| `users list` | Prints one tab-separated line per user, after a header: login, status, `created_at` and `disabled_at`, in UTC. It never prints a hash. Run as `portled_api`, it fails with an error that says where to run it. |
+
+Exit statuses, for scripts:
+- `1`: the command was refused, for example a taken login or an unknown currency code. It prints `Error: …` to stderr.
+- `2`: a usage error, such as a missing login or an unknown option. Click prints the usage and the problem to stderr.
+
+**The password never goes in argv**, so it never shows in the process list, the shell history or `docker inspect`.
+- At a terminal, `users create` asks for it twice with hidden input (`getpass`). `docker compose exec` gives the command a terminal by default.
+- When stdin is not a terminal, the password is the first line of stdin, without its line ending. The rest of stdin is ignored. Scripts and tests use this path. With Compose, `-T` turns the terminal off:
+
+  ```bash
+  IFS= read -rs NEW_PASSWORD   # without echo; IFS= keeps leading and trailing spaces
+  printf '%s\n' "$NEW_PASSWORD" | docker compose exec -T api portfolio-ledger users create alice
+  ```
+
+  `printf` is a shell builtin, so the password is in no process's argv.
+- A traceback from the CLI never shows local variables, so an unexpected error can't print the password either ([security.md](security.md#logging-and-secrets)).
+
 ## Upgrading an existing database
 
 1. Back up the database and the originals volume (see below).
@@ -119,6 +149,12 @@ curl -H "Authorization: Bearer plt_…" http://127.0.0.1:8000/api/v1/auth/me
 4. Run `docker compose up -d api worker`. Readiness returns `503` until the schema matches the head shipped with the image, so an API on a new image never serves against an old schema.
 
 Production upgrades only go forward. Downgrade scripts exist for development, but they are not a rollback strategy. To roll back, restore the backup.
+
+**Users from before revision 0003.** Before step 1.2 a user had only an ID and a login, and no password. Revision 0003 keeps each such user with its ID and data, and disables it with the hash of a password nobody knows. Its login loses any surrounding whitespace, as `users create` stores a login, and its normalised login is stored next to it. Its `created_at` is the time of the upgrade. Its owner gets `USD` as the display and goal currency, in a new settings row if it had none. If a login isn't valid after normalisation, or two logins normalise to the same value, the upgrade stops before it changes anything and names them. Change them as the database superuser, who bypasses the row policies, then run `migrate` again:
+
+```bash
+docker compose exec db psql -U postgres portled
+```
 
 ## Backups and restore
 
