@@ -1,0 +1,16 @@
+{
+    // The checks format and sort imports with ruff, using pyproject.toml, so a
+    // save does the same (docs/operations.md#pre-commit-hook).
+    "[python]": {
+        "editor.defaultFormatter": "charliermarsh.ruff",
+        "editor.formatOnSave": true,
+        "editor.codeActionsOnSave": {
+            "source.organizeImports.ruff": "explicit"
+        }
+    },
+    // The extensions run the ruff and mypy pinned in uv.lock, not the copies they
+    // bundle. A bundled mypy can be older than Python 3.14's standard library.
+    "ruff.interpreter": ["${workspaceFolder}/.venv/bin/python"],
+    "mypy-type-checker.interpreter": ["${workspaceFolder}/.venv/bin/python"],
+    "mypy-type-checker.importStrategy": "fromEnvironment"
+}

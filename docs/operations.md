@@ -12,9 +12,9 @@ This document covers configuration, local runtime, the Docker image, upgrades an
 | `PORTLED_MIGRATOR_PASSWORD` | `db` bootstrap, `migrate` | `change-me` | yes |
 | `PORTLED_API_DB_PASSWORD` | `db` bootstrap, `api` | `change-me` | yes |
 | `PORTLED_WORKER_DB_PASSWORD` | `db` bootstrap, `worker` | `change-me` | yes |
-| `PORTLED_MIGRATION_DATABASE_URL` | `migrate` | `postgresql+psycopg://portled_migrator:${PORTLED_MIGRATOR_PASSWORD}@db:5432/portled` | yes (embeds the password) |
-| `PORTLED_API_DATABASE_URL` | `api`, CLI | `postgresql+psycopg://portled_api:${PORTLED_API_DB_PASSWORD}@db:5432/portled` | yes |
-| `PORTLED_WORKER_DATABASE_URL` | `worker` | `postgresql+psycopg://portled_worker:${PORTLED_WORKER_DB_PASSWORD}@db:5432/portled` | yes |
+| `PORTLED_DATABASE__HOST` / `__PORT` / `__NAME` | `migrate`, `api`, CLI, `worker` | `db` / `5432` / `portled` | no |
+| `PORTLED_DATABASE__USER` | `migrate`, `api`, CLI, `worker` | The process's own role: `portled_migrator`, `portled_api` or `portled_worker`. No default. | no |
+| `PORTLED_DATABASE__PASSWORD` | `migrate`, `api`, CLI, `worker` | That role's password. Compose sets it from `PORTLED_MIGRATOR_PASSWORD`, `PORTLED_API_DB_PASSWORD` or `PORTLED_WORKER_DB_PASSWORD`. No default. | yes |
 | `PORTLED_SECRET_KEY` | `api` | 32+ random bytes, base64. Generate with `python -c "import secrets;print(secrets.token_urlsafe(48))"` | yes |
 | `PORTLED_PUBLIC_URL` | `api` | `http://127.0.0.1:8000`. A loopback HTTP URL turns on local mode. | no |
 | `PORTLED_TRUSTED_PROXIES` | `api` | empty | no |
@@ -33,9 +33,13 @@ This document covers configuration, local runtime, the Docker image, upgrades an
 | `PORTLED_WORKER_LEASE_SECONDS` / `_POLL_SECONDS` / `_MAX_ATTEMPTS` | `worker` | `120` / `2` / `3` | no |
 | `PORTLED_LOG_LEVEL` | all | `INFO` | no |
 
-Each process receives only the database URL for its own role. In Compose, `api` never gets the worker or migrator credentials, and the other services are set up the same way.
+Every process reads the same `PORTLED_DATABASE__*` variables, and each one is given the user and password of its own role. In Compose, `api` never gets the worker or migrator password, and the other services are set up the same way. Options such as `sslmode` come from libpq's own variables, for example `PGSSLMODE`.
 
-`portfolio_ledger.config.Settings` reads these variables. It has a field for a variable only once code uses that field by name, so each step adds the fields it uses. A secret has no default. A secret that a process is not given, or is given empty, is `None`, and the code that uses it fails.
+Each process reads its own settings class in `portfolio_ledger.config`: `MigrationSettings`, `ApiSettings` or `WorkerSettings`.
+- A class is made of groups, and each group is a class of its own, such as `DatabaseSettings`. A group's variables are named `PORTLED_<GROUP>__<FIELD>`.
+- A class has a field only once code uses that field by name, so each step adds the fields it uses.
+- A setting without a default must be given. A process that lacks one stops at start, and a value given empty counts as not given. The error names the missing field, but never quotes a value it was given.
+- An optional secret, such as `ANTHROPIC_API_KEY`, is `None` when it is not given.
 
 ## Database roles
 
@@ -141,6 +145,8 @@ git config core.hooksPath .githooks
 - **What it leaves to CI.** The integration and acceptance tests need PostgreSQL, so only CI runs them.
 - **What it checks.** The working tree, not only the staged files, so an unstaged change can make it fail.
 - **Formatting.** It only checks formatting. Run `uv run --locked ruff format .` to fix it, then stage the result.
+  - In VS Code and Cursor, `.vscode/settings.json` makes the Ruff extension (`charliermarsh.ruff`) format Python and sort its imports on save. It reads `pyproject.toml`, so a saved file already passes the check. It overrides a user-level formatter such as Black, whose layout differs.
+  - The same file makes the Ruff and Mypy extensions run the versions in `.venv`, which `uv.lock` pins, instead of the copies they bundle. A bundled mypy can be older than Python 3.14's standard library and report, for example, that `uuid.uuid7` doesn't exist.
 - **Local uv.** It calls `uv`, which must be the [pinned version](#pinned-tool-versions). Another version refuses to run.
 
 ## Merging and cleaning up
@@ -227,8 +233,9 @@ Commit the reviewed report to `docs/reports/extraction-eval-<date>.md` by hand.
 ## Observability
 
 - **Logs.** Structured JSON goes to stdout, and Docker collects it.
-- **Fields.** `ts`, `level`, `event`, `request_id`, `route`, `status`, `duration_ms`, `owner_id`, `import_id`, `stage`, `reason`, and `usage` for model calls.
+- **Fields.** `ts`, `level`, `event`, `request_id`, `route`, `status`, `duration_ms`, `owner_id`, `import_id`, `stage`, `reason`, `exception`, and `usage` for model calls.
   - Every line has `ts` (ISO 8601, UTC), `level` and `event`.
   - `request_id` comes from the request being served (`portfolio_ledger.logging.REQUEST_ID`). The other fields are passed with `extra=`.
   - The formatter is `portfolio_ledger.logging.JsonFormatter`. It writes no tracebacks, because exception messages can quote document text. A failure is logged with its `reason` code.
+  - An exception that no handler catches is logged as `request.failed`, with `route`, `status` `500`, `reason` `internal_server_error` and the exception's class name in `exception`. The API answers it itself, so the server never logs a traceback for it.
 - **What is never logged.** Secrets, document text and model output ([security.md](security.md#logging-and-secrets)).

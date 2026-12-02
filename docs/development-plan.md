@@ -127,7 +127,7 @@ Two fixtures from [testing.md](testing.md#database-fixtures) need things that la
 - The request-ID middleware. It sets `portfolio_ledger.logging.REQUEST_ID`, the placeholder from step 0.2, for each request.
 - The `live_server` test fixture, which runs uvicorn in a background thread on a free port, for concurrency tests.
 
-**Files.** `api/app.py`, `api/errors.py`, `api/health.py`, `tests/integration/conftest.py`
+**Files.** `api/app.py`, `api/errors.py`, `api/health.py`, `api/request_id.py`, `common/ids.py`, `tests/integration/conftest.py`
 
 **Done when.** `tests/integration/api/test_health.py` shows `503` before migrations and `200` after.
 

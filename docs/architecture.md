@@ -34,7 +34,7 @@ There is one package, `src/portfolio_ledger/`. It is divided **by feature**. Ins
 ```
 src/portfolio_ledger/
   common/          PURE: ids (NewTypes, new_id = uuid7), decimals (context, parse, format), dates, errors, clock
-  config.py        Settings (pydantic-settings, PORTLED_ prefix)
+  config.py        one settings class per process, made of groups such as DatabaseSettings
   logging.py       JSON formatter + redaction filter
   db/              engine per role, unit of work (owner_transaction / system_transaction), declarative base
   migrations/      Alembic env, versions, helpers (enable_owner_rls, grants)
@@ -185,4 +185,4 @@ Readers are chosen by format, through a small registry. They are plain functions
 
 ## Configuration overview
 
-All settings come from environment variables prefixed with `PORTLED_`. Each process gets its own database URL and role. Provider credentials such as `ANTHROPIC_API_KEY` are configured outside the image. The full list is in [operations.md](operations.md#environment-variables).
+All settings come from environment variables prefixed with `PORTLED_`. Each process reads its own settings class, and is given the database user and password of its own role. Provider credentials such as `ANTHROPIC_API_KEY` are configured outside the image. The full list is in [operations.md](operations.md#environment-variables).

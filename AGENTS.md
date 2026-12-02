@@ -96,7 +96,7 @@ The full standard, with its reasons, is in `docs/engineering-practices.md`. In s
 
 - **No unused code.**
   - Write a class, function, constant, field or setting only when this step's application code or tests use it. Code that nothing references doesn't stay.
-  - A use means the name itself appears in application code or a test. A generic loop, `getattr` or a list of names doesn't count. For example, a `Settings` field exists only once some code reads that field by name. A docs table that lists a variable doesn't make its field needed.
+  - A use means the name itself appears in application code or a test. A generic loop, `getattr` or a list of names doesn't count. For example, a field of a settings class such as `ApiSettings` exists only once some code reads that field by name. A docs table that lists a variable doesn't make its field needed.
   - Before you report, search for every name you added, fields included (`grep -rnw`). Application code or a test must reference it.
   - **Never delete a test on your own.** Don't remove code that a test uses either. If you think a test or the code it covers should go, stop and ask first.
 - **Layout.**
