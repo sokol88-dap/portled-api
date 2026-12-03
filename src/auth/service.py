@@ -16,6 +16,8 @@ from src.common.ids import OwnerId, new_id
 from src.db.uow import UnitOfWork
 
 _LOGIN_PATTERN = re.compile(r"[a-z0-9._-]{3,64}")
+# The longest password the sign-in form takes in full (docs/security.md#passwords).
+MAX_PASSWORD_LENGTH = 1024
 # Named by the naming convention in db/base.py.
 _LOGIN_TAKEN = "uq_users_login_normalized"
 
@@ -36,6 +38,13 @@ class InvalidLogin(UserAdministrationError):
 class EmptyPassword(UserAdministrationError):
     def __init__(self) -> None:
         super().__init__("the password must not be empty.")
+
+
+class PasswordTooLong(UserAdministrationError):
+    def __init__(self) -> None:
+        super().__init__(
+            f"the password must not be longer than {MAX_PASSWORD_LENGTH} characters."
+        )
 
 
 class LoginTaken(UserAdministrationError):
@@ -85,6 +94,8 @@ def create_user(
     login_normalized = normalize_login(login)
     if not password:
         raise EmptyPassword()
+    if len(password) > MAX_PASSWORD_LENGTH:
+        raise PasswordTooLong()
     user = NewUser(
         id=OwnerId(new_id()),
         login=login.strip(),

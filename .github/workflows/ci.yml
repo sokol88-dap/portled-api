@@ -46,8 +46,24 @@ jobs:
       - run: uv run --locked ruff check .
       - run: uv run --locked ruff format --check .
       - run: uv run --locked mypy src
+      - run: uv run --locked mypy tests
       - run: uv run --locked pyright
-      - run: uv run --locked pytest -n auto
+      # Measures coverage as it runs (docs/testing.md#coverage).
+      - run: uv run --locked pytest -n auto --cov --cov-report=term-missing:skip-covered
+      - name: Show test coverage in the job summary
+        # The run's page shows the total, and the modules it doesn't fully cover.
+        run: |
+          {
+            echo "### Test coverage: $(uv run --locked coverage report --format=total)%"
+            echo
+            echo "Lines and branches of \`src\` that the tests ran."
+            echo
+            echo "<details><summary>Modules not fully covered</summary>"
+            echo
+            uv run --locked coverage report --format=markdown --skip-covered
+            echo
+            echo "</details>"
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: actionlint
         run: >-
           docker run --rm --volume "$PWD:/repo" --workdir /repo

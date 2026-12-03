@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Portfolio Ledger</title>
+</head>
+<body>
+<main>
+<h1>Portfolio Ledger</h1>
+<p>Signed in as <strong>$login</strong>.</p>
+<form id="sign-out" method="post" action="/api/v1/auth/logout">
+<input type="hidden" name="_csrf" value="$csrf_token">
+<button type="submit">Sign out</button>
+</form>
+<p id="sign-out-failed" role="alert" hidden></p>
+</main>
+<script src="/static/login.js"></script>
+</body>
+</html>

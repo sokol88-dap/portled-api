@@ -82,7 +82,7 @@ Step <N.M> was started in an earlier session and isn't finished. Read git status
 ```text
 Stage <N> is finished. Check it before I close it:
 1. On an up-to-date main, run the checks from AGENTS.md and every Done when test of the steps in Stage <N>. List each one as pass or fail.
-2. Rebuild and restart the Compose stack with docker compose up --build -d. Run the Stage <N> demo from docs/development-plan.md#stage-demos and show me the output. Stages 0 and 4 have no demo: for those, show the readiness check instead. For Stage 3, use PORTLED_EXTRACTION_MODEL=controlled unless I say otherwise. If the demo users already exist, use new logins. Never run docker compose down -v: it deletes the database.
+2. Rebuild and restart the Compose stack with docker compose up --build -d. Run the Stage <N> demo from docs/development-plan.md#stage-demos and show me the output. Stages 0 and 4 have no demo: for those, show the readiness check instead. For Stage 3, use PORTLED_EXTRACTION__MODEL=controlled unless I say otherwise. If the demo users already exist, use new logins. Never run docker compose down -v: it deletes the database.
 3. Compare the docs with what was built. Fix every doc that is now wrong, and list the fixes.
 4. Set the stage's row in the docs/README.md status table to "Done", and update "Plan status" in docs/development-plan.md.
 5. List anything that was pushed to a later step.
@@ -731,7 +731,7 @@ Focus:
 - Each fixture gets recorded controlled-model responses. One unit test checks all of them against DocumentDraft.
 - No bank-specific code paths: nothing in the pipeline branches on a bank name or a file name.
 - Write test_a07_unfamiliar_layouts.py and the import variant of test_a05_backfill_adoption.py.
-- Then run the Stage 3 demo against Compose with PORTLED_EXTRACTION_MODEL=controlled, and show me the output. A real-model run costs money, so ask me before doing one.
+- Then run the Stage 3 demo against Compose with PORTLED_EXTRACTION__MODEL=controlled, and show me the output. A real-model run costs money, so ask me before doing one.
 ```
 
 ### Stage 4 — Build and acceptance

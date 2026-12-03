@@ -27,6 +27,32 @@ def envelope(
     return {"error": {"reason": reason, "message": message, "fields": list(fields)}}
 
 
+class ApiError(Exception):
+    """An error answered with the envelope and a reason code from
+    docs/api.md#reason-codes."""
+
+    def __init__(
+        self,
+        status: HTTPStatus,
+        reason: str,
+        message: str,
+        headers: Mapping[str, str] | None = None,
+    ) -> None:
+        super().__init__(reason)
+        self.status = status
+        self.reason = reason
+        self.message = message
+        self.headers = headers
+
+
+async def api_error(_request: Request, error: ApiError) -> JSONResponse:
+    return JSONResponse(
+        envelope(error.reason, error.message),
+        status_code=error.status,
+        headers=error.headers,
+    )
+
+
 def status_error(
     status: HTTPStatus, headers: Mapping[str, str] | None = None
 ) -> JSONResponse:

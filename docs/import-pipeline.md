@@ -60,10 +60,10 @@ stateDiagram-v2
 - **Heartbeat.** While working, the worker renews its lease with `UPDATE … SET lease_expires_at = … WHERE id = :id AND lease_token = :token`. If that updates zero rows, the lease is lost and the worker abandons the job without writing anything else.
 - **Recovery.** A worker that dies leaves its lease to expire. Another worker can then claim the job and resume it from the first unfinished chunk (A10).
 - **Retries.**
-  - A technical error (a provider 5xx, a timeout, a lost connection) sets `next_attempt_at` with exponential backoff, up to `PORTLED_WORKER_MAX_ATTEMPTS` (default 3).
+  - A technical error (a provider 5xx, a timeout, a lost connection) sets `next_attempt_at` with exponential backoff, up to `PORTLED_JOBS__MAX_ATTEMPTS` (default 3).
   - More than 5 claims without progress fail the job with `worker_retries_exhausted`.
   - Permanent reading errors fail immediately.
-- **Defaults:** `PORTLED_WORKER_LEASE_SECONDS=120` and `PORTLED_WORKER_POLL_SECONDS=2`.
+- **Defaults:** `PORTLED_JOBS__LEASE_SECONDS=120` and `PORTLED_JOBS__POLL_SECONDS=2`.
 
 ## Intake and the file store
 
@@ -165,7 +165,7 @@ class DocumentDraft(BaseModel):
 
 ```python
 extraction_agent = Agent(
-    model,                       # from PORTLED_EXTRACTION_MODEL
+    model,                       # from PORTLED_EXTRACTION__MODEL
     output_type=DocumentDraft,
     deps_type=ExtractionDeps,
     instructions=INSTRUCTIONS_V1,  # versioned text in imports/extraction/instructions.py
@@ -198,10 +198,10 @@ The default model is **Claude Opus 5.5** through PydanticAI's Anthropic provider
 
 | Setting | Default | Notes |
 |---|---|---|
-| `PORTLED_EXTRACTION_MODEL` | `anthropic:claude-opus-5-5` | A PydanticAI model string. The special value `controlled` selects the CI model. |
-| `PORTLED_EXTRACTION_EFFORT` | `high` | Sent as `output_config.effort`. Claude Opus 5.5 defaults to `medium` when effort is not set, so the project sets it explicitly. Step 4.3's evaluation decides the final value. |
-| `PORTLED_EXTRACTION_MAX_TOKENS` | `16000` | Per chunk. Raise it only together with streaming. |
-| `PORTLED_EXTRACTION_REFUSAL_FALLBACK` | `true` | Enables Anthropic's server-side refusal fallback (see below). |
+| `PORTLED_EXTRACTION__MODEL` | `anthropic:claude-opus-5-5` | A PydanticAI model string. The special value `controlled` selects the CI model. |
+| `PORTLED_EXTRACTION__EFFORT` | `high` | Sent as `output_config.effort`. Claude Opus 5.5 defaults to `medium` when effort is not set, so the project sets it explicitly. Step 4.3's evaluation decides the final value. |
+| `PORTLED_EXTRACTION__MAX_TOKENS` | `16000` | Per chunk. Raise it only together with streaming. |
+| `PORTLED_EXTRACTION__REFUSAL_FALLBACK` | `true` | Enables Anthropic's server-side refusal fallback (see below). |
 | `ANTHROPIC_API_KEY` | — | Provided from outside, never committed or baked into the image. |
 
 **API constraints for Claude Opus 5.5** (checked against the current Anthropic API reference):
@@ -212,7 +212,7 @@ The default model is **Claude Opus 5.5** through PydanticAI's Anthropic provider
   - If it does not, wrap the type as `NativeOutput(DocumentDraft)`. That still satisfies the spec's `output_type` requirement.
   - Keep `DocumentDraft` flat so that it fits the limits on structured-output schema complexity.
 - **Refusals.** A refusal comes back as HTTP 200 with `stop_reason: "refusal"`. Check `stop_reason` before reading the content.
-  - With `PORTLED_EXTRACTION_REFUSAL_FALLBACK=true`, requests send the beta `server-side-fallback-2026-07-01` with `fallbacks: "default"`, passed through PydanticAI's extra request body or headers settings.
+  - With `PORTLED_EXTRACTION__REFUSAL_FALLBACK=true`, requests send the beta `server-side-fallback-2026-07-01` with `fallbacks: "default"`, passed through PydanticAI's extra request body or headers settings.
   - A refusal that survives the fallback fails the attempt with `model_refused`.
 - **Prompt caching.** The cache matches on a prefix, in the order tools → system → messages.
   - Keep the tool definitions and `INSTRUCTIONS_V1` byte-identical across chunks: no timestamps or IDs in them, and tools always in the same order.
@@ -221,7 +221,7 @@ The default model is **Claude Opus 5.5** through PydanticAI's Anthropic provider
 
 ### Controlled model in CI
 
-In CI, `PORTLED_EXTRACTION_MODEL=controlled` selects a PydanticAI `FunctionModel` built in `imports/extraction/controlled.py` ([ADR-0012](decisions/0012-controlled-model-in-ci.md)). It:
+In CI, `PORTLED_EXTRACTION__MODEL=controlled` selects a PydanticAI `FunctionModel` built in `imports/extraction/controlled.py` ([ADR-0012](decisions/0012-controlled-model-in-ci.md)). It:
 1. reads a `document-key: <sha256>#<chunk_no>` marker from the prompt
 2. optionally calls `read_fragments` once, so that the tool path is exercised
 3. returns the recorded `DocumentDraft` JSON from `PORTLED_CONTROLLED_RESPONSES_DIR/<sha256>/<chunk_no>.json`

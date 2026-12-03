@@ -47,7 +47,10 @@ Fast tests cover the accounting rules. Routes, RLS and concurrency always use re
    - `api_uow` is a `UnitOfWork` on `api_engine`.
    - `single_connection_engine` signs in as `portled_api` with a pool of one connection, so consecutive transactions share one server session. The pool-reuse tests use it.
 5. **Isolation by owner, not by truncation.** Every test creates fresh users with random logins. `make_user("alice")` creates a user named `alice-<random>`, with a random password and the default `owner_settings`, and returns its `OwnerId`. It calls `create_user` in `auth/service.py`, the service behind `users create`, so test users are made as an administrator makes them. Row policies keep the users' data apart. xdist workers never collide, and tables are not truncated between tests.
-6. **The app.** `api_settings` points the API at this worker's database as `portled_api`. A route test builds the app with `create_app(api_settings)` and calls it through `TestClient`.
+   - `make_credentials("alice")` makes a user the same way and returns its `OwnerId`, login and password, for tests that sign in.
+6. **The app.** `api_settings` points the API at this worker's database as `portled_api`, with a random secret key, served over HTTPS at `https://ledger.example`. `local_api_settings` is the same API in local HTTP mode at `http://127.0.0.1:8000`. A route test builds the app with `create_app(api_settings)` and calls it through `TestClient`.
+   - **`clock`.** A `FixedClock` that starts at 2026-12-01 09:00 UTC. A test that needs time to pass calls `clock.advance(...)`, never `sleep`.
+   - **`browser` and `open_browser`.** A `Browser` is a `TestClient` on `create_app(settings, clock)` at the settings' public URL. It keeps cookies, reads the hidden `_csrf` from `GET /login` (`form_token()`, `sign_in()`, `sign_out()`) and doesn't follow redirects. Each browser has a random address from `2001:db8::/32`, so the per-address sign-in limit that one test reaches never refuses another's sign-ins. `open_browser()` opens another one, `open_browser(local_api_settings)` one in local HTTP mode.
    - **`live_server`.** Concurrency tests need real parallel connections, so this fixture starts uvicorn in a background thread on a free port, and returns the base URL.
    - The socket listens before the thread starts. A request sent at once waits in the backlog until uvicorn accepts it, so nothing polls for startup.
 7. **Worker in process.** `run_worker_until(stage, job_id)` runs the worker loop in a thread with the controlled model, until the job reaches the given stage.
@@ -70,6 +73,19 @@ PORTLED_SMOKE_BASE_URL=http://127.0.0.1:8000 uv run --locked pytest -m smoke tes
 ```
 
 CI runs the same commands ([operations.md](operations.md#ci-workflow)).
+
+### Coverage
+
+CI measures which lines and branches of `src` the tests run, with `coverage` through `pytest-cov`. The total, such as `Test coverage: 97.1%`, heads the job summary of the `checks` job, on the workflow run's page in GitHub. A table of the modules not fully covered follows it, folded.
+
+- **What counts.** Only `src`, never the tests. Branches count as well as lines. Child Python processes are measured too (`patch = ["subprocess"]`), so the migrations count: the test database is migrated by `alembic upgrade` in a child process.
+- **The settings** are in `[tool.coverage.run]` and `[tool.coverage.report]` in `pyproject.toml`.
+- **No minimum.** A lower total doesn't fail CI. It shows what the tests leave unrun.
+- **Locally**, coverage adds time, so a plain `pytest` doesn't measure it. Ask for it with `--cov`:
+
+  ```bash
+  uv run --locked pytest -n auto --cov --cov-report=term-missing:skip-covered
+  ```
 
 ## Acceptance matrix
 

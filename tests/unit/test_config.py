@@ -8,6 +8,7 @@ from pydantic import BaseModel, ValidationError
 
 from src.config import (
     ApiSettings,
+    CliSettings,
     MigrationSettings,
     ProcessSettings,
     WorkerSettings,
@@ -24,18 +25,43 @@ DATABASE_VARIABLES = [
 # lists them.
 DOCUMENTED_VARIABLES: dict[type[ProcessSettings], list[str]] = {
     MigrationSettings: DATABASE_VARIABLES,
-    ApiSettings: [*DATABASE_VARIABLES, "PORTLED_MAX_UPLOAD_BYTES"],
+    CliSettings: DATABASE_VARIABLES,
+    ApiSettings: [
+        *DATABASE_VARIABLES,
+        "PORTLED_SECRET_KEY",
+        "PORTLED_PUBLIC_URL",
+        "PORTLED_TRUSTED_PROXIES",
+        "PORTLED_MAX_UPLOAD_BYTES",
+        "PORTLED_SESSION__TTL_SECONDS",
+        "PORTLED_SESSION__IDLE_SECONDS",
+        "PORTLED_LOGIN_THROTTLE__MAX_FAILURES_PER_LOGIN",
+        "PORTLED_LOGIN_THROTTLE__MAX_FAILURES_PER_IP",
+        "PORTLED_LOGIN_THROTTLE__WINDOW_SECONDS",
+    ],
     WorkerSettings: ["ANTHROPIC_API_KEY"],
 }
-PROCESSES_WITH_A_DATABASE: list[type[MigrationSettings | ApiSettings]] = [
+type ProcessWithADatabase = MigrationSettings | CliSettings | ApiSettings
+PROCESSES_WITH_A_DATABASE: list[type[ProcessWithADatabase]] = [
     MigrationSettings,
+    CliSettings,
     ApiSettings,
 ]
+# Settings that must be positive, or they would turn a limit off.
+POSITIVE_VARIABLES = [
+    "PORTLED_SESSION__TTL_SECONDS",
+    "PORTLED_SESSION__IDLE_SECONDS",
+    "PORTLED_LOGIN_THROTTLE__MAX_FAILURES_PER_LOGIN",
+    "PORTLED_LOGIN_THROTTLE__MAX_FAILURES_PER_IP",
+    "PORTLED_LOGIN_THROTTLE__WINDOW_SECONDS",
+]
 NOT_A_REAL_SECRET = "not-a-real-secret"
-# What Compose gives a process for its role: the user and the password.
+NOT_A_REAL_SECRET_KEY = "not-a-real-secret-key-but-long-enough-for-one"
+# What Compose gives a process: the user and the password of its role, and to the
+# API also the secret key, which the other processes ignore.
 ROLE = {
     "PORTLED_DATABASE__USER": "portled_api",
     "PORTLED_DATABASE__PASSWORD": NOT_A_REAL_SECRET,
+    "PORTLED_SECRET_KEY": NOT_A_REAL_SECRET_KEY,
 }
 
 
@@ -93,6 +119,18 @@ def test_defaults_match_operations_md(monkeypatch: pytest.MonkeyPatch) -> None:
         "portled",
     )
     assert settings.max_upload_bytes == 26_214_400
+    assert settings.public_url == "http://127.0.0.1:8000"
+    assert settings.trusted_proxies == ""
+    assert (settings.session.ttl_seconds, settings.session.idle_seconds) == (
+        28_800,
+        1_800,
+    )
+    throttle = settings.login_throttle
+    assert (
+        throttle.max_failures_per_login,
+        throttle.max_failures_per_ip,
+        throttle.window_seconds,
+    ) == (5, 30, 900)
 
 
 def test_prefixed_variable_is_read(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -122,10 +160,38 @@ def test_group_variables_are_read(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
+def test_a_group_variable_leaves_the_rest_of_its_group_at_the_defaults(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    set_environment(monkeypatch, {**ROLE, "PORTLED_SESSION__IDLE_SECONDS": "600"})
+
+    session = ApiSettings().session
+
+    assert (session.ttl_seconds, session.idle_seconds) == (28_800, 600)
+
+
+@pytest.mark.parametrize("settings_class", DOCUMENTED_VARIABLES)
+def test_related_settings_form_a_group(settings_class: type[ProcessSettings]) -> None:
+    """Settings of one concern share a group, not a prefix of flat names
+    (docs/decisions/0016-settings-groups.md). Two flat fields that start with
+    the same word are such a family."""
+    flat_fields = [
+        name
+        for name, field in settings_class.model_fields.items()
+        if not (
+            isinstance(field.annotation, type)
+            and issubclass(field.annotation, BaseModel)
+        )
+    ]
+    first_words = [name.partition("_")[0] for name in flat_fields]
+
+    assert len(set(first_words)) == len(first_words), flat_fields
+
+
 @pytest.mark.parametrize("settings_class", PROCESSES_WITH_A_DATABASE)
 def test_database_password_is_read_and_hidden(
     monkeypatch: pytest.MonkeyPatch,
-    settings_class: type[MigrationSettings | ApiSettings],
+    settings_class: type[ProcessWithADatabase],
 ) -> None:
     set_environment(monkeypatch, ROLE)
 
@@ -139,7 +205,7 @@ def test_database_password_is_read_and_hidden(
 @pytest.mark.parametrize("missing", ["user", "password"])
 def test_process_without_its_role_stops_at_start(
     monkeypatch: pytest.MonkeyPatch,
-    settings_class: type[MigrationSettings | ApiSettings],
+    settings_class: type[ProcessWithADatabase],
     missing: str,
 ) -> None:
     set_environment(monkeypatch, ROLE)
@@ -193,3 +259,93 @@ def test_empty_anthropic_api_key_counts_as_not_given(
     monkeypatch.setenv("ANTHROPIC_API_KEY", "")
 
     assert WorkerSettings().anthropic_api_key is None
+
+
+def test_secret_key_is_read_and_hidden(monkeypatch: pytest.MonkeyPatch) -> None:
+    set_environment(monkeypatch, ROLE)
+
+    settings = ApiSettings()
+
+    assert settings.secret_key.get_secret_value() == NOT_A_REAL_SECRET_KEY
+    assert NOT_A_REAL_SECRET_KEY not in repr(settings)
+
+
+def test_api_without_a_secret_key_stops_at_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    set_environment(monkeypatch, ROLE)
+    monkeypatch.delenv("PORTLED_SECRET_KEY")
+
+    with pytest.raises(ValidationError, match="secret_key"):
+        ApiSettings()
+
+
+def test_a_short_secret_key_is_rejected_without_being_shown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    set_environment(monkeypatch, {**ROLE, "PORTLED_SECRET_KEY": "too-short-7f3a9c"})
+
+    with pytest.raises(ValidationError, match="secret_key") as error:
+        ApiSettings()
+
+    assert "too-short-7f3a9c" not in str(error.value)
+
+
+@pytest.mark.parametrize(
+    ("public_url", "local_http_mode"),
+    [
+        ("https://ledger.example", False),
+        ("http://127.0.0.1:8000", True),
+        ("http://localhost:8000", True),
+        ("http://[::1]:8000", True),
+    ],
+)
+def test_the_public_url_is_https_or_loopback_http(
+    monkeypatch: pytest.MonkeyPatch, public_url: str, local_http_mode: bool
+) -> None:
+    set_environment(monkeypatch, {**ROLE, "PORTLED_PUBLIC_URL": public_url})
+
+    assert ApiSettings().local_http_mode is local_http_mode
+
+
+@pytest.mark.parametrize(
+    "public_url",
+    [
+        "http://ledger.example",
+        "http://192.168.1.20:8000",
+        "http://127.0.0.1.example:8000",
+        "ftp://127.0.0.1",
+        "127.0.0.1:8000",
+        "https:",
+        "https://",
+        "https://ledger.example:not-a-port",
+        "http://127.0.0.1:99999",
+    ],
+)
+def test_any_other_public_url_stops_the_api_at_start(
+    monkeypatch: pytest.MonkeyPatch, public_url: str
+) -> None:
+    set_environment(monkeypatch, {**ROLE, "PORTLED_PUBLIC_URL": public_url})
+
+    with pytest.raises(ValidationError, match="public_url"):
+        ApiSettings()
+
+
+def test_the_cli_needs_no_secret_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    set_environment(monkeypatch, ROLE)
+    monkeypatch.delenv("PORTLED_SECRET_KEY")
+
+    assert CliSettings().database.user == "portled_api"
+
+
+@pytest.mark.parametrize("variable", POSITIVE_VARIABLES)
+@pytest.mark.parametrize("value", ["0", "-1"])
+def test_a_limit_or_lifetime_that_is_not_positive_stops_the_api_at_start(
+    monkeypatch: pytest.MonkeyPatch, variable: str, value: str
+) -> None:
+    set_environment(monkeypatch, {**ROLE, variable: value})
+    # Pydantic names a field of a group as group.field.
+    field_path = variable.removeprefix("PORTLED_").lower().replace("__", ".")
+
+    with pytest.raises(ValidationError, match=field_path):
+        ApiSettings()

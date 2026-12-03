@@ -19,8 +19,9 @@ READY = (200, {"status": "ready"})
 STARTING = (503, {"status": "starting"})
 
 
-def api_client(database: DatabaseSettings) -> TestClient:
-    return TestClient(create_app(ApiSettings(database=database)))
+def api_client(settings: ApiSettings, database: DatabaseSettings) -> TestClient:
+    """The app with ``settings``, on ``database`` instead."""
+    return TestClient(create_app(settings.model_copy(update={"database": database})))
 
 
 def readiness(client: TestClient) -> tuple[int, object]:
@@ -29,9 +30,10 @@ def readiness(client: TestClient) -> tuple[int, object]:
 
 
 def test_ready_is_503_before_migrations_and_200_after(
-    unmigrated_database: WorkerDatabase,
+    api_settings: ApiSettings, unmigrated_database: WorkerDatabase
 ) -> None:
-    with api_client(unmigrated_database.settings_for("portled_api")) as client:
+    database = unmigrated_database.settings_for("portled_api")
+    with api_client(api_settings, database) as client:
         before = readiness(client)
         unmigrated_database.migrate()
         after = readiness(client)
@@ -41,7 +43,7 @@ def test_ready_is_503_before_migrations_and_200_after(
 
 
 def test_ready_is_503_when_the_schema_is_newer_than_the_package(
-    unmigrated_database: WorkerDatabase,
+    api_settings: ApiSettings, unmigrated_database: WorkerDatabase
 ) -> None:
     # As when an older image serves a database that a newer image migrated.
     unmigrated_database.migrate()
@@ -52,13 +54,16 @@ def test_ready_is_503_when_the_schema_is_newer_than_the_package(
         connection.execute(text("UPDATE alembic_version SET version_num = '9999'"))
     migrator.dispose()
 
-    with api_client(unmigrated_database.settings_for("portled_api")) as client:
+    database = unmigrated_database.settings_for("portled_api")
+    with api_client(api_settings, database) as client:
         status = readiness(client)
 
     assert status == STARTING
 
 
-def test_ready_is_503_when_the_database_cannot_be_reached() -> None:
+def test_ready_is_503_when_the_database_cannot_be_reached(
+    api_settings: ApiSettings,
+) -> None:
     # A socket that is bound but not listening refuses every connection.
     with socket.socket() as closed_port:
         closed_port.bind(("127.0.0.1", 0))
@@ -70,7 +75,7 @@ def test_ready_is_503_when_the_database_cannot_be_reached() -> None:
             password=SecretStr("unused"),
         )
 
-        with api_client(database) as client:
+        with api_client(api_settings, database) as client:
             status = readiness(client)
 
     assert status == STARTING

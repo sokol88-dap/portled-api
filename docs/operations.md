@@ -18,22 +18,22 @@ This document covers configuration, local runtime, the Docker image, upgrades an
 | `PORTLED_DATABASE__HOST` / `__PORT` / `__NAME` | `migrate`, `api`, CLI, `worker` | `db` / `5432` / `portled` | no |
 | `PORTLED_DATABASE__USER` | `migrate`, `api`, CLI, `worker` | The process's own role: `portled_migrator`, `portled_api` or `portled_worker`. No default. | no |
 | `PORTLED_DATABASE__PASSWORD` | `migrate`, `api`, CLI, `worker` | That role's password. Compose sets it from `PORTLED_DB_PASSWORD`. No default. | yes |
-| `PORTLED_SECRET_KEY` | `api` | 32+ random bytes, base64. Generate with `python -c "import secrets;print(secrets.token_urlsafe(48))"` | yes |
-| `PORTLED_PUBLIC_URL` | `api` | `http://127.0.0.1:8000`. A loopback HTTP URL turns on local mode. | no |
-| `PORTLED_TRUSTED_PROXIES` | `api` | empty | no |
+| `PORTLED_SECRET_KEY` | `api` | 32+ random bytes, base64. Generate with `python -c "import secrets;print(secrets.token_urlsafe(48))"`. Shorter than 32 characters stops the API at start. The CLI doesn't need it. | yes |
+| `PORTLED_PUBLIC_URL` | `api` | `http://127.0.0.1:8000`. A loopback HTTP URL turns on local mode. Any other `http://` URL stops the API at start, and so does one without a host or with a port that isn't valid. Compose passes it as optional, so an empty value keeps the default. | no |
+| `PORTLED_TRUSTED_PROXIES` | `api` | empty. Comma-separated addresses or networks, such as `10.0.0.2,172.18.0.0/16`, whose `X-Forwarded-For` names the client. Empty trusts none. | no |
 | `PORTLED_FILES_DIR` | `api`, `worker` | `/var/lib/portled/files` | no |
 | `PORTLED_MAX_UPLOAD_BYTES` | `api` | `26214400` (25 MB) | no |
-| `PORTLED_SESSION_TTL_SECONDS` / `PORTLED_SESSION_IDLE_SECONDS` | `api` | `28800` / `1800` | no |
-| `PORTLED_TOKEN_DEFAULT_TTL_DAYS` / `PORTLED_TOKEN_MAX_TTL_DAYS` | `api` | `90` / `365` | no |
-| `PORTLED_LOGIN_MAX_FAILURES_PER_LOGIN` / `_PER_IP` / `PORTLED_LOGIN_WINDOW_SECONDS` | `api` | `5` / `30` / `900` | no |
-| `PORTLED_EXTRACTION_MODEL` | `worker` | `anthropic:claude-opus-5-5` (`controlled` in CI) | no |
-| `PORTLED_EXTRACTION_EFFORT` | `worker` | `high` | no |
-| `PORTLED_EXTRACTION_MAX_TOKENS` | `worker` | `16000` | no |
-| `PORTLED_EXTRACTION_REFUSAL_FALLBACK` | `worker` | `true` | no |
+| `PORTLED_SESSION__TTL_SECONDS` / `PORTLED_SESSION__IDLE_SECONDS` | `api` | `28800` / `1800`. Zero or less stops the API at start. | no |
+| `PORTLED_TOKEN__DEFAULT_TTL_DAYS` / `PORTLED_TOKEN__MAX_TTL_DAYS` | `api` | `90` / `365` | no |
+| `PORTLED_LOGIN_THROTTLE__MAX_FAILURES_PER_LOGIN` / `__MAX_FAILURES_PER_IP` / `__WINDOW_SECONDS` | `api` | `5` / `30` / `900`. Zero or less stops the API at start, because it would turn the limit off. | no |
+| `PORTLED_EXTRACTION__MODEL` | `worker` | `anthropic:claude-opus-5-5` (`controlled` in CI) | no |
+| `PORTLED_EXTRACTION__EFFORT` | `worker` | `high` | no |
+| `PORTLED_EXTRACTION__MAX_TOKENS` | `worker` | `16000` | no |
+| `PORTLED_EXTRACTION__REFUSAL_FALLBACK` | `worker` | `true` | no |
 | `PORTLED_CONTROLLED_RESPONSES_DIR` | `worker` (CI only) | `/fixtures/model_responses` | no |
 | `ANTHROPIC_API_KEY` | `worker` | — | yes |
 | `PORTLED_OCR_LANGUAGES` | `worker` | `eng+rus+kat` | no |
-| `PORTLED_WORKER_LEASE_SECONDS` / `_POLL_SECONDS` / `_MAX_ATTEMPTS` | `worker` | `120` / `2` / `3` | no |
+| `PORTLED_JOBS__LEASE_SECONDS` / `__POLL_SECONDS` / `__MAX_ATTEMPTS` | `worker` | `120` / `2` / `3` | no |
 | `PORTLED_LOG_LEVEL` | all | `INFO` | no |
 
 Every process reads the same `PORTLED_DATABASE__*` variables, and each one signs in as its own role. In Compose the three login roles share one password, `PORTLED_DB_PASSWORD`, so `.env` holds only two secrets: that one and the superuser's.
@@ -43,8 +43,13 @@ Every process reads the same `PORTLED_DATABASE__*` variables, and each one signs
 
 Options such as `sslmode` come from libpq's own variables, for example `PGSSLMODE`.
 
-Each process reads its own settings class in `src.config`: `MigrationSettings`, `ApiSettings` or `WorkerSettings`.
-- A class is made of groups, and each group is a class of its own, such as `DatabaseSettings`. A group's variables are named `PORTLED_<GROUP>__<FIELD>`.
+Each process reads its own settings class in `src.config`: `MigrationSettings`, `ApiSettings`, `WorkerSettings`, or `CliSettings` for `users create` and `users disable`, which need only the database.
+- An optional variable that Compose passes as `${VAR:-}` arrives empty when `.env` leaves it empty, and an empty value counts as not given, so the default applies.
+- A class is made of groups, and each group is a class of its own, such as `DatabaseSettings`. A group's variables are named `PORTLED_<GROUP>__<FIELD>` ([ADR-0016](decisions/0016-settings-groups.md)).
+  - **Two or more settings of one concern form a group.** The group is a model named `<Concern>Settings`, and the process's class has a field named after the concern. For example, the session lifetime and idle timeout are `ApiSettings.session`, a `SessionSettings`, read from `PORTLED_SESSION__TTL_SECONDS` and `PORTLED_SESSION__IDLE_SECONDS`.
+  - **A setting with no siblings stays flat**, as `PORTLED_SECRET_KEY` does.
+  - **Two flat fields of one class never start with the same word.** Such a pair is a family that belongs in a group, and `tests/unit/test_config.py` fails on it.
+  - A group variable that is left out, or given empty, keeps its default. The rest of its group is read as usual.
 - A class has a field only once code uses that field by name, so each step adds the fields it uses.
 - A setting without a default must be given. A process that lacks one stops at start, and a value given empty counts as not given. The error names the missing field, but never quotes a value it was given.
 - An optional secret, such as `ANTHROPIC_API_KEY`, is `None` when it is not given.
@@ -79,7 +84,7 @@ flowchart LR
 |---|---|---|---|---|
 | `db` | `postgres:18` (pinned by digest) | default | `pgdata:/var/lib/postgresql`, `deploy/postgres/initdb:/docker-entrypoint-initdb.d:ro`, `deploy/postgres/bootstrap-roles.sql:/opt/portled/bootstrap-roles.sql:ro` | none published |
 | `migrate` | project image | `alembic upgrade head` | — | — |
-| `api` | project image | the image's default: `uvicorn src.api.app:create_app --factory --host 0.0.0.0 --port 8000` | `originals:/var/lib/portled/files` | `127.0.0.1:8000:8000` |
+| `api` | project image | the image's default: `uvicorn src.api.app:create_app --factory --host 0.0.0.0 --port 8000 --no-proxy-headers` | `originals:/var/lib/portled/files` | `127.0.0.1:8000:8000` |
 | `worker` | project image | `document-import-worker`. Until step 3.2 it is a placeholder, `sleep infinity`, under `init: true` so that it stops at once. | `originals:/var/lib/portled/files` | — |
 
 - **Files.** The stack is `deploy/docker/compose.yaml`. Its relative paths start from its own folder, so it writes the mounts above as `../postgres/…` and the build context as `../..`, the repository root.
@@ -94,7 +99,7 @@ flowchart LR
   - `db` runs `pg_isready` over TCP (`--host=127.0.0.1`). While the initdb script runs, the server listens only on its socket, so `db` turns healthy only after the roles exist.
   - `api` has a container healthcheck that calls `/health/ready`.
 - **CI override.** `deploy/docker/compose.ci.yaml` changes two things:
-  - It sets `PORTLED_EXTRACTION_MODEL=controlled`.
+  - It sets `PORTLED_EXTRACTION__MODEL=controlled`.
   - It mounts `tests/fixtures/model_responses` read-only.
 
   The override doesn't change the image. The CI `image` job starts the stack with `docker compose up --no-build`, so Compose runs the image the job built ([CI workflow](#ci-workflow)).
@@ -121,7 +126,7 @@ docker compose run --rm migrate portfolio-ledger users list
 
 | Command | What it does |
 |---|---|
-| `users create <login>` | Creates an active user and its `owner_settings` row, then prints the normalised login ([security.md](security.md#passwords)). `--display-currency` and `--goal-currency` default to `USD`. `--spending-currency` and `--spending-country` are optional. It names any code that is missing from the ISO lists and creates nothing. |
+| `users create <login>` | Creates an active user and its `owner_settings` row, then prints the normalised login ([security.md](security.md#passwords)). The password must have 1 to 1024 characters. `--display-currency` and `--goal-currency` default to `USD`. `--spending-currency` and `--spending-country` are optional. It names any code that is missing from the ISO lists and creates nothing. |
 | `users disable <login>` | Sets `status` to `disabled`. Disabling a disabled user keeps the first `disabled_at`. |
 | `users list` | Prints one tab-separated line per user, after a header: login, status, `created_at` and `disabled_at`, in UTC. It never prints a hash. Run as `portled_api`, it fails with an error that says where to run it. |
 
@@ -144,9 +149,10 @@ Exit statuses, for scripts:
 ## Upgrading an existing database
 
 1. Back up the database and the originals volume (see below).
-2. Pull or build the new image.
-3. Run `docker compose run --rm migrate`. Alembic applies only the new revisions, as `portled_migrator`.
-4. Run `docker compose up -d api worker`. Readiness returns `503` until the schema matches the head shipped with the image, so an API on a new image never serves against an old schema.
+2. Compare your `.env` with the new `.env.example`, and add each variable it gains, keeping your existing passwords. A required variable that is missing stops every Compose command, `migrate` included. Step 1.3 adds `PORTLED_SECRET_KEY`. Generate it with `python3 -c "import secrets; print(secrets.token_urlsafe(48))"` and append it to `.env`.
+3. Pull or build the new image.
+4. Run `docker compose run --rm migrate`. Alembic applies only the new revisions, as `portled_migrator`.
+5. Run `docker compose up -d api worker`. Readiness returns `503` until the schema matches the head shipped with the image, so an API on a new image never serves against an old schema.
 
 Production upgrades only go forward. Downgrade scripts exist for development, but they are not a rollback strategy. To roll back, restore the backup.
 
@@ -186,7 +192,7 @@ docker compose exec db psql -U postgres portled
 git config core.hooksPath .githooks
 ```
 
-- **What it runs.** In order: `uv lock --check`, `ruff check`, `ruff format --check`, `mypy src`, `pyright` and `pytest tests/unit`. It stops at the first one that fails.
+- **What it runs.** In order: `uv lock --check`, `ruff check`, `ruff format --check`, `mypy src`, `mypy tests`, `pyright` and `pytest tests/unit`. It stops at the first one that fails.
 - **What it leaves to CI.** The integration and acceptance tests need PostgreSQL, so only CI runs them.
 - **What it checks.** The working tree, not only the staged files, so an unstaged change can make it fail.
 - **Formatting.** It only checks formatting. Run `uv run --locked ruff format .` to fix it, then stage the result.
@@ -217,8 +223,8 @@ git config core.hooksPath .githooks
 flowchart LR
     subgraph checks["job: checks (ubuntu, postgres:18 service)"]
         A["uv lock --check<br/>uv sync --locked --group dev"] --> B["ruff check<br/>ruff format --check"]
-        B --> C["mypy src<br/>pyright"]
-        C --> D["pytest<br/>(unit, integration, acceptance,<br/>PORTLED_REQUIRE_OCR_TESTS=1)"]
+        B --> C["mypy src<br/>mypy tests<br/>pyright"]
+        C --> D["pytest --cov<br/>(unit, integration, acceptance,<br/>PORTLED_REQUIRE_OCR_TESTS=1)<br/>job summary: test coverage"]
         D --> E["actionlint<br/>hadolint deploy/docker/Dockerfile"]
     end
     subgraph image["job: image"]
@@ -234,8 +240,9 @@ flowchart LR
 |---|---|
 | Dependencies | `uv lock --check`, then `uv sync --locked --group dev` |
 | Lint and format | `uv run --locked ruff check .` and `uv run --locked ruff format --check .` |
-| Types | `uv run --locked mypy src` and `uv run --locked pyright` |
-| Behaviour | `uv run --locked pytest` (PostgreSQL service, `-n auto`) |
+| Types | `uv run --locked mypy src`, `uv run --locked mypy tests` and `uv run --locked pyright` |
+| Behaviour | `uv run --locked pytest` (PostgreSQL service, `-n auto`, `--cov`) |
+| Test coverage | `uv run --locked coverage report`, written to the job summary: the total, then the modules not fully covered ([testing.md](testing.md#coverage)) |
 | Build files | `actionlint` and `hadolint deploy/docker/Dockerfile` at pinned versions |
 | Image | `docker build`, a Compose smoke test, a restart, and a persistence check |
 
@@ -260,7 +267,9 @@ Pin these at step 0.1, 0.6 or 0.7, using the release that is current at that tim
 | Python | `.python-version`, `requires-python` in `pyproject.toml`, the Ruff and mypy targets, Docker base image | 3.14. Image `python:3.14.10-slim-trixie@sha256:f57c4c23b985d95deea5bc5249e2f9c8a512b4cc9d5d3fd31900cbd2f5f0a604` (looked up 2026-12-02) |
 | uv | `[tool.uv] required-version`, the `uv_build` pin in `[build-system]`, `astral-sh/setup-uv` `version:`, `deploy/docker/Dockerfile` `COPY --from=ghcr.io/astral-sh/uv:<x.y.z>@<digest>` | 0.13.10 (released 2026-11-24). Image `ghcr.io/astral-sh/uv:0.13.10@sha256:a3ea1357342c1a4bf9a0c53a3deb1b55379aefa037338d8113d5771efa01774f` |
 | PostgreSQL | Compose `db` image, CI service image, `SERVER_IMAGE` in `tests/conftest.py` | 18.7. Image `postgres:18.7-trixie@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328` (looked up 2026-12-02) |
+| coverage, pytest-cov | `dev` group of `pyproject.toml`, locked in `uv.lock` | coverage 7.18.0 (released 2026-11-29) and pytest-cov 7.1.0 (released 2026-03-21), both looked up 2026-12-03. coverage ships wheels for CPython 3.14, and pytest-cov is pure Python. |
 | Pyright | `pyright[nodejs]` in the `dev` group of `pyproject.toml`, locked in `uv.lock` | 1.1.414 (released 2026-09-10, looked up 2026-12-02). The `nodejs` extra installs Node.js from `nodejs-wheel-binaries` 24.19.0, so no system Node.js is needed. Pylance 2026.4.1 bundles its own, older copy. |
+| python-multipart | `dependencies` in `pyproject.toml`, locked in `uv.lock` | 0.0.34 (released 2026-11-16, looked up 2026-12-02). FastAPI needs it to read form fields. It ships a pure-Python wheel and requires Python 3.11 or later. |
 | GitHub runner | `runs-on` of both jobs in `ci.yml`, `self-hosted-runner.labels` in `.github/actionlint.yaml` | `ubuntu-26.04`. Image version 20261122.9.1 ships PostgreSQL 18.7 (looked up 2026-12-02). |
 | actionlint | `ci.yml`, `checks` job | 1.7.12 (released 2026-03-30). Image `rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667` (looked up 2026-12-02) |
 | hadolint | `ci.yml`, `checks` job | 2.15.1 (released 2026-07-31). Image `hadolint/hadolint:v2.15.1@sha256:32dac94127fd60b7b7e3fbfc65e1383b9b5e25c9bfd7b8536de7a539fe68a12d` (looked up 2026-12-02). The image is amd64 only, so on an Apple silicon Mac add `--platform linux/amd64`. |
@@ -272,7 +281,7 @@ To move an action to a new release, look up the release's commit, never its tag 
 
 ## Model selection
 
-- `PORTLED_EXTRACTION_MODEL` takes any PydanticAI model string. The default is `anthropic:claude-opus-5-5`, with `PORTLED_EXTRACTION_EFFORT=high`.
+- `PORTLED_EXTRACTION__MODEL` takes any PydanticAI model string. The default is `anthropic:claude-opus-5-5`, with `PORTLED_EXTRACTION__EFFORT=high`.
 - The provider credentials go in `.env` (for example `ANTHROPIC_API_KEY`). They are never baked into the image.
 - To compare models or effort levels, run the extraction evaluation (below) for each candidate. Choose using accuracy, the number of manual edits, and cost per document.
 - Owners must turn on `allow_cloud_processing` before any external provider is called ([security.md](security.md#llm-data-handling-and-prompt-injection)).

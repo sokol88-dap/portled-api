@@ -76,14 +76,14 @@ How each principle maps onto the [layers](architecture.md#layering-and-the-purit
 
 ### Type annotations (PEP 484 and later)
 
-mypy runs with `strict = true` on `src` ([spec](../portfolio-ledger-spec-en.md#environment-and-checks)). Pyright runs in strict mode on `src` and `tests`. Pylance, the VS Code Python extension, is built on Pyright and reads the same `[tool.pyright]` table in `pyproject.toml`, so `uv run --locked pyright` reports what the editor shows.
+mypy runs with `strict = true` on `src`, the check the [spec](../portfolio-ledger-spec-en.md#environment-and-checks) names, and on `tests`, which the editor's Mypy extension checks too. Pyright runs in strict mode on `src` and `tests`. Pylance, the VS Code Python extension, is built on Pyright and reads the same `[tool.pyright]` table in `pyproject.toml`, so `uv run --locked pyright` reports what the editor shows.
 - Annotate every function, parameter and return, including `-> None`.
 - Use precise types. IDs are `NewType`s, closed sets are `Literal` or `Enum`, records are frozen dataclasses, and interfaces are `Protocol`s.
 - Parameters take abstract collection types from `collections.abc`, such as `Sequence` and `Mapping`. Return values use concrete types.
 - Write `X | None`, not `Optional[X]`. Use built-in generics such as `list[int]`.
 - Avoid `Any`. It is acceptable only at an untyped boundary, with a comment.
 - `cast()` and `# type: ignore[code]` each need a comment with the reason. A bare `# type: ignore` is never accepted.
-- Tests are annotated too. mypy checks only `src`, and Pyright checks the tests as well. Annotate an empty collection that a test fills (`seen: list[str] = []`), and end a `match` that isn't exhaustive with `case _:`.
+- Tests are annotated too, and both mypy and Pyright check them. mypy strict also rejects some patterns that Pyright accepts, such as returning a value typed `Any`, or reaching a name through a module that only imports it. Annotate an empty collection that a test fills (`seen: list[str] = []`), and end a `match` that isn't exhaustive with `case _:`.
 
 ### Python 3.14
 
@@ -124,8 +124,9 @@ Tests are written first and run against real PostgreSQL wherever the database ma
 | Import order | `ruff check`: `I` |
 | Common bug patterns, such as mutable defaults and `except` misuse | `ruff check`: `B` |
 | Modern syntax for Python 3.14 | `ruff check`: `UP` |
-| Complete and consistent annotations | `mypy` (strict, on `src`) and `pyright` (strict, on `src` and `tests`) |
+| Complete and consistent annotations | `mypy` and `pyright` (strict, on `src` and `tests`) |
 | Pure core, no `float` in core | `tests/unit/test_architecture.py` |
+| Settings of one concern form a group ([ADR-0016](decisions/0016-settings-groups.md)) | `tests/unit/test_config.py` |
 | Behaviour | `pytest` |
 | Domain names, SOLID, KISS, DRY, YAGNI, comments, docstrings | Review, with the `reviewing-code` skill |
 

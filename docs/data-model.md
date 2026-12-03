@@ -10,7 +10,7 @@ This document defines the physical PostgreSQL schema that implements the logical
 | IDs | `uuid` values in UUIDv7 format, generated in Python with `uuid.uuid7()`. The column default is `uuidv7()`. They are time-ordered, so they also work as the cursor tie-breaker ([ADR-0003](decisions/0003-uuidv7-ids.md)). |
 | Ownership | Every table that holds private data has `owner_id uuid NOT NULL REFERENCES users(id)`, `UNIQUE (owner_id, id)`, and row policies. |
 | References | References between private tables are **composite**. For example, `FOREIGN KEY (owner_id, account_id) REFERENCES accounts (owner_id, id)`. This applies to both legs of a transfer, to lot allocations and to evidence links. |
-| Indexes | Secondary indexes start with `owner_id`. The one documented exception is the worker claim index on `import_jobs (stage, lease_expires_at)`. |
+| Indexes | Secondary indexes start with `owner_id`. The documented exceptions are the worker claim index on `import_jobs (stage, lease_expires_at)` and `login_throttle (window_started_at)`, which holds no owner data and finds the keys whose window has ended. |
 | Quantities, amounts, prices | `NUMERIC(38,18)`: 20 integer digits and 18 decimals, which covers ETH down to wei. The API rejects input that would need more precision (`422 scale_exceeded`). Without that check, PostgreSQL would silently round it. |
 | Rates | `NUMERIC(12,8)` together with an explicit `rate_unit`. |
 | Dates | Business dates are `date`, the calendar date stated in the source. Timestamps are `timestamptz`, stored in UTC. |
@@ -41,7 +41,7 @@ The tables below show the full design. A table is created with only the columns 
 | `users` | `id`, `login`, `login_normalized` UNIQUE, `password_hash`, `status` (`active` \| `disabled`), `created_at`, `disabled_at` | `id` is the `owner_id`. The RLS policy compares `id`. |
 | `sessions` | `owner_id`, `id`, `secret_digest bytea` UNIQUE, `created_at`, `expires_at`, `last_seen_at`, `revoked_at` | Stores the SHA-256 of the cookie secret, never the secret itself. |
 | `api_tokens` | `owner_id`, `id`, `name`, `secret_digest bytea` UNIQUE, `created_at`, `expires_at`, `revoked_at`, `last_used_at` | The secret is shown once and only its digest is stored. |
-| `login_throttle` | PK `(scope, key_digest)`, `window_started_at`, `failures`, `blocked_until` | `scope` is `login` or `ip`. The key is stored as a digest. This is not owner data, so the table has no RLS; only the API role can change it. |
+| `login_throttle` | PK `(scope, key_digest)`, `window_started_at`, `failures` | `scope` is `login` or `ip`. The key is stored as an HMAC-SHA256 digest keyed with `PORTLED_SECRET_KEY`. `failures` counts the attempts in the window that haven't succeeded. An attempt is refused when its count passes the limit, so no separate "blocked until" column is kept ([security.md](security.md#rate-limiting)). This is not owner data, so the table has no RLS; only the API role can change it. |
 
 ### Catalog
 
@@ -178,7 +178,7 @@ Some lookups have to happen before an owner context exists: finding the user at 
 |---|---|---|
 | `auth_find_login(login_normalized text)` | `user_id, password_hash, status` | Exact match only, so it cannot be used to list users. `users disable` and sign-in use it. |
 | `auth_list_users()` | `login, status, created_at, disabled_at` | Every user, ordered by `login_normalized`, for `users list`. Never the password hash. Only `portled_migrator` may call it. |
-| `auth_resolve_session(digest bytea)` | `session_id, owner_id, expires_at` | Rejects a session that is revoked, past its absolute expiry or idle timeout, or whose user has `status <> 'active'`. |
+| `auth_resolve_session(digest bytea, checked_at timestamptz, idle_timeout interval)` | `session_id, owner_id, login, last_seen_at` | Rejects a session that is revoked, past its absolute expiry or idle timeout as of `checked_at`, or whose user has `status <> 'active'`. The API passes the time from its `Clock` and the idle timeout from `PORTLED_SESSION__IDLE_SECONDS`, so tests move time with `FixedClock`. `last_seen_at` lets the API write it at most once every 5 minutes. `login` saves a second query for the signed-in page and `GET /auth/me`. |
 | `auth_resolve_token(digest bytea)` | `token_id, owner_id` | Rejects a token that is revoked or expired, or whose user is not active. |
 | `claim_import_job(worker text, lease_seconds int)` | `job_id, owner_id, lease_token, lease_expires_at` | `FOR UPDATE SKIP LOCKED` on claimable stages whose lease has expired ([import-pipeline.md](import-pipeline.md#jobs-leases-and-retries)). |
 

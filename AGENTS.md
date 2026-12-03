@@ -73,6 +73,7 @@ uv sync --locked --group dev
 uv run --locked ruff check .
 uv run --locked ruff format --check .
 uv run --locked mypy src
+uv run --locked mypy tests      # the tests too, as the editor's Mypy extension checks them
 uv run --locked pyright           # strict, on src and tests: the problems Pylance shows in the editor
 uv run --locked pytest            # integration tests need Docker, or PORTLED_TEST_DATABASE__* and psql
 ```
@@ -93,7 +94,7 @@ The full standard, with its reasons, is in `docs/engineering-practices.md`. In s
 - **SOLID.** Routes, services, repositories and the pure core each have one job. The core depends on nothing outside it. Narrow `Protocol`s exist only where implementations really vary.
 - **KISS, DRY and YAGNI.** Write the simplest code that meets the **Done when**. Each rule lives in one place. Build nothing for a later step, and write no code that nothing uses (see "No unused code" below).
 - **PEP 8.** `ruff format` and `ruff check` decide layout, import order and the common bug patterns. Don't hand-format, and don't review what they already check.
-- **Types.** mypy (on `src`) and Pyright (on `src` and `tests`) run in strict mode. Annotate every function, and every empty collection a test fills. Avoid `Any`. Every `# type: ignore[code]` carries a reason.
+- **Types.** mypy and Pyright run in strict mode, each on `src` and `tests`. Annotate every function, and every empty collection a test fills. Avoid `Any`. Every `# type: ignore[code]` carries a reason.
 
 ## Code rules
 
@@ -102,6 +103,7 @@ The full standard, with its reasons, is in `docs/engineering-practices.md`. In s
   - A use means the name itself appears in application code or a test. A generic loop, `getattr` or a list of names doesn't count. For example, a field of a settings class such as `ApiSettings` exists only once some code reads that field by name. A docs table that lists a variable doesn't make its field needed.
   - Before you report, search for every name you added, fields included (`grep -rnw`). Application code or a test must reference it.
   - **Never delete a test on your own.** Don't remove code that a test uses either. If you think a test or the code it covers should go, stop and ask first.
+- **Settings.** Two or more settings of one concern form a group: a `<Concern>Settings` model, read from `PORTLED_<GROUP>__<FIELD>`. A setting with no siblings stays flat. `tests/unit/test_config.py` fails on two flat fields that start with the same word ([ADR-0016](docs/decisions/0016-settings-groups.md), [operations.md](docs/operations.md#environment-variables)).
 - **Layout.**
   - Follow `docs/architecture.md#source-layout`. Routes parse the request, call one service function and build the response.
   - Add a file or directory only when this step puts code in it. Never add empty modules, packages or directories for later steps.

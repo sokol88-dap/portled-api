@@ -3,10 +3,25 @@
 Each process has its own settings class, made of groups such as
 ``DatabaseSettings``. A process reads only its own class, so it never sees the
 settings of another process. A class has a field only while code uses it by name.
+
+Two or more settings of one concern form a group, and a setting with no siblings
+stays a flat field (docs/decisions/0016-settings-groups.md).
 """
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr
+from urllib.parse import urlsplit
+
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PositiveInt,
+    SecretStr,
+    field_validator,
+)
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+# The host names local HTTP mode serves (docs/security.md#sessions-and-cookies).
+LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
 
 class DatabaseSettings(BaseModel):
@@ -25,6 +40,23 @@ class DatabaseSettings(BaseModel):
     name: str = "portled"
     user: str
     password: SecretStr
+
+
+class SessionSettings(BaseModel):
+    """How long a browser session lasts (docs/security.md#sessions-and-cookies).
+    Zero or less would end every session at once."""
+
+    ttl_seconds: PositiveInt = 28_800
+    idle_seconds: PositiveInt = 1_800
+
+
+class LoginThrottleSettings(BaseModel):
+    """Failed sign-ins allowed per key in each fixed window
+    (docs/security.md#rate-limiting). Zero or less would turn a limit off."""
+
+    max_failures_per_login: PositiveInt = 5
+    max_failures_per_ip: PositiveInt = 30
+    window_seconds: PositiveInt = 900
 
 
 class ProcessSettings(BaseSettings):
@@ -54,12 +86,54 @@ class MigrationSettings(ProcessSettings):
     database: DatabaseSettings = Field(default=...)
 
 
-class ApiSettings(ProcessSettings):
-    """The ``api`` service, ``users create`` and ``users disable``, which sign in
-    as ``portled_api``."""
+class CliSettings(ProcessSettings):
+    """``users create`` and ``users disable``, which sign in as ``portled_api``.
+    They need only the database, never the API's secret key."""
 
     database: DatabaseSettings = Field(default=...)
+
+
+class ApiSettings(ProcessSettings):
+    """The ``api`` service, which signs in as ``portled_api``."""
+
+    database: DatabaseSettings = Field(default=...)
+    session: SessionSettings = Field(default_factory=SessionSettings)
+    login_throttle: LoginThrottleSettings = Field(default_factory=LoginThrottleSettings)
+    # Keys the CSRF tokens and the sign-in limit's digests. A short key could
+    # be guessed.
+    secret_key: SecretStr = Field(default=..., min_length=32)
+    # A loopback http:// URL turns on local HTTP mode.
+    public_url: str = "http://127.0.0.1:8000"
+    # The proxies whose X-Forwarded-For names the client, comma-separated
+    # addresses or networks (docs/security.md#rate-limiting).
+    trusted_proxies: str = ""
     max_upload_bytes: int = 26_214_400
+
+    @field_validator("public_url")
+    @classmethod
+    def _https_or_loopback_http(cls, public_url: str) -> str:
+        """Plain HTTP is allowed only on loopback, so session cookies never travel
+        unencrypted over a network. The URL must name a host, and a port only if
+        it is a valid one."""
+        url = urlsplit(public_url)
+        try:
+            # Reading the port checks it: a port that isn't a number from 0 to
+            # 65535 raises ValueError.
+            _ = url.port
+        except ValueError:
+            raise ValueError("has a port that isn't valid") from None
+        if not url.hostname:
+            raise ValueError("must name a host")
+        if url.scheme == "https" or (
+            url.scheme == "http" and url.hostname in LOOPBACK_HOSTS
+        ):
+            return public_url
+        raise ValueError("must be an https:// URL, or http:// on a loopback address")
+
+    @property
+    def local_http_mode(self) -> bool:
+        """Whether the API is served over plain HTTP on loopback."""
+        return urlsplit(self.public_url).scheme == "http"
 
 
 class WorkerSettings(ProcessSettings):

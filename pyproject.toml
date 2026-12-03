@@ -14,6 +14,7 @@ dependencies = [
     "psycopg[binary]==3.3.9",
     "pydantic==2.14.4",
     "pydantic-settings==2.16.3",
+    "python-multipart==0.0.34",
     "sqlalchemy==2.1.9",
     "typer==0.29.3",
     "uvicorn==0.55.0",
@@ -25,10 +26,12 @@ document-import-worker = "src.worker.main:main"
 
 [dependency-groups]
 dev = [
+    "coverage==7.18.0",
     "httpx2==2.17.0",
     "mypy==2.4.1",
     "pyright[nodejs]==1.1.414",
     "pytest==9.2.0",
+    "pytest-cov==7.1.0",
     "pytest-xdist==3.8.0",
     "ruff==0.17.6",
     "testcontainers==4.15.0",
@@ -75,6 +78,18 @@ venvPath = "."
 venv = ".venv"
 # As mypy_path: a test can name a fixture's type from tests/conftest.py.
 extraPaths = ["tests"]
+
+[tool.coverage.run]
+# The application, not the tests. Branches count as well as lines.
+source = ["src"]
+branch = true
+# The test database is migrated by `alembic upgrade` in a child process, and
+# some CLI tests run one too, so child Python processes are measured as well.
+patch = ["subprocess"]
+
+[tool.coverage.report]
+# The total in CI's job summary, such as 91.4.
+precision = 1
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

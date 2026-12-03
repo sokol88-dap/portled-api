@@ -19,7 +19,7 @@ from src.auth.service import (
     normalize_login,
 )
 from src.catalog.core.settings import DEFAULT_CURRENCY, OwnerSettings
-from src.config import ApiSettings, DatabaseSettings, MigrationSettings
+from src.config import CliSettings, DatabaseSettings, MigrationSettings
 from src.db.engine import create_database_engine
 from src.db.uow import UnitOfWork
 
@@ -115,7 +115,7 @@ def users_create(
         # A bad login fails before the password is asked for.
         login_normalized = normalize_login(login)
         password = read_new_password(sys.stdin)
-        with _unit_of_work(ApiSettings().database) as uow:
+        with _unit_of_work(CliSettings().database) as uow:
             create_user(uow, login, password, settings)
     except UserAdministrationError as error:
         _fail(str(error))
@@ -127,7 +127,7 @@ def users_disable(login: str) -> None:
     """Disable a user, so that it can no longer sign in."""
     try:
         login_normalized = normalize_login(login)
-        with _unit_of_work(ApiSettings().database) as uow:
+        with _unit_of_work(CliSettings().database) as uow:
             disable_user(uow, login)
     except UserAdministrationError as error:
         _fail(str(error))
