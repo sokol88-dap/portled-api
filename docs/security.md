@@ -56,21 +56,27 @@ The project uses stateless synchronizer tokens derived with HMAC ([ADR-0009](dec
 
 - Every unsafe method (`POST`, `PATCH`, `PUT`, `DELETE`) authenticated **by cookie** must carry a valid token. Otherwise the response is `403 csrf_invalid`. On the login form, the CSRF check runs before the credential check.
 - Requests authenticated by **Bearer** token need no CSRF token. A browser never attaches one automatically.
-- The signed-in page puts the token in the sign-out form's `_csrf` field. From step 1.4 it also puts it in a `<meta name="csrf-token">` tag, for the script's token requests. `GET /auth/me` also returns `csrf_token` to session callers ([api.md](api.md#spec-additions)).
-- `GET /login` and `GET /auth/me` answer with `Cache-Control: no-store`. The page holds a token, and both name the signed-in user, so no shared cache may hand them to someone else.
+- The signed-in page puts the token in the sign-out form's `_csrf` field, and in a `<meta name="csrf-token">` tag, from which its script sends it in `X-CSRF-Token` with each token request. `GET /auth/me` also returns `csrf_token` to session callers ([api.md](api.md#spec-additions)).
+- `GET /login`, `GET /auth/me` and `GET /auth/tokens` answer with `Cache-Control: no-store`. The page holds a token, and all three depend on who is signed in, so no shared cache may hand them to someone else.
 
 References: [OWASP CSRF Prevention Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html).
 
 ## Personal API tokens
 
 - Tokens can only be issued from a browser session: `POST /auth/tokens` is session-only and needs CSRF.
-- Format: `plt_` + base64url of 32 random bytes from `secrets.token_bytes(32)`. The prefix makes leaked tokens easy for secret scanners to find.
-- The database stores the SHA-256 digest, the owner, the name, `created_at`, `expires_at`, `revoked_at` and `last_used_at`. The secret appears **once**, in the `201` response. Listings never include the secret or any part of it.
+- Format: `plt_` + base64url of 32 random bytes, without padding (`secrets.token_urlsafe(32)`, which reads `secrets.token_bytes(32)`). The prefix makes leaked tokens easy for secret scanners to find.
+- The database stores the SHA-256 digest of the whole token, the owner, the name, `created_at`, `expires_at`, `revoked_at` and `last_used_at`. The secret appears **once**, in the `201` response, which carries `Cache-Control: no-store`. Listings never include the secret or any part of it, and nothing logs it.
+- The name is trimmed and must then have 1 to 100 characters, none of them NUL, which PostgreSQL `text` can't hold. Names need not be unique.
+- `last_used_at` is written at most once every 5 minutes, as `last_seen_at` is for sessions, so most requests write nothing.
 - **Expiry.**
   - If `expires_at` is omitted, the default is 90 days (`PORTLED_TOKEN__DEFAULT_TTL_DAYS`).
   - The maximum is 365 days (`PORTLED_TOKEN__MAX_TTL_DAYS`).
-  - An `expires_at` in the past, or beyond the maximum, returns `422 expires_at_out_of_range`.
-- After `DELETE /auth/tokens/{id}`, the very next request with that token gets `401`. Revoking someone else's token ID returns `404`.
+  - `expires_at` is RFC 3339 text, such as `2027-01-01T00:00:00Z`. Anything else, including a number or a string of digits that Pydantic would read as seconds since 1970, gets `422` with the field reason `invalid_timestamp`.
+  - `expires_at` needs a time zone offset. Without one it gets `422` with the field reason `timezone_aware`.
+  - An `expires_at` that is not after now, or that is beyond the maximum, returns `422 expires_at_out_of_range`. Exactly the maximum is allowed. The rule judges the timestamp with the client's offset, before it is moved to UTC, so a date at either end of the calendar gets this reason too.
+  - Expiry is measured with the API's `Clock`, which passes the time to `auth_resolve_token` ([data-model.md](data-model.md#security-definer-functions)).
+- After `DELETE /auth/tokens/{id}`, the very next request with that token gets `401`. Revoking someone else's token ID returns `404`. Revoking a token twice returns `204` and keeps the first `revoked_at`.
+- Disabling a user cuts off all of their tokens at once: `auth_resolve_token` checks `users.status`.
 
 ## Identity resolution
 
@@ -81,17 +87,23 @@ flowchart TD
     C -- "no" --> X401["401 invalid_token<br/>(even if a valid cookie is present)"]
     C -- "yes" --> D{"Endpoint is session-only?"}
     D -- "yes" --> X403["403 session_required"]
-    D -- "no" --> OK["Identity(owner, auth_kind=token)"]
+    D -- "no" --> OK["TokenIdentity(owner)"]
     B -- "no" --> E{"Valid session cookie?"}
     E -- "no" --> X401b["401 not_authenticated"]
     E -- "yes" --> F{"Unsafe method?"}
     F -- "yes" --> G{"Valid CSRF token?"}
     G -- "no" --> X403b["403 csrf_invalid"]
-    G -- "yes" --> OK2["Identity(owner, auth_kind=session)"]
+    G -- "yes" --> OK2["SessionIdentity(owner, session)"]
     F -- "no" --> OK2
 ```
 
 These endpoints are session-only: `POST /auth/logout`, `GET /auth/tokens`, `POST /auth/tokens` and `DELETE /auth/tokens/{id}`. Every financial endpoint accepts either a session or a Bearer token.
+
+- Any `Authorization` header counts as "present", even an empty one or one with another scheme such as `Basic`. Only `Bearer <token>` can be valid. The scheme is matched without regard to case.
+- On a session-only endpoint the token is still checked: an invalid one gets `401 invalid_token`, and only a valid one gets `403 session_required`.
+- Credentials are judged before the body is read. FastAPI decodes a body it is told about before any dependency runs, so an endpoint that takes JSON reads it through `api/json_body.py::json_body`, which runs after the identity dependency. A body that isn't JSON then gets `422` only from a caller who passed.
+- A `401` names the scheme that could succeed (RFC 7235). An invalid Bearer token gets `WWW-Authenticate: Bearer error="invalid_token"`. On an endpoint that takes a Bearer token, a missing or ended session gets `WWW-Authenticate: Bearer`. A session-only endpoint's `401` has no challenge, because no HTTP scheme opens it.
+- `auth/dependencies.py` holds both dependencies: `session_or_token`, which returns an `Identity`, and `session_only`, which returns a `SessionIdentity`.
 
 ## Rate limiting
 

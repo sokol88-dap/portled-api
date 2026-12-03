@@ -13,6 +13,8 @@ dependencies = [
     "fastapi==0.165.0",
     "psycopg[binary]==3.3.9",
     "pydantic==2.14.4",
+    # The version pydantic 2.14.4 requires. Move both together.
+    "pydantic-core==2.50.5",
     "pydantic-settings==2.16.3",
     "python-multipart==0.0.34",
     "sqlalchemy==2.1.9",

@@ -12,7 +12,8 @@ from fastapi.responses import HTMLResponse, Response
 
 from src.auth import csrf
 from src.auth.cookies import Cookies
-from src.auth.sessions import BrowserSessions, Identity
+from src.auth.identity import SessionIdentity
+from src.auth.sessions import BrowserSessions
 
 _PACKAGE = files("src.auth")
 SIGN_IN_PAGE = Template((_PACKAGE / "templates" / "login.html").read_text("utf-8"))
@@ -59,7 +60,7 @@ def sign_in_page(cookies: Cookies, key: bytes, presession: str | None) -> HTMLRe
     return response
 
 
-def signed_in_page(identity: Identity, key: bytes) -> HTMLResponse:
+def signed_in_page(identity: SessionIdentity, key: bytes) -> HTMLResponse:
     page = SIGNED_IN_PAGE.substitute(
         login=html.escape(identity.login),
         csrf_token=csrf.session_token(key, identity.session_id),

@@ -17,6 +17,10 @@ from src.api import errors
 from src.api.documentation import documentation_router
 from src.api.health import readiness_router
 from src.api.local_mode import loopback_hosts_only
+from src.api.openapi import (
+    publish_security_schemes,
+    publish_validation_errors_as_envelopes,
+)
 from src.api.request_id import assign_request_id
 from src.api.security_headers import security_headers
 from src.auth.cookies import Cookies
@@ -24,6 +28,7 @@ from src.auth.pages import login_page_router
 from src.auth.rate_limit import LoginThrottle, ThrottleLimits
 from src.auth.routes import auth_router
 from src.auth.sessions import BrowserSessions, SessionPolicy
+from src.auth.tokens import PersonalTokens, TokenPolicy
 from src.common.clock import Clock, SystemClock
 from src.config import ApiSettings
 from src.db.engine import create_database_engine
@@ -44,8 +49,10 @@ def create_app(
     if clock is None:
         clock = SystemClock()
     engine = create_database_engine(settings.database)
+    uow = UnitOfWork(engine)
     key = settings.secret_key.get_secret_value().encode()
-    sessions = browser_sessions(settings, UnitOfWork(engine), clock, key)
+    sessions = browser_sessions(settings, uow, clock, key)
+    tokens = personal_tokens(settings, uow, clock)
     cookies = Cookies(
         secure=not settings.local_http_mode,
         session_max_age=settings.session.ttl_seconds,
@@ -74,7 +81,9 @@ def create_app(
     app.include_router(readiness_router(engine))
     app.include_router(documentation_router(TITLE, OPENAPI_URL))
     app.include_router(login_page_router(sessions, cookies, key))
-    app.include_router(auth_router(sessions, cookies, key))
+    app.include_router(auth_router(sessions, tokens, cookies, key))
+    publish_security_schemes(app, cookies.session_name)
+    publish_validation_errors_as_envelopes(app)
     return app
 
 
@@ -92,6 +101,16 @@ def browser_sessions(
         idle_timeout=timedelta(seconds=settings.session.idle_seconds),
     )
     return BrowserSessions(uow, clock, policy, LoginThrottle(uow, clock, limits, key))
+
+
+def personal_tokens(
+    settings: ApiSettings, uow: UnitOfWork, clock: Clock
+) -> PersonalTokens:
+    policy = TokenPolicy(
+        default_lifetime=timedelta(days=settings.token.default_ttl_days),
+        max_lifetime=timedelta(days=settings.token.max_ttl_days),
+    )
+    return PersonalTokens(uow, clock, policy)
 
 
 def middleware(settings: ApiSettings) -> list[Middleware]:

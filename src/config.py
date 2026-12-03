@@ -8,6 +8,7 @@ Two or more settings of one concern form a group, and a setting with no siblings
 stays a flat field (docs/decisions/0016-settings-groups.md).
 """
 
+from typing import Self
 from urllib.parse import urlsplit
 
 from pydantic import (
@@ -17,6 +18,7 @@ from pydantic import (
     PositiveInt,
     SecretStr,
     field_validator,
+    model_validator,
 )
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -59,6 +61,21 @@ class LoginThrottleSettings(BaseModel):
     window_seconds: PositiveInt = 900
 
 
+class TokenSettings(BaseModel):
+    """How long a personal API token may last, in days
+    (docs/security.md#personal-api-tokens). A default beyond the maximum would
+    issue tokens that the maximum forbids."""
+
+    default_ttl_days: PositiveInt = 90
+    max_ttl_days: PositiveInt = 365
+
+    @model_validator(mode="after")
+    def _default_within_the_maximum(self) -> Self:
+        if self.default_ttl_days > self.max_ttl_days:
+            raise ValueError("default_ttl_days must not exceed max_ttl_days")
+        return self
+
+
 class ProcessSettings(BaseSettings):
     """The variables of one process. Each is named ``PORTLED_<FIELD>``, and a group
     adds ``__<FIELD>``: ``PORTLED_DATABASE__PASSWORD``.
@@ -99,6 +116,7 @@ class ApiSettings(ProcessSettings):
     database: DatabaseSettings = Field(default=...)
     session: SessionSettings = Field(default_factory=SessionSettings)
     login_throttle: LoginThrottleSettings = Field(default_factory=LoginThrottleSettings)
+    token: TokenSettings = Field(default_factory=TokenSettings)
     # Keys the CSRF tokens and the sign-in limit's digests. A short key could
     # be guessed.
     secret_key: SecretStr = Field(default=..., min_length=32)

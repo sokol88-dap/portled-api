@@ -50,7 +50,7 @@ src/
     core/          PURE (pydantic allowed): DocumentDraft, checks, conventions, reconciliation, matching, rediff, stages, chunking
     readers/       csv, xlsx, xls, pdf (Docling)
     extraction/    PydanticAI agent, tools, versioned instructions, controlled model
-  api/             app factory, error envelope, pagination, owner-override guard, OpenAPI, health
+  api/             app factory, error envelope, JSON bodies read after the identity check, pagination, owner-override guard, OpenAPI, health
   worker/          worker loop, signals, housekeeping
   cli/             Typer commands
 ```
@@ -108,7 +108,7 @@ sequenceDiagram
     participant PG as PostgreSQL
     C->>R: POST /api/v1/operations (Bearer or cookie + CSRF)
     R->>D: resolve_identity()
-    D->>PG: auth_resolve_token(digest) [SECURITY DEFINER]
+    D->>PG: auth_resolve_token(digest, now) [SECURITY DEFINER]
     PG-->>D: owner_id
     R->>R: owner-override guard, parse discriminated union
     R->>S: create_operation(identity, command, idempotency_key)
@@ -121,7 +121,7 @@ sequenceDiagram
 ```
 
 The rules this lifecycle follows:
-- **Identity first.** Every financial endpoint depends on `Identity`. The identity holds `owner_id`, `auth_kind` (`session` or `token`), `session_id` and `token_id`.
+- **Identity first.** Every financial endpoint depends on `Identity` (`auth/identity.py`). An identity is a `SessionIdentity`, from the session cookie, or a `TokenIdentity`, from a Bearer token: its type is the kind of credential. Both hold `owner_id` and `login`. Only a `SessionIdentity` holds `session_id`, which derives the CSRF token and is what sign-out ends. Session-only endpoints accept only a `SessionIdentity` ([security.md](security.md#identity-resolution)).
 - **Owner context.** It is set once per transaction, with `set_config(..., true)`, which lasts only until the transaction ends ([data-model.md](data-model.md#owner-context-per-transaction)).
 - **Who owns the transaction.**
   - Services open it.

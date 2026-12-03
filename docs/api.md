@@ -64,7 +64,7 @@ Every error uses the same envelope. FastAPI's default `422` body is replaced wit
 | 400 | `invalid_host` | Local HTTP mode, and the `Host` header is not a loopback name ([security.md](security.md#sessions-and-cookies)). |
 | 401 | `not_authenticated` | No credentials were sent. |
 | 401 | `invalid_credentials` | The login and password don't match, including an unknown login. |
-| 401 | `invalid_token` | The Bearer token is unknown, expired or revoked. |
+| 401 | `invalid_token` | The Bearer token is unknown, expired or revoked. The response carries `WWW-Authenticate: Bearer error="invalid_token"` ([security.md](security.md#identity-resolution)). |
 | 401 | `invalid_session` | The session cookie is unknown, expired, idle too long or revoked. |
 | 403 | `csrf_invalid` | A cookie-authenticated unsafe request has a missing or wrong CSRF token. |
 | 403 | `session_required` | A valid Bearer token was used on a session-only endpoint. |
@@ -83,7 +83,7 @@ Every error uses the same envelope. FastAPI's default `422` body is replaced wit
 | 409 | `candidate_already_linked` | Two items try to link the same target. |
 | 413 | `content_too_large` | The body sent to an `/auth` route is larger than 16 KiB ([security.md](security.md#rate-limiting)). |
 | 413 | `file_too_large` | The upload is larger than `PORTLED_MAX_UPLOAD_BYTES`. |
-| 422 | `validation_error` | Wraps field-level reasons: `missing`, `extra_forbidden`, `invalid_decimal`, `scale_exceeded`, `invalid_date`, `unknown_currency`, `owner_override_forbidden`, `account_closed`, `expires_at_out_of_range`, `empty_file`, `invalid_variant`. |
+| 422 | `validation_error` | Wraps field-level reasons: `missing`, `extra_forbidden`, `invalid_decimal`, `scale_exceeded`, `invalid_date`, `invalid_timestamp`, `unknown_currency`, `owner_override_forbidden`, `account_closed`, `expires_at_out_of_range`, `empty_file`, `invalid_variant`. |
 | 429 | `rate_limited` | Too many failed sign-ins. The response includes `Retry-After`. |
 | 500 | `internal_server_error` | An exception that nothing handled. |
 | 503 | — | `/health/ready` while startup is incomplete. The body is `{"status":"starting"}`. |
@@ -104,8 +104,8 @@ Every error uses the same envelope. FastAPI's default `422` body is replaced wit
 | `POST /auth/login` | none, plus the form `_csrf` | Form fields: `login`, `password`, `_csrf`. On success: `303` with `Location: /login` and a new session cookie. Errors: `401`, `429`, `403`. |
 | `GET /auth/me` | S or B | `200 {"id", "login"}`, with `Cache-Control: no-store`. A session caller also gets `csrf_token`. |
 | `POST /auth/logout` | S-only | Returns `204`. Revokes the session on the server and expires the cookie. |
-| `GET /auth/tokens` | S-only | `200`, a list of `{id, name, created_at, expires_at, revoked_at, last_used_at, status}`. Secrets are never included. |
-| `POST /auth/tokens` | S-only | Body `{name, expires_at?}`. Returns `201 {id, name, expires_at, token}`. This is the only time the secret is shown. |
+| `GET /auth/tokens` | S-only | `200`, a list of `{id, name, created_at, expires_at, revoked_at, last_used_at, status}`, ordered by `created_at`, then `id`, revoked and expired tokens included. `status` is `active`, `expired` or `revoked`, as of the request. Secrets are never included. Answered with `Cache-Control: no-store`. |
+| `POST /auth/tokens` | S-only | JSON body `{name, expires_at?}`: a name of 1–100 characters after trimming, without NUL, and RFC 3339 text with an offset. The body is read only after the credentials pass. Returns `201 {id, name, expires_at, token}` with `Cache-Control: no-store`. This is the only time the secret is shown. Expiry rules: [security.md](security.md#personal-api-tokens). |
 | `DELETE /auth/tokens/{id}` | S-only | Returns `204`. A foreign ID returns `404`. |
 | `GET /health/ready` | none | `200 {"status":"ready"}` or `503 {"status":"starting"}`. The response contains only the status. |
 
@@ -279,7 +279,11 @@ The plan adds these to the spec's API surface. Each one is also listed under [op
 - **Security requirements per endpoint:**
   - Financial `GET` endpoints: `[{sessionCookie: []}, {bearerToken: []}]`.
   - Financial writes: `[{sessionCookie: [], csrfToken: []}, {bearerToken: []}]`.
-  - Session-only endpoints: `[{sessionCookie: [], csrfToken: []}]`. They are also marked `x-session-only: true` and document a `403 session_required` response.
+  - Session-only endpoints: `[{sessionCookie: [], csrfToken: []}]`, or `[{sessionCookie: []}]` for `GET /auth/tokens`, which as a safe method needs no CSRF token. They are also marked `x-session-only: true` and document a `403 session_required` response.
+  - `POST /auth/login`: `[]`. It takes no credentials, only the form's `_csrf`.
+  - Each route states its requirement through `openapi_extra`, with the values in `api/openapi.py`. FastAPI's own security classes can't express a requirement that needs two schemes together.
+- **Errors.** Each route lists the error statuses it answers with, through `error_responses(...)` in `api/openapi.py`. FastAPI adds a `422` to any route that takes parameters, with a schema of its own. `publish_validation_errors_as_envelopes` points those at `ErrorEnvelope` too, and removes FastAPI's `HTTPValidationError` and `ValidationError` schemas.
+- **Request bodies** read through `json_body` are published with `json_request_body(...)`, because FastAPI doesn't see them.
 - Operation variants are published as a `oneOf` with `discriminator.propertyName = "type"`.
 - Every error response references the shared `ErrorEnvelope` schema.
-- `tests/integration/api/test_openapi.py` checks that every route declares its security, its request and response types, and its error responses.
+- `tests/integration/api/test_openapi.py` checks that every route declares its security, its request and response types, and its error responses. So far it checks each `/api/v1` route's security and error statuses, and the request body of `POST /auth/tokens`.

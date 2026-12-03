@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="csrf-token" content="$csrf_token">
 <title>Portfolio Ledger</title>
 </head>
 <body>
@@ -14,6 +15,27 @@
 <button type="submit">Sign out</button>
 </form>
 <p id="sign-out-failed" role="alert" hidden></p>
+<section>
+<h2>API tokens</h2>
+<p>A token lets a script use the API with <code>Authorization: Bearer &lt;token&gt;</code>.</p>
+<form id="issue-token">
+<p><label>Name <input name="name" maxlength="100" required></label></p>
+<p><label>Expires <input type="datetime-local" name="expires_at"></label> Leave it empty for the default lifetime.</p>
+<p><button type="submit">Issue token</button></p>
+</form>
+<div id="new-token" hidden>
+<p>Copy the new token now. It is shown only once.</p>
+<p><code id="new-token-secret"></code></p>
+</div>
+<p id="tokens-failed" role="alert" hidden></p>
+<table>
+<thead>
+<tr><th>Name</th><th>Status</th><th>Created</th><th>Expires</th><th>Last used</th><th></th></tr>
+</thead>
+<tbody id="tokens"></tbody>
+</table>
+<noscript><p>Listing, issuing and revoking tokens needs JavaScript.</p></noscript>
+</section>
 </main>
 <script src="/static/login.js"></script>
 </body>
