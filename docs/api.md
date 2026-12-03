@@ -6,7 +6,7 @@ This document adds the conventions and design decisions behind the [HTTP API con
 
 | Topic | Rule |
 |---|---|
-| Base path | `/api/v1`. `GET /login`, `GET /health/ready`, `/openapi.json` and `/docs` live outside it. |
+| Base path | `/api/v1`. `GET /login`, its script `GET /static/login.js`, `GET /health/ready`, `/openapi.json` and `/docs` live outside it. Paths match exactly: one with an extra trailing slash gets `404`, never a redirect ([security.md](security.md#http-security-headers)). |
 | Media types | Requests and responses use `application/json`. The sign-in form uses `application/x-www-form-urlencoded`. Uploads use `multipart/form-data`. |
 | Money, quantities, prices, rates | **Decimal strings** such as `"2700.00"` or `"0.005"`. A JSON number in one of these fields is rejected with `422 invalid_decimal`. So are an exponent, `NaN` and `Infinity`. More than 18 decimal places, or more than 38 digits, gives `422 scale_exceeded`. Responses keep the stored precision, and only valuation totals are rounded to minor units. |
 | Dates | `YYYY-MM-DD` business dates. `as_of` includes the whole business day. |
@@ -61,6 +61,7 @@ Every error uses the same envelope. FastAPI's default `422` body is replaced wit
 
 | Status | `reason` | When |
 |---|---|---|
+| 400 | `invalid_host` | Local HTTP mode, and the `Host` header is not a loopback name ([security.md](security.md#sessions-and-cookies)). |
 | 401 | `not_authenticated` | No credentials were sent. |
 | 401 | `invalid_credentials` | The login and password don't match, including an unknown login. |
 | 401 | `invalid_token` | The Bearer token is unknown, expired or revoked. |
@@ -80,6 +81,7 @@ Every error uses the same envelope. FastAPI's default `422` body is replaced wit
 | 409 | `unresolved_items` | The commit includes items that have no decision. The IDs are listed. |
 | 409 | `import_already_committed` | The import was already committed. This applies even with a new idempotency key. |
 | 409 | `candidate_already_linked` | Two items try to link the same target. |
+| 413 | `content_too_large` | The body sent to an `/auth` route is larger than 16 KiB ([security.md](security.md#rate-limiting)). |
 | 413 | `file_too_large` | The upload is larger than `PORTLED_MAX_UPLOAD_BYTES`. |
 | 422 | `validation_error` | Wraps field-level reasons: `missing`, `extra_forbidden`, `invalid_decimal`, `scale_exceeded`, `invalid_date`, `unknown_currency`, `owner_override_forbidden`, `account_closed`, `expires_at_out_of_range`, `empty_file`, `invalid_variant`. |
 | 429 | `rate_limited` | Too many failed sign-ins. The response includes `Retry-After`. |
@@ -100,7 +102,7 @@ Every error uses the same envelope. FastAPI's default `422` body is replaced wit
 |---|---|---|
 | `GET /login` | none | The HTML form. It sets a pre-session CSRF cookie. When the visitor is signed in, the page shows the login, the tokens, an issue form, revoke buttons and a sign-out button. |
 | `POST /auth/login` | none, plus the form `_csrf` | Form fields: `login`, `password`, `_csrf`. On success: `303` with `Location: /login` and a new session cookie. Errors: `401`, `429`, `403`. |
-| `GET /auth/me` | S or B | `200 {"id", "login"}`. A session caller also gets `csrf_token`. |
+| `GET /auth/me` | S or B | `200 {"id", "login"}`, with `Cache-Control: no-store`. A session caller also gets `csrf_token`. |
 | `POST /auth/logout` | S-only | Returns `204`. Revokes the session on the server and expires the cookie. |
 | `GET /auth/tokens` | S-only | `200`, a list of `{id, name, created_at, expires_at, revoked_at, last_used_at, status}`. Secrets are never included. |
 | `POST /auth/tokens` | S-only | Body `{name, expires_at?}`. Returns `201 {id, name, expires_at, token}`. This is the only time the secret is shown. |

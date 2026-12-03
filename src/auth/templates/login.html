@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sign in · Portfolio Ledger</title>
+</head>
+<body>
+<main>
+<h1>Portfolio Ledger</h1>
+<form method="post" action="/api/v1/auth/login">
+<input type="hidden" name="_csrf" value="$csrf_token">
+<p><label>Login <input name="login" autocomplete="username" required></label></p>
+<p><label>Password <input type="password" name="password" autocomplete="current-password" required></label></p>
+<p><button type="submit">Sign in</button></p>
+</form>
+</main>
+</body>
+</html>

@@ -8,19 +8,25 @@ xdist worker's databases. Tests get the runtime-role engines.
 Tables are never truncated. Tests keep apart by creating fresh users.
 """
 
+import ipaddress
 import os
+import re
 import secrets
 import socket
 import subprocess
 import sys
 import threading
 from collections.abc import Callable, Generator, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import Protocol
 
+import httpx2
 import pytest
 import uvicorn
+from fastapi.testclient import TestClient
 from pydantic import BaseModel, ConfigDict, SecretStr
 from sqlalchemy import URL, Connection, Engine, create_engine, make_url, text
 from testcontainers.community.postgres import PostgresContainer
@@ -28,8 +34,15 @@ from testcontainers.community.postgres import PostgresContainer
 from src.api.app import create_app
 from src.auth.service import create_user
 from src.catalog.core.settings import OwnerSettings
+from src.common.clock import FixedClock
 from src.common.ids import OwnerId
-from src.config import ApiSettings, DatabaseSettings, ProcessSettings
+from src.config import (
+    ApiSettings,
+    DatabaseSettings,
+    LoginThrottleSettings,
+    ProcessSettings,
+    SessionSettings,
+)
 from src.db.engine import create_database_engine
 from src.db.uow import UnitOfWork
 
@@ -38,6 +51,12 @@ BOOTSTRAP = REPO_ROOT / "deploy" / "postgres" / "bootstrap-roles.sql"
 ALEMBIC_INI = REPO_ROOT / "alembic.ini"
 # The same image as the Compose db service (docs/operations.md#pinned-tool-versions).
 SERVER_IMAGE = "postgres:18.7-trixie@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328"
+
+# Where the FixedClock of every test starts. Any moment would do: sessions and
+# sign-in windows are measured only against the clock.
+START = datetime(2026, 12, 1, 9, 0, tzinfo=UTC)
+# The hidden field of the sign-in and sign-out forms on GET /login.
+CSRF_FIELD = re.compile(r'name="_csrf" value="([^"]+)"')
 
 type MakeUser = Callable[[str], OwnerId]
 
@@ -318,10 +337,128 @@ def make_user(api_uow: UnitOfWork) -> MakeUser:
     return make
 
 
+@dataclass(frozen=True, slots=True)
+class Credentials:
+    """A user who can sign in: the login and the password it was created with."""
+
+    owner_id: OwnerId
+    login: str
+    password: str
+
+
+type MakeCredentials = Callable[[str], Credentials]
+
+
+@pytest.fixture
+def make_credentials(api_uow: UnitOfWork) -> MakeCredentials:
+    """Create a user as ``make_user`` does, and return what it signs in with."""
+
+    def make(name: str) -> Credentials:
+        login = f"{name}-{secrets.token_hex(4)}"
+        password = secrets.token_urlsafe()
+        owner_id = create_user(api_uow, login, password, OwnerSettings())
+        return Credentials(owner_id, login, password)
+
+    return make
+
+
 @pytest.fixture(scope="session")
 def api_settings(worker_database: WorkerDatabase) -> ApiSettings:
-    """The API's settings: it signs in as ``portled_api`` to this worker's database."""
-    return ApiSettings(database=worker_database.settings_for("portled_api"))
+    """The API's settings: it signs in as ``portled_api`` to this worker's database,
+    and is served over HTTPS at a name that isn't loopback.
+
+    Every setting the app reads is given here, at its default where the tests
+    expect one. A ``PORTLED_*`` variable in the developer's shell, such as a
+    shorter session lifetime, would otherwise change what the tests check.
+    """
+    return ApiSettings(
+        database=worker_database.settings_for("portled_api"),
+        secret_key=SecretStr(secrets.token_urlsafe(48)),
+        public_url="https://ledger.example",
+        trusted_proxies="",
+        session=SessionSettings(),
+        login_throttle=LoginThrottleSettings(),
+    )
+
+
+@pytest.fixture(scope="session")
+def local_api_settings(api_settings: ApiSettings) -> ApiSettings:
+    """The same API in local HTTP mode (docs/security.md#sessions-and-cookies)."""
+    return api_settings.model_copy(update={"public_url": "http://127.0.0.1:8000"})
+
+
+@pytest.fixture
+def clock() -> FixedClock:
+    """The time the app is given. A test moves it with ``advance``, never sleeps."""
+    return FixedClock(START)
+
+
+@dataclass(frozen=True, slots=True)
+class Browser:
+    """A browser on the app. It keeps cookies, fills in the hidden CSRF field of
+    the form ``GET /login`` shows, and doesn't follow redirects, so a test sees
+    the ``303`` itself.
+
+    Each browser has an IP address of its own, so the per-address sign-in limit
+    that one test reaches never refuses another test's sign-ins.
+    """
+
+    client: TestClient
+
+    def form_token(self) -> str:
+        """The ``_csrf`` of the sign-in form, or of the sign-out form once signed in."""
+        page = self.client.get("/login")
+        token = CSRF_FIELD.search(page.text)
+        assert token is not None, page.text
+        return token[1]
+
+    def sign_in(self, login: str, password: str) -> httpx2.Response:
+        return self.client.post(
+            "/api/v1/auth/login",
+            data={"login": login, "password": password, "_csrf": self.form_token()},
+        )
+
+    def sign_out(self) -> httpx2.Response:
+        return self.client.post(
+            "/api/v1/auth/logout", data={"_csrf": self.form_token()}
+        )
+
+
+class OpenBrowser(Protocol):
+    def __call__(self, settings: ApiSettings | None = None) -> Browser:
+        """A new browser on the app with ``settings``, by default ``api_settings``."""
+        ...
+
+
+def random_address() -> str:
+    """An IPv6 address from the documentation range, 2001:db8::/32."""
+    documentation_prefix = int(ipaddress.IPv6Address("2001:db8::"))
+    return str(ipaddress.IPv6Address(documentation_prefix | secrets.randbits(64)))
+
+
+@pytest.fixture
+def open_browser(api_settings: ApiSettings, clock: FixedClock) -> Iterator[OpenBrowser]:
+    """Opens browsers on the app, which runs on ``clock``. Each one visits the
+    app at its public URL."""
+    with ExitStack() as browsers:
+
+        def open_(settings: ApiSettings | None = None) -> Browser:
+            settings = settings or api_settings
+            client = TestClient(
+                create_app(settings, clock),
+                base_url=settings.public_url,
+                follow_redirects=False,
+                client=(random_address(), 50000),
+            )
+            return Browser(browsers.enter_context(client))
+
+        yield open_
+
+
+@pytest.fixture
+def browser(open_browser: OpenBrowser) -> Browser:
+    """A browser on the app served over HTTPS."""
+    return open_browser()
 
 
 @pytest.fixture

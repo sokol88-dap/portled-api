@@ -28,7 +28,7 @@ For every claim:
 | Claim | Evidence that counts | Not evidence |
 |---|---|---|
 | Tests pass | `N passed`, with 0 failed, 0 errors and exit code 0 | "The file I changed passes" |
-| Types are clean | `Success: no issues found` from mypy and `0 errors, 0 warnings, 0 informations` from Pyright | Ruff passing, or mypy alone, which skips the tests |
+| Types are clean | `Success: no issues found` from `mypy src` and from `mypy tests`, and `0 errors, 0 warnings, 0 informations` from Pyright | Ruff passing, or `mypy src` alone, which skips the tests |
 | Lint and format are clean | `All checks passed!` and `… already formatted` | No warnings in the editor |
 | The feature works | The real output of the Done when command | "The code looks right" |
 | Skipped tests are acceptable | Each skip has a known reason, such as no Tesseract or no running stack | Skips nobody looked at |

@@ -9,7 +9,7 @@ Every process runs from **one Docker image**. They differ only in the command th
 | Process | Command | Database role | Responsibility |
 |---|---|---|---|
 | `migrate` (one-shot) | `alembic upgrade head` | `portled_migrator` | Creates and upgrades the schema, the row policies, the functions and the grants. |
-| `api` | `uvicorn src.api.app:create_app --factory --host 0.0.0.0 --port 8000` | `portled_api` | Serves the HTTP API, `/login` and `/health/ready`. Accepts uploads, records review decisions, commits imports. |
+| `api` | `uvicorn src.api.app:create_app --factory --host 0.0.0.0 --port 8000 --no-proxy-headers` | `portled_api` | Serves the HTTP API, `/login` and `/health/ready`. Accepts uploads, records review decisions, commits imports. |
 | `worker` | `document-import-worker` | `portled_worker` | Claims import jobs. Reads, extracts, checks and matches documents, then saves drafts. Never posts to the ledger. |
 | CLI | `portfolio-ledger …` | `portled_api`; `portled_migrator` for `users list` | Runs admin tasks: `users create`, `users disable`, `users list`, `files sweep-orphans` and `db check`. `users list` runs in the `migrate` service ([ADR-0015](decisions/0015-user-administration-lookups.md)). |
 
@@ -167,7 +167,7 @@ Narrow interfaces exist only where the implementation really varies ([spec §7](
 | Interface | Module | Implementations |
 |---|---|---|
 | `OriginalFileStore` | `imports/files.py` | `LocalFileStore` (a volume namespaced by owner). An object store can be added later. |
-| Extraction model | `imports/extraction/agent.py` | Any PydanticAI model string from `PORTLED_EXTRACTION_MODEL` (default `anthropic:claude-opus-5-5`), or `controlled` for CI ([ADR-0012](decisions/0012-controlled-model-in-ci.md)). |
+| Extraction model | `imports/extraction/agent.py` | Any PydanticAI model string from `PORTLED_EXTRACTION__MODEL` (default `anthropic:claude-opus-5-5`), or `controlled` for CI ([ADR-0012](decisions/0012-controlled-model-in-ci.md)). |
 | `Clock` | `common/clock.py` | `SystemClock`, and `FixedClock` for tests (token expiry, leases, rate-limit windows). |
 
 Readers are chosen by format, through a small registry. They are plain functions, not plugins.

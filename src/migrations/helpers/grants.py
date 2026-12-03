@@ -7,7 +7,7 @@ from typing import Literal
 import sqlalchemy as sa
 from alembic import op
 
-type Privilege = Literal["SELECT", "INSERT", "UPDATE"]
+type Privilege = Literal["SELECT", "INSERT", "UPDATE", "DELETE"]
 
 
 def grant_runtime(

@@ -30,6 +30,7 @@ The full standard, with its reasons, is in `docs/engineering-practices.md`. This
   - The owner ID comes from the identity or from the job record, never from the client.
   - Use bound parameters only.
 - **Postings** go only through `ledger/posting_handler.py`.
+- **Settings.** Before adding a field to a settings class in `config.py`, look for its siblings. Two or more settings of one concern form a group, a `<Concern>Settings` model read from `PORTLED_<GROUP>__<FIELD>`, and the docs table names them that way. A setting with no siblings stays flat ([ADR-0016](../../../docs/decisions/0016-settings-groups.md)).
 - **Errors.** Raise the project's own error types, with a reason code. Only `api/` builds HTTP responses. Never swallow an exception.
 - **Comments** explain why and link to the doc section that owns the rule. Leave no commented-out code.
 - **Docstrings.** Every module gets a one-line docstring. A function gets one when its name and types don't say everything. Write it in the imperative.
@@ -45,6 +46,7 @@ Run these in order, and fix everything they report:
 uv run --locked ruff format .
 uv run --locked ruff check .
 uv run --locked mypy src
+uv run --locked mypy tests
 uv run --locked pyright
 uv run --locked pytest
 ```

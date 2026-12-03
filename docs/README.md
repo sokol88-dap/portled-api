@@ -52,10 +52,11 @@ Update this table when a stage's *Done when* checks pass in CI.
 | [0009](decisions/0009-hmac-csrf-tokens.md) | Stateless HMAC CSRF tokens |
 | [0010](decisions/0010-docling-tesseract-cpu-torch.md) | Docling with Tesseract OCR and CPU-only torch |
 | [0011](decisions/0011-file-then-row-intake.md) | Durable file first, then database rows |
-| [0012](decisions/0012-controlled-model-in-ci.md) | Controlled model responses in CI, real model run separately |
+| [0012](decisions/0012-controlled-model-in-ci.md) | Controlled model responses in CI, real model run separately. Its `PORTLED_EXTRACTION_MODEL` is named `PORTLED_EXTRACTION__MODEL` since [0016](decisions/0016-settings-groups.md). |
 | [0013](decisions/0013-idempotency-in-write-transaction.md) | Idempotency keys inside the write transaction |
 | [0014](decisions/0014-modules-directly-in-src.md) | The modules sit directly in `src/`, which is the package |
 | [0015](decisions/0015-user-administration-lookups.md) | User administration through definer functions |
+| [0016](decisions/0016-settings-groups.md) | Settings of one concern form a group |
 
 **Writing a new ADR.** Copy the shape of an existing one: Status, Spec reference, Context, Decision, Consequences, and Alternatives considered where there were any. Give it the next number. Never rewrite an accepted ADR. Add a new one that supersedes it.
 

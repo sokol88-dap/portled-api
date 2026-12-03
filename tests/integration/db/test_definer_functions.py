@@ -60,6 +60,9 @@ def test_every_definer_function_is_hardened(api_engine: Engine) -> None:
     assert functions == {
         "portled.auth_find_login(text)": auth_lookup("portled_api"),
         "portled.auth_list_users()": auth_lookup("portled_migrator"),
+        "portled.auth_resolve_session(bytea,timestamp with time zone,interval)": (
+            auth_lookup("portled_api")
+        ),
     }
 
 
@@ -97,8 +100,9 @@ def test_the_lookup_role_can_neither_create_objects_nor_read_whole_tables(
         privileges = connection.execute(
             text(
                 "SELECT has_schema_privilege('portled_auth_lookup', 'portled', 'CREATE'),"
-                " has_table_privilege('portled_auth_lookup', 'portled.users', 'SELECT')"
+                " has_table_privilege('portled_auth_lookup', 'portled.users', 'SELECT'),"
+                " has_table_privilege('portled_auth_lookup', 'portled.sessions', 'SELECT')"
             )
         ).one()
 
-    assert tuple(privileges) == (False, False)
+    assert tuple(privileges) == (False, False, False)

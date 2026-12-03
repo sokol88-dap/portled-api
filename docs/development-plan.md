@@ -243,7 +243,7 @@ This is the groundwork for A14.
 
 See [security.md](security.md).
 
-**Files.** `auth/routes.py`, `auth/pages.py`, `auth/templates/login.html`, `auth/csrf.py`, `auth/rate_limit.py`, `auth/repository.py`, `auth/dependencies.py`
+**Files.** `auth/routes.py`, `auth/pages.py`, `auth/templates/login.html`, `auth/csrf.py`, `auth/rate_limit.py`, `auth/repository.py`, `auth/dependencies.py`, `auth/static/login.js` (sign-out only; step 1.4 extends it), `common/clock.py`, a new migration
 
 **Done when.**
 - In a browser at `http://127.0.0.1:8000/login`, a user can sign in and out.

@@ -177,6 +177,17 @@ def test_an_empty_password_is_rejected(cli_env: dict[str, str], login: str) -> N
     assert result.output == "Error: the password must not be empty.\n"
 
 
+def test_a_password_longer_than_sign_in_takes_is_rejected(
+    cli_env: dict[str, str], login: str
+) -> None:
+    result = run(cli_env, "create", login, stdin=f"{'x' * 1025}\n")
+
+    assert result.exit_code == 1
+    assert result.output == (
+        "Error: the password must not be longer than 1024 characters.\n"
+    )
+
+
 @pytest.mark.parametrize(
     "options, codes",
     [
