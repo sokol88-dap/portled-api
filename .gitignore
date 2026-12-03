@@ -224,3 +224,6 @@ __marimo__/
 
 # Real statements are never committed (CLAUDE.md, docs/testing.md#fixtures)
 tests/fixtures/private/
+
+# Codex: personal settings, such as the model
+.codex/

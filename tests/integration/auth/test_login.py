@@ -88,6 +88,7 @@ def test_the_right_password_signs_in_and_redirects_to_the_login_page(
     assert browser.client.get(ME).json() == {
         "id": str(alice.owner_id),
         "login": alice.login,
+        "csrf_token": browser.form_token(),
     }
 
 

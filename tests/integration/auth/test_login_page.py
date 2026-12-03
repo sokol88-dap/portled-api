@@ -72,6 +72,29 @@ def test_the_signed_in_page_shows_the_login_and_a_sign_out_button(
     assert PRESESSION_COOKIE not in page.headers.get("set-cookie", "")
 
 
+def test_the_signed_in_page_has_the_token_list_and_the_issue_form(
+    browser: Browser, make_credentials: MakeCredentials
+) -> None:
+    alice = make_credentials("alice")
+    browser.sign_in(alice.login, alice.password)
+
+    page = browser.client.get("/login")
+
+    # The script reads the session's CSRF token from the meta tag for its token
+    # requests (docs/security.md#csrf).
+    assert f'<meta name="csrf-token" content="{browser.form_token()}">' in page.text
+    assert '<form id="issue-token">' in page.text
+    assert '<tbody id="tokens">' in page.text
+    assert '<p id="tokens-failed" role="alert" hidden></p>' in page.text
+
+
+def test_the_sign_in_form_has_no_token_controls(browser: Browser) -> None:
+    page = browser.client.get("/login")
+
+    assert "csrf-token" not in page.text
+    assert "issue-token" not in page.text
+
+
 def test_the_page_is_never_cached(browser: Browser) -> None:
     page = browser.client.get("/login")
 
@@ -84,3 +107,10 @@ def test_the_sign_out_script_is_served(browser: Browser) -> None:
     assert script.status_code == 200
     assert script.headers["content-type"] == "text/javascript; charset=utf-8"
     assert "sign-out" in script.text
+
+
+def test_the_script_manages_tokens(browser: Browser) -> None:
+    script = browser.client.get("/static/login.js")
+
+    assert "/api/v1/auth/tokens" in script.text
+    assert "X-CSRF-Token" in script.text

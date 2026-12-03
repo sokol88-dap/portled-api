@@ -63,6 +63,9 @@ def test_every_definer_function_is_hardened(api_engine: Engine) -> None:
         "portled.auth_resolve_session(bytea,timestamp with time zone,interval)": (
             auth_lookup("portled_api")
         ),
+        "portled.auth_resolve_token(bytea,timestamp with time zone)": auth_lookup(
+            "portled_api"
+        ),
     }
 
 
@@ -101,8 +104,9 @@ def test_the_lookup_role_can_neither_create_objects_nor_read_whole_tables(
             text(
                 "SELECT has_schema_privilege('portled_auth_lookup', 'portled', 'CREATE'),"
                 " has_table_privilege('portled_auth_lookup', 'portled.users', 'SELECT'),"
-                " has_table_privilege('portled_auth_lookup', 'portled.sessions', 'SELECT')"
+                " has_table_privilege('portled_auth_lookup', 'portled.sessions', 'SELECT'),"
+                " has_table_privilege('portled_auth_lookup', 'portled.api_tokens', 'SELECT')"
             )
         ).one()
 
-    assert tuple(privileges) == (False, False, False)
+    assert tuple(privileges) == (False, False, False, False)

@@ -3,28 +3,43 @@
 import logging
 from collections.abc import Mapping, Sequence
 from http import HTTPStatus
-from typing import TypedDict
 
 from fastapi import Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel
 from starlette.exceptions import HTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 logger = logging.getLogger(__name__)
 
+INVALID_FIELDS_MESSAGE = "Request has invalid fields."
 
-class FieldError(TypedDict):
+
+class FieldError(BaseModel):
     """One invalid field: where it is in the request, and why it is invalid."""
 
     path: str
     reason: str
 
 
+class ErrorDetail(BaseModel):
+    reason: str
+    message: str
+    fields: list[FieldError]
+
+
+class ErrorEnvelope(BaseModel):
+    """The body of every error response. OpenAPI publishes it under this name."""
+
+    error: ErrorDetail
+
+
 def envelope(
     reason: str, message: str, fields: Sequence[FieldError] = ()
 ) -> dict[str, object]:
-    return {"error": {"reason": reason, "message": message, "fields": list(fields)}}
+    detail = ErrorDetail(reason=reason, message=message, fields=list(fields))
+    return ErrorEnvelope(error=detail).model_dump()
 
 
 class ApiError(Exception):
@@ -37,17 +52,30 @@ class ApiError(Exception):
         reason: str,
         message: str,
         headers: Mapping[str, str] | None = None,
+        fields: Sequence[FieldError] = (),
     ) -> None:
         super().__init__(reason)
         self.status = status
         self.reason = reason
         self.message = message
         self.headers = headers
+        self.fields = fields
+
+
+def invalid_fields(fields: Sequence[FieldError]) -> ApiError:
+    """422 ``validation_error`` for a rule that request validation can't check,
+    such as one that depends on the current time."""
+    return ApiError(
+        HTTPStatus.UNPROCESSABLE_CONTENT,
+        "validation_error",
+        INVALID_FIELDS_MESSAGE,
+        fields=fields,
+    )
 
 
 async def api_error(_request: Request, error: ApiError) -> JSONResponse:
     return JSONResponse(
-        envelope(error.reason, error.message),
+        envelope(error.reason, error.message, error.fields),
         status_code=error.status,
         headers=error.headers,
     )
@@ -78,7 +106,7 @@ async def invalid_request(
         for detail in error.errors()
     ]
     return JSONResponse(
-        envelope("validation_error", "Request has invalid fields.", fields),
+        envelope("validation_error", INVALID_FIELDS_MESSAGE, fields),
         status_code=HTTPStatus.UNPROCESSABLE_CONTENT,
     )
 

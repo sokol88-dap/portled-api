@@ -16,7 +16,7 @@ import socket
 import subprocess
 import sys
 import threading
-from collections.abc import Callable, Generator, Iterator
+from collections.abc import Callable, Generator, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -42,6 +42,7 @@ from src.config import (
     LoginThrottleSettings,
     ProcessSettings,
     SessionSettings,
+    TokenSettings,
 )
 from src.db.engine import create_database_engine
 from src.db.uow import UnitOfWork
@@ -57,6 +58,7 @@ SERVER_IMAGE = "postgres:18.7-trixie@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52
 START = datetime(2026, 12, 1, 9, 0, tzinfo=UTC)
 # The hidden field of the sign-in and sign-out forms on GET /login.
 CSRF_FIELD = re.compile(r'name="_csrf" value="([^"]+)"')
+TOKENS = "/api/v1/auth/tokens"
 
 type MakeUser = Callable[[str], OwnerId]
 
@@ -378,6 +380,7 @@ def api_settings(worker_database: WorkerDatabase) -> ApiSettings:
         trusted_proxies="",
         session=SessionSettings(),
         login_throttle=LoginThrottleSettings(),
+        token=TokenSettings(),
     )
 
 
@@ -421,6 +424,18 @@ class Browser:
     def sign_out(self) -> httpx2.Response:
         return self.client.post(
             "/api/v1/auth/logout", data={"_csrf": self.form_token()}
+        )
+
+    def issue_token(self, body: Mapping[str, object]) -> httpx2.Response:
+        """``POST /auth/tokens`` with the session's CSRF token in ``X-CSRF-Token``,
+        as the signed-in page's script sends it."""
+        return self.client.post(
+            TOKENS, json=body, headers={"X-CSRF-Token": self.form_token()}
+        )
+
+    def revoke_token(self, token_id: str) -> httpx2.Response:
+        return self.client.delete(
+            f"{TOKENS}/{token_id}", headers={"X-CSRF-Token": self.form_token()}
         )
 
 

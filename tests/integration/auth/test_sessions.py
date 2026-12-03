@@ -52,7 +52,11 @@ def test_me_returns_the_signed_in_owners_id_and_login(
 
     assert (response.status_code, response.json()) == (
         200,
-        {"id": str(alice.owner_id), "login": alice.login},
+        {
+            "id": str(alice.owner_id),
+            "login": alice.login,
+            "csrf_token": signed_in.form_token(),
+        },
     )
 
 

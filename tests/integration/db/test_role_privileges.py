@@ -65,6 +65,7 @@ def test_the_api_has_exactly_the_documented_table_grants(api_engine: Engine) -> 
         "portled.users": "INSERT, SELECT, UPDATE",
         "portled.owner_settings": "INSERT, SELECT, UPDATE",
         "portled.sessions": "INSERT, SELECT, UPDATE",
+        "portled.api_tokens": "INSERT, SELECT, UPDATE",
         "portled.login_throttle": "DELETE, INSERT, SELECT, UPDATE",
         "public.alembic_version": "SELECT",
     }

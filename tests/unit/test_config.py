@@ -37,6 +37,8 @@ DOCUMENTED_VARIABLES: dict[type[ProcessSettings], list[str]] = {
         "PORTLED_LOGIN_THROTTLE__MAX_FAILURES_PER_LOGIN",
         "PORTLED_LOGIN_THROTTLE__MAX_FAILURES_PER_IP",
         "PORTLED_LOGIN_THROTTLE__WINDOW_SECONDS",
+        "PORTLED_TOKEN__DEFAULT_TTL_DAYS",
+        "PORTLED_TOKEN__MAX_TTL_DAYS",
     ],
     WorkerSettings: ["ANTHROPIC_API_KEY"],
 }
@@ -53,6 +55,8 @@ POSITIVE_VARIABLES = [
     "PORTLED_LOGIN_THROTTLE__MAX_FAILURES_PER_LOGIN",
     "PORTLED_LOGIN_THROTTLE__MAX_FAILURES_PER_IP",
     "PORTLED_LOGIN_THROTTLE__WINDOW_SECONDS",
+    "PORTLED_TOKEN__DEFAULT_TTL_DAYS",
+    "PORTLED_TOKEN__MAX_TTL_DAYS",
 ]
 NOT_A_REAL_SECRET = "not-a-real-secret"
 NOT_A_REAL_SECRET_KEY = "not-a-real-secret-key-but-long-enough-for-one"
@@ -131,6 +135,7 @@ def test_defaults_match_operations_md(monkeypatch: pytest.MonkeyPatch) -> None:
         throttle.max_failures_per_ip,
         throttle.window_seconds,
     ) == (5, 30, 900)
+    assert (settings.token.default_ttl_days, settings.token.max_ttl_days) == (90, 365)
 
 
 def test_prefixed_variable_is_read(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -349,3 +354,36 @@ def test_a_limit_or_lifetime_that_is_not_positive_stops_the_api_at_start(
 
     with pytest.raises(ValidationError, match=field_path):
         ApiSettings()
+
+
+def test_a_default_token_lifetime_beyond_the_maximum_stops_the_api_at_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    set_environment(
+        monkeypatch,
+        {
+            **ROLE,
+            "PORTLED_TOKEN__DEFAULT_TTL_DAYS": "31",
+            "PORTLED_TOKEN__MAX_TTL_DAYS": "30",
+        },
+    )
+
+    with pytest.raises(ValidationError, match="token"):
+        ApiSettings()
+
+
+def test_a_default_token_lifetime_equal_to_the_maximum_is_allowed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    set_environment(
+        monkeypatch,
+        {
+            **ROLE,
+            "PORTLED_TOKEN__DEFAULT_TTL_DAYS": "30",
+            "PORTLED_TOKEN__MAX_TTL_DAYS": "30",
+        },
+    )
+
+    token = ApiSettings().token
+
+    assert (token.default_ttl_days, token.max_ttl_days) == (30, 30)

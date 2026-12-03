@@ -28,6 +28,19 @@ sessions = Table(
     Column("revoked_at", TIMESTAMP(timezone=True)),
 )
 
+api_tokens = Table(
+    "api_tokens",
+    Base.metadata,
+    Column("owner_id", Uuid, nullable=False),
+    Column("id", Uuid, primary_key=True),
+    Column("name", Text, nullable=False),
+    Column("secret_digest", LargeBinary, nullable=False),
+    Column("created_at", TIMESTAMP(timezone=True), nullable=False),
+    Column("expires_at", TIMESTAMP(timezone=True), nullable=False),
+    Column("revoked_at", TIMESTAMP(timezone=True)),
+    Column("last_used_at", TIMESTAMP(timezone=True)),
+)
+
 login_throttle = Table(
     "login_throttle",
     Base.metadata,

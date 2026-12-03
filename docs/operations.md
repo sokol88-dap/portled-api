@@ -24,7 +24,7 @@ This document covers configuration, local runtime, the Docker image, upgrades an
 | `PORTLED_FILES_DIR` | `api`, `worker` | `/var/lib/portled/files` | no |
 | `PORTLED_MAX_UPLOAD_BYTES` | `api` | `26214400` (25 MB) | no |
 | `PORTLED_SESSION__TTL_SECONDS` / `PORTLED_SESSION__IDLE_SECONDS` | `api` | `28800` / `1800`. Zero or less stops the API at start. | no |
-| `PORTLED_TOKEN__DEFAULT_TTL_DAYS` / `PORTLED_TOKEN__MAX_TTL_DAYS` | `api` | `90` / `365` | no |
+| `PORTLED_TOKEN__DEFAULT_TTL_DAYS` / `PORTLED_TOKEN__MAX_TTL_DAYS` | `api` | `90` / `365`. Zero or less, or a default beyond the maximum, stops the API at start. | no |
 | `PORTLED_LOGIN_THROTTLE__MAX_FAILURES_PER_LOGIN` / `__MAX_FAILURES_PER_IP` / `__WINDOW_SECONDS` | `api` | `5` / `30` / `900`. Zero or less stops the API at start, because it would turn the limit off. | no |
 | `PORTLED_EXTRACTION__MODEL` | `worker` | `anthropic:claude-opus-5-5` (`controlled` in CI) | no |
 | `PORTLED_EXTRACTION__EFFORT` | `worker` | `high` | no |
@@ -269,6 +269,7 @@ Pin these at step 0.1, 0.6 or 0.7, using the release that is current at that tim
 | PostgreSQL | Compose `db` image, CI service image, `SERVER_IMAGE` in `tests/conftest.py` | 18.7. Image `postgres:18.7-trixie@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328` (looked up 2026-12-02) |
 | coverage, pytest-cov | `dev` group of `pyproject.toml`, locked in `uv.lock` | coverage 7.18.0 (released 2026-11-29) and pytest-cov 7.1.0 (released 2026-03-21), both looked up 2026-12-03. coverage ships wheels for CPython 3.14, and pytest-cov is pure Python. |
 | Pyright | `pyright[nodejs]` in the `dev` group of `pyproject.toml`, locked in `uv.lock` | 1.1.414 (released 2026-09-10, looked up 2026-12-02). The `nodejs` extra installs Node.js from `nodejs-wheel-binaries` 24.19.0, so no system Node.js is needed. Pylance 2026.4.1 bundles its own, older copy. |
+| pydantic-core | `dependencies` in `pyproject.toml`, locked in `uv.lock` | 2.50.5, the exact version that pydantic 2.14.4 requires (read from its metadata, 2026-12-03). Move both pins together. It ships wheels for CPython 3.14. `auth/schemas.py` imports `PydanticCustomError` from it, as Pydantic's documentation does, which makes it a direct dependency. |
 | python-multipart | `dependencies` in `pyproject.toml`, locked in `uv.lock` | 0.0.34 (released 2026-11-16, looked up 2026-12-02). FastAPI needs it to read form fields. It ships a pure-Python wheel and requires Python 3.11 or later. |
 | GitHub runner | `runs-on` of both jobs in `ci.yml`, `self-hosted-runner.labels` in `.github/actionlint.yaml` | `ubuntu-26.04`. Image version 20261122.9.1 ships PostgreSQL 18.7 (looked up 2026-12-02). |
 | actionlint | `ci.yml`, `checks` job | 1.7.12 (released 2026-03-30). Image `rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667` (looked up 2026-12-02) |

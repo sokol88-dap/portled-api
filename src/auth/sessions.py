@@ -6,9 +6,9 @@ import hashlib
 import secrets
 from dataclasses import dataclass
 from datetime import timedelta
-from uuid import UUID
 
 from src.auth import repository
+from src.auth.identity import SessionIdentity
 from src.auth.passwords import hash_password, needs_rehash, password_matches
 from src.auth.rate_limit import LoginThrottle
 from src.auth.repository import NewSession, StoredCredentials, UserStatus
@@ -56,15 +56,6 @@ class SignInAttempt:
     carried_secret: str | None
 
 
-@dataclass(frozen=True, slots=True)
-class Identity:
-    """Who a request comes from."""
-
-    owner_id: OwnerId
-    session_id: UUID
-    login: str
-
-
 class BrowserSessions:
     def __init__(
         self,
@@ -100,7 +91,7 @@ class BrowserSessions:
             self._end_carried_session(attempt.carried_secret)
         return secret
 
-    def resolve(self, secret: str) -> Identity | None:
+    def resolve(self, secret: str) -> SessionIdentity | None:
         """The identity of the session whose cookie holds ``secret``, or ``None``
         if it is unknown, revoked, expired or idle, or its user is disabled."""
         digest = _secret_digest(secret)
@@ -117,9 +108,9 @@ class BrowserSessions:
         if now - active.last_seen_at >= resolution:
             with self._uow.owner_transaction(active.owner_id) as session:
                 repository.touch_session(session, active.session_id, now, resolution)
-        return Identity(active.owner_id, active.session_id, active.login)
+        return SessionIdentity(active.owner_id, active.login, active.session_id)
 
-    def sign_out(self, identity: Identity) -> None:
+    def sign_out(self, identity: SessionIdentity) -> None:
         with self._uow.owner_transaction(identity.owner_id) as session:
             repository.revoke_session(session, identity.session_id, self._clock.now())
 

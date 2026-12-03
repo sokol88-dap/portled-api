@@ -1,5 +1,6 @@
-"""Queries on users. Only this module calls the ``portled.auth_*`` definer
-functions (docs/data-model.md#security-definer-functions)."""
+"""Queries on users and their credentials. Only this module calls the
+``portled.auth_*`` definer functions
+(docs/data-model.md#security-definer-functions)."""
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -12,6 +13,7 @@ from sqlalchemy import (
     delete,
     func,
     insert,
+    or_,
     select,
     text,
     tuple_,
@@ -20,7 +22,7 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import insert as upsert
 from sqlalchemy.orm import Session
 
-from src.auth.tables import login_throttle, sessions, users
+from src.auth.tables import api_tokens, login_throttle, sessions, users
 from src.common.ids import OwnerId, new_id
 
 
@@ -80,6 +82,45 @@ class ActiveSession:
     last_seen_at: datetime
 
 
+class TokenStatus(StrEnum):
+    ACTIVE = "active"
+    EXPIRED = "expired"
+    REVOKED = "revoked"
+
+
+@dataclass(frozen=True, slots=True)
+class NewToken:
+    owner_id: OwnerId
+    name: str
+    secret_digest: bytes
+    created_at: datetime
+    expires_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class TokenSummary:
+    """A token as ``GET /auth/tokens`` lists it. It never carries the secret or
+    its digest."""
+
+    id: UUID
+    name: str
+    created_at: datetime
+    expires_at: datetime
+    revoked_at: datetime | None
+    last_used_at: datetime | None
+    status: TokenStatus
+
+
+@dataclass(frozen=True, slots=True)
+class ActiveToken:
+    """A token that is neither revoked nor expired, of an active user."""
+
+    token_id: UUID
+    owner_id: OwnerId
+    login: str
+    last_used_at: datetime | None
+
+
 @dataclass(frozen=True, slots=True)
 class FailureCount:
     """The sign-in attempts of one key in its current fixed window that have not
@@ -108,6 +149,10 @@ _FIND_CREDENTIALS = text(
 _RESOLVE_SESSION = text(
     "SELECT session_id, owner_id, login, last_seen_at"
     " FROM portled.auth_resolve_session(:digest, :checked_at, :idle_timeout)"
+)
+_RESOLVE_TOKEN = text(
+    "SELECT token_id, owner_id, login, last_used_at"
+    " FROM portled.auth_resolve_token(:digest, :checked_at)"
 )
 _LIST_USERS = text(
     "SELECT login, status, created_at, disabled_at FROM portled.auth_list_users()"
@@ -232,6 +277,101 @@ def revoke_session(session: Session, session_id: UUID, at: datetime) -> None:
         update(sessions)
         .where(sessions.c.id == session_id, sessions.c.revoked_at.is_(None))
         .values(revoked_at=at)
+    )
+
+
+def insert_token(session: Session, new: NewToken) -> UUID:
+    """Insert a token and return its ID. The session must be in its owner's
+    context."""
+    token_id = new_id()
+    session.execute(
+        insert(api_tokens).values(
+            id=token_id,
+            owner_id=new.owner_id,
+            name=new.name,
+            secret_digest=new.secret_digest,
+            created_at=new.created_at,
+            expires_at=new.expires_at,
+        )
+    )
+    return token_id
+
+
+def list_tokens(session: Session, at: datetime) -> list[TokenSummary]:
+    """The session owner's tokens, oldest first, each with its status at ``at``."""
+    status = case(
+        (api_tokens.c.revoked_at.is_not(None), TokenStatus.REVOKED.value),
+        (api_tokens.c.expires_at <= at, TokenStatus.EXPIRED.value),
+        else_=TokenStatus.ACTIVE.value,
+    )
+    rows = session.execute(
+        select(
+            api_tokens.c.id,
+            api_tokens.c.name,
+            api_tokens.c.created_at,
+            api_tokens.c.expires_at,
+            api_tokens.c.revoked_at,
+            api_tokens.c.last_used_at,
+            status.label("status"),
+        )
+        # The ID only breaks ties: no ID is assumed to grow with time
+        # (docs/decisions/0003-uuidv7-ids.md).
+        .order_by(api_tokens.c.created_at, api_tokens.c.id)
+    )
+    return [
+        TokenSummary(
+            id=row.id,
+            name=row.name,
+            created_at=row.created_at,
+            expires_at=row.expires_at,
+            revoked_at=row.revoked_at,
+            last_used_at=row.last_used_at,
+            status=TokenStatus(row.status),
+        )
+        for row in rows
+    ]
+
+
+def revoke_token(session: Session, token_id: UUID, at: datetime) -> bool:
+    """Revoke the session owner's token, and say whether the owner has it. One
+    already revoked keeps the time it was first revoked."""
+    revoked = session.execute(
+        update(api_tokens)
+        .where(api_tokens.c.id == token_id)
+        .values(revoked_at=func.coalesce(api_tokens.c.revoked_at, at))
+        .returning(api_tokens.c.id)
+    ).one_or_none()
+    return revoked is not None
+
+
+def resolve_token(
+    session: Session, secret_digest: bytes, at: datetime
+) -> ActiveToken | None:
+    """The active token whose secret has ``secret_digest``, as of ``at``, in any
+    owner context."""
+    row = session.execute(
+        _RESOLVE_TOKEN, {"digest": secret_digest, "checked_at": at}
+    ).one_or_none()
+    if row is None:
+        return None
+    return ActiveToken(row.token_id, OwnerId(row.owner_id), row.login, row.last_used_at)
+
+
+def touch_token(
+    session: Session, token_id: UUID, at: datetime, interval: timedelta
+) -> None:
+    """Record a use at ``at``, unless the token was last used less than
+    ``interval`` before it. The row is checked as it is now, as for sessions."""
+    session.execute(
+        update(api_tokens)
+        .where(
+            api_tokens.c.id == token_id,
+            or_(
+                api_tokens.c.last_used_at.is_(None),
+                api_tokens.c.last_used_at <= at - interval,
+            ),
+        )
+        .values(last_used_at=at)
     )
 
 
