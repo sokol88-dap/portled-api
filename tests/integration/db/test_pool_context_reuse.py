@@ -85,7 +85,7 @@ def test_after_alice_a_transaction_without_an_owner_cannot_insert(
         pytest.raises(ProgrammingError, match="violates row-level security policy"),
         uow.system_transaction() as session,
     ):
-        session.execute(insert(users).values(id=new_id(), login="mallory"))
+        session.execute(insert(users).values(id=new_id()))
 
 
 def test_after_alice_a_transaction_without_an_owner_cannot_update(
@@ -98,7 +98,7 @@ def test_after_alice_a_transaction_without_an_owner_cannot_update(
         changed = session.scalars(
             update(users)
             .where(users.c.id == alice)
-            .values(login="mallory")
+            .values(status="disabled")
             .returning(users.c.id)
         ).all()
 

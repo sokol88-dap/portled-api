@@ -1,18 +1,28 @@
-"""deploy/postgres/bootstrap-roles.sql takes role passwords only from psql variables."""
+"""The database bootstraps take role passwords only from psql variables."""
 
 import re
 from pathlib import Path
 
-BOOTSTRAP = Path(__file__).parents[2] / "deploy" / "postgres" / "bootstrap-roles.sql"
+import pytest
+
+POSTGRES = Path(__file__).parents[2] / "deploy" / "postgres"
 
 
-def test_passwords_come_only_from_psql_variables() -> None:
-    statements = re.sub(r"--.*", "", BOOTSTRAP.read_text(encoding="utf-8"))
+@pytest.mark.parametrize(
+    ("bootstrap", "passwords"),
+    [
+        (
+            "bootstrap-roles.sql",
+            [":'migrator_password'", ":'api_password'", ":'worker_password'"],
+        ),
+        ("bootstrap-keycloak.sql", [":'keycloak_password'"]),
+    ],
+)
+def test_passwords_come_only_from_psql_variables(
+    bootstrap: str, passwords: list[str]
+) -> None:
+    statements = re.sub(r"--.*", "", (POSTGRES / bootstrap).read_text(encoding="utf-8"))
 
-    passwords = re.findall(r"\bPASSWORD\b\s*([^;\n]*)", statements, re.IGNORECASE)
+    found = re.findall(r"\bPASSWORD\b\s*([^;\n]*)", statements, re.IGNORECASE)
 
-    assert passwords == [
-        ":'migrator_password'",
-        ":'api_password'",
-        ":'worker_password'",
-    ]
+    assert found == passwords

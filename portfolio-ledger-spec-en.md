@@ -1,12 +1,12 @@
 # Portfolio Ledger API — implementation specification
 
-Version 1.2 · 1 December 2026 · Service `portfolio-ledger` · UI section “Asset ledger” · API base path `/api/v1`
+Version 1.3 · 4 December 2026 · Service `portfolio-ledger` · UI section “Asset ledger” · API base path `/api/v1`
 
 ## 1. Assignment for the coding agent
 
 Build the first asset ledger service for several independent portfolio owners. Each person signs in to their own account, selects a date and sees their holdings by country, institution and financial account. They can trace a balance to its underlying movements and the statement that supports them. Owners can enter transactions manually and upload documents with unfamiliar layouts. Imported records enter the ledger after the owner confirms them.
 
-Read the existing repository and follow its conventions where compatible with this specification. Deliver a working API, sign-in form, background worker, migrations, Dockerfile, Docker Compose setup and GitHub Actions workflow. Each stage must have an outcome that can be exercised through the UI or HTTP. In the handoff, give the startup commands, checks actually run and observed limitations. Section 8 defines acceptance.
+Read the existing repository and follow its conventions where compatible with this specification. Deliver a working API, sign-in through a Keycloak identity provider, background worker, migrations, Dockerfile, Docker Compose setup and GitHub Actions workflow. Each stage must have an outcome that can be exercised through the UI or HTTP. In the handoff, give the startup commands, checks actually run and observed limitations. Section 8 defines acceptance.
 
 ### First-release coverage
 
@@ -20,7 +20,7 @@ Read the existing repository and follow its conventions where compatible with th
 
 Each owner’s financial accounts make up their personal portfolio. One person, for example, has accounts in Russia, Georgia and Canada, plans spending in Russia in RUB and uses USD as their goal currency. A second owner chooses their own countries and currencies. Each owner chooses their display currency and can change it at any time. The owner of a closed Canadian account can still query its history and upload its older statements.
 
-The first release includes the service, worker and a small web page for signing in and managing access. The full portfolio UI, direct bank sync, budgeting, opportunity analytics, alerts, retirement planning and tax calculations by residency period belong to later stages. Capture actual income, fees, withholding, dates and sources in this release for those future calculations.
+The first release includes the service, the worker and a Keycloak realm for signing in and managing access. The full portfolio UI, direct bank sync, budgeting, opportunity analytics, alerts, retirement planning and tax calculations by residency period belong to later stages. Capture actual income, fees, withholding, dates and sources in this release for those future calculations.
 
 ## 2. Architecture and local runtime
 
@@ -28,8 +28,10 @@ Use a modular Python/FastAPI backend, one separate `document-import-worker` proc
 
 ```mermaid
 flowchart TD
-    U["Browser or API client"] -->|HTTPS| H["Sign-in and owner identity"]
-    H --> A["Portfolio Ledger API"]
+    U["Browser or API client"] -->|"OpenID Connect sign-in"| K["Keycloak identity provider"]
+    U -->|"HTTPS, Bearer access token"| A["Portfolio Ledger API"]
+    A -.->|"discovery and JWKS, cached"| K
+    K --> KD[(Keycloak database)]
     A --> C["Catalog and contracts"]
     A --> J["Ledger and balance observations"]
     A --> Q["Positions and valuation"]
@@ -54,10 +56,11 @@ The API and worker run different commands from the same Docker image. PostgreSQL
 
 ### Owner accounts and access
 
-- **First sign-in.** The installation administrator provisions each account with `portfolio-ledger users create <login>`. The command prompts for a password with hidden input. Enforce unique normalized logins. Use a maintained library to store an Argon2id password hash with an individual salt. Rate-limit sign-in attempts and return the same error for an unknown login and an incorrect password. [OWASP password storage](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html)
-- **Browser sign-in.** Serve a login and password form at `GET /login`. After sign-in, issue a fresh random server-side session identifier with an expiry and redirect to the same page. The signed-in view shows the login, the owner’s API tokens and a sign-out button. On HTTPS set the cookie to `HttpOnly`, `Secure` and `SameSite=Lax`. Protect the login form and state-changing session requests with a CSRF token delivered in a hidden form field or the `X-CSRF-Token` header. Invalidate the session on the server at sign-out. Local HTTP mode is limited to loopback. [Session management](https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html) · [CSRF prevention](https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html)
-- **Programmatic access.** From a browser session, the owner can issue a named personal token with an expiry. Show the secret once and accept it in `Authorization: Bearer <token>`. Generate at least 32 cryptographically random bytes before encoding. Store only a cryptographic digest of the secret, its owner, label, creation time, expiry and revocation time. Signing out ends the current browser session. Revoking one API token denies its next request. Keep passwords, cookies and tokens out of logs and URLs.
-- **One authenticated identity.** When a personal Bearer token is supplied, validate it and reject an invalid token even if the request also carries a cookie. After validating the session or token, the server establishes the owner context. Every financial read and write uses it. Reject a client-supplied `owner_id` in command bodies or query parameters with `422`. Disabling a user invalidates access through all of their sessions and tokens.
+- **Identity provider.** Keycloak runs as a separate service with its own database and keeps people and their credentials: passwords and the password policy, recovery, email verification, multi-factor authentication (TOTP, WebAuthn and passkeys), brute-force protection, sessions and tokens. Registration is closed: the administrator invites each person and grants the realm role `portled-user`. Version the realm configuration in the repository, without secrets or users. The API never accepts a password and never issues a token. [OpenID Connect Core](https://openid.net/specs/openid-connect-core-1_0.html)
+- **Signing in.** Clients use standard OAuth 2.0 flows: the authorization code flow with PKCE for interactive clients, including the API documentation, the device authorization grant for terminals, and client credentials for services. Do not use the password grant or the implicit grant. Rotate refresh tokens and refuse a reused one. [OAuth 2.0 Security Best Current Practice](https://www.rfc-editor.org/rfc/rfc9700)
+- **Access tokens.** Each API request carries a JWT access token (RFC 9068) in `Authorization: Bearer <token>`. Validate it locally with the provider's public keys, found through OpenID Connect Discovery and its JWKS and cached: an allowed asymmetric algorithm, the signature, the token type, the exact issuer, the `portled-api` audience, the expiry and the subject. Refuse ID tokens. Access tokens live five minutes. Keep tokens out of logs and URLs. [JWT access tokens](https://www.rfc-editor.org/rfc/rfc9068)
+- **Local users.** The issuer and subject of a token identify the person's local user, whose stable `User.id` is the `owner_id`. The first request of an identity with the `portled-user` role creates its user with default settings, once, even under concurrent requests. Only tokens of clients that act for a person reach or create a user: a service's client credentials never do, whatever its roles. An email address or a user name never identifies a user or links two identities. The administrator lists, disables and links local users with `portfolio-ledger users`. Disabling a user denies its next request, even with an unexpired token.
+- **One authenticated identity.** After validating the token, the server establishes the owner context from the local user. Every financial read and write uses it. Reject a client-supplied `owner_id` in command bodies or query parameters with `422`. A role from the identity provider never opens another owner's data.
 
 ## 3. Data model
 
@@ -65,7 +68,7 @@ The names below describe logical entities. The implementation can combine or spl
 
 | Entity | Identity and data |
 |---|---|
-| `User`, `Session`, `ApiToken` | The stable `User.id` is the `owner_id`. A user has a login, password hash and account status. Each session or token belongs to one user and has an expiry and revocation state. |
+| `User` | The stable `User.id` is the `owner_id`. A user has an external identity, the issuer and subject of the identity provider, and an account status. Credentials, sessions and tokens live in the identity provider. |
 | `Institution`, `Account` | Stable IDs within the owner’s catalog. An institution has a name, type and country. An account has an owner, an optional institution, custody country, type, currency or set of currencies, tracking mode and opening/closing dates. A self-custody wallet or a pension account whose provider is unknown may omit the institution. |
 | `Asset` | Fiat currency, security or cryptoasset. The same security has one ID across brokers. Store known identifiers for lookup, including ISIN, exchange and ticker, network and token contract address. A shared display name alone is insufficient evidence to merge assets. |
 | `DepositTerms` | Deposit account, version effective date, maturity, rate and rate unit, compounding, top-ups, renewal and early withdrawal terms. An expected payment stated in the contract is stored with its source as a contract term. |
@@ -82,7 +85,7 @@ Represent money, quantities, prices and rates as decimal strings on the wire. Us
 
 1. **Data ownership.** Require `owner_id NOT NULL` on every table that holds private data. This covers settings, owner-created institutions and assets, accounts, stored positions, manual quotes, ledger entries, lots, statements, drafts, evidence and idempotency records. Read-only system lists of country and currency codes can be shared. A single ISIN can identify one asset across two brokers for the same person. Different owners manage their catalogs independently.
 2. **Database relationships.** Make `(owner_id, id)` unique on parent records. Use composite foreign keys between private entities. For example, a movement’s `(owner_id, account_id)` references `accounts(owner_id, id)`. Apply the same check to the other side of a transfer, lot allocations and evidence links. Index frequent queries starting with `owner_id`. Scope command-key uniqueness and file-hash matching to the owner.
-3. **Row policies.** Apply `ENABLE ROW LEVEL SECURITY` and `FORCE ROW LEVEL SECURITY` to private financial tables. At the start of each transaction, set the authenticated context with `set_config('app.owner_id', …, true)`. Compare it to row ownership in both `USING` and `WITH CHECK`. An absent or empty context exposes zero private rows and prevents writes. The transaction scope clears the owner when a pooled connection is reused. API and worker roles must lack superuser privileges, table ownership and `BYPASSRLS`. Use a separate migration role. Limit pre-authentication credential lookups to the authentication module. [PostgreSQL row policies](https://www.postgresql.org/docs/current/ddl-rowsecurity.html)
+3. **Row policies.** Apply `ENABLE ROW LEVEL SECURITY` and `FORCE ROW LEVEL SECURITY` to private financial tables. At the start of each transaction, set the authenticated context with `set_config('app.owner_id', …, true)`. Compare it to row ownership in both `USING` and `WITH CHECK`. An absent or empty context exposes zero private rows and prevents writes. The transaction scope clears the owner when a pooled connection is reused. API and worker roles must lack superuser privileges, table ownership and `BYPASSRLS`. Use a separate migration role. Limit pre-authentication identity lookups to the authentication module. [PostgreSQL row policies](https://www.postgresql.org/docs/current/ddl-rowsecurity.html)
 4. **Workers and files.** A queue dispatcher may return a job ID, owner ID and lease. Read the statement, catalog and drafts, and save results, under the owner taken from the trusted job record. Namespace originals and caches by owner. Authorize access to the import before serving the file. Agent tools, matching and portfolio aggregates use the same boundary.
 5. **Existing databases.** If legacy records lack an owner, migrate them using an explicitly designated user or a verified mapping. Reconcile row counts and balances before enforcing mandatory keys and policies. If a mapping is ambiguous, preserve the records and identify the items that need attribution.
 
@@ -114,20 +117,15 @@ The `type` field in `POST /operations` selects a request variant. For disclosed 
 
 ## 5. HTTP API contract
 
-Paths in the tables are relative to `/api/v1`. Normal payloads use JSON and the sign-in form uses `application/x-www-form-urlencoded`. Dates use `YYYY-MM-DD`. Operation, lot and import-item lists support `limit`, an opaque `cursor`, deterministic ordering with an ID tie-breaker and `next_cursor`. The last page has `next_cursor: null`. Each financial endpoint accepts the owner’s session or personal Bearer token.
+Paths in the tables are relative to `/api/v1`. Normal payloads use JSON. Dates use `YYYY-MM-DD`. Operation, lot and import-item lists support `limit`, an opaque `cursor`, deterministic ordering with an ID tie-breaker and `next_cursor`. The last page has `next_cursor: null`. Each financial endpoint requires the owner’s Bearer access token.
 
-### Sign-in and personal tokens
+### Identity
 
 | Method and path | Input | Result |
 |---|---|---|
-| `POST /auth/login` | Form fields `login`, `password`, `_csrf` | Success creates a new session cookie and returns `303` with `Location: /login`. Invalid credentials return `401`, rate-limited attempts return `429`. |
-| `GET /auth/me` | Session or Bearer token | `200` with the current user’s ID and login. |
-| `POST /auth/logout` | Session and CSRF token | `204`. Revoke the session and expire the browser cookie. |
-| `GET /auth/tokens` | Session | `200` with the owner’s token IDs, labels, dates and status. |
-| `POST /auth/tokens` | Session and CSRF token, `name` and optional `expires_at` | `201` with ID, expiry and the only copy of the secret. Apply the configured lifetime when expiry is omitted. |
-| `DELETE /auth/tokens/{id}` | Session and CSRF token, own token ID | `204`. Revoke the token. A foreign ID returns `404`. |
+| `GET /auth/me` | Bearer access token | `200` with the current user’s ID and the token’s issuer and subject. The first request of an identity creates its user. |
 
-Outside the API prefix, serve the HTML page at `GET /login` and a readiness check at `GET /health/ready`. Readiness returns `200` when the API can serve requests against the current database schema, and `503` while startup is incomplete. Return only status. The sign-in page also lets the signed-in owner issue and revoke tokens. Describe both authentication schemes, session CSRF requirements and session-only endpoints in OpenAPI.
+Sign-in, sign-out, token issuance and token revocation happen at the identity provider. Outside the API prefix, serve the API documentation at `GET /docs`, which signs in through the identity provider, and a readiness check at `GET /health/ready`. Readiness returns `200` when the API can serve requests against the current database schema, and `503` while startup is incomplete. Return only status. Describe the OpenID Connect and Bearer schemes in OpenAPI.
 
 ### Catalog and settings
 
@@ -182,7 +180,7 @@ Identifiers in this example are illustrative. An integration test substitutes ID
 
 ```http
 POST /api/v1/operations
-Authorization: Bearer <personal-token>
+Authorization: Bearer <access-token>
 Content-Type: application/json
 Idempotency-Key: example-broker-c-broker-d-04
 
@@ -200,7 +198,7 @@ Idempotency-Key: example-broker-c-broker-d-04
 
 Support `Idempotency-Key` for operation creation, correction and import commit. Scope a command key to owner, method and resource. Persist the body fingerprint and response in the same transaction as the write. A retry with the same key and payload returns the original result. A different body under the same key, a stale `expected_revision` or unresolved review items returns `409`. Retrying a successful `commit` cannot post items twice, even with a new key.
 
-`401` means credentials are missing or invalid, including expired or revoked tokens. Return `403` for an invalid CSRF token or a valid Bearer token used on a session-only endpoint. `404` covers missing and foreign resources, including references to another owner’s account, lot or import inside an otherwise valid command. `422` indicates invalid request fields or values. Errors carry a machine-readable reason and field path. Include only object details visible to the current owner. Publish request types, operation variants, responses and errors in OpenAPI.
+`401` means the access token is missing or invalid, including an expired token, an ID token and a token for another audience or issuer. Return `403` when a valid token lacks the `portled-user` role or its user is disabled. Return `503` when no trusted signing key can decide the token. `404` covers missing and foreign resources, including references to another owner’s account, lot or import inside an otherwise valid command. `422` indicates invalid request fields or values. Errors carry a machine-readable reason and field path. Include only object details visible to the current owner. Publish request types, operation variants, responses and errors in OpenAPI.
 
 ## 6. Document import with PydanticAI
 
@@ -273,7 +271,7 @@ In this draft, the amount and currency can be traced to four cells in the source
 
 ### Environment and checks
 
-Commit `pyproject.toml`, `uv.lock`, `.python-version`, `Dockerfile`, `.dockerignore`, `compose.yaml`, `.env.example`, `.github/workflows/ci.yml`, Alembic migrations, API and worker code, a README and tests. Use one supported Python minor version across development, CI and the image. Pin the uv version for CI and image builds. Manage dependencies and the `dev` group with uv. Put Ruff and mypy settings in `pyproject.toml`. [uv lockfile checks](https://docs.astral.sh/uv/concepts/projects/sync/)
+Commit `pyproject.toml`, `uv.lock`, `.python-version`, `Dockerfile`, `.dockerignore`, `compose.yaml`, `.env.example`, `.github/workflows/ci.yml`, the Keycloak realm import, Alembic migrations, API and worker code, a README and tests. Use one supported Python minor version across development, CI and the image. Pin the uv version for CI and image builds. Manage dependencies and the `dev` group with uv. Put Ruff and mypy settings in `pyproject.toml`. [uv lockfile checks](https://docs.astral.sh/uv/concepts/projects/sync/)
 
 | Check | Command | What it verifies |
 |---|---|---|
@@ -282,21 +280,22 @@ Commit `pyproject.toml`, `uv.lock`, `.python-version`, `Dockerfile`, `.dockerign
 | Types | `uv run --locked mypy src` | Enable `strict = true` for the API and worker package. Give a reason for each targeted exception. |
 | Behavior | `uv run --locked pytest` | Fast tests cover accounting rules. Use real PostgreSQL for routes, RLS and concurrent transactions. |
 | Build files | `actionlint` and `hadolint Dockerfile` | The first checks the GitHub Actions workflow and the second checks the Dockerfile. Pin their versions in CI. |
+| Vulnerabilities | `pip-audit` on the locked runtime dependencies, and an image scanner on the images | Known vulnerabilities in what the image installs and in the images the stack runs. Pin their versions in CI. |
 
 ### Image, Compose and GitHub Actions
 
 1. **Dockerfile.** Use a multi-stage build to produce one image. Install runtime dependencies from `uv.lock` with `uv sync --locked --no-dev`. Include the application, Alembic, and the libraries and resources needed for supported inputs, including OCR, in the final stage. Run the API and worker as a non-root user. Exclude local secrets, statements, caches and the virtual environment from the build context. [Docker multi-stage builds](https://docs.docker.com/build/building/multi-stage/)
-2. **Compose.** Define `db`, a one-shot `migrate` service, `api` and `worker`. Give `db` a health check. Once healthy, run `alembic upgrade head` through `migrate`. Both runtime processes start after migrations finish successfully, using different commands from the same image. Use `service_healthy` and `service_completed_successfully`. Mount persistent volumes for PostgreSQL and private originals. Separate connection settings by database role. Document local settings in `.env.example` with placeholders for secrets. [Compose startup order](https://docs.docker.com/compose/how-tos/startup-order/)
-3. **First run.** In the README, explain how to fill in settings from `.env.example`. After that, `docker compose up --build -d` brings up the system on a clean host with Docker and Compose. The command `docker compose exec api portfolio-ledger users create alice` provisions a user. Provide the local URL for `/login` and an example request with a token. Also document upgrades of an existing database, test execution and model selection.
-4. **GitHub Actions.** Trigger `.github/workflows/ci.yml` on `pull_request` and `push`. Start a PostgreSQL service for integration tests. Run the table’s checks, then build the Docker image and use that same image to run the API, migrations and worker with Compose. Check `/health/ready`, sign-in, a personal-token request and processing a synthetic statement to `review`. Required checks use a controlled model response. Any failing check fails the workflow. Record the commit SHA and tested image ID in the job summary. `contents: read` is sufficient for this build. Pin external actions by commit SHA and record the version in a comment. [uv in GitHub Actions](https://docs.astral.sh/uv/guides/integration/github/) · [actionlint](https://github.com/rhysd/actionlint) · [Hadolint](https://github.com/hadolint/hadolint)
+2. **Compose.** Define `db`, `keycloak`, a one-shot `migrate` service, `api` and `worker`. Give `db` and `keycloak` health checks. Keycloak runs in production mode, imports the versioned realm, and keeps its data in its own database and role on the same server, which the application roles cannot reach. Pin its image. Once healthy, run `alembic upgrade head` through `migrate`. Both runtime processes start after migrations finish successfully, using different commands from the same image. Use `service_healthy` and `service_completed_successfully`. Mount persistent volumes for PostgreSQL and private originals. Separate connection settings by database role. Document local settings in `.env.example` with placeholders for secrets. [Compose startup order](https://docs.docker.com/compose/how-tos/startup-order/)
+3. **First run.** In the README, explain how to fill in settings from `.env.example`. After that, `docker compose up --build -d` brings up the system on a clean host with Docker and Compose. The administrator creates a person in Keycloak and grants the `portled-user` role. Provide the local URLs of `/docs` and of Keycloak, and an example request with an access token. Also document upgrades of an existing database, test execution and model selection.
+4. **GitHub Actions.** Trigger `.github/workflows/ci.yml` on `pull_request` and `push`. Start a PostgreSQL service for integration tests. Run the table’s checks, then build the Docker image and use that same image to run the API, migrations and worker with Compose. Check `/health/ready`, sign-in through Keycloak, a request with an access token and processing a synthetic statement to `review`. Required checks use a controlled model response. Any failing check fails the workflow. Record the commit SHA and tested image ID in the job summary. `contents: read` is sufficient for this build. Pin external actions by commit SHA and record the version in a comment. [uv in GitHub Actions](https://docs.astral.sh/uv/guides/integration/github/) · [actionlint](https://github.com/rhysd/actionlint) · [Hadolint](https://github.com/hadolint/hadolint)
 
-In the README, show the path from provisioning a user and creating a financial account to uploading a statement and querying a confirmed position. Use synthetic or anonymized documents for examples and tests.
+In the README, show the path from inviting a person in Keycloak and creating a financial account to uploading a statement and querying a confirmed position. Use synthetic or anonymized documents for examples and tests.
 
 Use a controlled model response in CI for reproducibility. Provide a separate run with a configured real model and an anonymized document. State which checks used a test response, which ones actually called the model and what was observed. Use PydanticAI on the normal extraction path. LangChain is an alternative for a different implementation. LangGraph can be evaluated if long-running, branching workflows emerge.
 
 ## 8. Acceptance criteria
 
-All amounts and dates below are synthetic fixtures. For access tests, provision two real test identities, Alice and Boris, each with their own sessions and tokens. Exercise financial scenarios through HTTP. Test atomicity, row policies and worker recovery against PostgreSQL under the application’s runtime roles.
+All amounts and dates below are synthetic fixtures. For access tests, provision two real test identities, Alice and Boris, each signing in through the identity provider with their own tokens. Exercise financial scenarios through HTTP. Test atomicity, row policies and worker recovery against PostgreSQL under the application’s runtime roles.
 
 | ID | Scenario | Expected result |
 |---|---|---|
@@ -312,9 +311,9 @@ All amounts and dates below are synthetic fixtures. For access tests, provision 
 | A10 | **Corrections and recovery.** Correct or void a historical operation, then retry using a stale revision. Stop a worker after it saves a chunk and start it again. | The original and reason are traceable. Affected balances are restated and the stale revision returns `409`. The worker recovers progress without duplicating evidence or postings. |
 | A11 | **Access and history.** Close an account, query an earlier date and attach an older statement to it. Try to fetch the original with no credentials and under a distinct owner in an isolation test. | The owner can inspect the closed account’s history. Other identities cannot retrieve its contents. The unauthenticated request returns `401` and the foreign ID returns `404`. |
 | A12 | **Isolation through the API and worker.** Alice and Boris upload identical bytes and use the same command key. As Boris, request Alice’s account, operation, original and draft, then list records and request a summary. Use Alice’s account in a transfer and link to her operation during import review. Send Alice’s `owner_id` in a request. | Both imports and both commands are independent. Lists, matching candidates, worker outputs and summaries contain only the caller’s records. Foreign IDs and cross-owner references return `404`. Supplying an owner override returns `422`. Both owners’ balances and files remain intact. |
-| A13 | **Access lifecycle.** Sign in via the form, issue two tokens and query positions. Try a cookie-based mutation without CSRF, a token-creation request using Bearer, an invalid login, sign-out, revocation of one token from a new session and a request with an expired token. | The session and both tokens access only their owner’s portfolio. Invalid CSRF and Bearer on the token-creation endpoint return `403`. Invalid credentials, the ended session, expired and revoked tokens return `401`. The other active token still works. Listing tokens never returns their secrets. |
+| A13 | **Access lifecycle.** Alice and Boris sign in through the identity provider and query positions with their access tokens. Try a request without a token, with a tampered, expired or foreign-audience token, with an ID token, with a token that lacks the `portled-user` role, and after the administrator disables Alice’s user. | Each token reaches only its owner’s portfolio, and every token of one identity reaches the same user. Missing and invalid tokens return `401`. A token without the role and a disabled user return `403`, and no refused request creates a user. Boris keeps his access. |
 | A14 | **Isolation in PostgreSQL.** As the runtime role, query a private table without a `WHERE` filter and attempt to insert a movement referencing a foreign account. Reuse one pooled connection for Alice, Boris and a transaction with no owner. Exercise the worker role with jobs for both owners. | Only the current owner’s rows are visible. Policies and composite foreign keys reject a foreign row or link. An empty owner context returns zero private rows and rejects writes. Switching owners on the connection and processing consecutive jobs do not leak context. |
-| A15 | **Build and startup.** From a clean checkout, run the section 7 checks, start Compose, sign in, upload a synthetic statement and wait for review. Restart the stack, then retrieve the same account and original file. | The workflow runs on pull requests and pushes. Ruff, mypy, pytest, actionlint, Hadolint and image build succeed. Migrations finish before the API and worker start. Both use the built image. Verify readiness, job processing and data persistence. |
+| A15 | **Build and startup.** From a clean checkout, run the section 7 checks, start Compose, sign in through Keycloak, upload a synthetic statement and wait for review. Restart the stack, then retrieve the same account and original file. | The workflow runs on pull requests and pushes. Ruff, mypy, pytest, actionlint, Hadolint, the vulnerability checks and image build succeed. Migrations finish before the API and worker start. Both use the built image. Verify readiness, job processing and data persistence. |
 
 In A06, explicitly requesting `GET /portfolio/summary` with `currency=USD` produces the following result for the fixture on 31 October 2026.
 
@@ -337,4 +336,4 @@ In A06, explicitly requesting `GET /portfolio/summary` with `currency=USD` produ
 
 **Extraction quality evaluation.** Prepare a held-out set with labeled facts and source locations. Keep new layouts outside the examples supplied to the model. Report missed and spurious items, amount/date/currency/type accuracy, evidence accuracy, number of manual edits, duration and cost where available. Give the dataset size and model used. Tests with a controlled model response verify integration. A separate real-model run establishes observed extraction quality.
 
-**Definition of done.** A new developer can start the service using the README, provision two users, reproduce A01, commit a reviewed statement and open its supporting fragment from the operation. Automated checks cover A01–A15. The handoff lists supported formats, the verified commit, image-build result, results of actual runs and outstanding limitations.
+**Definition of done.** A new developer can start the service using the README, invite two people in Keycloak, reproduce A01, commit a reviewed statement and open its supporting fragment from the operation. Automated checks cover A01–A15. The handoff lists supported formats, the verified commit, image-build result, results of actual runs and outstanding limitations.

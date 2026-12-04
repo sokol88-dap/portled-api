@@ -27,7 +27,8 @@ The full standard, with its reasons, is in `docs/engineering-practices.md`. This
 - **Numbers** are `Decimal`, computed in `common.decimals.LEDGER_CONTEXT`. Never use `float` or `float(...)`.
 - **Database.**
   - Get sessions only from `owner_transaction(owner_id)` or `system_transaction()`.
-  - The owner ID comes from the identity or from the job record, never from the client.
+  - The owner ID comes from the `CurrentUser` of a validated access token, or from the job record, never from the client.
+- **Identity.** An endpoint gets its caller only from `current_user_dependency`. Business code takes an `owner_id`, never a token or claims. Keycloak keeps every credential: never write password, session or token-issuing code ([ADR-0017](../../../docs/decisions/0017-keycloak-oidc-local-authorization.md)).
   - Use bound parameters only.
 - **Postings** go only through `ledger/posting_handler.py`.
 - **Settings.** Before adding a field to a settings class in `config.py`, look for its siblings. Two or more settings of one concern form a group, a `<Concern>Settings` model read from `PORTLED_<GROUP>__<FIELD>`, and the docs table names them that way. A setting with no siblings stays flat ([ADR-0016](../../../docs/decisions/0016-settings-groups.md)).

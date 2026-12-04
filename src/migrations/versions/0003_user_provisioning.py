@@ -1,11 +1,20 @@
 """User provisioning: credentials and status, owner currencies, user lookups.
 
+The change that added revision 0006 edited this revision after it was applied,
+because it imported the application's password hashing and login rule, which
+revision 0006 removed. The login rule now lives here unchanged, so a database
+that has run this revision, or runs it now, is the same. Only the stand-in
+password hash differs: every carried-over user now gets ``NO_PASSWORD``, where
+each used to get the hash of a random secret of its own. Neither matches any
+password, and revision 0006 drops the column.
+
 Revision ID: 0003
 Revises: 0002
 Create Date: 2026-12-02 16:45:03.412034
 """
 
-import secrets
+import re
+import unicodedata
 from collections import defaultdict
 from collections.abc import Sequence
 from uuid import UUID
@@ -13,8 +22,6 @@ from uuid import UUID
 import sqlalchemy as sa
 from alembic import op
 
-from src.auth.passwords import hash_password
-from src.auth.service import InvalidLogin, normalize_login
 from src.catalog.core.settings import DEFAULT_CURRENCY
 
 revision: str = "0003"
@@ -61,6 +68,32 @@ USER_LOOKUPS = {
 
 # Revision 0002's tables. Its users and owners are carried over into both.
 OWNER_TABLES = ("portled.users", "portled.owner_settings")
+
+# The login rule of this revision, kept here so the revision never changes with
+# the application (revision 0006 removed logins from the application).
+LOGIN_PATTERN = re.compile(r"[a-z0-9._-]{3,64}")
+# What a carried-over user gets in place of a password hash: the Argon2id hash
+# of a random secret that was thrown away once it was hashed. No password
+# matches it, and the verifier of revisions 0003 to 0005 reads it as a wrong
+# password, not as a broken hash. Revision 0006 drops the column, and its
+# downgrade writes this again.
+NO_PASSWORD = (
+    "$argon2id$v=19$m=65536,t=3,p=4$Ecz2ae3o0+slqTKB7rB01Q"
+    "$JRduXTQaIch5GhxHy6KQQ0p+sYPNgWpWeGKOoeUtc9o"
+)
+
+
+class InvalidLogin(ValueError):
+    pass
+
+
+def normalize_login(login: str) -> str:
+    """NFKC, then case folding, then trimming. Raise ``InvalidLogin`` unless the
+    result matches ``LOGIN_PATTERN``."""
+    normalized = unicodedata.normalize("NFKC", login).casefold().strip()
+    if LOGIN_PATTERN.fullmatch(normalized) is None:
+        raise InvalidLogin(login)
+    return normalized
 
 
 def upgrade() -> None:
@@ -167,8 +200,8 @@ def carry_over_existing_owners() -> None:
 
 def carry_over_existing_users() -> None:
     """Revision 0002 created users without a password. Each keeps its ID and its
-    data, and becomes a disabled user whose password nobody knows. Its login loses
-    its surrounding whitespace, as ``users create`` stores a login."""
+    data, and becomes a disabled user that no password signs in as. Its login loses
+    its surrounding whitespace, as ``users create`` stored a login."""
     connection = op.get_bind()
     existing = (
         connection.execute(sa.text("SELECT id, login FROM portled.users"))
@@ -191,8 +224,7 @@ def carry_over_existing_users() -> None:
                 "id": user_id,
                 "login": login.strip(),
                 "login_normalized": normalized[user_id],
-                # A hash of a password that is thrown away at once.
-                "password_hash": hash_password(secrets.token_urlsafe()),
+                "password_hash": NO_PASSWORD,
             }
             for user_id, login in existing
         ],

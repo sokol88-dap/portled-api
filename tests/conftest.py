@@ -8,57 +8,59 @@ xdist worker's databases. Tests get the runtime-role engines.
 Tables are never truncated. Tests keep apart by creating fresh users.
 """
 
-import ipaddress
+import json
 import os
-import re
 import secrets
 import socket
 import subprocess
 import sys
 import threading
-from collections.abc import Callable, Generator, Iterator, Mapping
+import time
+from collections.abc import Callable, Collection, Generator, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from functools import cache
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Protocol
+from uuid import uuid4
 
-import httpx2
+import jwt
 import pytest
 import uvicorn
+from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi.testclient import TestClient
+from jwt.algorithms import RSAAlgorithm
 from pydantic import BaseModel, ConfigDict, SecretStr
 from sqlalchemy import URL, Connection, Engine, create_engine, make_url, text
 from testcontainers.community.postgres import PostgresContainer
 
 from src.api.app import create_app
-from src.auth.service import create_user
-from src.catalog.core.settings import OwnerSettings
+from src.auth.identity import AuthenticatedIdentity
+from src.auth.service import user_for
 from src.common.clock import FixedClock
 from src.common.ids import OwnerId
-from src.config import (
-    ApiSettings,
-    DatabaseSettings,
-    LoginThrottleSettings,
-    ProcessSettings,
-    SessionSettings,
-    TokenSettings,
-)
+from src.config import ApiSettings, DatabaseSettings, OidcSettings, ProcessSettings
 from src.db.engine import create_database_engine
 from src.db.uow import UnitOfWork
 
 REPO_ROOT = Path(__file__).parents[1]
 BOOTSTRAP = REPO_ROOT / "deploy" / "postgres" / "bootstrap-roles.sql"
+KEYCLOAK_BOOTSTRAP = REPO_ROOT / "deploy" / "postgres" / "bootstrap-keycloak.sql"
 ALEMBIC_INI = REPO_ROOT / "alembic.ini"
 # The same image as the Compose db service (docs/operations.md#pinned-tool-versions).
 SERVER_IMAGE = "postgres:18.7-trixie@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328"
 
-# Where the FixedClock of every test starts. Any moment would do: sessions and
-# sign-in windows are measured only against the clock.
+# Where the FixedClock of every test starts. Any moment would do: the signing
+# keys' cache is measured only against the clock.
 START = datetime(2026, 12, 1, 9, 0, tzinfo=UTC)
-# The hidden field of the sign-in and sign-out forms on GET /login.
-CSRF_FIELD = re.compile(r'name="_csrf" value="([^"]+)"')
-TOKENS = "/api/v1/auth/tokens"
+# The API's defaults (docs/operations.md#environment-variables).
+AUDIENCE = "portled-api"
+USER_ROLE = "portled-user"
+# The issuer of the users that make_user creates without a provider to sign in at.
+TEST_ISSUER = "https://identity.example/realms/portled"
 
 type MakeUser = Callable[[str], OwnerId]
 
@@ -127,13 +129,20 @@ class WorkerDatabase:
         """``alembic upgrade <revision>`` as ``portled_migrator``, in its own process
         as the Compose ``migrate`` service runs it. That also keeps Alembic's
         logging setup out of pytest."""
+        self._alembic("upgrade", revision)
+
+    def downgrade(self, revision: str) -> None:
+        """``alembic downgrade <revision>``, as ``migrate`` runs it."""
+        self._alembic("downgrade", revision)
+
+    def _alembic(self, command: str, revision: str) -> None:
         subprocess.run(
             [
                 sys.executable,
                 "-m",
                 "alembic",
                 f"--config={ALEMBIC_INI}",
-                "upgrade",
+                command,
                 revision,
             ],
             env={
@@ -208,7 +217,8 @@ def autocommit(engine: Engine) -> Connection:
 
 
 def bootstrap_roles(server: Server, superuser: Engine, role_password: str) -> None:
-    """Run deploy/postgres/bootstrap-roles.sql, as production does.
+    """Run deploy/postgres/bootstrap-roles.sql and bootstrap-keycloak.sql, as
+    Compose's db service does on a new volume.
 
     xdist workers that share a server take turns: two runs at once could both
     find a role missing and both try to create it.
@@ -217,18 +227,20 @@ def bootstrap_roles(server: Server, superuser: Engine, role_password: str) -> No
         connection.execute(
             text("SELECT pg_advisory_xact_lock(hashtext('portled bootstrap'))")
         )
-        subprocess.run(
-            [
-                *server.psql,
-                "--no-psqlrc",
-                f"--set=migrator_password={role_password}",
-                f"--set=api_password={role_password}",
-                f"--set=worker_password={role_password}",
-                "--file=-",
-            ],
-            input=BOOTSTRAP.read_bytes(),
-            check=True,
-        )
+        for bootstrap, passwords in (
+            (BOOTSTRAP, ("migrator_password", "api_password", "worker_password")),
+            (KEYCLOAK_BOOTSTRAP, ("keycloak_password",)),
+        ):
+            subprocess.run(
+                [
+                    *server.psql,
+                    "--no-psqlrc",
+                    *(f"--set={password}={role_password}" for password in passwords),
+                    "--file=-",
+                ],
+                input=bootstrap.read_bytes(),
+                check=True,
+            )
 
 
 def create_database(superuser: Engine, name: str) -> None:
@@ -320,73 +332,284 @@ def single_connection_engine(api_engine: Engine) -> Iterator[Engine]:
 
 @pytest.fixture
 def make_user(api_uow: UnitOfWork) -> MakeUser:
-    """Create a user with a random login: ``make_user("alice")`` makes
-    ``alice-<random>``, with a random password and the default ``owner_settings``,
-    and returns its ID.
+    """Create a user for a new identity of ``TEST_ISSUER``: ``make_user("alice")``
+    provisions the identity ``alice-<random>`` and returns its user's ID.
 
-    It goes through ``create_user``, the service behind ``users create``, so
-    every test user is made as an administrator makes one.
+    It goes through ``user_for``, which provisions a user on an identity's first
+    request, so every test user is made as the API makes one.
     """
 
     def make(name: str) -> OwnerId:
-        return create_user(
-            api_uow,
+        identity = AuthenticatedIdentity(
+            TEST_ISSUER,
             f"{name}-{secrets.token_hex(4)}",
-            secrets.token_urlsafe(),
-            OwnerSettings(),
+            frozenset({USER_ROLE}),
+            client_id="portled-swagger",
         )
+        return user_for(api_uow, identity)
 
     return make
+
+
+@cache
+def rsa_private_key(index: int) -> rsa.RSAPrivateKey:
+    """The ``index``-th of a few RSA keys, each made once per test process: making
+    one takes a while."""
+    return rsa.generate_private_key(public_exponent=65537, key_size=2048)
 
 
 @dataclass(frozen=True, slots=True)
-class Credentials:
-    """A user who can sign in: the login and the password it was created with."""
+class SigningKey:
+    """A key the stand-in provider signs with, and the JWK it publishes for it."""
 
-    owner_id: OwnerId
-    login: str
-    password: str
+    key_id: str
+    private_key: rsa.RSAPrivateKey
+
+    def public_jwk(self) -> dict[str, object]:
+        jwk: dict[str, object] = json.loads(
+            RSAAlgorithm.to_jwk(self.private_key.public_key())
+        )
+        return {**jwk, "kid": self.key_id, "use": "sig", "alg": "RS256"}
 
 
-type MakeCredentials = Callable[[str], Credentials]
+def new_signing_key(index: int = 0) -> SigningKey:
+    """A key with a new ID. Keys made with the same ``index`` share their RSA key."""
+    return SigningKey(secrets.token_hex(8), rsa_private_key(index))
+
+
+# The RSA key of unpublished_key. A provider numbers its own keys from 0 up.
+UNPUBLISHED_KEY_INDEX = -1
+
+
+@dataclass
+class IdentityProvider:
+    """A stand-in OpenID Connect provider (docs/testing.md#identity-provider).
+
+    It signs access tokens as the realm's clients get them from Keycloak, and
+    publishes its discovery document and JWKS over real HTTP. A test can rotate
+    its keys, take it offline and count the requests it serves.
+    """
+
+    issuer: str
+    signing_key: SigningKey = field(default_factory=new_signing_key)
+    published: list[SigningKey] = field(default_factory=list[SigningKey])
+    available: bool = True
+    # Seconds each response waits, to outlast the API's timeout.
+    delay: float = 0
+    # Seconds between the bytes of a raw response's body, which then arrives so
+    # slowly that no single read times out.
+    drip: float = 0
+    # Fields that replace those of the discovery document, as a misconfigured
+    # provider would publish them.
+    discovery_changes: dict[str, object] = field(default_factory=dict[str, object])
+    # Responses served as they are, by path below the issuer: the status, the
+    # headers and the body. A Content-Length among the headers replaces the
+    # body's own, to cut a response short.
+    raw_responses: dict[str, tuple[int, dict[str, str], bytes]] = field(
+        default_factory=dict[str, tuple[int, dict[str, str], bytes]]
+    )
+    requests: list[str] = field(default_factory=list[str])
+
+    def __post_init__(self) -> None:
+        self.published.append(self.signing_key)
+
+    @property
+    def jwks_uri(self) -> str:
+        return f"{self.issuer}/protocol/openid-connect/certs"
+
+    def discovery(self) -> dict[str, object]:
+        return {
+            "issuer": self.issuer,
+            "jwks_uri": self.jwks_uri,
+            "authorization_endpoint": f"{self.issuer}/protocol/openid-connect/auth",
+            "token_endpoint": f"{self.issuer}/protocol/openid-connect/token",
+            "id_token_signing_alg_values_supported": ["RS256"],
+            **self.discovery_changes,
+        }
+
+    def jwks(self) -> dict[str, object]:
+        return {"keys": [key.public_jwk() for key in self.published]}
+
+    def rotate(self) -> SigningKey:
+        """Sign with a new key, of new RSA material, from now on, and publish it
+        beside the old ones."""
+        self.signing_key = new_signing_key(index=len(self.published))
+        self.published.append(self.signing_key)
+        return self.signing_key
+
+    def bearer(
+        self, subject: str | None = None, *, roles: Collection[str] = (USER_ROLE,)
+    ) -> dict[str, str]:
+        """The ``Authorization`` header of a new access token for ``subject``."""
+        return authorization(self.access_token(subject, roles=roles))
+
+    def access_token(
+        self,
+        subject: str | None = None,
+        *,
+        roles: Collection[str] = (USER_ROLE,),
+        key: SigningKey | None = None,
+        headers: Mapping[str, object] | None = None,
+        claims: Mapping[str, object] | None = None,
+        omit: Collection[str] = (),
+    ) -> str:
+        """An access token as the realm issues one: RS256, ``typ`` ``at+jwt``, for
+        the ``portled-api`` audience, valid for five minutes from now.
+
+        ``headers`` and ``claims`` add to or replace its fields, and ``omit``
+        leaves claims out. ``key`` signs it instead of the current key, under
+        that key's ID.
+        """
+        key = key or self.signing_key
+        now = int(time.time())
+        payload: dict[str, object] = {
+            "iss": self.issuer,
+            "sub": subject or str(uuid4()),
+            "aud": AUDIENCE,
+            "azp": "portled-swagger",
+            "exp": now + 300,
+            "iat": now,
+            "jti": str(uuid4()),
+            "scope": "openid profile email",
+            "roles": list(roles),
+            **(claims or {}),
+        }
+        for claim in omit:
+            del payload[claim]
+        return jwt.encode(
+            payload,
+            key.private_key,
+            algorithm="RS256",
+            headers={"typ": "at+jwt", "kid": key.key_id, **(headers or {})},
+        )
+
+
+def authorization(token: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {token}"}
+
+
+class OidcServer:
+    """Serves each registered provider at ``http://127.0.0.1:<port>/<realm>``."""
+
+    def __init__(self) -> None:
+        self.providers: dict[str, IdentityProvider] = {}
+        server = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                realm, _, rest = self.path.lstrip("/").partition("/")
+                provider = server.providers.get(realm)
+                if provider is None:
+                    self.send_error(HTTPStatus.NOT_FOUND)
+                    return
+                provider.requests.append(f"/{rest}")
+                time.sleep(provider.delay)
+                if not provider.available:
+                    self.send_error(HTTPStatus.SERVICE_UNAVAILABLE)
+                    return
+                if rest in provider.raw_responses:
+                    status, headers, raw = provider.raw_responses[rest]
+                    self.send_response(status)
+                    for name, value in {
+                        "Content-Length": str(len(raw)),
+                        **headers,
+                    }.items():
+                        self.send_header(name, value)
+                    self.end_headers()
+                    pieces = (
+                        [raw[i : i + 1] for i in range(len(raw))]
+                        if provider.drip
+                        else [raw]
+                    )
+                    try:
+                        for piece in pieces:
+                            time.sleep(provider.drip)
+                            self.wfile.write(piece)
+                            self.wfile.flush()
+                    # The API hung up first, as its deadline makes it.
+                    except OSError:
+                        pass
+                    return
+                documents = {
+                    ".well-known/openid-configuration": provider.discovery,
+                    "protocol/openid-connect/certs": provider.jwks,
+                }
+                document = documents.get(rest)
+                if document is None:
+                    self.send_error(HTTPStatus.NOT_FOUND)
+                    return
+                body = json.dumps(document()).encode()
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: object) -> None:
+                """Quiet: pytest shows a failing test's own output."""
+
+        self._http = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.base_url = f"http://127.0.0.1:{self._http.server_address[1]}"
+        self._thread = threading.Thread(target=self._http.serve_forever, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._http.shutdown()
+        self._http.server_close()
+
+
+@pytest.fixture(scope="session")
+def oidc_server() -> Iterator[OidcServer]:
+    server = OidcServer()
+    yield server
+    server.stop()
 
 
 @pytest.fixture
-def make_credentials(api_uow: UnitOfWork) -> MakeCredentials:
-    """Create a user as ``make_user`` does, and return what it signs in with."""
-
-    def make(name: str) -> Credentials:
-        login = f"{name}-{secrets.token_hex(4)}"
-        password = secrets.token_urlsafe()
-        owner_id = create_user(api_uow, login, password, OwnerSettings())
-        return Credentials(owner_id, login, password)
-
-    return make
+def unpublished_key() -> SigningKey:
+    """A key that no provider publishes, as an attacker would sign with."""
+    return new_signing_key(index=UNPUBLISHED_KEY_INDEX)
 
 
-@pytest.fixture(scope="session")
-def api_settings(worker_database: WorkerDatabase) -> ApiSettings:
+@pytest.fixture
+def offline_identity_provider() -> IdentityProvider:
+    """A provider that signs tokens but serves nothing, for unit tests, which
+    hand its documents to the code under test themselves."""
+    return IdentityProvider(issuer=TEST_ISSUER)
+
+
+@pytest.fixture
+def identity_provider(oidc_server: OidcServer) -> Iterator[IdentityProvider]:
+    """A provider of the test's own, at an issuer no other test uses."""
+    realm = f"realm-{secrets.token_hex(4)}"
+    provider = IdentityProvider(issuer=f"{oidc_server.base_url}/{realm}")
+    oidc_server.providers[realm] = provider
+    yield provider
+    del oidc_server.providers[realm]
+
+
+@pytest.fixture
+def api_settings(
+    worker_database: WorkerDatabase, identity_provider: IdentityProvider
+) -> ApiSettings:
     """The API's settings: it signs in as ``portled_api`` to this worker's database,
-    and is served over HTTPS at a name that isn't loopback.
+    trusts the test's identity provider, and is served over HTTPS at a name that
+    isn't loopback.
 
     Every setting the app reads is given here, at its default where the tests
-    expect one. A ``PORTLED_*`` variable in the developer's shell, such as a
-    shorter session lifetime, would otherwise change what the tests check.
+    expect one. A ``PORTLED_*`` variable in the developer's shell would otherwise
+    change what the tests check.
     """
     return ApiSettings(
         database=worker_database.settings_for("portled_api"),
-        secret_key=SecretStr(secrets.token_urlsafe(48)),
+        oidc=OidcSettings(issuer=identity_provider.issuer),
         public_url="https://ledger.example",
-        trusted_proxies="",
-        session=SessionSettings(),
-        login_throttle=LoginThrottleSettings(),
-        token=TokenSettings(),
     )
 
 
-@pytest.fixture(scope="session")
+@pytest.fixture
 def local_api_settings(api_settings: ApiSettings) -> ApiSettings:
-    """The same API in local HTTP mode (docs/security.md#sessions-and-cookies)."""
+    """The same API in local HTTP mode (docs/security.md#local-http-mode)."""
     return api_settings.model_copy(update={"public_url": "http://127.0.0.1:8000"})
 
 
@@ -396,84 +619,35 @@ def clock() -> FixedClock:
     return FixedClock(START)
 
 
-@dataclass(frozen=True, slots=True)
-class Browser:
-    """A browser on the app. It keeps cookies, fills in the hidden CSRF field of
-    the form ``GET /login`` shows, and doesn't follow redirects, so a test sees
-    the ``303`` itself.
-
-    Each browser has an IP address of its own, so the per-address sign-in limit
-    that one test reaches never refuses another test's sign-ins.
-    """
-
-    client: TestClient
-
-    def form_token(self) -> str:
-        """The ``_csrf`` of the sign-in form, or of the sign-out form once signed in."""
-        page = self.client.get("/login")
-        token = CSRF_FIELD.search(page.text)
-        assert token is not None, page.text
-        return token[1]
-
-    def sign_in(self, login: str, password: str) -> httpx2.Response:
-        return self.client.post(
-            "/api/v1/auth/login",
-            data={"login": login, "password": password, "_csrf": self.form_token()},
-        )
-
-    def sign_out(self) -> httpx2.Response:
-        return self.client.post(
-            "/api/v1/auth/logout", data={"_csrf": self.form_token()}
-        )
-
-    def issue_token(self, body: Mapping[str, object]) -> httpx2.Response:
-        """``POST /auth/tokens`` with the session's CSRF token in ``X-CSRF-Token``,
-        as the signed-in page's script sends it."""
-        return self.client.post(
-            TOKENS, json=body, headers={"X-CSRF-Token": self.form_token()}
-        )
-
-    def revoke_token(self, token_id: str) -> httpx2.Response:
-        return self.client.delete(
-            f"{TOKENS}/{token_id}", headers={"X-CSRF-Token": self.form_token()}
-        )
-
-
-class OpenBrowser(Protocol):
-    def __call__(self, settings: ApiSettings | None = None) -> Browser:
-        """A new browser on the app with ``settings``, by default ``api_settings``."""
+class OpenClient(Protocol):
+    def __call__(self, settings: ApiSettings | None = None) -> TestClient:
+        """A new client of the app with ``settings``, by default ``api_settings``."""
         ...
 
 
-def random_address() -> str:
-    """An IPv6 address from the documentation range, 2001:db8::/32."""
-    documentation_prefix = int(ipaddress.IPv6Address("2001:db8::"))
-    return str(ipaddress.IPv6Address(documentation_prefix | secrets.randbits(64)))
-
-
 @pytest.fixture
-def open_browser(api_settings: ApiSettings, clock: FixedClock) -> Iterator[OpenBrowser]:
-    """Opens browsers on the app, which runs on ``clock``. Each one visits the
-    app at its public URL."""
-    with ExitStack() as browsers:
+def open_client(api_settings: ApiSettings, clock: FixedClock) -> Iterator[OpenClient]:
+    """Opens clients of the app, which runs on ``clock``. Each one calls the app at
+    its public URL, and doesn't follow redirects. Each app has a key cache of its
+    own."""
+    with ExitStack() as clients:
 
-        def open_(settings: ApiSettings | None = None) -> Browser:
+        def open_(settings: ApiSettings | None = None) -> TestClient:
             settings = settings or api_settings
             client = TestClient(
                 create_app(settings, clock),
                 base_url=settings.public_url,
                 follow_redirects=False,
-                client=(random_address(), 50000),
             )
-            return Browser(browsers.enter_context(client))
+            return clients.enter_context(client)
 
         yield open_
 
 
 @pytest.fixture
-def browser(open_browser: OpenBrowser) -> Browser:
-    """A browser on the app served over HTTPS."""
-    return open_browser()
+def client(open_client: OpenClient) -> TestClient:
+    """A client of the app served over HTTPS."""
+    return open_client()
 
 
 @pytest.fixture

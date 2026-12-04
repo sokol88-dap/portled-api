@@ -2,8 +2,8 @@
 
 from dataclasses import dataclass
 
-# The display and goal currency of a new owner, unless the administrator gives
-# others (docs/development-plan.md#12-user-provisioning-cli).
+# The display and goal currency of a new owner, whose user is provisioned on its
+# identity's first request (docs/security.md#local-users).
 DEFAULT_CURRENCY = "USD"
 
 

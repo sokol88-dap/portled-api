@@ -1,5 +1,5 @@
-# Runs every check in spec §7 on every push and pull request
-# (docs/operations.md#ci-workflow). Actions are pinned by commit SHA, and
+# Runs every check in spec §7 on every push and pull request, then signs in
+# through Keycloak against the built stack (docs/operations.md#ci-workflow). Actions are pinned by commit SHA, and
 # images by tag and digest (docs/operations.md#pinned-tool-versions).
 
 name: CI
@@ -43,6 +43,14 @@ jobs:
           version: "0.13.10"
       - run: uv lock --check
       - run: uv sync --locked --group dev
+      - name: Audit the runtime dependencies
+        # Known vulnerabilities in what the image installs, from uv.lock
+        # (docs/operations.md#vulnerability-scanning).
+        run: |
+          uv export --locked --no-dev --no-emit-project --format requirements-txt \
+            > "$RUNNER_TEMP/requirements.txt"
+          uvx --from pip-audit==2.10.1 pip-audit --disable-pip --require-hashes --strict \
+            --requirement "$RUNNER_TEMP/requirements.txt"
       - run: uv run --locked ruff check .
       - run: uv run --locked ruff format --check .
       - run: uv run --locked mypy src
@@ -98,6 +106,48 @@ jobs:
           curl --fail --silent --show-error --max-time 5
           --retry 30 --retry-delay 2 --retry-all-errors
           http://127.0.0.1:8000/health/ready
+      - name: Wait for Keycloak's realm
+        run: >-
+          curl --fail --silent --show-error --max-time 5 --output /dev/null
+          --retry 60 --retry-delay 2 --retry-all-errors
+          http://localhost:8080/realms/portled/.well-known/openid-configuration
+      - uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
+        with:
+          version: "0.13.10"
+      - run: uv sync --locked --group dev
+      - name: Smoke and end-to-end tests against the stack
+        # Signs in through Keycloak's own login page, with the authorization
+        # code flow and PKCE (docs/testing.md#end-to-end-tests-with-keycloak).
+        env:
+          PORTLED_SMOKE_BASE_URL: http://127.0.0.1:8000
+          PORTLED_SMOKE_KEYCLOAK_URL: http://localhost:8080
+        run: |
+          admin_password="$(sed -n 's/^KEYCLOAK_ADMIN_PASSWORD=//p' .env)"
+          echo "::add-mask::$admin_password"
+          PORTLED_SMOKE_KEYCLOAK_ADMIN_PASSWORD="$admin_password" \
+            uv run --locked pytest -m smoke tests/smoke
+      - name: Scan the images for vulnerabilities
+        # A fixable critical vulnerability in the image this repository builds,
+        # or in Keycloak, fails the job. The fixable high and critical ones of
+        # every image the stack runs go to the job summary
+        # (docs/operations.md#vulnerability-scanning).
+        run: |
+          trivy=(docker run --rm --volume /var/run/docker.sock:/var/run/docker.sock
+            --volume "$RUNNER_TEMP/trivy:/root/.cache"
+            aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
+            image --quiet --scanners vuln --ignore-unfixed)
+          for image in $(docker compose config --images | sort -u); do
+            {
+              echo "### Fixable vulnerabilities in \`$image\`"
+              echo '```'
+              "${trivy[@]}" --severity HIGH,CRITICAL --format table "$image"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          done
+          for image in portfolio-ledger:local \
+            "$(docker compose config --images | grep '^quay.io/keycloak/')"; do
+            "${trivy[@]}" --severity CRITICAL --exit-code 1 "$image"
+          done
       - name: Record the tested commit and image
         run: |
           image_id="$(docker image inspect --format '{{.Id}}' portfolio-ledger:local)"

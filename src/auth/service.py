@@ -1,60 +1,54 @@
-"""Provisioning users: create, disable and list them (docs/security.md#passwords)."""
+"""Local users: the user of an identity, provisioned on first use, and the
+administrator's commands (docs/security.md#local-users)."""
 
-import re
-import unicodedata
-from collections.abc import Sequence
+import logging
+from uuid import UUID
 
 from psycopg.errors import InsufficientPrivilege, UniqueViolation
 from sqlalchemy.exc import IntegrityError, ProgrammingError
 
 from src.auth import repository
-from src.auth.passwords import hash_password
-from src.auth.repository import NewUser, UserSummary
+from src.auth.identity import AuthenticatedIdentity, is_valid_subject
+from src.auth.repository import KnownUser, UserStatus, UserSummary
 from src.catalog import repository as catalog_repository
 from src.catalog.core.settings import OwnerSettings
 from src.common.ids import OwnerId, new_id
 from src.db.uow import UnitOfWork
 
-_LOGIN_PATTERN = re.compile(r"[a-z0-9._-]{3,64}")
-# The longest password the sign-in form takes in full (docs/security.md#passwords).
-MAX_PASSWORD_LENGTH = 1024
+logger = logging.getLogger(__name__)
+
 # Named by the naming convention in db/base.py.
-_LOGIN_TAKEN = "uq_users_login_normalized"
+_IDENTITY_TAKEN = "uq_users_identity_issuer_identity_subject"
+
+
+class AccountDisabled(Exception):
+    """The identity's local user is disabled."""
 
 
 class UserAdministrationError(Exception):
-    """A user command that cannot be carried out. The message is safe to print:
-    it never holds a password."""
+    """A user command that cannot be carried out. The message is safe to print."""
 
 
-class InvalidLogin(UserAdministrationError):
-    def __init__(self, login: str) -> None:
+class UnknownSubject(UserAdministrationError):
+    def __init__(self, subject: str) -> None:
+        super().__init__(f"no user has the identity {subject}.")
+
+
+class InvalidSubject(UserAdministrationError):
+    def __init__(self, subject: str) -> None:
         super().__init__(
-            f"{login!r} is not a valid login. After normalisation a login has 3 to 64"
-            " characters from a-z, 0-9, '.', '_' and '-'."
+            f"{subject!r} is not a valid subject: it has 1 to 255 printable characters."
         )
 
 
-class EmptyPassword(UserAdministrationError):
-    def __init__(self) -> None:
-        super().__init__("the password must not be empty.")
+class UnknownUser(UserAdministrationError):
+    def __init__(self, user_id: UUID) -> None:
+        super().__init__(f"no user has the ID {user_id}.")
 
 
-class PasswordTooLong(UserAdministrationError):
-    def __init__(self) -> None:
-        super().__init__(
-            f"the password must not be longer than {MAX_PASSWORD_LENGTH} characters."
-        )
-
-
-class LoginTaken(UserAdministrationError):
-    def __init__(self, login_normalized: str) -> None:
-        super().__init__(f"the login {login_normalized} is taken.")
-
-
-class UnknownLogin(UserAdministrationError):
-    def __init__(self, login_normalized: str) -> None:
-        super().__init__(f"no user has the login {login_normalized}.")
+class IdentityTaken(UserAdministrationError):
+    def __init__(self, subject: str) -> None:
+        super().__init__(f"the identity {subject} belongs to another user.")
 
 
 class ListingNotAllowed(UserAdministrationError):
@@ -65,85 +59,84 @@ class ListingNotAllowed(UserAdministrationError):
         )
 
 
-class UnknownCodes(UserAdministrationError):
-    def __init__(self, codes: Sequence[str]) -> None:
-        super().__init__(
-            "not in the ISO 4217 currency or ISO 3166-1 country list:"
-            f" {', '.join(codes)}."
-        )
+def user_for(uow: UnitOfWork, identity: AuthenticatedIdentity) -> OwnerId:
+    """The local user of ``identity``, made with the default owner settings the
+    first time the identity uses Portled (docs/security.md#local-users).
 
-
-def normalize_login(login: str) -> str:
-    """Return the form of ``login`` that sign-in matches: NFKC, then case folding,
-    then trimming. Raise ``InvalidLogin`` unless it matches ``[a-z0-9._-]{3,64}``."""
-    normalized = unicodedata.normalize("NFKC", login).casefold().strip()
-    if _LOGIN_PATTERN.fullmatch(normalized) is None:
-        raise InvalidLogin(login)
-    return normalized
-
-
-def create_user(
-    uow: UnitOfWork, login: str, password: str, settings: OwnerSettings
-) -> OwnerId:
-    """Create an active user with an Argon2id hash of ``password`` and the owner
-    ``settings``, and return its ID.
-
-    The login is kept as given, without surrounding whitespace, next to its
-    normalised form. A normalised login that another user has is rejected.
+    The caller has already checked that the identity may use Portled. Raise
+    ``AccountDisabled`` if its user is disabled.
     """
-    login_normalized = normalize_login(login)
-    if not password:
-        raise EmptyPassword()
-    if len(password) > MAX_PASSWORD_LENGTH:
-        raise PasswordTooLong()
-    user = NewUser(
-        id=OwnerId(new_id()),
-        login=login.strip(),
-        login_normalized=login_normalized,
-        password_hash=hash_password(password),
-    )
-    _insert(uow, user, settings)
-    return user.id
-
-
-def _insert(uow: UnitOfWork, user: NewUser, settings: OwnerSettings) -> None:
-    """Write both rows in the new user's own owner context: the ``users`` row
-    policy lets a transaction write only its owner's row."""
-    try:
-        with uow.owner_transaction(user.id) as session:
-            if codes := catalog_repository.missing_codes(session, settings):
-                raise UnknownCodes(codes)
-            repository.insert_user(session, user)
-            catalog_repository.insert_owner_settings(session, user.id, settings)
-    except IntegrityError as error:
-        # The unique index sees every owner's rows, including those the row
-        # policy hides, so a duplicate is caught without looking it up first.
-        cause = error.orig
-        if (
-            isinstance(cause, UniqueViolation)
-            and cause.diag.constraint_name == _LOGIN_TAKEN
-        ):
-            raise LoginTaken(user.login_normalized) from None
-        raise
-
-
-def disable_user(uow: UnitOfWork, login: str) -> None:
-    """Disable the user whose normalised login matches ``login``. Disabling a
-    disabled user changes nothing."""
-    login_normalized = normalize_login(login)
     with uow.system_transaction() as session:
-        owner = repository.find_user_id(session, login_normalized)
-    if owner is None:
-        raise UnknownLogin(login_normalized)
-    with uow.owner_transaction(owner) as session:
+        found = repository.find_user(session, identity.issuer, identity.subject)
+    if found is None:
+        found = _provision(uow, identity)
+    if found.status != UserStatus.ACTIVE:
+        raise AccountDisabled()
+    return found.user_id
+
+
+def _provision(uow: UnitOfWork, identity: AuthenticatedIdentity) -> KnownUser:
+    """Create the user and its settings in one transaction, in the new user's own
+    owner context.
+
+    Two first requests of one identity can race. The unique index on the
+    identity sees every row, including those the row policy hides, so the
+    second insert fails and that request uses the first one's user.
+    """
+    user_id = OwnerId(new_id())
+    try:
+        with uow.owner_transaction(user_id) as session:
+            repository.insert_user(session, user_id, identity.issuer, identity.subject)
+            catalog_repository.insert_owner_settings(session, user_id, OwnerSettings())
+    except IntegrityError as error:
+        if not _violates(error, _IDENTITY_TAKEN):
+            raise
+        with uow.system_transaction() as session:
+            found = repository.find_user(session, identity.issuer, identity.subject)
+        if found is None:
+            raise
+        return found
+    logger.info("auth.user_provisioned", extra={"owner_id": str(user_id)})
+    return KnownUser(user_id, UserStatus.ACTIVE)
+
+
+def disable_user(uow: UnitOfWork, issuer: str, subject: str) -> None:
+    """Disable the user of the identity ``(issuer, subject)``, which ends its
+    access at its next request. Disabling a disabled user changes nothing."""
+    with uow.system_transaction() as session:
+        found = repository.find_user(session, issuer, subject)
+    if found is None:
+        raise UnknownSubject(subject)
+    with uow.owner_transaction(found.user_id) as session:
         repository.disable_user(session)
 
 
-def list_users(uow: UnitOfWork) -> list[UserSummary]:
-    """Every user, ordered by normalised login.
+def link_identity(uow: UnitOfWork, user_id: UUID, issuer: str, subject: str) -> None:
+    """Make ``(issuer, subject)`` the identity of the existing user ``user_id``,
+    whose data it then reaches (docs/operations.md#linking-an-identity).
 
-    Only ``portled_migrator`` may list users: ``portled_api`` can read the password
-    hash of any login it names (docs/decisions/0015-user-administration-lookups.md).
+    That is how a user from before revision 0006 gets an identity, and how a user
+    whose identity was deleted from the provider gets a new one. A subject that
+    no token could carry, such as an empty one, is refused before anything
+    changes, so the user keeps the identity it has.
+    """
+    if not is_valid_subject(subject):
+        raise InvalidSubject(subject)
+    try:
+        with uow.owner_transaction(OwnerId(user_id)) as session:
+            if not repository.set_identity(session, issuer, subject):
+                raise UnknownUser(user_id)
+    except IntegrityError as error:
+        if _violates(error, _IDENTITY_TAKEN):
+            raise IdentityTaken(subject) from None
+        raise
+
+
+def list_users(uow: UnitOfWork) -> list[UserSummary]:
+    """Every user, oldest first.
+
+    Only ``portled_migrator`` may list users: the API never needs to
+    (docs/decisions/0015-user-administration-lookups.md).
     """
     try:
         with uow.system_transaction() as session:
@@ -152,3 +145,10 @@ def list_users(uow: UnitOfWork) -> list[UserSummary]:
         if isinstance(error.orig, InsufficientPrivilege):
             raise ListingNotAllowed() from None
         raise
+
+
+def _violates(error: IntegrityError, constraint: str) -> bool:
+    cause = error.orig
+    return (
+        isinstance(cause, UniqueViolation) and cause.diag.constraint_name == constraint
+    )

@@ -45,6 +45,6 @@ ENV PATH="/app/.venv/bin:$PATH"
 
 USER 10001:10001
 EXPOSE 8000
-# Uvicorn would trust X-Forwarded-For from loopback peers. The app trusts only
-# the proxies in PORTLED_TRUSTED_PROXIES (docs/security.md#rate-limiting).
+# Uvicorn would trust X-Forwarded-* from loopback peers. The API reads neither
+# the client's address nor the scheme from a proxy, so it trusts none.
 CMD ["uvicorn", "src.api.app:create_app", "--factory", "--host", "0.0.0.0", "--port", "8000", "--no-proxy-headers"]

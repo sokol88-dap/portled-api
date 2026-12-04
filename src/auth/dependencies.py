@@ -1,160 +1,112 @@
-"""Request checks for sign-in and for identity: the CSRF tokens, the session
-cookie and the Bearer token (docs/security.md#identity-resolution,
-docs/security.md#csrf)."""
+"""The identity of a request: its Bearer access token, validated locally, and the
+local user it maps to (docs/security.md#identity-and-access)."""
 
-from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
+import logging
+from collections.abc import Callable, Collection
 from http import HTTPStatus
-from typing import Annotated
 
-from fastapi import Cookie, Depends, Form, Header, Request
+from fastapi import Request
 
 from src.api.errors import ApiError
-from src.auth import csrf
-from src.auth.cookies import Cookies
-from src.auth.identity import Identity, SessionIdentity, TokenIdentity
-from src.auth.sessions import BrowserSessions
-from src.auth.tokens import PersonalTokens
+from src.auth.access_tokens import AccessTokenValidator, InvalidAccessToken
+from src.auth.identity import AuthenticatedIdentity, CurrentUser
+from src.auth.service import AccountDisabled, user_for
+from src.auth.signing_keys import MIN_REFRESH_INTERVAL, IdentityProviderUnavailable
+from src.db.uow import UnitOfWork
 
-UNSAFE_METHODS = frozenset({"POST", "PATCH", "PUT", "DELETE"})
-# A 401 names the scheme that could succeed (RFC 7235 section 3.1). A Bearer
-# token is one, wherever the endpoint takes it (RFC 6750 section 3).
+logger = logging.getLogger(__name__)
+
+# A 401 names the scheme that could succeed (RFC 6750 section 3).
 BEARER_CHALLENGE = {"WWW-Authenticate": "Bearer"}
 INVALID_TOKEN_CHALLENGE = {"WWW-Authenticate": 'Bearer error="invalid_token"'}
+# RFC 6750 section 3.1: the token is valid, but grants too little.
+INSUFFICIENT_SCOPE_CHALLENGE = {"WWW-Authenticate": 'Bearer error="insufficient_scope"'}
+# The signing keys are asked for again no sooner than this.
+_RETRY_AFTER = {"Retry-After": str(int(MIN_REFRESH_INTERVAL.total_seconds()))}
 
 
-def csrf_invalid() -> ApiError:
+def current_user_dependency(
+    validator: AccessTokenValidator,
+    uow: UnitOfWork,
+    required_role: str,
+    user_clients: Collection[str],
+) -> Callable[[Request], CurrentUser]:
+    """A dependency that returns the request's ``CurrentUser``, or refuses it.
+
+    Each check comes after the one before it passed:
+    - ``401``: no Bearer token, or one that isn't a valid access token for this API
+    - ``503``: no trusted signing key can decide
+    - ``403``: the token wasn't issued to one of ``user_clients``, so it doesn't
+      act for a person; or the identity lacks ``required_role``; or its local
+      user is disabled
+
+    No user is provisioned before the first two ``403`` checks pass, so a
+    service's identity never becomes a user (docs/security.md#local-users).
+    """
+
+    def current_user(request: Request) -> CurrentUser:
+        identity = authenticated_identity(request, validator)
+        if identity.client_id not in user_clients:
+            raise access_denied("not_a_user_client")
+        if required_role not in identity.roles:
+            raise access_denied("missing_role")
+        try:
+            owner_id = user_for(uow, identity)
+        except AccountDisabled:
+            logger.info("auth.access_denied", extra={"reason": "account_disabled"})
+            raise ApiError(
+                HTTPStatus.FORBIDDEN, "account_disabled", "The account is disabled."
+            ) from None
+        return CurrentUser(owner_id, identity)
+
+    return current_user
+
+
+def access_denied(reason: str) -> ApiError:
+    """403 ``access_denied`` for a valid token that may not use Portled. The
+    client learns no more; ``reason`` goes to the log."""
+    logger.info("auth.access_denied", extra={"reason": reason})
     return ApiError(
-        HTTPStatus.FORBIDDEN, "csrf_invalid", "The CSRF token is missing or wrong."
+        HTTPStatus.FORBIDDEN,
+        "access_denied",
+        "This identity may not use Portled.",
+        headers=INSUFFICIENT_SCOPE_CHALLENGE,
     )
 
 
-def login_csrf_check(cookies: Cookies, key: bytes) -> Callable[..., Awaitable[None]]:
-    """The check of the sign-in form's ``_csrf`` against the pre-session cookie.
+def authenticated_identity(
+    request: Request, validator: AccessTokenValidator
+) -> AuthenticatedIdentity:
+    """The identity of ``Authorization: Bearer <access token>``.
 
-    It runs as a dependency, so it answers before any form field is validated and
-    before the credentials are checked.
+    The header is read from the request, not declared as a parameter: OpenAPI
+    describes it through the security schemes.
     """
-
-    async def check_login_csrf(
-        token: Annotated[str | None, Form(alias="_csrf")] = None,
-        presession: Annotated[str | None, Cookie(alias=cookies.presession_name)] = None,
-    ) -> None:
-        if presession is None or not csrf.matches(
-            csrf.login_token(key, presession), token
-        ):
-            raise csrf_invalid()
-
-    return check_login_csrf
-
-
-FORM_MEDIA_TYPE = "application/x-www-form-urlencoded"
-
-
-async def submitted_session_token(
-    request: Request,
-    header: Annotated[str | None, Header(alias="X-CSRF-Token")] = None,
-) -> str | None:
-    """The session's CSRF token, from ``X-CSRF-Token`` or a URL-encoded form's
-    ``_csrf``. A safe method needs none, so its body is never read, and no other
-    kind of body is parsed for it."""
-    if header is not None or request.method not in UNSAFE_METHODS:
-        return header
-    media_type = request.headers.get("content-type", "").partition(";")[0]
-    if media_type.strip().lower() != FORM_MEDIA_TYPE:
-        return None
-    token = (await request.form()).get("_csrf")
-    return token if isinstance(token, str) else None
-
-
-@dataclass(frozen=True, slots=True)
-class IdentityDependencies:
-    """The identity of a request, for an endpoint that takes a session or a
-    Bearer token, and for a session-only endpoint."""
-
-    session_or_token: Callable[..., Identity]
-    session_only: Callable[..., SessionIdentity]
-
-
-def identity_dependencies(
-    sessions: BrowserSessions, tokens: PersonalTokens, cookies: Cookies, key: bytes
-) -> IdentityDependencies:
-    """Both follow the order in docs/security.md#identity-resolution. A request
-    that has an ``Authorization`` header is judged by it alone, even if it also
-    carries a valid session cookie."""
-
-    def session_identity(
-        request: Request,
-        secret: str | None,
-        submitted_token: str | None,
-        challenge: Mapping[str, str] | None,
-    ) -> SessionIdentity:
-        """The identity of the session cookie. An unsafe method also needs the
-        session's CSRF token. A 401 carries ``challenge`` as its headers."""
-        if secret is None:
-            raise ApiError(
-                HTTPStatus.UNAUTHORIZED,
-                "not_authenticated",
-                "Sign in first.",
-                headers=challenge,
-            )
-        identity = sessions.resolve(secret)
-        if identity is None:
-            raise ApiError(
-                HTTPStatus.UNAUTHORIZED,
-                "invalid_session",
-                "The session has ended. Sign in again.",
-                headers=challenge,
-            )
-        expected = csrf.session_token(key, identity.session_id)
-        if request.method in UNSAFE_METHODS and not csrf.matches(
-            expected, submitted_token
-        ):
-            raise csrf_invalid()
-        return identity
-
-    def token_identity(authorization: str) -> TokenIdentity:
-        """The identity of ``Authorization: Bearer <token>``. Any other header,
-        and an unknown, expired or revoked token, gets 401."""
-        scheme, _, credentials = authorization.partition(" ")
-        identity = None
-        if scheme.lower() == "bearer":
-            identity = tokens.resolve(credentials.strip())
-        if identity is None:
-            raise ApiError(
-                HTTPStatus.UNAUTHORIZED,
-                "invalid_token",
-                "The token is unknown, expired or revoked.",
-                headers=INVALID_TOKEN_CHALLENGE,
-            )
-        return identity
-
-    def session_or_token(
-        request: Request,
-        submitted_token: Annotated[str | None, Depends(submitted_session_token)],
-        secret: Annotated[str | None, Cookie(alias=cookies.session_name)] = None,
-    ) -> Identity:
-        # Read from the request, not declared as a parameter: OpenAPI describes
-        # the header through the bearerToken scheme.
-        authorization = request.headers.get("authorization")
-        if authorization is not None:
-            return token_identity(authorization)
-        return session_identity(request, secret, submitted_token, BEARER_CHALLENGE)
-
-    def session_only(
-        request: Request,
-        submitted_token: Annotated[str | None, Depends(submitted_session_token)],
-        secret: Annotated[str | None, Cookie(alias=cookies.session_name)] = None,
-    ) -> SessionIdentity:
-        authorization = request.headers.get("authorization")
-        if authorization is not None:
-            token_identity(authorization)
-            raise ApiError(
-                HTTPStatus.FORBIDDEN,
-                "session_required",
-                "This endpoint takes only a browser session, not a token.",
-            )
-        # No HTTP scheme opens a session-only endpoint, so no challenge applies.
-        return session_identity(request, secret, submitted_token, None)
-
-    return IdentityDependencies(session_or_token, session_only)
+    authorization = request.headers.get("authorization")
+    if authorization is None:
+        raise ApiError(
+            HTTPStatus.UNAUTHORIZED,
+            "not_authenticated",
+            "Send an access token in the Authorization header.",
+            headers=BEARER_CHALLENGE,
+        )
+    scheme, _, token = authorization.partition(" ")
+    try:
+        if scheme.lower() != "bearer":
+            raise InvalidAccessToken("not_bearer")
+        return validator.validate(token.strip())
+    except InvalidAccessToken as rejection:
+        logger.info("auth.token_rejected", extra={"reason": rejection.reason})
+        raise ApiError(
+            HTTPStatus.UNAUTHORIZED,
+            "invalid_token",
+            "The access token is invalid or expired.",
+            headers=INVALID_TOKEN_CHALLENGE,
+        ) from None
+    except IdentityProviderUnavailable:
+        raise ApiError(
+            HTTPStatus.SERVICE_UNAVAILABLE,
+            "identity_provider_unavailable",
+            "The access token can't be checked now. Try again later.",
+            headers=_RETRY_AFTER,
+        ) from None

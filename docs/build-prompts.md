@@ -118,9 +118,9 @@ First write a test that reproduces it and fails. Then fix it. Check whether the 
 | 0.6 | | |
 | 0.7 | | Check the first CI run, then protect `main` |
 | 1.1 | yes | |
-| 1.2 | | Check that the password prompt doesn't echo |
-| 1.3 | yes | Sign in and out in the browser |
-| 1.4 | | Optional: issue and revoke a token in the browser |
+| 1.2 | yes | Make a permanent Keycloak administrator and delete the temporary one |
+| 1.3 | yes | |
+| 1.4 | | Sign in from `/docs` in the browser |
 | 2.1, 2.2, 2.4, 2.5, 2.8, 2.9 | yes | |
 | 3.1, 3.2, 3.5, 3.9 | yes | |
 | 3.4 | | Optional: install Tesseract locally |
@@ -212,7 +212,7 @@ Read: docs/operations.md#environment-variables, docs/operations.md#database-role
 
 Focus:
 - The PostgreSQL 18 data volume mounts at /var/lib/postgresql, not at /var/lib/postgresql/data (see operations.md#compose).
-- The initdb script passes role passwords from the environment into bootstrap-roles.sql.
+- The initdb scripts pass role passwords from the environment into bootstrap-roles.sql and bootstrap-keycloak.sql.
 - Look up and pin the uv image version, the Python base image and the postgres:18 digest. Record them in docs/operations.md#pinned-tool-versions.
 - No Docling or Tesseract yet. They come in step 3.4.
 - Create .env from .env.example with random local secrets, and confirm that git ignores .env.
@@ -242,7 +242,7 @@ Focus:
 ```text
 Implement step 1.1 (Owner context and row-level security foundation) from docs/development-plan.md.
 
-Read: docs/data-model.md#authentication, docs/data-model.md#row-level-security, docs/data-model.md#owner-context-per-transaction, docs/data-model.md#migration-conventions, docs/decisions/0004-rls-roles-and-definer-functions.md, and the spec's §3 section "How PostgreSQL separates portfolios".
+Read: docs/data-model.md#users, docs/data-model.md#row-level-security, docs/data-model.md#owner-context-per-transaction, docs/data-model.md#migration-conventions, docs/decisions/0004-rls-roles-and-definer-functions.md, and the spec's §3 section "How PostgreSQL separates portfolios".
 
 Focus:
 - Use only transaction-local set_config(..., true). No session-level SET anywhere. The unit of work is the only way to get a Session.
@@ -256,51 +256,54 @@ Focus:
 Plan first: before writing code, show me your plan (files, tables, functions, tests) and wait for my OK.
 ```
 
-#### 1.2 User provisioning CLI
+Steps 1.2 to 1.4 were first built as a sign-in form, sessions and personal tokens. [ADR-0017](decisions/0017-keycloak-oidc-local-authorization.md) replaced them with Keycloak. These prompts rebuild the current design, for example in a fork of the project.
+
+#### 1.2 Identity provider and local users
 
 ```text
-Implement step 1.2 (User provisioning CLI) from docs/development-plan.md.
+Implement step 1.2 (Identity provider and local users) from docs/development-plan.md.
 
-Read: docs/security.md#passwords, docs/data-model.md#authentication, docs/architecture.md#runtime-processes, docs/operations.md#first-run.
+Read: docs/decisions/0017-keycloak-oidc-local-authorization.md, docs/security.md#local-users, docs/operations.md#identity-provider, docs/data-model.md#users, docs/data-model.md#security-definer-functions.
 
 Focus:
-- Login normalisation and the Argon2id parameters follow security.md#passwords exactly.
-- The password never appears in argv, in logs or in exception messages. Tests need a non-interactive path. Pick one that keeps the password out of argv, such as reading stdin when it isn't a TTY, and document it in operations.md.
-- Switch the make_user fixture to the same user service.
-- Prove the Done when inside Compose. Rebuild, then use docker compose exec -T with the password on stdin to create alice, then try the duplicate Alice. Show me the output. I will check the hidden interactive prompt myself.
+- Keycloak keeps every credential. The users table holds an identity (issuer, subject) and a status, never a password, a token or a session.
+- Look up the current Keycloak release and its image digest, pin it, and record it in docs/operations.md#pinned-tool-versions. Check Keycloak's documentation for the realm import's settings before you write them.
+- The realm import holds no users and no secrets. Put the audience and roles mappers on each client: a realm client-scope list replaces Keycloak's built-in scopes and drops sub from access tokens.
+- Provisioning is one transaction in the new user's own owner context. Two first requests at once make one user: the unique index decides, and the loser reads the winner's user. Never link identities by email.
+- Harden auth_find_identity and auth_list_users as data-model.md says, and add them to tests/integration/db/test_definer_functions.py.
+- Prove the Done when inside Compose: Keycloak healthy, the realm imported. Show me docker compose ps.
+
+Plan first: before writing code, show me your plan (files, tables, functions, realm settings, tests) and wait for my OK.
 ```
 
-#### 1.3 Browser sign-in, CSRF and rate limiting
+#### 1.3 Access-token validation
 
 ```text
-Implement step 1.3 (Browser sign-in, CSRF and rate limiting) from docs/development-plan.md.
+Implement step 1.3 (Access-token validation) from docs/development-plan.md.
 
-Read: docs/security.md (all of it), docs/data-model.md#security-definer-functions, docs/api.md#sign-in-tokens-and-pages, docs/decisions/0008-db-backed-login-throttle.md, docs/decisions/0009-hmac-csrf-tokens.md.
+Read: docs/security.md#identity-and-access, docs/security.md#access-tokens, docs/security.md#signing-keys, docs/security.md#status-code-semantics, docs/api.md#reason-codes.
 
 Focus:
-- An unknown login and a wrong password get the same status, the same body, and similar timing (verify against a dummy hash).
-- Harden auth_resolve_session as data-model.md says, like the step 1.2 functions: search_path, EXECUTE grants and the owner-role policy. Add it to the expectation in tests/integration/db/test_definer_functions.py. The architecture test already keeps calls to the auth functions in auth/repository.py.
-- The throttle counts failures in the database, per login and per IP, using the Clock. Tests use FixedClock and never sleep.
-- Cookie flags, local HTTP mode and the security headers follow security.md exactly.
-- When you are done, give me the exact steps to check sign-in and sign-out in the browser.
+- Validate with PyJWT and the provider's public keys only. The issuer, the key URLs and the algorithms come from settings, never from the token. Only asymmetric algorithms can be configured.
+- Refuse an ID token, a token for another audience or issuer, and a token whose typ isn't at+jwt. Every refusal is 401 invalid_token, with its reason in the log only.
+- The keys come from discovery, then the JWKS, and are cached. An unknown key ID refreshes them at most once per 30 seconds. While the provider is down, cached keys work for a bounded time, then the API answers 503 with Retry-After.
+- Normal requests never call the provider. Tests use the stand-in provider over real HTTP, and FixedClock to move the cache, never sleep.
 
-Plan first: before writing code, show me your plan (files, tables, functions, tests) and wait for my OK.
+Plan first: before writing code, show me your plan (modules, settings, the order of the checks, tests) and wait for my OK.
 ```
 
-#### 1.4 Personal API tokens
+#### 1.4 Sign-in from the API documentation, and the access lifecycle
 
 ```text
-Implement step 1.4 (Personal API tokens) from docs/development-plan.md.
+Implement step 1.4 (Sign-in from the API documentation, and the access lifecycle) from docs/development-plan.md.
 
-Read: docs/security.md#personal-api-tokens, docs/security.md#identity-resolution, docs/security.md#status-code-semantics, docs/api.md#sign-in-tokens-and-pages, docs/api.md#openapi.
-
-Decision: open decision #5 (a csrf_token field on GET /auth/me for session callers). Use the default.
+Read: docs/api.md#openapi, docs/security.md#browser-clients, docs/security.md#http-security-headers, docs/testing.md#end-to-end-tests-with-keycloak, A13 in spec §8.
 
 Focus:
-- The order in security.md#identity-resolution is the contract. An invalid Bearer token gets 401 even when a valid cookie is present. A valid Bearer token on a session-only endpoint gets 403 session_required.
-- The token secret is shown once. The list endpoint never returns it, and it is never logged.
-- Disabling a user cuts off all of their sessions and tokens at once, through the status check inside the definer functions.
+- /docs signs in as the public client with the authorization code flow and PKCE. No secret is ever in the page. Each of the two pages has its own content policy, computed from the page.
 - Write tests/acceptance/test_a13_access_lifecycle.py, with GET /auth/me as the protected resource.
+- Write tests/smoke/test_oidc_end_to_end.py against the Compose stack. It signs in at Keycloak's own login page. Run it locally against a stack of its own (docker compose -p <name>), and never touch my stack.
+- When you are done, give me the exact steps to sign in from /docs in the browser.
 ```
 
 #### 1.5 API conventions
@@ -360,7 +363,7 @@ Focus:
 - Expected payments, such as the 80 GEL in A01, are stored with the terms only. They never create ledger movements.
 - An unknown currency code gets 422 unknown_currency, checked against ref_currencies.
 - Write tests/acceptance/test_stage1_identity_catalog.py.
-- Then run the Stage 1 demo against Compose with curl. Sign in with curl too: GET /login for the CSRF cookie, then POST the form. Show me the output.
+- Then run the Stage 1 demo against Compose with curl. Get the access token with the device grant (docs/operations.md#getting-an-access-token). Show me the output.
 ```
 
 ### Stage 2 — Manual accounting

@@ -1,135 +1,141 @@
 # Security
 
-This document describes how the service implements [Owner accounts and access](../portfolio-ledger-spec-en.md#owner-accounts-and-access) and the owner isolation required throughout the spec. The database side of isolation is covered in [data-model.md](data-model.md#row-level-security).
+This document describes how the service implements [Owner accounts and access](../portfolio-ledger-spec-en.md#owner-accounts-and-access) and the owner isolation required throughout the spec. The database side of isolation is covered in [data-model.md](data-model.md#row-level-security). The decision behind the design is [ADR-0017](decisions/0017-keycloak-oidc-local-authorization.md).
 
 ## Threat model
 
 | Asset | Threat | Main controls |
 |---|---|---|
-| One owner's financial data | Another signed-in owner reads or changes it | Owner context taken only from credentials; RLS with `FORCE`; composite FKs; `404` for foreign IDs; `422` for an `owner_id` override |
-| Credentials (passwords, sessions, tokens) | Theft, guessing, leaking into logs | Argon2id; only digests of secrets stored; rate limiting; `HttpOnly`/`Secure` cookies; log redaction; secrets never in URLs |
-| Browser session | CSRF, session fixation | CSRF token on the login form and on every cookie-authenticated write; a fresh session ID at every sign-in; `SameSite=Lax` |
+| One owner's financial data | Another signed-in owner reads or changes it | Owner context taken only from the local user of a validated token; RLS with `FORCE`; composite FKs; `404` for foreign IDs; `422` for an `owner_id` override; no role opens another owner's data |
+| Credentials (passwords, MFA, sessions, refresh tokens) | Theft, guessing, phishing, leaking into logs | Kept only by Keycloak: hashing, password policy, brute-force protection, MFA, refresh-token rotation. Portled stores none and never sees a password. |
+| Access tokens | Forgery, replay for another API, an ID token used as an access token, leaking into logs | Asymmetric signatures checked against the provider's keys; exact issuer; `portled-api` audience; `typ` `at+jwt`; five-minute lifetime; log redaction; tokens never in URLs |
+| The provider's signing keys | A forged discovery document or JWKS, a flood of unknown key IDs | Discovery and JWKS only from configured URLs; the document must name the configured issuer; at most one refresh per 30 seconds; bounded staleness |
 | Original statements | Downloaded by someone else; reached through a path trick | Storage namespaced by owner; RLS checked before any bytes are served; file IDs instead of client-supplied paths |
 | The extraction model | Prompt injection in document text, or leaking data to the provider | Read-only tools that cannot leave the job; the application owns every write; Python validation; cloud processing only if the owner opts in |
-| Database roles | Compromise of a runtime role | No superuser, no `BYPASSRLS`, no table ownership; narrow definer functions; separate migration role |
+| Database roles | Compromise of a runtime role | No superuser, no `BYPASSRLS`, no table ownership; narrow definer functions; separate migration role; Keycloak's role reaches only its own database |
 
-## Passwords
-
-- Users are provisioned only through the CLI. `portfolio-ledger users create <login>` prompts twice for the password, with hidden input (`getpass`). When stdin is not a terminal, it reads the first line of stdin instead. The password never goes in argv ([operations.md](operations.md#managing-users)).
-- The login is normalised with NFKC, case folding and trimming, and must match `[a-z0-9._-]{3,64}`. `login_normalized` is unique.
-- Passwords are hashed with **Argon2id** through `argon2-cffi` `PasswordHasher()` using the library's maintained defaults. Each hash has its own salt. If `check_needs_rehash` reports an outdated hash after a successful login, the password is re-hashed.
-- An unknown login is still checked against a fixed dummy hash, so the response time does not reveal whether the user exists. An unknown login and a wrong password both get the same `401 invalid_credentials` body.
-- `users create` refuses a password longer than 1024 characters (`MAX_PASSWORD_LENGTH`). The sign-in form takes any password up to that length in full, even when every character is percent-encoded from four UTF-8 bytes.
-- With the library's defaults, each check takes 64 MiB, so one API process runs at most 4 sign-ins at once (`MAX_CONCURRENT_SIGN_INS` in `auth/routes.py`). A sign-in waits for a slot in the event loop, not on a worker thread, so waiting sign-ins never take the threads that other requests need.
-- References: [OWASP Password Storage Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html).
-
-## Sessions and cookies
-
-| Property | Value |
-|---|---|
-| Identifier | 32 bytes from `secrets.token_bytes`, base64url-encoded in the cookie. The database stores only its SHA-256. |
-| Cookie name | `__Host-portled_session` over HTTPS. In local HTTP mode it is `portled_session`. |
-| Flags | Over HTTPS: `HttpOnly; Secure; SameSite=Lax; Path=/`. `Max-Age` equals the absolute lifetime. |
-| Lifetime | Absolute 8 h (`PORTLED_SESSION__TTL_SECONDS`) and idle 30 min (`PORTLED_SESSION__IDLE_SECONDS`). `last_seen_at` is written at most once every 5 minutes, or every half idle timeout when that is shorter, so activity always keeps a session alive. The write checks the stored value, so a slower request never moves it back. |
-| Rotation | Every successful sign-in creates a **new** session and revokes any session the request already carried, which prevents session fixation. The new session is made first, so a sign-in that fails part-way leaves the carried session as it was. |
-| Sign-out | `POST /auth/logout` sets `revoked_at` on the server and expires the cookie with `Max-Age=0`. The signed-in page sends its sign-out form with `static/login.js` and then reloads, because a browser shows nothing new after a plain form post that gets `204`. If the server refuses, such as with a `403` after the key changed, or can't be reached, the page says that signing out failed and the user is still signed in. Without JavaScript the form still ends the session. |
-| Disabled user | `auth_resolve_session` checks `users.status`, so every session stops working immediately. |
-| Time | Every session time comes from the API's `Clock`, which passes it to `auth_resolve_session` ([data-model.md](data-model.md#security-definer-functions)). Tests move time with `FixedClock` instead of sleeping. |
-
-**Local HTTP mode.** Plain HTTP is allowed only when `PORTLED_PUBLIC_URL` is an `http://` loopback URL (`localhost`, `127.0.0.1` or `[::1]`). In that mode:
-- Cookies drop `Secure` and the `__Host-` prefix.
-- Requests whose whole `Host` header is not a loopback name, with an optional numeric port, get `400 invalid_host`. Userinfo, a path or a port that isn't a number is refused too.
-- Compose publishes the port only on `127.0.0.1`.
-
-The client IP cannot be checked behind Docker's NAT, so the guard relies on the `Host` header plus the bind address. If the public URL is not loopback and not `https`, startup fails.
-
-References: [OWASP Session Management Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html).
-
-## CSRF
-
-The project uses stateless synchronizer tokens derived with HMAC ([ADR-0009](decisions/0009-hmac-csrf-tokens.md)):
-
-| Context | Token | Where the client sends it |
-|---|---|---|
-| Login form, before a session exists | `HMAC-SHA256(PORTLED_SECRET_KEY, "login|" + presession)`. `presession` is a random value in the cookie `__Host-portled_presession` (`HttpOnly`, `SameSite=Strict`, 1 h). A browser keeps its pre-session while the cookie lasts, and each visit renews the hour, so sign-in forms open in several tabs all stay valid. | The `_csrf` hidden field |
-| Signed-in session | `HMAC-SHA256(PORTLED_SECRET_KEY, "csrf|" + session_id)` | The `X-CSRF-Token` header or the `_csrf` form field |
-
-- Every unsafe method (`POST`, `PATCH`, `PUT`, `DELETE`) authenticated **by cookie** must carry a valid token. Otherwise the response is `403 csrf_invalid`. On the login form, the CSRF check runs before the credential check.
-- Requests authenticated by **Bearer** token need no CSRF token. A browser never attaches one automatically.
-- The signed-in page puts the token in the sign-out form's `_csrf` field, and in a `<meta name="csrf-token">` tag, from which its script sends it in `X-CSRF-Token` with each token request. `GET /auth/me` also returns `csrf_token` to session callers ([api.md](api.md#spec-additions)).
-- `GET /login`, `GET /auth/me` and `GET /auth/tokens` answer with `Cache-Control: no-store`. The page holds a token, and all three depend on who is signed in, so no shared cache may hand them to someone else.
-
-References: [OWASP CSRF Prevention Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html).
-
-## Personal API tokens
-
-- Tokens can only be issued from a browser session: `POST /auth/tokens` is session-only and needs CSRF.
-- Format: `plt_` + base64url of 32 random bytes, without padding (`secrets.token_urlsafe(32)`, which reads `secrets.token_bytes(32)`). The prefix makes leaked tokens easy for secret scanners to find.
-- The database stores the SHA-256 digest of the whole token, the owner, the name, `created_at`, `expires_at`, `revoked_at` and `last_used_at`. The secret appears **once**, in the `201` response, which carries `Cache-Control: no-store`. Listings never include the secret or any part of it, and nothing logs it.
-- The name is trimmed and must then have 1 to 100 characters, none of them NUL, which PostgreSQL `text` can't hold. Names need not be unique.
-- `last_used_at` is written at most once every 5 minutes, as `last_seen_at` is for sessions, so most requests write nothing.
-- **Expiry.**
-  - If `expires_at` is omitted, the default is 90 days (`PORTLED_TOKEN__DEFAULT_TTL_DAYS`).
-  - The maximum is 365 days (`PORTLED_TOKEN__MAX_TTL_DAYS`).
-  - `expires_at` is RFC 3339 text, such as `2027-01-01T00:00:00Z`. Anything else, including a number or a string of digits that Pydantic would read as seconds since 1970, gets `422` with the field reason `invalid_timestamp`.
-  - `expires_at` needs a time zone offset. Without one it gets `422` with the field reason `timezone_aware`.
-  - An `expires_at` that is not after now, or that is beyond the maximum, returns `422 expires_at_out_of_range`. Exactly the maximum is allowed. The rule judges the timestamp with the client's offset, before it is moved to UTC, so a date at either end of the calendar gets this reason too.
-  - Expiry is measured with the API's `Clock`, which passes the time to `auth_resolve_token` ([data-model.md](data-model.md#security-definer-functions)).
-- After `DELETE /auth/tokens/{id}`, the very next request with that token gets `401`. Revoking someone else's token ID returns `404`. Revoking a token twice returns `204` and keeps the first `revoked_at`.
-- Disabling a user cuts off all of their tokens at once: `auth_resolve_token` checks `users.status`.
-
-## Identity resolution
+## Identity and access
 
 ```mermaid
 flowchart TD
-    A["Request"] --> B{"Authorization header present?"}
-    B -- "yes" --> C{"Valid Bearer token?"}
-    C -- "no" --> X401["401 invalid_token<br/>(even if a valid cookie is present)"]
-    C -- "yes" --> D{"Endpoint is session-only?"}
-    D -- "yes" --> X403["403 session_required"]
-    D -- "no" --> OK["TokenIdentity(owner)"]
-    B -- "no" --> E{"Valid session cookie?"}
-    E -- "no" --> X401b["401 not_authenticated"]
-    E -- "yes" --> F{"Unsafe method?"}
-    F -- "yes" --> G{"Valid CSRF token?"}
-    G -- "no" --> X403b["403 csrf_invalid"]
-    G -- "yes" --> OK2["SessionIdentity(owner, session)"]
-    F -- "no" --> OK2
+    A["Request"] --> B{"Authorization header?"}
+    B -- "no" --> X401a["401 not_authenticated<br/>WWW-Authenticate: Bearer"]
+    B -- "yes" --> C{"Bearer access token,<br/>valid for this API?"}
+    C -- "keys can't be trusted" --> X503["503 identity_provider_unavailable<br/>Retry-After"]
+    C -- "no" --> X401b["401 invalid_token"]
+    C -- "yes" --> P{"Issued to a client that<br/>acts for a person?"}
+    P -- "no" --> X403a["403 access_denied<br/>(no user is provisioned)"]
+    P -- "yes" --> D{"roles has portled-user?"}
+    D -- "no" --> X403a
+    D -- "yes" --> E["Find the local user of (iss, sub),<br/>or provision it"]
+    E --> F{"User active?"}
+    F -- "no" --> X403b["403 account_disabled"]
+    F -- "yes" --> OK["CurrentUser(owner_id, identity)"]
 ```
 
-These endpoints are session-only: `POST /auth/logout`, `GET /auth/tokens`, `POST /auth/tokens` and `DELETE /auth/tokens/{id}`. Every financial endpoint accepts either a session or a Bearer token.
+The responsibilities are split:
 
-- Any `Authorization` header counts as "present", even an empty one or one with another scheme such as `Basic`. Only `Bearer <token>` can be valid. The scheme is matched without regard to case.
-- On a session-only endpoint the token is still checked: an invalid one gets `401 invalid_token`, and only a valid one gets `403 session_required`.
-- Credentials are judged before the body is read. FastAPI decodes a body it is told about before any dependency runs, so an endpoint that takes JSON reads it through `api/json_body.py::json_body`, which runs after the identity dependency. A body that isn't JSON then gets `422` only from a caller who passed.
-- A `401` names the scheme that could succeed (RFC 7235). An invalid Bearer token gets `WWW-Authenticate: Bearer error="invalid_token"`. On an endpoint that takes a Bearer token, a missing or ended session gets `WWW-Authenticate: Bearer`. A session-only endpoint's `401` has no challenge, because no HTTP scheme opens it.
-- `auth/dependencies.py` holds both dependencies: `session_or_token`, which returns an `Identity`, and `session_only`, which returns a `SessionIdentity`.
+| Keycloak decides | Portled decides |
+|---|---|
+| Who a person is: passwords, MFA, recovery, email verification, brute-force protection | Which local user an identity is, and whether that user is active |
+| Sessions, access and refresh tokens, rotation and revocation | The owner context of every transaction, and so every row a request reaches |
+| Whether an identity may use Portled at all: the realm role `portled-user` | Which clients act for a person, `PORTLED_OIDC__USER_CLIENTS`, and so which tokens can reach a user at all |
+| Service accounts and client credentials | Ownership of portfolios, accounts, assets, operations, files and settings, and anything about data, including shared access if it ever comes |
 
-## Rate limiting
+- `auth/dependencies.py::current_user_dependency` is the one way an endpoint learns its caller. It returns a `CurrentUser`: the local `owner_id` and the `AuthenticatedIdentity` (issuer, subject and roles). Nothing outside `src/auth` sees a token or a claim.
+- Only `Authorization: Bearer <token>` can succeed. The scheme is matched without regard to case. An empty header, another scheme such as `Basic`, or a missing token gets `401 invalid_token`.
+- A `401` names the scheme that could succeed (RFC 6750): `WWW-Authenticate: Bearer` without a header, and `Bearer error="invalid_token"` for a token that fails. A `403 access_denied` carries `Bearer error="insufficient_scope"`.
+- A `401` never says why the token failed. The reason, such as `expired` or `wrong_audience`, goes to the log as `auth.token_rejected`. A `403 access_denied` logs `auth.access_denied`, with `not_a_user_client` or `missing_role`, and a `403 account_disabled` logs it with `account_disabled` ([troubleshooting](operations.md#troubleshooting-sign-in)).
+- The API has no cookies and accepts no credentials from a cookie, so it needs no CSRF protection. A browser never attaches a Bearer token by itself.
 
-Failed logins are counted in the `login_throttle` table, not in memory ([ADR-0008](decisions/0008-db-backed-login-throttle.md)). The counts are shared by every API worker process and survive a restart.
+## Access tokens
 
-| Key | Limit | Window |
+`auth/access_tokens.py::AccessTokenValidator` checks every token locally, with PyJWT and the provider's public keys. It never calls the provider for a token.
+
+| Check | Rule | Rejection reason in the log |
 |---|---|---|
-| Normalised login (stored as a digest) | 5 failures | 15 minutes (fixed window) |
-| Client IP (stored as a digest) | 30 failures | 15 minutes |
+| Format | Three base64url parts with a JSON header | `malformed` |
+| Token type | Header `typ` is `at+jwt` or `application/at+jwt` (RFC 9068 §4). An ID token is `JWT` and fails here. | `not_an_access_token` |
+| Algorithm | Header `alg` is in `PORTLED_OIDC__ALGORITHMS` (default `RS256`). Only asymmetric algorithms can be configured, so `none` and `HS256` never pass. | `algorithm_not_allowed` |
+| Key | Header `kid` names a trusted signing key ([Signing keys](#signing-keys)). The key's own algorithm must equal the header's. | `no_key_id`, `unknown_key` |
+| Signature | Verified with that key | `bad_signature` |
+| Issuer | `iss` equals `PORTLED_OIDC__ISSUER` exactly | `wrong_issuer` |
+| Audience | `aud` is or contains `PORTLED_OIDC__AUDIENCE` (default `portled-api`) | `wrong_audience` |
+| Times | `exp` in the future, and `nbf` and `iat` not in the future, each within 30 seconds of clock skew | `expired`, `not_yet_valid` |
+| Required claims | `iss`, `sub`, `aud`, `exp` and `iat` (RFC 9068 §2.2) | `missing_claim` |
+| Subject | A string of 1 to 255 printable characters | `invalid_subject` |
+| Roles | `roles`, if present, is a list of strings (RFC 9068 §7.2.1.1) | `invalid_roles` |
+| Client | `client_id` (RFC 9068 §2.2), or else `azp`, if present, is a string. It names the client the token was issued to. | `invalid_client_id` |
 
-- Each key is stored as an HMAC-SHA256 digest keyed with `PORTLED_SECRET_KEY`, over `throttle|<scope>|<value>`. A plain hash of an IPv4 address could be reversed by trying all 2³² addresses. The `throttle|` label keeps the digest apart from the sign-in form's token, which the page computes as `login|<pre-session>` from any pre-session a browser sends.
-- A login that fails normalisation can't belong to a user, so only its address is counted.
-- Windows are measured with the API's `Clock`. A window starts at a key's first attempt and ends 15 minutes later. The key's next attempt starts a new window, counted from zero.
-- Every attempt is counted before the password is checked: first for its address, then for its login, in one statement per key and one transaction. The statement locks the key's row, so attempts sent at the same moment each get a count of their own, and only those within the limit check a password.
-- A refused attempt is taken back from each count it reached, in the same transaction, so a refusal never brings a key nearer its limit. A blocked address can't use up anyone's login, and two sign-ins that overlap can't leave their address blocked.
-- A successful sign-in resets its login and takes its attempt back from the address's window that counted it. If that window has ended meanwhile, the new window never counted the attempt, so nothing is taken back.
-- With each attempt, up to 100 keys whose window has ended are deleted, oldest first. They would start a new window at their next attempt anyway.
+- The header is read before it is verified, but only to choose a trusted key and an allowed algorithm. The issuer, the key URLs and the algorithms always come from configuration, never from the token.
+- An ID token fails twice: its `typ` is `JWT`, and its audience is the client, not `portled-api`.
+- Refresh tokens never reach the API. Keycloak signs them with a symmetric key, so they would fail on the algorithm too.
 
-- Once a limit is reached, the response is `429 rate_limited` with `Retry-After`, **even if the password is correct**. That way the response does not confirm whether a guess was right. `Retry-After` is the number of seconds left in the window, rounded up.
-- A successful sign-in resets the counter for that login.
-- The IP is taken from the socket. `X-Forwarded-For` is trusted only when `PORTLED_TRUSTED_PROXIES` lists the proxy, as comma-separated addresses or networks. The image runs uvicorn with `--no-proxy-headers`, because uvicorn otherwise trusts the header from any loopback peer.
-- The `/api/v1/auth` routes read at most 16 KiB of request body, before anything parses it, and answer `413 content_too_large` for more. That fits the longest password `users create` accepts. A chunk that would pass the limit is refused before it is copied. Starlette would otherwise spool a multipart file part of any size to disk (`api/small_body.py`).
+## Signing keys
+
+`auth/signing_keys.py::SigningKeys` fetches and caches the provider's public keys.
+
+- **Discovery.** It reads the discovery document at `PORTLED_OIDC__DISCOVERY_URL`, by default `<issuer>/.well-known/openid-configuration`. The document's `issuer` must equal `PORTLED_OIDC__ISSUER`, or nothing in it is used. Inside Compose the API reads it at `http://keycloak:8080`, while tokens name the public issuer ([operations.md](operations.md#identity-provider)).
+- **JWKS.** It then reads the document's `jwks_uri`. An `https` discovery document may point only at `https` keys. A `jwks_uri` no request can use, such as one with a port that isn't valid or a space in its host, counts as the provider being unavailable. Only keys the provider lets verify signatures are kept: `use` absent or `sig`, `key_ops` absent or listing `verify` (RFC 7517 §4.2–4.3), a `kid`, and an allowed algorithm. So Keycloak's encryption key is left out. A key that names an algorithm that isn't allowed is left out before it is parsed, and a key that can't be parsed is left out on its own: neither costs the keys beside it.
+- **Cache.** The keys are used for `PORTLED_OIDC__JWKS_CACHE_SECONDS` (default 300) and then fetched again. A request whose keys are fresh never waits for the provider and takes no lock.
+- **Rotation.** A token whose `kid` the cache lacks makes the keys be fetched at once, so a new key is found on its first use. Fetches happen at most once every 30 seconds (`MIN_REFRESH_INTERVAL`), however many tokens with unknown keys arrive, so invalid tokens can't flood the provider. A key the provider has retired stops working at the next fetch, even when the provider then lists no usable key at all: a JWKS it published is its answer, not an outage (`oidc.no_signing_keys`).
+- **Outages.** A failed fetch keeps the keys already cached. They stay in use for up to one hour (`MAX_STALENESS`) past their cache lifetime; after that every request gets `503`. A token with a key the cache lacks gets `503`, not `401`, while the provider can't be asked, because the key may exist unseen. The API recovers by itself: the next attempt after 30 seconds fetches again.
+- **Requests.** Each request to the provider takes at most `PORTLED_OIDC__HTTP_TIMEOUT_SECONDS` (default 5) in all, from looking the host up to the last byte. A socket's timeout bounds only each step, and nothing bounds the host lookup, so requests run on one shared worker thread: the caller stops waiting at the deadline and shuts the connection down, however slowly the provider sends. A lookup can't be interrupted, so a request given up on may run until it returns; with one worker it never adds a thread, and a request still queued behind it at its own deadline is cancelled before it starts. A request follows no redirects, verifies the provider's certificate over HTTPS, and accepts only a `200` whose `Content-Length` bytes all arrived, at most 1 MiB. A body cut short counts as an outage, even if what arrived parses as JSON. So does a body without a `Content-Length`: Python's HTTP client takes a chunked body cut inside a chunk's size line or its trailer for a whole one, so chunked and unframed bodies are refused. Keycloak sends a `Content-Length`. Dependencies run on worker threads, so a slow provider never blocks the event loop. One request fetches while the others wait for it.
+
+## Local users
+
+Keycloak is the source of truth for identities. Portled is the source of truth for its own users and their data.
+
+- A user has an internal `id`, which is the `owner_id` of every private row, and an identity `(identity_issuer, identity_subject)`, unique across all owners ([data-model.md](data-model.md#users)). Keycloak's user ID is the subject. It never becomes a primary key in Portled.
+- **Provisioning.** `auth/service.py::user_for` looks the identity up with `auth_find_identity`. On the identity's first request it creates the user, with the default owner settings (`USD` display and goal currency), in one transaction in the new user's own owner context. Two first requests at once race on the unique index, which sees every row; the loser uses the winner's user. So provisioning is idempotent and makes one user per identity.
+- Only a token issued to a client that acts for a person is ever provisioned or reaches a user. Those clients are `PORTLED_OIDC__USER_CLIENTS`, by default `portled-swagger` and `portled-cli`, compared with the token's `client_id`, or `azp` without one. A service signs in with client credentials of its own client, so its tokens get `403 access_denied` and no user, **whatever roles its service account holds**. A machine-to-machine identity never becomes an ordinary owner by accident, for example when an administrator adds `portled-user` to the realm's default roles.
+- Within those clients, only an identity with the `portled-user` role is provisioned. A person without the role gets `403` and no user.
+- An email address or a user name never identifies a user, and never links two identities. Linking an identity to an existing user is an administrator's decision ([operations.md](operations.md#linking-an-identity)).
+- The users table holds no password, hash, reset or verification token, refresh token, session or MFA secret.
+
+### Account lifecycle
+
+| Event | Where | Effect |
+|---|---|---|
+| Invited | Keycloak: create the person, grant `portled-user` | Nothing in Portled yet |
+| First request | Portled | The local user and its settings are created |
+| Role removed | Keycloak | New tokens lack the role: `403 access_denied`. The data stays. |
+| Disabled | Keycloak | No new tokens and no refresh. Tokens already issued work until they expire, five minutes at most. |
+| Disabled | Portled: `portfolio-ledger users disable <subject>` | The next request gets `403 account_disabled`, even with an unexpired token. |
+| Deleted | Keycloak | The local user and its financial data stay. A person made again gets a new subject, and an administrator links it to the old user. |
+| Linked | Portled: `portfolio-ledger users link <user-id> <subject>` | The identity signs in as that user and reaches its data. |
+
+Financial data is never deleted with an identity. Removing an owner's data is a separate, deliberate operation that the first release doesn't offer.
+
+## Revocation
+
+Access tokens are validated locally, so **a token stays valid until it expires**. The realm keeps access tokens to five minutes (`accessTokenLifespan`), which bounds the delay.
+
+- To stop a person at once, disable their local user with `portfolio-ledger users disable`. It takes effect at the next request.
+- Disabling or deleting the person in Keycloak, or ending their sessions, stops new tokens and refreshes at once. The tokens already issued run out within five minutes.
+- Refresh tokens rotate on every use, and a reused one is refused (`revokeRefreshToken`, `refreshTokenMaxReuse: 0`). Keycloak then ends the session.
+- Operations that may later need immediate revocation, or proof of a recent sign-in, can call Keycloak's token introspection endpoint, or check the `auth_time` and `acr` claims for a step-up. No such operation exists yet; adding one is a new decision.
+
+## Browser clients
+
+The API serves no browser application. Its only pages are `/docs` and `/docs/oauth2-redirect`.
+
+- The API documentation is a public client, `portled-swagger`, that signs in with the authorization code flow and PKCE. The provider sends the browser back to `<PORTLED_PUBLIC_URL>/docs/oauth2-redirect`, path prefix included, which is the address the realm registers. It asks for the code in the URL's fragment (`response_mode=fragment`): a browser never sends a fragment to a server, so the code reaches no access log and no proxy. Its access token lives in the page's memory and goes in the `Authorization` header.
+- A future web client should use a backend-for-frontend (BFF): a server that completes the code flow as a confidential client, keeps the tokens on the server, and gives the browser an `HttpOnly`, `Secure`, `SameSite` session cookie with CSRF protection. The browser never holds a token. That is the current recommendation of [OAuth 2.0 for Browser-Based Applications](https://datatracker.ietf.org/doc/draft-ietf-oauth-browser-based-apps/).
+- CORS stays off: the API grants no origin, and a BFF calls it from the server.
+
+## Local HTTP mode
+
+Plain HTTP is allowed only when `PORTLED_PUBLIC_URL` is an `http://` loopback URL (`localhost`, `127.0.0.1` or `[::1]`). In that mode:
+- Responses carry no `Strict-Transport-Security`.
+- Requests whose whole `Host` header is not a loopback name, with an optional numeric port, get `400 invalid_host`. Userinfo, a path or a port that isn't a number is refused too.
+- Compose publishes the API and Keycloak only on `127.0.0.1`.
+
+The same rule applies to `PORTLED_OIDC__ISSUER`: it must be `https://`, or `http://` on loopback, because browsers use it and every token names it. If either URL is not loopback and not `https`, startup fails. In production both are `https://` ([operations.md](operations.md#keycloak-in-production)).
 
 ## Owner override
 
-The owner is always taken from the credentials. A client that tries to supply one is rejected:
+The owner is always taken from the local user of the validated token. A client that tries to supply one is rejected:
 - Request models use `extra="forbid"`. On top of that, a validator turns any `owner_id` key into the reason `owner_override_forbidden` instead of the generic `extra_forbidden`. The check covers nested objects too.
 - A router-level dependency checks query parameters and form or multipart fields for `owner_id`.
 - Either way the response is `422`, with `fields: [{"path": "owner_id", "reason": "owner_override_forbidden"}]`.
@@ -138,11 +144,11 @@ The owner is always taken from the credentials. A client that tries to supply on
 
 | Status | When |
 |---|---|
-| `401` | Credentials are missing or invalid: a wrong login, an ended or expired session, or an expired, revoked or unknown token. |
-| `403` | The CSRF token is invalid, or a valid Bearer token was used on a session-only endpoint. |
+| `401` | The access token is missing or invalid: expired, forged, for another audience or issuer, or an ID token. |
+| `403` | The token is valid, but the identity lacks the `portled-user` role (`access_denied`), or its local user is disabled (`account_disabled`). |
 | `404` | The resource is missing **or belongs to another owner**. This includes a reference inside an otherwise valid command, such as Alice's account used in Boris's transfer. The two cases cannot be told apart. |
 | `422` | A field or value is invalid, including an `owner_id` override. |
-| `429` | Too many failed logins. |
+| `503` | No trusted signing key can decide the token (`identity_provider_unavailable`), with `Retry-After`. |
 
 Error bodies contain only details about objects the current owner can see.
 
@@ -151,12 +157,14 @@ Error bodies contain only details about objects the current owner can see.
 - Logs are JSON, one line per event. They contain the request ID, the route template (never the raw query string), the status, the duration, `owner_id` once authenticated, and reason codes.
 - A redaction filter (`redact` in `logging.py`) writes `[redacted]` in place of:
   - the `Authorization`, `Cookie`, `Set-Cookie` and `X-CSRF-Token` headers
-  - fields named `password`, `token`, `secret`, `_csrf` or `api_key`
+  - fields named `password`, `token`, `access_token`, `refresh_token`, `id_token`, `secret`, `client_secret`, `_csrf` or `api_key`
   - any value wrapped in `DocumentContent`, also when it is formatted into the message
 - Names match whole and without regard to case, at any depth of nested dicts and lists, including fields passed through `extra=`. They are not matched as substrings, because that would also hide `usage.input_tokens`. `tests/unit/test_logging_redaction.py` checks each one ([development-plan.md](development-plan.md#02-configuration-and-redacting-logs)).
-- Secrets never appear in URLs. Tokens travel only in headers, and passwords only in form bodies.
-- The CLI's tracebacks never show local variables (`pretty_exceptions_show_locals=False` in `cli/main.py`), so a crash can't print a password. `tests/unit/test_cli.py` runs a failing `users create` and checks that its output doesn't contain the password.
+- A rejected token is logged as `auth.token_rejected` with its reason only. The key cache logs `oidc.signing_keys_fetched` and `oidc.signing_keys_unavailable` with a reason. A new user is logged as `auth.user_provisioned` with its `owner_id`. None of them carries a token or a claim value.
+- Tokens travel only in headers, never in URLs. The authorization code of `/docs` comes back in the URL's fragment, so the API's access log never sees it ([Browser clients](#browser-clients)).
+- The CLI's tracebacks never show local variables (`pretty_exceptions_show_locals=False` in `cli/main.py`), so a crash can't print the database password. `tests/unit/test_cli.py` runs a failing command and checks that its output doesn't contain it.
 - The worker logs import IDs, stages, timings, reason codes and token usage. It **never** logs document text or model outputs ([spec §6](../portfolio-ledger-spec-en.md#failure-recovery-revisions-and-privacy)).
+- Keycloak keeps its own login and admin events, for 30 days (`eventsExpiration`), without the request details of admin events.
 
 ## File privacy
 
@@ -180,21 +188,21 @@ Error bodies contain only details about objects the current owner can see.
 ## HTTP security headers
 
 Every response, HTML or not, carries:
-- `Content-Security-Policy: default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'self'; img-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`. `connect-src 'self'` lets the sign-in page's own script call this origin's API with `fetch()`. Without it, `default-src 'none'` blocks the call.
+- `Content-Security-Policy: default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'self'; img-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`
 - `X-Content-Type-Options: nosniff`
 - `Referrer-Policy: no-referrer`
 
-The one exception is the API documentation at `/docs` (`api/documentation.py`). Swagger UI loads its script and style sheet from `https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/` and starts with an inline script, so the page has a policy of its own:
-- `script-src` names that CDN path and the SHA-256 hash of the inline script, computed from the page the API serves. `style-src` names the CDN path, and `img-src` adds `data:` and the favicon.
-- Every other directive is the same: `default-src 'none'`, `connect-src 'self'`, `form-action 'self'`, `frame-ancestors 'none'` and `base-uri 'none'`.
+The two exceptions are the API documentation's pages (`api/documentation.py`), each with a policy of its own:
+- `/docs` loads Swagger UI's script and style sheet from `https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/` and starts with an inline script. `script-src` names that CDN path and the SHA-256 hash of the inline script, computed from the page the API serves. `style-src` names the CDN path, and `img-src` adds `data:` and the favicon. `connect-src` adds the identity provider's origin, taken from `PORTLED_OIDC__ISSUER`, for its discovery document and token endpoint. Every other directive is the same.
+- `/docs/oauth2-redirect` runs only its own inline script, by its hash, which hands the authorization code back to the Swagger UI window that opened the sign-in. Everything else is `'none'`.
 
-FastAPI's `/redoc` and `/docs/oauth2-redirect` are turned off. The API has no OAuth2 flow, and ReDoc would need a looser policy.
+FastAPI's `/redoc` is turned off: ReDoc would need a looser policy.
 
 The `/docs` page names the schema `openapi.json`, relative to itself, so under a path prefix it loads the schema from beside it.
 
-Paths match exactly. A path with an extra trailing slash gets `404`, never a redirect: behind a proxy that ends TLS, the redirect would name `http://`, and a client that follows a `307` sends the sign-in form again, password included, unencrypted.
+Paths match exactly. A path with an extra trailing slash gets `404`, never a redirect: behind a proxy that ends TLS, the redirect would name `http://`, and a client that follows it would send its access token unencrypted.
 
-Over HTTPS, responses also carry `Strict-Transport-Security: max-age=31536000`. It leaves out `includeSubDomains`, which would bind every other site under the owner's domain to HTTPS too. CORS is disabled. The API is same-origin or Bearer-only.
+Over HTTPS, responses also carry `Strict-Transport-Security: max-age=31536000`. It leaves out `includeSubDomains`, which would bind every other site under the owner's domain to HTTPS too. CORS is disabled ([Browser clients](#browser-clients)).
 
 `api/security_headers.py` adds the headers. `tests/integration/api/test_security_headers.py` checks them.
 
@@ -202,8 +210,14 @@ Over HTTPS, responses also carry `Strict-Transport-Security: max-age=31536000`. 
 
 | Concern | Tests |
 |---|---|
-| Sign-in, CSRF, rate limiting, tokens, sign-out, expiry | A13: `tests/acceptance/test_a13_access_lifecycle.py`, plus `tests/integration/auth/*` |
+| Token validation: signature, algorithm, type, issuer, audience, times, claims | `tests/unit/test_access_tokens.py` |
+| Signing keys: discovery, caching, rotation, unknown keys, outages | `tests/unit/test_signing_keys.py`, `tests/integration/auth/test_jwks_over_http.py` |
+| One request to the provider: whole, framed bodies only, and one deadline for all of it | `tests/integration/auth/test_provider_requests.py` |
+| 401, 403 and 503, provisioning only after the checks, and services never becoming users | `tests/integration/auth/test_current_user.py` |
+| One user per identity, under concurrency; no linking by email | `tests/integration/auth/test_provisioning.py` |
+| Access lifecycle | A13: `tests/acceptance/test_a13_access_lifecycle.py` |
+| The real Keycloak: PKCE sign-in with the code in the fragment, ID tokens, other realms, roles, service accounts with and without `portled-user`, refresh rotation | `tests/smoke/test_oidc_end_to_end.py` |
 | Cross-owner access through the API and the worker | A12: `tests/acceptance/test_a12_api_worker_isolation.py` |
 | Closed accounts and access to original files | A11: `tests/acceptance/test_a11_closed_account_access.py` |
-| RLS, composite FKs, pooled connections, worker role | A14: `tests/acceptance/test_a14_postgres_isolation.py`, plus `tests/integration/db/*` |
+| RLS, composite FKs, pooled connections, worker role, the Keycloak database | A14: `tests/acceptance/test_a14_postgres_isolation.py`, plus `tests/integration/db/*` |
 | Log redaction | `tests/unit/test_logging_redaction.py` |

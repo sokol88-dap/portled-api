@@ -458,11 +458,11 @@ def test_only_the_auth_repository_calls_the_auth_functions() -> None:
     "source, problem",
     [
         (
-            'FIND = "SELECT user_id FROM portled.auth_find_login(:login)"\n',
+            'FIND = "SELECT user_id FROM portled.auth_find_identity(:iss, :sub)"\n',
             "1: calls an auth function",
         ),
         (
-            "from sqlalchemy import func\n\nFIND = func.portled.auth_find_login\n",
+            "from sqlalchemy import func\n\nFIND = func.portled.auth_find_identity\n",
             "3: calls an auth function",
         ),
     ],

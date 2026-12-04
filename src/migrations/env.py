@@ -1,21 +1,11 @@
 """Alembic environment: runs the migrations as ``portled_migrator``."""
 
-import logging
-import sys
-
 from alembic import context
 
 from src.config import MigrationSettings
 from src.db.base import Base
 from src.db.engine import create_database_engine
-from src.logging import JsonFormatter
-
-
-def log_progress_as_json() -> None:
-    """Send Alembic's progress lines to stdout in the service's log format."""
-    handler = logging.StreamHandler(sys.stdout)
-    handler.setFormatter(JsonFormatter())
-    logging.basicConfig(level=logging.INFO, handlers=[handler])
+from src.logging import log_as_json
 
 
 def run_migrations() -> None:
@@ -29,5 +19,6 @@ def run_migrations() -> None:
         engine.dispose()
 
 
-log_progress_as_json()
+# Alembic's progress lines, in the service's log format.
+log_as_json()
 run_migrations()

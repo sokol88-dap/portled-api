@@ -56,7 +56,7 @@ def test_alice_cannot_insert_a_row_for_boris(
         pytest.raises(ProgrammingError, match=RLS_VIOLATION),
         api_uow.owner_transaction(alice) as session,
     ):
-        session.execute(insert(users).values(id=new_id(), login="boris"))
+        session.execute(insert(users).values(id=new_id()))
 
 
 def test_alice_cannot_move_her_row_to_boris(
@@ -84,7 +84,7 @@ def test_an_owner_cannot_change_another_owners_row(
         changed = session.scalars(
             update(users)
             .where(users.c.id == boris)
-            .values(login="taken-by-alice")
+            .values(status="disabled")
             .returning(users.c.id)
         ).all()
 
@@ -107,7 +107,7 @@ def test_with_no_owner_a_write_fails(api_uow: UnitOfWork) -> None:
         pytest.raises(ProgrammingError, match=RLS_VIOLATION),
         api_uow.system_transaction() as session,
     ):
-        session.execute(insert(users).values(id=new_id(), login="nobody"))
+        session.execute(insert(users).values(id=new_id()))
 
 
 def test_a_pooled_connection_serves_alice_boris_and_no_owner_without_leaking(

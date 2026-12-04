@@ -15,17 +15,23 @@ This document covers configuration, local runtime, the Docker image, upgrades an
 |---|---|---|---|
 | `POSTGRES_PASSWORD` | `db` (superuser, used only for initdb) | `change-me` | yes |
 | `PORTLED_DB_PASSWORD` | `db` bootstrap, `migrate`, `api`, `worker` | `change-me`. The one password of `portled_migrator`, `portled_api` and `portled_worker`. | yes |
+| `KEYCLOAK_DB_PASSWORD` | `db` bootstrap, `keycloak` | `change-me`. The password of the role `keycloak`, which reaches only database `keycloak`. | yes |
+| `KEYCLOAK_ADMIN_PASSWORD` | `keycloak` | `change-me`. The temporary administrator `admin`, made on Keycloak's first start only ([First administrator](#first-administrator)). | yes |
+| `KEYCLOAK_PUBLIC_URL` | `keycloak`, `api` | `http://localhost:8080`. Where browsers reach Keycloak. Every token names `<this>/realms/portled` as its issuer, and Compose gives the API that as `PORTLED_OIDC__ISSUER`. Production: `https://` ([Keycloak in production](#keycloak-in-production)). | no |
 | `PORTLED_DATABASE__HOST` / `__PORT` / `__NAME` | `migrate`, `api`, CLI, `worker` | `db` / `5432` / `portled` | no |
 | `PORTLED_DATABASE__USER` | `migrate`, `api`, CLI, `worker` | The process's own role: `portled_migrator`, `portled_api` or `portled_worker`. No default. | no |
 | `PORTLED_DATABASE__PASSWORD` | `migrate`, `api`, CLI, `worker` | That role's password. Compose sets it from `PORTLED_DB_PASSWORD`. No default. | yes |
-| `PORTLED_SECRET_KEY` | `api` | 32+ random bytes, base64. Generate with `python -c "import secrets;print(secrets.token_urlsafe(48))"`. Shorter than 32 characters stops the API at start. The CLI doesn't need it. | yes |
-| `PORTLED_PUBLIC_URL` | `api` | `http://127.0.0.1:8000`. A loopback HTTP URL turns on local mode. Any other `http://` URL stops the API at start, and so does one without a host or with a port that isn't valid. Compose passes it as optional, so an empty value keeps the default. | no |
-| `PORTLED_TRUSTED_PROXIES` | `api` | empty. Comma-separated addresses or networks, such as `10.0.0.2,172.18.0.0/16`, whose `X-Forwarded-For` names the client. Empty trusts none. | no |
+| `PORTLED_PUBLIC_URL` | `api`, `keycloak` | `http://127.0.0.1:8000`. A loopback HTTP URL turns on local mode. Any other `http://` URL stops the API at start, and so does one without a host, with a port that isn't valid, a trailing slash, a query or a fragment. A path, such as `https://ledger.example/ledger`, is the prefix a proxy serves the API under: OpenAPI names it as the server, so `/docs` sends its requests under it. Its segments hold only letters, digits and `-._~`, and none is empty, `.` or `..`, so it can never name another host, as `//elsewhere.example` would. Compose passes it as optional, so an empty value keeps the default. Keycloak's realm import registers `<this>/docs/oauth2-redirect` for the documentation client. | no |
+| `PORTLED_OIDC__ISSUER` | `api`, CLI | No default. The issuer the API trusts, compared exactly with every token's `iss`. `https://`, or `http://` on loopback. Compose sets it from `KEYCLOAK_PUBLIC_URL`. | no |
+| `PORTLED_OIDC__DISCOVERY_URL` | `api`, CLI | `<issuer>/.well-known/openid-configuration`. Where the API reads the discovery document, when that differs from the issuer's address. Compose sets `http://keycloak:8080/realms/portled/.well-known/openid-configuration` ([Identity provider](#identity-provider)). | no |
+| `PORTLED_OIDC__AUDIENCE` | `api`, CLI | `portled-api`. The `aud` value that names the API. | no |
+| `PORTLED_OIDC__ALGORITHMS` | `api`, CLI | `["RS256"]`, a JSON list. Only asymmetric JWS algorithms are allowed; any other value stops the process at start. | no |
+| `PORTLED_OIDC__REQUIRED_ROLE` | `api`, CLI | `portled-user`. The role in a token's `roles` claim that lets the identity use Portled. | no |
+| `PORTLED_OIDC__USER_CLIENTS` | `api`, CLI | `["portled-swagger", "portled-cli"]`, a JSON list. The clients whose tokens act for a person, by the token's `client_id` or `azp`. Only their tokens reach or provision a user ([security.md](security.md#local-users)). It must include `PORTLED_OIDC__SWAGGER_CLIENT_ID`, or the process stops at start. A future web client's BFF joins the list. | no |
+| `PORTLED_OIDC__JWKS_CACHE_SECONDS` / `__HTTP_TIMEOUT_SECONDS` | `api`, CLI | `300` / `5`. How long the signing keys are used before they are fetched again, and the longest one request to the provider may take, from connecting to its last byte. Zero or less stops the process at start. | no |
+| `PORTLED_OIDC__SWAGGER_CLIENT_ID` | `api`, CLI | `portled-swagger`. The public client that `/docs` signs in as. | no |
 | `PORTLED_FILES_DIR` | `api`, `worker` | `/var/lib/portled/files` | no |
 | `PORTLED_MAX_UPLOAD_BYTES` | `api` | `26214400` (25 MB) | no |
-| `PORTLED_SESSION__TTL_SECONDS` / `PORTLED_SESSION__IDLE_SECONDS` | `api` | `28800` / `1800`. Zero or less stops the API at start. | no |
-| `PORTLED_TOKEN__DEFAULT_TTL_DAYS` / `PORTLED_TOKEN__MAX_TTL_DAYS` | `api` | `90` / `365`. Zero or less, or a default beyond the maximum, stops the API at start. | no |
-| `PORTLED_LOGIN_THROTTLE__MAX_FAILURES_PER_LOGIN` / `__MAX_FAILURES_PER_IP` / `__WINDOW_SECONDS` | `api` | `5` / `30` / `900`. Zero or less stops the API at start, because it would turn the limit off. | no |
 | `PORTLED_EXTRACTION__MODEL` | `worker` | `anthropic:claude-opus-5-5` (`controlled` in CI) | no |
 | `PORTLED_EXTRACTION__EFFORT` | `worker` | `high` | no |
 | `PORTLED_EXTRACTION__MAX_TOKENS` | `worker` | `16000` | no |
@@ -36,18 +42,20 @@ This document covers configuration, local runtime, the Docker image, upgrades an
 | `PORTLED_JOBS__LEASE_SECONDS` / `__POLL_SECONDS` / `__MAX_ATTEMPTS` | `worker` | `120` / `2` / `3` | no |
 | `PORTLED_LOG_LEVEL` | all | `INFO` | no |
 
-Every process reads the same `PORTLED_DATABASE__*` variables, and each one signs in as its own role. In Compose the three login roles share one password, `PORTLED_DB_PASSWORD`, so `.env` holds only two secrets: that one and the superuser's.
+Compose passes every optional `PORTLED_OIDC__*` variable to `api` as `${VAR:-}`, so a value set in `.env` reaches the API, and one left empty keeps the default. Only `PORTLED_OIDC__ISSUER` and `PORTLED_OIDC__DISCOVERY_URL` are set by Compose itself.
+
+Every process reads the same `PORTLED_DATABASE__*` variables, and each one signs in as its own role. In Compose the three portled login roles share one password, `PORTLED_DB_PASSWORD`, so `.env` holds four secrets: that one, the superuser's, Keycloak's database password and Keycloak's first administrator's.
 
 - **The cost.** `api` and `worker` hold a password that also signs in as `portled_migrator`, which owns the tables and could turn off row-level security. RLS still stops a bug in application code, because each process connects as its own role. It doesn't stop someone who has taken over the `api` or `worker` container.
 - **Separate passwords** stay possible. The bootstrap still takes one password per role, so a cluster set up by hand can be given three ([Database roles](#database-roles)).
 
 Options such as `sslmode` come from libpq's own variables, for example `PGSSLMODE`.
 
-Each process reads its own settings class in `src.config`: `MigrationSettings`, `ApiSettings`, `WorkerSettings`, or `CliSettings` for `users create` and `users disable`, which need only the database.
+Each process reads its own settings class in `src.config`: `MigrationSettings`, `ApiSettings`, `WorkerSettings`, or `CliSettings` for `users disable` and `users link`, which need the database and the issuer of the identities they name.
 - An optional variable that Compose passes as `${VAR:-}` arrives empty when `.env` leaves it empty, and an empty value counts as not given, so the default applies.
 - A class is made of groups, and each group is a class of its own, such as `DatabaseSettings`. A group's variables are named `PORTLED_<GROUP>__<FIELD>` ([ADR-0016](decisions/0016-settings-groups.md)).
-  - **Two or more settings of one concern form a group.** The group is a model named `<Concern>Settings`, and the process's class has a field named after the concern. For example, the session lifetime and idle timeout are `ApiSettings.session`, a `SessionSettings`, read from `PORTLED_SESSION__TTL_SECONDS` and `PORTLED_SESSION__IDLE_SECONDS`.
-  - **A setting with no siblings stays flat**, as `PORTLED_SECRET_KEY` does.
+  - **Two or more settings of one concern form a group.** The group is a model named `<Concern>Settings`, and the process's class has a field named after the concern. For example, the identity provider's settings are `ApiSettings.oidc`, an `OidcSettings`, read from `PORTLED_OIDC__ISSUER`, `PORTLED_OIDC__AUDIENCE` and the rest.
+  - **A setting with no siblings stays flat**, as `PORTLED_PUBLIC_URL` does.
   - **Two flat fields of one class never start with the same word.** Such a pair is a family that belongs in a group, and `tests/unit/test_config.py` fails on it.
   - A group variable that is left out, or given empty, keeps its default. The rest of its group is read as usual.
 - A class has a field only once code uses that field by name, so each step adds the fields it uses.
@@ -58,14 +66,17 @@ Each process reads its own settings class in `src.config`: `MigrationSettings`, 
 
 The roles and their grants are described in [data-model.md](data-model.md#roles-bootstrap-and-grants). They are created by `deploy/postgres/bootstrap-roles.sql`:
 
-- **New Compose volume.** The script runs automatically from `/docker-entrypoint-initdb.d/10-bootstrap-roles.sh`, which passes `PORTLED_DB_PASSWORD` from the environment as all three passwords. Compose mounts the script at `/opt/portled/bootstrap-roles.sql`.
+- **New Compose volume.** The script runs automatically from `/docker-entrypoint-initdb.d/10-bootstrap-roles.sh`, which passes `PORTLED_DB_PASSWORD` from the environment as all three passwords. Compose mounts the script at `/opt/portled/bootstrap-roles.sql`. Then `20-bootstrap-keycloak.sh` runs `deploy/postgres/bootstrap-keycloak.sql` with `KEYCLOAK_DB_PASSWORD`, which creates the role and database `keycloak` ([data-model.md](data-model.md#roles-bootstrap-and-grants)).
   - The postgres image runs initdb scripts only when it creates a new cluster. To change a password in `.env` later, run the bootstrap again as below.
 - **Existing cluster, or managed PostgreSQL.** Run it once as a superuser or admin:
   ```bash
   psql "$ADMIN_URL" -v migrator_password=… -v api_password=… -v worker_password=… \
        -f deploy/postgres/bootstrap-roles.sql
   ```
-  The script is idempotent. Running it again updates the passwords and leaves the attributes unchanged.
+  The script is idempotent. Running it again updates the passwords and leaves the attributes unchanged. Keycloak's database is made the same way:
+  ```bash
+  psql "$ADMIN_URL" -v keycloak_password=… -f deploy/postgres/bootstrap-keycloak.sql
+  ```
 - **Rules for running it.**
   - Each of the three variables must be given and must not be empty. Otherwise the script stops before it changes anything.
   - Don't pass `--single-transaction`. The script creates database `portled` if it is missing, and `CREATE DATABASE` cannot run inside a transaction block.
@@ -76,6 +87,7 @@ The roles and their grants are described in [data-model.md](data-model.md#roles-
 ```mermaid
 flowchart LR
     DB["db<br/>postgres:18<br/>healthcheck: pg_isready"] -->|service_healthy| MIG["migrate<br/>alembic upgrade head<br/>(one-shot)"]
+    DB -->|service_healthy| KC["keycloak<br/>start --import-realm<br/>healthcheck: /health/ready"]
     MIG -->|service_completed_successfully| API["api<br/>uvicorn"]
     MIG -->|service_completed_successfully| WRK["worker<br/>document-import-worker"]
 ```
@@ -83,6 +95,7 @@ flowchart LR
 | Service | Image | Command | Volumes | Ports |
 |---|---|---|---|---|
 | `db` | `postgres:18` (pinned by digest) | default | `pgdata:/var/lib/postgresql`, `deploy/postgres/initdb:/docker-entrypoint-initdb.d:ro`, `deploy/postgres/bootstrap-roles.sql:/opt/portled/bootstrap-roles.sql:ro` | none published |
+| `keycloak` | `quay.io/keycloak/keycloak` (pinned by digest) | `start --import-realm` | `deploy/keycloak/import:/opt/keycloak/data/import:ro` | `127.0.0.1:8080:8080` |
 | `migrate` | project image | `alembic upgrade head` | — | — |
 | `api` | project image | the image's default: `uvicorn src.api.app:create_app --factory --host 0.0.0.0 --port 8000 --no-proxy-headers` | `originals:/var/lib/portled/files` | `127.0.0.1:8000:8000` |
 | `worker` | project image | `document-import-worker`. Until step 3.2 it is a placeholder, `sleep infinity`, under `init: true` so that it stops at once. | `originals:/var/lib/portled/files` | — |
@@ -93,10 +106,13 @@ flowchart LR
 - **PostgreSQL 18 volume path.** Mount the volume at `/var/lib/postgresql`, not `/var/lib/postgresql/data`. The PG 18 image keeps its data in a versioned subdirectory. Mounting the old path silently creates an empty cluster.
 - **Start order.**
   - `api` and `worker` both depend on `migrate` with `condition: service_completed_successfully`.
-  - `migrate` depends on `db` with `condition: service_healthy`.
+  - `migrate` and `keycloak` depend on `db` with `condition: service_healthy`.
+  - `api` doesn't wait for `keycloak`. The two are deployed independently: the API fetches the signing keys on the first request that needs them, and answers `503 identity_provider_unavailable` until it can.
+  - `db`, `keycloak`, `api` and `worker` restart unless stopped. `migrate` runs once.
   - Docker reference: [Compose startup order](https://docs.docker.com/compose/how-tos/startup-order/).
 - **Health checks.**
   - `db` runs `pg_isready` over TCP (`--host=127.0.0.1`). While the initdb script runs, the server listens only on its socket, so `db` turns healthy only after the roles exist.
+  - `keycloak` checks `/health/ready` on its management port, 9000, with bash, because the image has no curl. The port is never published.
   - `api` has a container healthcheck that calls `/health/ready`.
 - **CI override.** `deploy/docker/compose.ci.yaml` changes two things:
   - It sets `PORTLED_EXTRACTION__MODEL=controlled`.
@@ -109,54 +125,249 @@ flowchart LR
 The final wording lives in the README (step 4.4). The sequence is:
 
 ```bash
-cp .env.example .env            # fill in every "change-me" and PORTLED_SECRET_KEY
+cp .env.example .env            # fill in every "change-me"
 docker compose up --build -d
-docker compose exec api portfolio-ledger users create alice
-open http://127.0.0.1:8000/login   # sign in, issue a personal token
-curl -H "Authorization: Bearer plt_…" http://127.0.0.1:8000/api/v1/auth/me
+docker compose ps               # db and keycloak healthy, api running
 ```
+
+Then:
+1. Invite a person in Keycloak ([Inviting a person](#inviting-a-person)).
+2. Open `http://127.0.0.1:8000/docs`, choose **Authorize**, then **authorization_code with PKCE**, and sign in as that person ([Getting an access token](#getting-an-access-token)).
+3. Call `GET /api/v1/auth/me`. The first call creates the person's user in Portled.
 
 ### Managing users
 
-`users create` and `users disable` run in the `api` container and sign in as `portled_api`. `users list` runs in the `migrate` service and signs in as `portled_migrator`, the only role that may list users ([ADR-0015](decisions/0015-user-administration-lookups.md)):
+People are managed in Keycloak: inviting, credentials, MFA, roles, sessions and disabling ([Identity provider](#identity-provider)). The `portfolio-ledger users` commands act on Portled's local users. `users disable` and `users link` run in the `api` container and sign in as `portled_api`. `users list` runs in the `migrate` service and signs in as `portled_migrator`, the only role that may list users ([ADR-0015](decisions/0015-user-administration-lookups.md)):
 
 ```bash
 docker compose run --rm migrate portfolio-ledger users list
+docker compose exec api portfolio-ledger users disable <subject>
+docker compose exec api portfolio-ledger users link <user-id> <subject>
 ```
 
 | Command | What it does |
 |---|---|
-| `users create <login>` | Creates an active user and its `owner_settings` row, then prints the normalised login ([security.md](security.md#passwords)). The password must have 1 to 1024 characters. `--display-currency` and `--goal-currency` default to `USD`. `--spending-currency` and `--spending-country` are optional. It names any code that is missing from the ISO lists and creates nothing. |
-| `users disable <login>` | Sets `status` to `disabled`. Disabling a disabled user keeps the first `disabled_at`. |
-| `users list` | Prints one tab-separated line per user, after a header: login, status, `created_at` and `disabled_at`, in UTC. It never prints a hash. Run as `portled_api`, it fails with an error that says where to run it. |
+| `users list` | Prints one tab-separated line per user, oldest first, after a header: `id`, `issuer`, `subject`, `legacy_login`, `status`, `created_at` and `disabled_at`, in UTC. A user from before revision 0006 shows its old login and no identity until it is linked. Run as `portled_api`, it fails with an error that says where to run it. |
+| `users disable <subject>` | Disables the user of the identity `<subject>` at `PORTLED_OIDC__ISSUER`. Its next request gets `403 account_disabled`, even with an access token that hasn't expired ([security.md](security.md#revocation)). Disabling a disabled user keeps the first `disabled_at`. |
+| `users link <user-id> <subject>` | Makes the identity `<subject>` sign in as the existing user `<user-id>`, and so reach its data ([Linking an identity](#linking-an-identity)). It refuses an identity that another user already has. |
+
+The subject is the person's ID in Keycloak: the **ID** field on their page in the admin console, and the `subject` that `GET /api/v1/auth/me` returns.
 
 Exit statuses, for scripts:
-- `1`: the command was refused, for example a taken login or an unknown currency code. It prints `Error: …` to stderr.
-- `2`: a usage error, such as a missing login or an unknown option. Click prints the usage and the problem to stderr.
+- `1`: the command was refused, for example an unknown subject or an identity that another user has. It prints `Error: …` to stderr.
+- `2`: a usage error, such as a missing subject, a user ID that isn't a UUID, or an unknown command. Click prints the usage and the problem to stderr.
 
-**The password never goes in argv**, so it never shows in the process list, the shell history or `docker inspect`.
-- At a terminal, `users create` asks for it twice with hidden input (`getpass`). `docker compose exec` gives the command a terminal by default.
-- When stdin is not a terminal, the password is the first line of stdin, without its line ending. The rest of stdin is ignored. Scripts and tests use this path. With Compose, `-T` turns the terminal off:
+## Identity provider
+
+Keycloak signs people in and issues the tokens the API accepts ([ADR-0017](decisions/0017-keycloak-oidc-local-authorization.md)). It runs as the `keycloak` service, in production mode (`start`), with its data in database `keycloak` on the `db` server.
+
+### The realm
+
+`deploy/keycloak/import/portled-realm.json` defines the realm `portled`. Keycloak imports it on start when the realm doesn't exist yet, and never changes an existing realm. To apply a change to the file, change the realm in the admin console too, or start from a new Keycloak database. The file holds no users and no secrets. `${PORTLED_PUBLIC_URL}` in it is filled in from the `keycloak` service's environment.
+
+| Setting | Value | Why |
+|---|---|---|
+| Registration | off | An administrator invites each person. |
+| Email | login by email allowed, verification required, recovery on | Keycloak sends the emails once an SMTP server is set ([Keycloak in production](#keycloak-in-production)). |
+| Password policy | at least 12 characters, at most 128, not the user name or email, not one of the last 3 | Keycloak hashes and checks passwords. |
+| Brute-force protection | on: after 5 failures, wait 60 s, growing to 15 min, never a permanent lockout | Slows guessing without letting anyone lock a person out for good. |
+| Access tokens | 5 minutes | Bounds how long a revoked person keeps access ([security.md](security.md#revocation)). |
+| Sessions | idle 30 minutes, at most 10 hours | |
+| Refresh tokens | rotated on every use; a reused one is refused | A stolen refresh token is caught on its second use. |
+| MFA | TOTP, WebAuthn and passkeys available as required actions | An administrator can require them per person, or for everyone through the authentication flows. |
+| Events | login and admin events kept for 30 days | An audit trail of sign-ins and administration. |
+| Role `portled-user` | granted by an administrator, no one has it by default | The one role that lets an identity use Portled. |
+
+Two public clients come with the realm. Neither has a secret.
+
+| Client | Flow | Settings |
+|---|---|---|
+| `portled-swagger` | Authorization code with PKCE (`S256` required) | The API documentation. Redirect URI `${PORTLED_PUBLIC_URL}/docs/oauth2-redirect` only, web origin `+` (the redirect URI's origin). |
+| `portled-cli` | Device authorization grant | Terminals and scripts. No redirect URIs. |
+
+Both clients issue access tokens with:
+- the header `typ` `at+jwt` (RFC 9068), from the client attribute `access.token.header.type.rfc9068`
+- the audience `portled-api`, from an audience mapper
+- the realm roles as a flat `roles` claim, from a realm-role mapper
+
+The mappers sit on each client, not in a realm client scope: a realm import that lists client scopes replaces Keycloak's built-in ones, and access tokens then lose their `sub` claim.
+
+A service that calls the API gets a confidential client of its own, with client credentials. Its client is not in `PORTLED_OIDC__USER_CLIENTS`, so the API refuses its tokens with `403 access_denied` and never provisions a user for it, even if its service account holds `portled-user`. No endpoint serves services yet; one that does would be a new decision.
+
+### Hostname and the API's view of Keycloak
+
+Browsers, the issuer of every token and the API's `PORTLED_OIDC__ISSUER` must all name Keycloak by one address, `KEYCLOAK_PUBLIC_URL`. Never turn issuer checking off to make an address work.
+
+- `KC_HOSTNAME` is `KEYCLOAK_PUBLIC_URL`, so every token's `iss` is `<KEYCLOAK_PUBLIC_URL>/realms/portled`.
+- Inside Compose, `localhost:8080` isn't Keycloak, so the API reads the discovery document at `http://keycloak:8080` (`PORTLED_OIDC__DISCOVERY_URL`). With `KC_HOSTNAME_BACKCHANNEL_DYNAMIC=true`, Keycloak answers that request with the public `issuer` and with a `jwks_uri` at `keycloak:8080`. The API checks that the document's issuer is `PORTLED_OIDC__ISSUER`, then fetches the keys.
+
+### First administrator
+
+The `keycloak` service makes a temporary administrator, `admin`, with `KEYCLOAK_ADMIN_PASSWORD`, on its first start only. Open the admin console at `http://localhost:8080/admin`. Then:
+1. In the `master` realm, create your own administrator, with MFA, and grant it the `admin` role.
+2. Sign in as it, and delete the temporary `admin`.
+3. Keep realm administration in the `master` realm. A Keycloak administrator gets no access to anyone's financial data: Portled grants that only to `portled-user` identities, and only to their own rows.
+
+### Inviting a person
+
+In the admin console, realm `portled`:
+1. **Users → Create new user.** Give the email, tick **Email verified** if you have checked it, and add the required actions **Update Password** and, if wanted, **Configure OTP**.
+2. **Role mapping → Assign role → portled-user.**
+3. **Credentials → Set password**, as a temporary password, or send the person an action email once SMTP is set.
+
+The same from a terminal, with Keycloak's admin CLI inside the container. It asks for the administrator's password and keeps none on disk outside the container:
+
+```bash
+docker compose exec keycloak /opt/keycloak/bin/kcadm.sh config credentials \
+  --server http://localhost:8080 --realm master --user admin
+docker compose exec keycloak /opt/keycloak/bin/kcadm.sh create users -r portled \
+  -s username=alice -s email=alice@example.test -s emailVerified=true -s enabled=true \
+  -s 'requiredActions=["UPDATE_PASSWORD"]'
+docker compose exec keycloak /opt/keycloak/bin/kcadm.sh add-roles -r portled \
+  --uusername alice --rolename portled-user
+docker compose exec keycloak /opt/keycloak/bin/kcadm.sh set-password -r portled \
+  --username alice --temporary
+```
+
+The last command asks for the temporary password twice, without echo, so it never appears in a command line or the shell history. Choose a long random one, for example from `python3 -c 'import secrets; print(secrets.token_urlsafe(18))'`, and give it to Alice through a channel you trust. She replaces it at her first sign-in. Once SMTP is set, **Credentials → Reset password → Send email** avoids handling a password at all.
+
+### Getting an access token
+
+**In the API documentation**, open `<PORTLED_PUBLIC_URL>/docs` at exactly that address, choose **Authorize**, and in **oidc (OAuth2, authorization_code with PKCE)** choose **Authorize** again. Keycloak's page opens; after signing in, every **Try it out** sends the access token. The code comes back in the URL's fragment, so the API's log never holds it. The dialog lists other grant types from Keycloak's discovery document; the client refuses them.
+
+**In a terminal or a script**, tokens, codes and secrets go only into files in a directory that only you can open, and from there into curl through `@file` or `-K`. So none ever appears in a command line, the process list or the shell history. Set up the shell you will use first:
+
+```bash
+umask 077             # every file made from here on: only you can read it
+TOKENS=$(mktemp -d)   # and only you can open this directory
+ISSUER=http://localhost:8080/realms/portled
+# field <file> <name>: one field of a JSON file in $TOKENS, on standard output.
+field() { python3 -c 'import json, sys; print(json.load(sys.stdin)[sys.argv[1]], end="")' "$2" < "$TOKENS/$1"; }
+```
+
+- **For a person**, with the device authorization grant of `portled-cli`. The device code fetches the person's tokens, so it stays in a file too:
 
   ```bash
-  IFS= read -rs NEW_PASSWORD   # without echo; IFS= keeps leading and trailing spaces
-  printf '%s\n' "$NEW_PASSWORD" | docker compose exec -T api portfolio-ledger users create alice
+  curl -sS -d client_id=portled-cli "$ISSUER/protocol/openid-connect/auth/device" > "$TOKENS/device.json"
+  field device.json verification_uri_complete; echo   # open it in a browser and sign in
+  field device.json device_code > "$TOKENS/device-code"
+  curl -sS -d client_id=portled-cli --data-urlencode device_code@"$TOKENS/device-code" \
+    -d grant_type=urn:ietf:params:oauth:grant-type:device_code \
+    "$ISSUER/protocol/openid-connect/token" > "$TOKENS/tokens.json"
   ```
 
-  `printf` is a shell builtin, so the password is in no process's argv.
-- A traceback from the CLI never shows local variables, so an unexpected error can't print the password either ([security.md](security.md#logging-and-secrets)).
+  The last call answers `authorization_pending` until the person has signed in. Its `access_token` lasts five minutes; its `refresh_token` gets the next one:
+
+  ```bash
+  field tokens.json refresh_token > "$TOKENS/refresh-token"
+  curl -sS -d client_id=portled-cli --data-urlencode refresh_token@"$TOKENS/refresh-token" \
+    -d grant_type=refresh_token "$ISSUER/protocol/openid-connect/token" > "$TOKENS/tokens.json"
+  ```
+
+- **For a service**, with client credentials of its own confidential client. Its secret goes in a curl config file in that directory, `$TOKENS/service.curl`, holding one line: `user = "<client-id>:<client-secret>"`. Write it with an editor, not with `echo`, which would put the secret in the shell history.
+
+  ```bash
+  curl -sS -K "$TOKENS/service.curl" -d grant_type=client_credentials \
+    "$ISSUER/protocol/openid-connect/token" > "$TOKENS/tokens.json"
+  ```
+
+Then call the API with the access token as a header read from a file:
+
+```bash
+{ printf 'Authorization: Bearer '; field tokens.json access_token; } > "$TOKENS/auth-header"
+curl -sS -H @"$TOKENS/auth-header" http://127.0.0.1:8000/api/v1/auth/me
+rm -r "$TOKENS"   # when you are done: every token and secret in it goes
+```
+
+To check that owners are isolated, sign in as two people and call `GET /api/v1/auth/me` with each token: the `id`s differ, and each person's requests run in their own owner context. From step 1.6 on, a resource one person creates gets `404` for the other.
+
+### Linking an identity
+
+`users link <user-id> <subject>` gives an existing local user a new identity. Use it when:
+- a user from before revision 0006 has no identity yet ([Upgrading to Keycloak](#upgrading-to-keycloak))
+- a person was deleted from Keycloak and made again, and so has a new subject
+
+Link **before** you grant the identity `portled-user`. A request of an identity with the role provisions a new, empty user for it, and the link then fails, because the identity is taken. Without the role, its requests get `403 access_denied` and provision nothing, so the order holds however early the person signs in. Portled never links by email address.
+
+### Keycloak in production
+
+The Compose file runs Keycloak in production mode, with plain HTTP on loopback for local use. In production:
+- **TLS.** Put Keycloak and the API behind a TLS-terminating proxy. Set `KEYCLOAK_PUBLIC_URL` and `PORTLED_PUBLIC_URL` to their `https://` addresses, and add `KC_PROXY_HEADERS=xforwarded` to the `keycloak` service. Keep `KC_HTTP_ENABLED=true` only for the proxy's hop. Neither the API nor Keycloak accepts plain HTTP from a network: the realm's `sslRequired` is `external`.
+- **Hostname.** The issuer changes with `KEYCLOAK_PUBLIC_URL`, so tokens of the old address stop working. Pick the address before the first person signs in.
+- **Administration.** Expose only `/realms/` and `/resources/` through the proxy. Serve `/admin/` on an internal address (`KC_HOSTNAME_ADMIN`) or not at all. The management port, 9000, stays private.
+- **Credentials.** Give the `keycloak` role a password of its own, never the portled one. Replace the temporary administrator. Store the secrets in your secret manager, not in `.env`.
+- **Email.** Set an SMTP server for the realm (**Realm settings → Email**), so verification and recovery emails go out.
+- **MFA.** Make **Configure OTP** a default action, or require WebAuthn or passkeys in the browser flow, for every person.
+- **Redirect URIs and web origins.** The import registers exactly one redirect URI per client. Add no wildcards.
+- **Several nodes.** `KC_CACHE=local` is for one node. A cluster needs Keycloak's distributed cache.
+- **Images.** Keep the image pinned by digest, and upgrade it deliberately, with a backup of database `keycloak` first ([Backups and restore](#backups-and-restore)).
+
+### Rotating signing keys
+
+The API fetches a key it doesn't know at once, but no more often than every 30 seconds ([security.md](security.md#signing-keys)). To rotate without refusing a single token:
+1. In **Realm settings → Keys → Providers**, add a new `rsa-generated` provider with a lower priority than the active one. Keycloak publishes its key in the JWKS but doesn't sign with it yet.
+2. Wait longer than `PORTLED_OIDC__JWKS_CACHE_SECONDS`, so every API process has fetched it.
+3. Give the new provider the highest priority. New tokens use its key.
+4. After the access-token lifetime, five minutes, make the old provider passive, and later delete it. A token of a deleted key gets `401`.
+
+### Troubleshooting sign-in
+
+The API logs why it refuses a token, as `auth.token_rejected` with a `reason`, never the token. Read it with `docker compose logs api`.
+
+| Symptom | Reason in the log | Cause and fix |
+|---|---|---|
+| `401 invalid_token` for every token | `wrong_issuer` | The token's `iss` differs from `PORTLED_OIDC__ISSUER`, often `localhost` against `127.0.0.1`, or `http` against `https`. Make `KEYCLOAK_PUBLIC_URL` the one address everyone uses, and sign in again. |
+| `401 invalid_token` | `wrong_audience` | The token isn't for `portled-api`: its client lacks the audience mapper. Add it to the client ([The realm](#the-realm)). |
+| `401 invalid_token` | `not_an_access_token` | An ID token was sent, or the client doesn't set `at+jwt`. Send the `access_token`, and set **Use "at+jwt" as access token header type** on the client. |
+| `401 invalid_token` | `expired` or `not_yet_valid` | The token is over five minutes old, or the clocks of the API and Keycloak differ by more than 30 seconds. Refresh the token, or fix the clocks. |
+| `401 invalid_token` | `unknown_key` | The key isn't in Keycloak's JWKS: it was deleted, or the token comes from another realm or server. |
+| `503 identity_provider_unavailable` | `oidc.signing_keys_unavailable` with `unreachable` | The API can't reach `PORTLED_OIDC__DISCOVERY_URL`, or the connection broke off mid-answer. Check that `keycloak` is healthy and on the same network. |
+| `503 identity_provider_unavailable` | `oidc.signing_keys_unavailable` with `timeout`, `unexpected_status` or `no_content_length` | Keycloak didn't send the whole document within `PORTLED_OIDC__HTTP_TIMEOUT_SECONDS`; or answered with another status than `200`, such as a redirect, which the API never follows; or sent a body without a `Content-Length`, as a proxy that rechunks responses might ([security.md](security.md#signing-keys)). |
+| `401 invalid_token` for every token | `oidc.no_signing_keys` | Keycloak's JWKS lists no key the API may verify with: none for signing with an allowed algorithm. Check the realm's key providers and `PORTLED_OIDC__ALGORITHMS`. |
+| `503 identity_provider_unavailable` | `oidc.signing_keys_unavailable` with `issuer_mismatch` | The discovery document names another issuer than `PORTLED_OIDC__ISSUER`. Check `KC_HOSTNAME` and `KC_HOSTNAME_BACKCHANNEL_DYNAMIC`. |
+| `403 access_denied` | `auth.access_denied` with `missing_role` | The person lacks the `portled-user` role. Assign it in Keycloak, then sign in again. |
+| `403 access_denied` | `auth.access_denied` with `not_a_user_client` | The token was issued to a client that isn't in `PORTLED_OIDC__USER_CLIENTS`, such as a service's. A new client that acts for people joins that list. |
+| `403 account_disabled` | `auth.access_denied` with `account_disabled` | `users disable` disabled the local user. |
+| Keycloak says "Invalid parameter: redirect_uri" | — | `/docs` was opened at another address than `PORTLED_PUBLIC_URL`, or the realm was imported with another `PORTLED_PUBLIC_URL`. A trailing slash stops the API at start, because the realm would register `…//docs/oauth2-redirect`. |
+| `/docs` can't reach Keycloak | — | The browser blocks a cross-origin call: open `/docs` at `PORTLED_PUBLIC_URL`, whose origin the client allows. |
 
 ## Upgrading an existing database
 
 1. Back up the database and the originals volume (see below).
-2. Compare your `.env` with the new `.env.example`, and add each variable it gains, keeping your existing passwords. A required variable that is missing stops every Compose command, `migrate` included. Step 1.3 adds `PORTLED_SECRET_KEY`. Generate it with `python3 -c "import secrets; print(secrets.token_urlsafe(48))"` and append it to `.env`.
+2. Compare your `.env` with the new `.env.example`, and add each variable it gains, keeping your existing passwords. A required variable that is missing stops every Compose command, `migrate` included. Remove variables it no longer lists.
 3. Pull or build the new image.
 4. Run `docker compose run --rm migrate`. Alembic applies only the new revisions, as `portled_migrator`.
 5. Run `docker compose up -d api worker`. Readiness returns `503` until the schema matches the head shipped with the image, so an API on a new image never serves against an old schema.
 
 Production upgrades only go forward. Downgrade scripts exist for development, but they are not a rollback strategy. To roll back, restore the backup.
 
-**Users from before revision 0003.** Before step 1.2 a user had only an ID and a login, and no password. Revision 0003 keeps each such user with its ID and data, and disables it with the hash of a password nobody knows. Its login loses any surrounding whitespace, as `users create` stores a login, and its normalised login is stored next to it. Its `created_at` is the time of the upgrade. Its owner gets `USD` as the display and goal currency, in a new settings row if it had none. If a login isn't valid after normalisation, or two logins normalise to the same value, the upgrade stops before it changes anything and names them. Change them as the database superuser, who bypasses the row policies, then run `migrate` again:
+### Upgrading to Keycloak
+
+Revision 0006 replaces logins, passwords, sessions and personal tokens with Keycloak's identities ([ADR-0017](decisions/0017-keycloak-oidc-local-authorization.md)). It is destructive for credentials and keeps all data:
+- It drops the tables `sessions`, `api_tokens` and `login_throttle`, and the columns `users.login` and `users.password_hash`. Every session and personal token stops working. No password is migrated: people set new ones in Keycloak.
+- Every user keeps its `id`, its `status`, its settings and everything it owns. Its old normalised login stays in `legacy_login`, only so you can tell users apart.
+- No user has an identity yet, so none can sign in until you link one.
+
+The procedure:
+1. Back up the database ([Backups and restore](#backups-and-restore)).
+2. Add `KEYCLOAK_DB_PASSWORD`, `KEYCLOAK_ADMIN_PASSWORD` and `KEYCLOAK_PUBLIC_URL` to `.env`, and remove `PORTLED_SECRET_KEY`, `PORTLED_TRUSTED_PROXIES` and the `PORTLED_SESSION__*`, `PORTLED_TOKEN__*` and `PORTLED_LOGIN_THROTTLE__*` variables.
+3. The existing data volume never runs the initdb scripts again, so create Keycloak's role and database by hand. Recreate `db` first, so it gets the new password and the mounted bootstrap; the data volume stays:
+   ```bash
+   docker compose up -d db
+   docker compose exec db /docker-entrypoint-initdb.d/20-bootstrap-keycloak.sh
+   ```
+4. Build and start: `docker compose up --build -d`. `migrate` applies revision 0006, and `keycloak` imports the realm.
+5. List the old users: `docker compose run --rm migrate portfolio-ledger users list`.
+6. For each person, create them in Keycloak **without** the `portled-user` role ([Inviting a person](#inviting-a-person), leaving out its role step), read their ID, and link it to their old user:
+   ```bash
+   docker compose exec api portfolio-ledger users link <user-id> <subject>
+   ```
+   Then grant `portled-user`. Until then every request of theirs gets `403 access_denied` and provisions nothing, so a person who signs in early can't make a new, empty user that would take their identity.
+7. Ask each person to sign in, and check with `GET /api/v1/auth/me` that the `id` is their old user's.
+
+A user that was disabled stays disabled after linking. To undo the upgrade, restore the backup: revision 0006's downgrade exists for development and gives every user a login and no usable password.
+
+**Users from before revision 0003.** Before step 1.2 a user had only an ID and a login, and no password. Revision 0003 keeps each such user with its ID and data, and disables it with no password that signs in. Its login loses any surrounding whitespace, as `users create` stored a login, and its normalised login is stored next to it. Its `created_at` is the time of the upgrade. Its owner gets `USD` as the display and goal currency, in a new settings row if it had none. If a login isn't valid after normalisation, or two logins normalise to the same value, the upgrade stops before it changes anything and names them. Change them as the database superuser, who bypasses the row policies, then run `migrate` again:
 
 ```bash
 docker compose exec db psql -U postgres portled
@@ -165,6 +376,7 @@ docker compose exec db psql -U postgres portled
 ## Backups and restore
 
 - **Database:** `docker compose exec db pg_dump -U postgres -Fc portled > portled-$(date +%F).dump`
+- **Keycloak:** `docker compose exec db pg_dump -U postgres -Fc keycloak > keycloak-$(date +%F).dump`. It holds the people, their credentials and the realm. Back it up with the portled database: a restore of one without the other can leave a user's identity pointing at no one.
 - **Originals:** archive the `originals` volume, for example `docker run --rm -v portled_originals:/data -v "$PWD":/backup alpine tar czf /backup/originals.tgz -C /data .`
 - **Consistency.** Back up the database first, then the files. A file without a database row is harmless, because the orphan sweep removes it. A database row without its file is not.
 
@@ -222,16 +434,17 @@ git config core.hooksPath .githooks
 ```mermaid
 flowchart LR
     subgraph checks["job: checks (ubuntu, postgres:18 service)"]
-        A["uv lock --check<br/>uv sync --locked --group dev"] --> B["ruff check<br/>ruff format --check"]
+        A["uv lock --check<br/>uv sync --locked --group dev<br/>pip-audit"] --> B["ruff check<br/>ruff format --check"]
         B --> C["mypy src<br/>mypy tests<br/>pyright"]
         C --> D["pytest --cov<br/>(unit, integration, acceptance,<br/>PORTLED_REQUIRE_OCR_TESTS=1)<br/>job summary: test coverage"]
         D --> E["actionlint<br/>hadolint deploy/docker/Dockerfile"]
     end
     subgraph image["job: image"]
-        F["docker build"] --> G["compose up (built image,<br/>compose.ci.yaml)"]
-        G --> H["smoke: readiness, form sign-in,<br/>token request, statement → review"]
+        F["docker build"] --> G["compose up (built image,<br/>Keycloak, compose.ci.yaml)"]
+        G --> H["smoke: readiness, Keycloak sign-in<br/>(code flow + PKCE), access-token requests,<br/>statement → review"]
         H --> I["compose down (no -v) + up,<br/>account and original persist"]
-        I --> J["job summary:<br/>commit SHA + image ID"]
+        I --> V["Trivy: images"]
+        V --> J["job summary:<br/>commit SHA + image ID"]
     end
     checks --> image
 ```
@@ -239,24 +452,46 @@ flowchart LR
 | Check | Command |
 |---|---|
 | Dependencies | `uv lock --check`, then `uv sync --locked --group dev` |
+| Dependency vulnerabilities | `pip-audit` on the locked runtime dependencies ([Vulnerability scanning](#vulnerability-scanning)) |
 | Lint and format | `uv run --locked ruff check .` and `uv run --locked ruff format --check .` |
 | Types | `uv run --locked mypy src`, `uv run --locked mypy tests` and `uv run --locked pyright` |
 | Behaviour | `uv run --locked pytest` (PostgreSQL service, `-n auto`, `--cov`) |
 | Test coverage | `uv run --locked coverage report`, written to the job summary: the total, then the modules not fully covered ([testing.md](testing.md#coverage)) |
 | Build files | `actionlint` and `hadolint deploy/docker/Dockerfile` at pinned versions |
-| Image | `docker build`, a Compose smoke test, a restart, and a persistence check |
+| Image | `docker build`, a Compose smoke test with Keycloak, a restart, and a persistence check |
+| Image vulnerabilities | Trivy on the images the stack runs ([Vulnerability scanning](#vulnerability-scanning)) |
 
 - **Runner.** Both jobs run on the [pinned](#pinned-tool-versions) `ubuntu-26.04` image, never on `ubuntu-latest`, so GitHub can't move the build to a new Ubuntu release unannounced.
   - Its PostgreSQL 18 client is the `psql` the integration tests run the role bootstrap with ([testing.md](testing.md#database-fixtures)).
   - actionlint 1.7.12 predates that label and reports it as unknown. `.github/actionlint.yaml` lists it, which is actionlint's way to accept a label it doesn't know.
 - **Test database.** The `checks` job starts the pinned `postgres:18` image as a service and points `PORTLED_TEST_DATABASE__HOST` and `__PASSWORD` at it. The service's superuser password exists only in the workflow, and nothing outlives the job.
 - **Linters.** actionlint and hadolint run from their Docker images, pinned by tag and digest. The actionlint image includes shellcheck, so it checks the `run:` scripts too.
-- **One image.** The `image` job runs `docker build` once, then `docker compose up --no-build`, so Compose runs that image. Then `curl --retry` waits for `/health/ready`.
+- **One image.** The `image` job runs `docker build` once, then `docker compose up --no-build`, so Compose runs that image. Then `curl --retry` waits for `/health/ready` and for the realm's discovery document.
+- **End to end.** The `image` job runs `pytest -m smoke tests/smoke` against the stack: people sign in at Keycloak's own login page and call the API ([testing.md](testing.md#end-to-end-tests-with-keycloak)). It reads the Keycloak administrator's password from `.env` and masks it in the log.
 - **Secrets in CI.** The `image` job copies `.env.example` to `.env` and replaces every `change-me` with a random value. A secret that `.env.example` gains later needs no change to the workflow.
 - **OCR in CI.** The `checks` job installs Tesseract and its language packs with apt. It caches the Docling models with `actions/cache`, keyed on the Docling version.
 - **On failure.** The `image` job prints `docker compose logs` when it fails.
 - **Every check is required.** Any failing step fails the workflow.
-- **Job summary.** The workflow writes the commit SHA (`$GITHUB_SHA`) and the tested image ID (`docker image inspect --format '{{.Id}}'`) to `$GITHUB_STEP_SUMMARY`.
+- **Job summary.** The workflow writes the commit SHA (`$GITHUB_SHA`) and the tested image ID (`docker image inspect --format '{{.Id}}'`) to `$GITHUB_STEP_SUMMARY`, with the fixable vulnerabilities of each image.
+
+### Vulnerability scanning
+
+| What | Tool | Fails the build on |
+|---|---|---|
+| The runtime dependencies in `uv.lock` | `pip-audit`, run with `uvx`, on `uv export --no-dev` with hashes | Any known vulnerability |
+| `portfolio-ledger:local` and the Keycloak image | Trivy, from its pinned image | A critical vulnerability that has a fix |
+| Every image the stack runs | Trivy | Nothing: the high and critical ones that have a fix go to the job summary |
+
+- The images this repository builds or adds are a gate. The PostgreSQL image is only reported: on 2026-12-04 its only critical finding is in the Go runtime of its `gosu` binary. Move its pin when a newer image fixes it.
+- On 2026-12-04 the gate passes. The high findings are in the base images' own packages (`pip`'s bundled libraries and Debian's in the Python image; `guava` and `sqlite-libs` in Keycloak's), not in Portled's dependencies.
+- Run the same locally:
+
+  ```bash
+  uv export --locked --no-dev --no-emit-project --format requirements-txt > /tmp/requirements.txt
+  uvx --from pip-audit==2.10.1 pip-audit --disable-pip --require-hashes --strict -r /tmp/requirements.txt
+  docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+    aquasec/trivy:0.77.0 image --scanners vuln --ignore-unfixed --severity HIGH,CRITICAL portfolio-ledger:local
+  ```
 
 ### Pinned tool versions
 
@@ -267,10 +502,12 @@ Pin these at step 0.1, 0.6 or 0.7, using the release that is current at that tim
 | Python | `.python-version`, `requires-python` in `pyproject.toml`, the Ruff and mypy targets, Docker base image | 3.14. Image `python:3.14.10-slim-trixie@sha256:f57c4c23b985d95deea5bc5249e2f9c8a512b4cc9d5d3fd31900cbd2f5f0a604` (looked up 2026-12-02) |
 | uv | `[tool.uv] required-version`, the `uv_build` pin in `[build-system]`, `astral-sh/setup-uv` `version:`, `deploy/docker/Dockerfile` `COPY --from=ghcr.io/astral-sh/uv:<x.y.z>@<digest>` | 0.13.10 (released 2026-11-24). Image `ghcr.io/astral-sh/uv:0.13.10@sha256:a3ea1357342c1a4bf9a0c53a3deb1b55379aefa037338d8113d5771efa01774f` |
 | PostgreSQL | Compose `db` image, CI service image, `SERVER_IMAGE` in `tests/conftest.py` | 18.7. Image `postgres:18.7-trixie@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328` (looked up 2026-12-02) |
+| Keycloak | Compose `keycloak` image | 26.8.2 (released 2026-11-05, the latest release on 2026-12-04). Image `quay.io/keycloak/keycloak:26.8.2@sha256:7e66a96e4739239070aeaf72e4c5decf0f7f682cfc725b9f7ea2b336eaba38b3` (looked up 2026-12-04) |
+| PyJWT, cryptography | `pyjwt[crypto]` in `dependencies`, `cryptography` in the `dev` group, both locked in `uv.lock` | PyJWT 2.15.1 (released 2026-09-28) and cryptography 51.0.0 (released 2026-12-02), both looked up 2026-12-04. PyJWT is pure Python. cryptography ships `cp311-abi3` wheels, which CPython 3.14 installs. The tests use cryptography directly to make RSA keys, so the `dev` group pins it too. |
+| pip-audit | `ci.yml`, `checks` job, run with `uvx --from pip-audit==<x.y.z>` | 2.10.1 (released 2026-06-10, looked up 2026-12-04) |
+| Trivy | `ci.yml`, `image` job | 0.77.0 (released 2026-12-01). Image `aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36` (looked up 2026-12-04) |
 | coverage, pytest-cov | `dev` group of `pyproject.toml`, locked in `uv.lock` | coverage 7.18.0 (released 2026-11-29) and pytest-cov 7.1.0 (released 2026-03-21), both looked up 2026-12-03. coverage ships wheels for CPython 3.14, and pytest-cov is pure Python. |
 | Pyright | `pyright[nodejs]` in the `dev` group of `pyproject.toml`, locked in `uv.lock` | 1.1.414 (released 2026-09-10, looked up 2026-12-02). The `nodejs` extra installs Node.js from `nodejs-wheel-binaries` 24.19.0, so no system Node.js is needed. Pylance 2026.4.1 bundles its own, older copy. |
-| pydantic-core | `dependencies` in `pyproject.toml`, locked in `uv.lock` | 2.50.5, the exact version that pydantic 2.14.4 requires (read from its metadata, 2026-12-03). Move both pins together. It ships wheels for CPython 3.14. `auth/schemas.py` imports `PydanticCustomError` from it, as Pydantic's documentation does, which makes it a direct dependency. |
-| python-multipart | `dependencies` in `pyproject.toml`, locked in `uv.lock` | 0.0.34 (released 2026-11-16, looked up 2026-12-02). FastAPI needs it to read form fields. It ships a pure-Python wheel and requires Python 3.11 or later. |
 | GitHub runner | `runs-on` of both jobs in `ci.yml`, `self-hosted-runner.labels` in `.github/actionlint.yaml` | `ubuntu-26.04`. Image version 20261122.9.1 ships PostgreSQL 18.7 (looked up 2026-12-02). |
 | actionlint | `ci.yml`, `checks` job | 1.7.12 (released 2026-03-30). Image `rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667` (looked up 2026-12-02) |
 | hadolint | `ci.yml`, `checks` job | 2.15.1 (released 2026-07-31). Image `hadolint/hadolint:v2.15.1@sha256:32dac94127fd60b7b7e3fbfc65e1383b9b5e25c9bfd7b8536de7a539fe68a12d` (looked up 2026-12-02). The image is amd64 only, so on an Apple silicon Mac add `--platform linux/amd64`. |
@@ -299,7 +536,8 @@ Commit the reviewed report to `docs/reports/extraction-eval-<date>.md` by hand.
 
 ## Observability
 
-- **Logs.** Structured JSON goes to stdout, and Docker collects it.
+- **Logs.** Structured JSON goes to stdout, and Docker collects it. `src.logging.log_as_json` sets it up: `create_app` calls it when uvicorn starts the API, and `migrations/env.py` when Alembic runs. Uvicorn's own lines, its startup and one access line per request with the path, keep uvicorn's plain format. The authorization code of `/docs` never appears in them: it travels in the URL's fragment ([security.md](security.md#browser-clients)).
+- **Sign-in events.** `auth.token_rejected` and `auth.access_denied` with their `reason`, `auth.user_provisioned` with the new `owner_id`, and `oidc.signing_keys_fetched` and `oidc.signing_keys_unavailable` with a `reason`. None carries a token or a claim value ([Troubleshooting sign-in](#troubleshooting-sign-in)).
 - **Fields.** `ts`, `level`, `event`, `request_id`, `route`, `status`, `duration_ms`, `owner_id`, `import_id`, `stage`, `reason`, `exception`, and `usage` for model calls.
   - Every line has `ts` (ISO 8601, UTC), `level` and `event`.
   - `request_id` comes from the request being served (`src.logging.REQUEST_ID`). The other fields are passed with `extra=`.

@@ -6,11 +6,12 @@ import re
 from typing import TYPE_CHECKING
 
 import pytest
+from fastapi.testclient import TestClient
 
 from src.config import ApiSettings
 
 if TYPE_CHECKING:
-    from conftest import Browser, OpenBrowser
+    from conftest import IdentityProvider, OpenClient
 
 SWAGGER_UI = "https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/"
 INLINE_SCRIPT = re.compile(r"<script>(.*?)</script>", re.DOTALL)
@@ -29,23 +30,26 @@ def directives(policy: str) -> dict[str, list[str]]:
 
 
 @pytest.mark.parametrize(
-    "path",
-    ["/login", "/static/login.js", "/api/v1/auth/me", "/health/ready", "/missing"],
+    "path", ["/api/v1/auth/me", "/health/ready", "/openapi.json", "/missing"]
 )
 def test_every_response_carries_the_security_headers(
-    browser: Browser, path: str
+    client: TestClient, path: str
 ) -> None:
-    headers = browser.client.get(path).headers
+    headers = client.get(path).headers
 
     assert headers["content-security-policy"] == CONTENT_SECURITY_POLICY
     assert headers["x-content-type-options"] == "nosniff"
     assert headers["referrer-policy"] == "no-referrer"
 
 
-def test_the_api_documentation_has_a_policy_of_its_own(browser: Browser) -> None:
-    # Swagger UI loads from a CDN and starts with an inline script. The policy
-    # lets in exactly those, and keeps every other restriction.
-    response = browser.client.get("/docs")
+def test_the_api_documentation_has_a_policy_of_its_own(
+    client: TestClient, identity_provider: IdentityProvider
+) -> None:
+    # Swagger UI loads from a CDN, starts with an inline script and calls the
+    # identity provider. The policy lets in exactly those, and keeps every
+    # other restriction.
+    response = client.get("/docs")
+    provider = identity_provider.issuer.rsplit("/", 1)[0]
     policy = directives(response.headers["content-security-policy"])
     [initializer] = INLINE_SCRIPT.findall(response.text)
     digest = hashlib.sha256(initializer.encode()).digest()
@@ -57,36 +61,51 @@ def test_the_api_documentation_has_a_policy_of_its_own(browser: Browser) -> None
         f"'sha256-{base64.b64encode(digest).decode()}'",
     ]
     assert policy["style-src"] == [SWAGGER_UI]
-    assert policy["connect-src"] == ["'self'"]
+    assert policy["connect-src"] == ["'self'", provider]
     assert policy["form-action"] == ["'self'"]
     assert policy["frame-ancestors"] == ["'none'"]
     assert policy["base-uri"] == ["'none'"]
 
 
-@pytest.mark.parametrize("path", ["/redoc", "/docs/oauth2-redirect"])
-def test_swagger_ui_is_the_only_documentation_page(browser: Browser, path: str) -> None:
-    # The API has no OAuth2 flow, and ReDoc would need a looser policy.
-    assert browser.client.get(path).status_code == 404
+def test_the_oauth2_redirect_page_runs_only_its_own_script(client: TestClient) -> None:
+    response = client.get("/docs/oauth2-redirect")
+    policy = directives(response.headers["content-security-policy"])
+    [script] = INLINE_SCRIPT.findall(response.text)
+    digest = hashlib.sha256(script.encode()).digest()
+
+    assert policy == {
+        "default-src": ["'none'"],
+        "script-src": [f"'sha256-{base64.b64encode(digest).decode()}'"],
+        "frame-ancestors": ["'none'"],
+        "base-uri": ["'none'"],
+    }
+
+
+def test_swagger_ui_is_the_only_documentation_page(client: TestClient) -> None:
+    # ReDoc would need a looser policy.
+    assert client.get("/redoc").status_code == 404
 
 
 def test_over_https_responses_carry_strict_transport_security(
-    browser: Browser,
+    client: TestClient,
 ) -> None:
-    headers = browser.client.get("/login").headers
+    headers = client.get("/health/ready").headers
 
     assert headers["strict-transport-security"] == "max-age=31536000"
 
 
 def test_local_http_mode_sends_no_strict_transport_security(
-    open_browser: OpenBrowser, local_api_settings: ApiSettings
+    open_client: OpenClient, local_api_settings: ApiSettings
 ) -> None:
-    headers = open_browser(local_api_settings).client.get("/login").headers
+    headers = open_client(local_api_settings).get("/health/ready").headers
 
     assert "strict-transport-security" not in headers
 
 
-def test_cross_origin_requests_get_no_cors_headers(browser: Browser) -> None:
-    response = browser.client.get(
+def test_cross_origin_requests_get_no_cors_headers(client: TestClient) -> None:
+    """Browser clients sign in through a backend of their own
+    (docs/security.md#browser-clients), so the API grants no origin."""
+    response = client.get(
         "/health/ready", headers={"Origin": "https://elsewhere.example"}
     )
 

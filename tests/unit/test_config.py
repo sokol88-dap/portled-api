@@ -10,6 +10,7 @@ from src.config import (
     ApiSettings,
     CliSettings,
     MigrationSettings,
+    OidcSettings,
     ProcessSettings,
     WorkerSettings,
 )
@@ -21,24 +22,27 @@ DATABASE_VARIABLES = [
     "PORTLED_DATABASE__USER",
     "PORTLED_DATABASE__PASSWORD",
 ]
+OIDC_VARIABLES = [
+    "PORTLED_OIDC__ISSUER",
+    "PORTLED_OIDC__AUDIENCE",
+    "PORTLED_OIDC__DISCOVERY_URL",
+    "PORTLED_OIDC__ALGORITHMS",
+    "PORTLED_OIDC__REQUIRED_ROLE",
+    "PORTLED_OIDC__USER_CLIENTS",
+    "PORTLED_OIDC__JWKS_CACHE_SECONDS",
+    "PORTLED_OIDC__HTTP_TIMEOUT_SECONDS",
+    "PORTLED_OIDC__SWAGGER_CLIENT_ID",
+]
 # The variables each process reads, as docs/operations.md#environment-variables
 # lists them.
 DOCUMENTED_VARIABLES: dict[type[ProcessSettings], list[str]] = {
     MigrationSettings: DATABASE_VARIABLES,
-    CliSettings: DATABASE_VARIABLES,
+    CliSettings: [*DATABASE_VARIABLES, *OIDC_VARIABLES],
     ApiSettings: [
         *DATABASE_VARIABLES,
-        "PORTLED_SECRET_KEY",
+        *OIDC_VARIABLES,
         "PORTLED_PUBLIC_URL",
-        "PORTLED_TRUSTED_PROXIES",
         "PORTLED_MAX_UPLOAD_BYTES",
-        "PORTLED_SESSION__TTL_SECONDS",
-        "PORTLED_SESSION__IDLE_SECONDS",
-        "PORTLED_LOGIN_THROTTLE__MAX_FAILURES_PER_LOGIN",
-        "PORTLED_LOGIN_THROTTLE__MAX_FAILURES_PER_IP",
-        "PORTLED_LOGIN_THROTTLE__WINDOW_SECONDS",
-        "PORTLED_TOKEN__DEFAULT_TTL_DAYS",
-        "PORTLED_TOKEN__MAX_TTL_DAYS",
     ],
     WorkerSettings: ["ANTHROPIC_API_KEY"],
 }
@@ -48,24 +52,20 @@ PROCESSES_WITH_A_DATABASE: list[type[ProcessWithADatabase]] = [
     CliSettings,
     ApiSettings,
 ]
-# Settings that must be positive, or they would turn a limit off.
+# Settings that must be positive: zero would turn the key cache or the timeout
+# into nonsense.
 POSITIVE_VARIABLES = [
-    "PORTLED_SESSION__TTL_SECONDS",
-    "PORTLED_SESSION__IDLE_SECONDS",
-    "PORTLED_LOGIN_THROTTLE__MAX_FAILURES_PER_LOGIN",
-    "PORTLED_LOGIN_THROTTLE__MAX_FAILURES_PER_IP",
-    "PORTLED_LOGIN_THROTTLE__WINDOW_SECONDS",
-    "PORTLED_TOKEN__DEFAULT_TTL_DAYS",
-    "PORTLED_TOKEN__MAX_TTL_DAYS",
+    "PORTLED_OIDC__JWKS_CACHE_SECONDS",
+    "PORTLED_OIDC__HTTP_TIMEOUT_SECONDS",
 ]
 NOT_A_REAL_SECRET = "not-a-real-secret"
-NOT_A_REAL_SECRET_KEY = "not-a-real-secret-key-but-long-enough-for-one"
-# What Compose gives a process: the user and the password of its role, and to the
-# API also the secret key, which the other processes ignore.
+ISSUER = "https://auth.portled.example/realms/portled"
+# What Compose gives a process: the user and the password of its role, and the
+# identity provider's issuer, which the migrator ignores.
 ROLE = {
     "PORTLED_DATABASE__USER": "portled_api",
     "PORTLED_DATABASE__PASSWORD": NOT_A_REAL_SECRET,
-    "PORTLED_SECRET_KEY": NOT_A_REAL_SECRET_KEY,
+    "PORTLED_OIDC__ISSUER": ISSUER,
 }
 
 
@@ -124,18 +124,18 @@ def test_defaults_match_operations_md(monkeypatch: pytest.MonkeyPatch) -> None:
     )
     assert settings.max_upload_bytes == 26_214_400
     assert settings.public_url == "http://127.0.0.1:8000"
-    assert settings.trusted_proxies == ""
-    assert (settings.session.ttl_seconds, settings.session.idle_seconds) == (
-        28_800,
-        1_800,
+    oidc = settings.oidc
+    assert (oidc.audience, oidc.discovery_url, oidc.algorithms) == (
+        "portled-api",
+        None,
+        ["RS256"],
     )
-    throttle = settings.login_throttle
-    assert (
-        throttle.max_failures_per_login,
-        throttle.max_failures_per_ip,
-        throttle.window_seconds,
-    ) == (5, 30, 900)
-    assert (settings.token.default_ttl_days, settings.token.max_ttl_days) == (90, 365)
+    assert (oidc.required_role, oidc.swagger_client_id) == (
+        "portled-user",
+        "portled-swagger",
+    )
+    assert oidc.user_clients == ["portled-swagger", "portled-cli"]
+    assert (oidc.jwks_cache_seconds, oidc.http_timeout_seconds) == (300, 5)
 
 
 def test_prefixed_variable_is_read(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -168,11 +168,15 @@ def test_group_variables_are_read(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_a_group_variable_leaves_the_rest_of_its_group_at_the_defaults(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    set_environment(monkeypatch, {**ROLE, "PORTLED_SESSION__IDLE_SECONDS": "600"})
+    set_environment(monkeypatch, {**ROLE, "PORTLED_OIDC__JWKS_CACHE_SECONDS": "60"})
 
-    session = ApiSettings().session
+    oidc = ApiSettings().oidc
 
-    assert (session.ttl_seconds, session.idle_seconds) == (28_800, 600)
+    assert (oidc.issuer, oidc.jwks_cache_seconds, oidc.http_timeout_seconds) == (
+        ISSUER,
+        60,
+        5,
+    )
 
 
 @pytest.mark.parametrize("settings_class", DOCUMENTED_VARIABLES)
@@ -266,36 +270,6 @@ def test_empty_anthropic_api_key_counts_as_not_given(
     assert WorkerSettings().anthropic_api_key is None
 
 
-def test_secret_key_is_read_and_hidden(monkeypatch: pytest.MonkeyPatch) -> None:
-    set_environment(monkeypatch, ROLE)
-
-    settings = ApiSettings()
-
-    assert settings.secret_key.get_secret_value() == NOT_A_REAL_SECRET_KEY
-    assert NOT_A_REAL_SECRET_KEY not in repr(settings)
-
-
-def test_api_without_a_secret_key_stops_at_start(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    set_environment(monkeypatch, ROLE)
-    monkeypatch.delenv("PORTLED_SECRET_KEY")
-
-    with pytest.raises(ValidationError, match="secret_key"):
-        ApiSettings()
-
-
-def test_a_short_secret_key_is_rejected_without_being_shown(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    set_environment(monkeypatch, {**ROLE, "PORTLED_SECRET_KEY": "too-short-7f3a9c"})
-
-    with pytest.raises(ValidationError, match="secret_key") as error:
-        ApiSettings()
-
-    assert "too-short-7f3a9c" not in str(error.value)
-
-
 @pytest.mark.parametrize(
     ("public_url", "local_http_mode"),
     [
@@ -336,16 +310,117 @@ def test_any_other_public_url_stops_the_api_at_start(
         ApiSettings()
 
 
-def test_the_cli_needs_no_secret_key(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_cli_names_identities_of_the_configured_issuer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     set_environment(monkeypatch, ROLE)
-    monkeypatch.delenv("PORTLED_SECRET_KEY")
 
-    assert CliSettings().database.user == "portled_api"
+    assert CliSettings().oidc.issuer == ISSUER
+
+
+@pytest.mark.parametrize("settings_class", [ApiSettings, CliSettings])
+def test_a_process_without_an_issuer_stops_at_start(
+    monkeypatch: pytest.MonkeyPatch, settings_class: type[ApiSettings | CliSettings]
+) -> None:
+    set_environment(monkeypatch, ROLE)
+    monkeypatch.delenv("PORTLED_OIDC__ISSUER")
+
+    # Without its one required field, the whole group is missing.
+    with pytest.raises(ValidationError, match="oidc"):
+        settings_class()
+
+
+def test_the_migrator_needs_no_identity_provider(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    set_environment(monkeypatch, ROLE)
+    monkeypatch.delenv("PORTLED_OIDC__ISSUER")
+
+    assert MigrationSettings().database.user == "portled_api"
+
+
+@pytest.mark.parametrize(
+    "issuer",
+    [
+        "http://auth.portled.example/realms/portled",
+        "auth.portled.example/realms/portled",
+        "https://",
+    ],
+    ids=["plain-http", "no-scheme", "no-host"],
+)
+def test_an_issuer_that_is_not_https_or_loopback_http_stops_at_start(
+    monkeypatch: pytest.MonkeyPatch, issuer: str
+) -> None:
+    set_environment(monkeypatch, {**ROLE, "PORTLED_OIDC__ISSUER": issuer})
+
+    with pytest.raises(ValidationError, match="oidc.issuer"):
+        ApiSettings()
+
+
+def test_a_loopback_http_issuer_is_allowed(monkeypatch: pytest.MonkeyPatch) -> None:
+    issuer = "http://localhost:8080/realms/portled"
+    set_environment(monkeypatch, {**ROLE, "PORTLED_OIDC__ISSUER": issuer})
+
+    assert ApiSettings().oidc.issuer == issuer
+
+
+def test_discovery_defaults_to_the_issuers_own_document(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    set_environment(monkeypatch, ROLE)
+
+    assert ApiSettings().oidc.discovery_document_url == (
+        f"{ISSUER}/.well-known/openid-configuration"
+    )
+
+
+def test_discovery_can_be_read_from_a_private_address(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Inside Compose the API reaches the provider by its service name, while
+    tokens and browsers name the public issuer (docs/operations.md#identity-provider)."""
+    url = "http://keycloak:8080/realms/portled/.well-known/openid-configuration"
+    set_environment(monkeypatch, {**ROLE, "PORTLED_OIDC__DISCOVERY_URL": url})
+
+    assert ApiSettings().oidc.discovery_document_url == url
+
+
+@pytest.mark.parametrize("url", ["file:///etc/jwks.json", "keycloak:8080/realms"])
+def test_a_discovery_url_that_is_not_http_stops_at_start(
+    monkeypatch: pytest.MonkeyPatch, url: str
+) -> None:
+    set_environment(monkeypatch, {**ROLE, "PORTLED_OIDC__DISCOVERY_URL": url})
+
+    with pytest.raises(ValidationError, match="oidc.discovery_url"):
+        ApiSettings()
+
+
+def test_the_allowed_algorithms_are_read_as_a_json_list(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    set_environment(
+        monkeypatch, {**ROLE, "PORTLED_OIDC__ALGORITHMS": '["RS256", "ES256"]'}
+    )
+
+    assert ApiSettings().oidc.algorithms == ["RS256", "ES256"]
+
+
+@pytest.mark.parametrize(
+    "algorithms", ['["HS256"]', '["none"]', '["RS256", "HS512"]', "[]"]
+)
+def test_only_asymmetric_algorithms_are_allowed(
+    monkeypatch: pytest.MonkeyPatch, algorithms: str
+) -> None:
+    """A symmetric algorithm would need a secret shared with the provider."""
+    set_environment(monkeypatch, {**ROLE, "PORTLED_OIDC__ALGORITHMS": algorithms})
+
+    with pytest.raises(ValidationError, match="oidc.algorithms"):
+        ApiSettings()
 
 
 @pytest.mark.parametrize("variable", POSITIVE_VARIABLES)
 @pytest.mark.parametrize("value", ["0", "-1"])
-def test_a_limit_or_lifetime_that_is_not_positive_stops_the_api_at_start(
+def test_a_cache_lifetime_or_timeout_that_is_not_positive_stops_the_api_at_start(
     monkeypatch: pytest.MonkeyPatch, variable: str, value: str
 ) -> None:
     set_environment(monkeypatch, {**ROLE, variable: value})
@@ -356,34 +431,117 @@ def test_a_limit_or_lifetime_that_is_not_positive_stops_the_api_at_start(
         ApiSettings()
 
 
-def test_a_default_token_lifetime_beyond_the_maximum_stops_the_api_at_start(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    "client_id", ["", "portled swagger", "x</script><script>alert(1)</script>"]
+)
+def test_a_documentation_client_id_that_could_break_its_page_stops_at_start(
+    monkeypatch: pytest.MonkeyPatch, client_id: str
 ) -> None:
+    """/docs writes the client ID into its inline script."""
     set_environment(
-        monkeypatch,
-        {
-            **ROLE,
-            "PORTLED_TOKEN__DEFAULT_TTL_DAYS": "31",
-            "PORTLED_TOKEN__MAX_TTL_DAYS": "30",
-        },
+        monkeypatch, {**ROLE, "PORTLED_OIDC__SWAGGER_CLIENT_ID": client_id or " "}
     )
 
-    with pytest.raises(ValidationError, match="token"):
+    with pytest.raises(ValidationError, match="oidc.swagger_client_id"):
         ApiSettings()
 
 
-def test_a_default_token_lifetime_equal_to_the_maximum_is_allowed(
+def test_the_documentation_client_must_be_a_user_client(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    set_environment(
-        monkeypatch,
-        {
-            **ROLE,
-            "PORTLED_TOKEN__DEFAULT_TTL_DAYS": "30",
-            "PORTLED_TOKEN__MAX_TTL_DAYS": "30",
-        },
-    )
+    """Every token it gets would be refused otherwise."""
+    set_environment(monkeypatch, {**ROLE, "PORTLED_OIDC__USER_CLIENTS": '["web-bff"]'})
 
-    token = ApiSettings().token
+    with pytest.raises(ValidationError, match="user_clients"):
+        ApiSettings()
 
-    assert (token.default_ttl_days, token.max_ttl_days) == (30, 30)
+
+def test_empty_identity_provider_variables_keep_their_defaults(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Compose passes every optional one, empty when .env leaves it empty."""
+    optional = [name for name in OIDC_VARIABLES if name != "PORTLED_OIDC__ISSUER"]
+    set_environment(monkeypatch, {**ROLE, **dict.fromkeys(optional, "")})
+
+    assert ApiSettings().oidc == OidcSettings(issuer=ISSUER)
+
+
+def test_the_user_clients_are_read_as_a_json_list(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clients = '["portled-swagger", "portled-web-bff"]'
+    set_environment(monkeypatch, {**ROLE, "PORTLED_OIDC__USER_CLIENTS": clients})
+
+    assert ApiSettings().oidc.user_clients == ["portled-swagger", "portled-web-bff"]
+
+
+@pytest.mark.parametrize(
+    "public_url",
+    [
+        "http://127.0.0.1:8000/",
+        "https://ledger.example/",
+        "https://ledger.example/ledger/",
+    ],
+)
+def test_a_public_url_with_a_trailing_slash_stops_the_api_at_start(
+    monkeypatch: pytest.MonkeyPatch, public_url: str
+) -> None:
+    """The realm registers <it>/docs/oauth2-redirect, and Keycloak matches the
+    callback exactly, so a slash would leave the documentation unable to sign in."""
+    set_environment(monkeypatch, {**ROLE, "PORTLED_PUBLIC_URL": public_url})
+
+    with pytest.raises(ValidationError, match="public_url"):
+        ApiSettings()
+
+
+@pytest.mark.parametrize(
+    "public_url",
+    [
+        "https://ledger.example//elsewhere.example/ledger",
+        "https://ledger.example/ledger//api",
+        "https://ledger.example/ledger?team=a",
+        "https://ledger.example/ledger?",
+        "https://ledger.example/ledger#docs",
+        "https://ledger.example/team a",
+        "https://ledger.example/%2F%2Felsewhere.example",
+        "https://ledger.example/ledger/..",
+        "https://ledger.example/.",
+    ],
+    ids=[
+        "another-host",
+        "empty-segment",
+        "query",
+        "empty-query",
+        "fragment",
+        "space",
+        "escaped-slashes",
+        "dot-dot",
+        "dot",
+    ],
+)
+def test_a_public_url_whose_path_is_not_a_plain_prefix_stops_the_api_at_start(
+    monkeypatch: pytest.MonkeyPatch, public_url: str
+) -> None:
+    """The path goes, as it is, into the OpenAPI document's server, which /docs
+    sends each request and its token to. ``//elsewhere.example/ledger`` there
+    would name another host."""
+    set_environment(monkeypatch, {**ROLE, "PORTLED_PUBLIC_URL": public_url})
+
+    with pytest.raises(ValidationError, match="public_url"):
+        ApiSettings()
+
+
+@pytest.mark.parametrize(
+    ("public_url", "public_path"),
+    [
+        ("http://127.0.0.1:8000", ""),
+        ("https://ledger.example/ledger", "/ledger"),
+        ("https://ledger.example/team-a/ledger_2.v~1", "/team-a/ledger_2.v~1"),
+    ],
+)
+def test_the_public_path_is_the_prefix_the_api_is_served_under(
+    monkeypatch: pytest.MonkeyPatch, public_url: str, public_path: str
+) -> None:
+    set_environment(monkeypatch, {**ROLE, "PORTLED_PUBLIC_URL": public_url})
+
+    assert ApiSettings().public_path == public_path

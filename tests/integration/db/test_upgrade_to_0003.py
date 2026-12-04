@@ -11,7 +11,6 @@ from typing import TYPE_CHECKING
 import pytest
 from sqlalchemy import select, text
 
-from src.auth.tables import users
 from src.catalog.tables import owner_settings
 from src.common.ids import OwnerId, new_id
 from src.db.engine import create_database_engine
@@ -62,10 +61,15 @@ def test_users_from_before_0003_are_kept_disabled(
     alice = add_user_before_0003(uow, "\tAlice\n")
     add_user_before_0003(uow, "boris")
 
-    database.migrate()
+    database.migrate("0003")
 
     with uow.owner_transaction(alice) as session:
-        user = session.execute(select(users)).one()
+        user = session.execute(
+            text(
+                "SELECT id, login, login_normalized, status, disabled_at,"
+                " password_hash FROM portled.users"
+            )
+        ).one()
     # The login loses its surrounding whitespace, as users create stores it,
     # so a tab or a line break can't split the lines of users list.
     assert (user.id, user.login, user.login_normalized, user.status) == (
@@ -75,6 +79,7 @@ def test_users_from_before_0003_are_kept_disabled(
         "disabled",
     )
     assert user.disabled_at is not None
+    # The hash of a secret nobody kept, so no password signs in as the user.
     assert user.password_hash.startswith("$argon2id$")
 
 
@@ -85,7 +90,7 @@ def test_every_owner_from_before_0003_has_usd_settings_with_or_without_a_row(
     add_settings_before_0003(uow, with_row)
     without_row = add_user_before_0003(uow, "boris")
 
-    database.migrate()
+    database.migrate("0003")
 
     for owner in (with_row, without_row):
         with uow.owner_transaction(owner) as session:
@@ -105,7 +110,7 @@ def test_the_upgrade_leaves_row_level_security_forced_on_both_tables(
 ) -> None:
     add_user_before_0003(uow, "alice")
 
-    database.migrate()
+    database.migrate("0003")
 
     with uow.system_transaction() as session:
         forced = session.execute(
@@ -140,7 +145,7 @@ def test_the_upgrade_stops_before_changing_anything_on_logins_it_cannot_keep(
         add_user_before_0003(uow, login)
 
     with pytest.raises(subprocess.CalledProcessError):
-        database.migrate()
+        database.migrate("0003")
 
     assert problem in capfd.readouterr().err
     with uow.system_transaction() as session:

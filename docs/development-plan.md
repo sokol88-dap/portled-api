@@ -2,8 +2,8 @@
 
 This is the ordered build plan for the Portfolio Ledger service. The behaviour it implements is defined in the [specification](../portfolio-ledger-spec-en.md). The design decisions behind each step are in the other documents in this folder.
 
-- **Spec version:** 1.2, 1 December 2026
-- **Plan status:** not started
+- **Spec version:** 1.3, 4 December 2026
+- **Plan status:** in progress. Stage 0 is done. Steps 1.1–1.4 are done, with authentication rebuilt on Keycloak ([ADR-0017](decisions/0017-keycloak-oidc-local-authorization.md)).
 
 ## How to use this plan
 
@@ -198,79 +198,59 @@ See [operations.md](operations.md#ci-workflow).
 
 This is the groundwork for A14.
 
-### 1.2 User provisioning CLI
-**Goal.** An administrator can create, list and disable users.
+Steps 1.2 to 1.4 first shipped a sign-in form, server-side sessions with CSRF tokens, a sign-in throttle and personal API tokens (revisions 0003 to 0005). [ADR-0017](decisions/0017-keycloak-oidc-local-authorization.md) replaced them with Keycloak and standard OpenID Connect. The steps below describe the design as it now is. Revision 0006 moves an existing database to it ([operations.md](operations.md#upgrading-to-keycloak)).
+
+### 1.2 Identity provider and local users
+**Goal.** People sign in at Keycloak, and each identity maps to exactly one local user.
 
 **Build.**
-- `portfolio-ledger users create <login>`:
-  - It prompts for the password twice with hidden input (`getpass`).
-  - It normalises the login (NFKC, casefold, trim, `[a-z0-9._-]{3,64}`) and enforces uniqueness on `login_normalized`.
-  - It stores an Argon2id hash.
-  - It creates the default `owner_settings` row. `--display-currency` and `--goal-currency` default to `USD`. `--spending-currency` and `--spending-country` are optional.
-- `users disable <login>`.
-- `users list`.
-- When stdin is not a terminal, `users create` reads the password from its first line instead of prompting. The password never goes in argv ([operations.md](operations.md#managing-users)).
-- A migration that adds:
-  - the columns these commands use: `login_normalized`, `password_hash`, `status`, `created_at` and `disabled_at` to `users`, and the four currency and country columns to `owner_settings`
-  - the definer functions `auth_find_login`, which `users disable` uses, and `auth_list_users`, which `users list` uses as `portled_migrator` ([ADR-0015](decisions/0015-user-administration-lookups.md))
-  - for users that already exist: their normalised login, a password nobody knows and the `disabled` status, and `USD` settings for their owners ([operations.md](operations.md#upgrading-an-existing-database))
-- The architecture test keeps calls to the `portled.auth_*` functions in `auth/repository.py`.
-- The `make_user` fixture calls the same user service.
+- The `keycloak` Compose service: pinned image, production mode (`start`), its own database and role from `deploy/postgres/bootstrap-keycloak.sql`, a health check ([operations.md](operations.md#identity-provider)).
+- The realm import, `deploy/keycloak/import/portled-realm.json`:
+  - the role `portled-user`, which no one has by default
+  - the public clients `portled-swagger` (authorization code flow with PKCE) and `portled-cli` (device authorization grant), each with the `portled-api` audience mapper, the `roles` mapper and `at+jwt` access tokens
+  - closed registration, the password policy, brute-force protection, five-minute access tokens and refresh-token rotation
+- Revision 0006: `users.identity_issuer` and `identity_subject`, unique together across all owners; the definer functions `auth_find_identity` and `auth_list_users`; the credential tables of revisions 0003 to 0005 dropped, every user kept.
+- `auth/service.py::user_for`: the identity's local user, provisioned with default settings on its first request, once, even under concurrent requests.
+- `portfolio-ledger users list`, `users disable <subject>` and `users link <user-id> <subject>`.
+- The `make_user` fixture calls `user_for`.
 
-**Files.** `auth/passwords.py`, `auth/repository.py`, `auth/service.py`, `catalog/core/settings.py`, `catalog/repository.py`, `cli/main.py`, a new migration
+**Files.** `deploy/keycloak/import/portled-realm.json`, `deploy/postgres/bootstrap-keycloak.sql`, `deploy/postgres/initdb/20-bootstrap-keycloak.sh`, `deploy/docker/compose.yaml`, `auth/service.py`, `auth/repository.py`, `auth/tables.py`, `cli/main.py`, revision 0006
 
 **Done when.**
-- `docker compose exec api portfolio-ledger users create alice` prompts without echoing the password and creates the user.
-- Running it again with `Alice` is rejected as a duplicate.
-- The integration test `tests/integration/auth/test_users_cli.py` passes.
+- `docker compose up --build -d` brings `keycloak` up healthy, with the realm imported.
+- These pass: `tests/integration/auth/test_provisioning.py`, `tests/integration/auth/test_users_cli.py`, `tests/integration/db/test_upgrade_to_0006.py` and `tests/integration/db/test_definer_functions.py`.
 
-### 1.3 Browser sign-in, CSRF and rate limiting
-**Goal.** Owners sign in and out through a form. Sessions live on the server.
+### 1.3 Access-token validation
+**Goal.** The API accepts exactly the access tokens its identity provider issued for it, and checks them locally.
 
 **Build.**
-- Tables `sessions` and `login_throttle`.
-- The definer function `auth_resolve_session` ([data-model.md](data-model.md#security-definer-functions)). `auth_find_login` exists from step 1.2.
-- `GET /login`: the form plus a pre-session CSRF cookie.
-- `POST /api/v1/auth/login`, which returns:
-  - `303` with `Location: /login` on success
-  - `401` for bad credentials
-  - `429` when rate-limited
-  - `403` for a bad CSRF token
+- `OidcSettings`, read from `PORTLED_OIDC__*` ([operations.md](operations.md#environment-variables)).
+- `auth/signing_keys.py::SigningKeys`: discovery, the JWKS, the cache, a refresh for an unknown key at most every 30 seconds, and bounded staleness during an outage ([security.md](security.md#signing-keys)).
+- `auth/access_tokens.py::AccessTokenValidator`: the checks in [security.md](security.md#access-tokens).
+- `auth/dependencies.py::current_user_dependency`: `401`, `403` and `503` in the order of [security.md](security.md#identity-and-access). Only tokens of the clients in `PORTLED_OIDC__USER_CLIENTS` reach a user, so a service never becomes one.
 - `GET /api/v1/auth/me`.
-- `POST /api/v1/auth/logout`, which returns `204`.
-- The guard for local HTTP mode, which allows loopback only.
-- Security headers.
+- The log redaction of `access_token`, `refresh_token`, `id_token` and `client_secret`.
 
-See [security.md](security.md).
+**Files.** `config.py`, `auth/signing_keys.py`, `auth/access_tokens.py`, `auth/dependencies.py`, `auth/identity.py`, `auth/routes.py`, `auth/schemas.py`, `logging.py`
 
-**Files.** `auth/routes.py`, `auth/pages.py`, `auth/templates/login.html`, `auth/csrf.py`, `auth/rate_limit.py`, `auth/repository.py`, `auth/dependencies.py`, `auth/static/login.js` (sign-out only; step 1.4 extends it), `common/clock.py`, a new migration
+**Done when.** These pass: `tests/unit/test_access_tokens.py`, `tests/unit/test_signing_keys.py`, `tests/integration/auth/test_jwks_over_http.py` and `tests/integration/auth/test_current_user.py`.
 
-**Done when.**
-- In a browser at `http://127.0.0.1:8000/login`, a user can sign in and out.
-- `tests/integration/auth/test_login.py` proves:
-  - an unknown login and a wrong password get the same `401` body
-  - the 6th failure within 15 minutes gets `429`
-  - a missing or wrong `_csrf` gets `403`
-  - after logout, the old cookie gets `401`
-
-### 1.4 Personal API tokens
-**Goal.** Owners issue and revoke Bearer tokens from their browser session.
+### 1.4 Sign-in from the API documentation, and the access lifecycle
+**Goal.** A developer signs in from `/docs`, and the whole lifecycle is tested against the real Keycloak.
 
 **Build.**
-- Table `api_tokens` and the definer function `auth_resolve_token`.
-- `GET`, `POST` and `DELETE /api/v1/auth/tokens`:
-  - These are session-only and need a CSRF token for writes.
-  - The secret is returned once.
-  - A default lifetime applies when `expires_at` is omitted.
-- Bearer precedence rules.
-- Session-only endpoints return `403` when called with a Bearer token.
-- Disabling a user cuts off all of their sessions and tokens.
-- The signed-in page gets a token list, an issue form and revoke buttons (`static/login.js`).
-- OpenAPI security schemes.
+- OpenAPI security schemes `oidc` (`openIdConnect`) and `bearerToken`, on every `/api/v1` route.
+- `/docs` signs in as `portled-swagger` with PKCE, and asks for the code in the URL's fragment. `/docs/oauth2-redirect` takes the code back. Both pages have content policies of their own ([security.md](security.md#http-security-headers)).
+- `tests/acceptance/test_a13_access_lifecycle.py`, with `GET /auth/me` as the protected resource. The `GET /positions` part is added in step 2.11.
+- `tests/smoke/test_oidc_end_to_end.py`, against the Compose stack.
+- The CI `image` job runs the smoke tests, and both jobs scan for vulnerabilities ([operations.md](operations.md#vulnerability-scanning)).
 
-**Files.** `auth/tokens.py`, `auth/dependencies.py`, `auth/static/login.js`, `api/openapi.py`
+**Files.** `api/openapi.py`, `api/documentation.py`, `tests/acceptance/test_a13_access_lifecycle.py`, `tests/smoke/test_oidc_end_to_end.py`, `.github/workflows/ci.yml`
 
-**Done when.** `tests/acceptance/test_a13_access_lifecycle.py` passes. For now it uses `GET /auth/me` as the protected resource. The `GET /positions` part is added in step 2.11.
+**Done when.**
+- `tests/acceptance/test_a13_access_lifecycle.py` passes.
+- The CI `image` job passes `tests/smoke/test_oidc_end_to_end.py`.
+- In a browser, `/docs` → **Authorize** → Keycloak's sign-in → **Try it out** on `GET /auth/me` returns `200`.
 
 ### 1.5 API conventions
 **Goal.** Shared request and response rules that are in place before any financial endpoint exists.
@@ -761,8 +741,8 @@ Per [spec §6](../portfolio-ledger-spec-en.md#failure-recovery-revisions-and-pri
 - `deploy/docker/compose.ci.yaml` switches on the controlled model and mounts the fixtures.
 - `tests/smoke/test_a15_compose_smoke.py` covers:
   - readiness
-  - form sign-in
-  - a request with a personal token
+  - sign-in through Keycloak
+  - a request with an access token
   - a synthetic statement that reaches `review`
   - `docker compose down` without `-v`, then `up`, after which the same account and original file can still be fetched
 
@@ -792,7 +772,7 @@ Per [spec §6](../portfolio-ledger-spec-en.md#failure-recovery-revisions-and-pri
 
 **Build.** The README covers:
 - the [first run](../portfolio-ledger-spec-en.md#image-compose-and-github-actions)
-- provisioning two users
+- inviting two people in Keycloak
 - reproducing A01
 - uploading a statement, reviewing it, committing it, and querying the confirmed position
 - opening the supporting fragment of an operation
@@ -814,21 +794,22 @@ The demos are run by hand at the end of a stage. Each one has an automated twin 
 
 ### Stage 1 demo
 ```bash
-docker compose exec api portfolio-ledger users create alice
-docker compose exec api portfolio-ledger users create boris
-# 1. Open http://127.0.0.1:8000/login, sign in as alice and issue a token. Then:
-export TOKEN=plt_...    # shown once on the page
+# 1. Invite alice and boris in Keycloak with the portled-user role
+#    (operations.md#inviting-a-person). Put alice's access token in the file
+#    "$TOKENS/auth-header" with the device grant, in a directory only you can
+#    open (operations.md#getting-an-access-token), so it is never in a command
+#    line. It lasts five minutes. Then:
 API=http://127.0.0.1:8000/api/v1
-curl -sS -H "Authorization: Bearer $TOKEN" "$API/auth/me"
-curl -sS -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+curl -sS -H @"$TOKENS/auth-header" "$API/auth/me"
+curl -sS -H @"$TOKENS/auth-header" -H 'Content-Type: application/json' \
   -d '{"name":"Bank A","type":"bank","country":"GE"}' "$API/institutions"
-curl -sS -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+curl -sS -H @"$TOKENS/auth-header" -H 'Content-Type: application/json' \
   -d '{"kind":"term_deposit","label":"Term deposit 41","tracking_mode":"ledger","institution_id":"<id>","currencies":["GEL"]}' \
   "$API/accounts"
-curl -sS -X PATCH -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+curl -sS -X PATCH -H @"$TOKENS/auth-header" -H 'Content-Type: application/json' \
   -d '{"terms":{"effective_on":"2026-10-02","maturity_on":"2027-10-02","rate":"4.00","rate_unit":"percent_per_year","compounding":"none","expected_payments":[{"due_on":"2027-10-02","amount":"80.00","currency":"GEL","kind":"interest"}]}}' \
   "$API/accounts/<deposit-id>"
-curl -sS -X PATCH -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+curl -sS -X PATCH -H @"$TOKENS/auth-header" -H 'Content-Type: application/json' \
   -d '{"display_currency":"GEL"}' "$API/settings"
 # 2. Repeat as boris and confirm he cannot see alice's IDs (each request returns 404).
 ```
@@ -845,8 +826,8 @@ Then:
 - `GET /portfolio/summary?as_of=2026-10-31&currency=GEL` shows a `known_total` of `2720.00`.
 
 ### Stage 3 demo
-1. Sign in to the browser session, or use the token, and enable cloud processing with `PATCH /settings {"allow_cloud_processing": true}`.
-2. Upload: `curl -H "Authorization: Bearer $TOKEN" -F file=@tests/fixtures/statements/bog_deposit_gel.xlsx "$API/imports"`.
+1. Get an access token, and enable cloud processing with `PATCH /settings {"allow_cloud_processing": true}`.
+2. Upload: `curl -H @"$TOKENS/auth-header" -F file=@tests/fixtures/statements/bog_deposit_gel.xlsx "$API/imports"`.
 3. Poll `GET /imports/{id}` until the stage is `review`.
 4. Inspect the items with `GET /imports/{id}/items`.
 5. Map the account with `PATCH`.
@@ -873,7 +854,7 @@ Every criterion in [spec §8](../portfolio-ledger-spec-en.md#8-acceptance-criter
 | A10 | Corrections and worker recovery | 2.9, 3.5 | `tests/acceptance/test_a10_corrections_recovery.py` | HTTP + worker |
 | A11 | Closed account history and file access | 2.11, 3.1 | `tests/acceptance/test_a11_closed_account_access.py` | HTTP |
 | A12 | Isolation through the API and the worker | 1.6, 2.4, 2.11, 3.1–3.9 | `tests/acceptance/test_a12_api_worker_isolation.py` | HTTP + worker |
-| A13 | Access lifecycle | 1.3, 1.4, 2.11 | `tests/acceptance/test_a13_access_lifecycle.py` | HTTP |
+| A13 | Access lifecycle | 1.2–1.4, 2.11 | `tests/acceptance/test_a13_access_lifecycle.py`, `tests/smoke/test_oidc_end_to_end.py` | HTTP + stand-in provider; Keycloak |
 | A14 | Isolation in PostgreSQL | 1.1, 2.1, 3.2 | `tests/acceptance/test_a14_postgres_isolation.py` | PostgreSQL under runtime roles |
 | A15 | Build and startup | 0.6, 0.7, 4.1, 4.2 | `tests/smoke/test_a15_compose_smoke.py` + `ci.yml` | Compose + built image |
 
@@ -883,7 +864,7 @@ Every criterion in [spec §8](../portfolio-ledger-spec-en.md#8-acceptance-criter
 
 The spec requires a handoff ([§1](../portfolio-ledger-spec-en.md#1-assignment-for-the-coding-agent), [§8 Definition of done](../portfolio-ledger-spec-en.md#8-acceptance-criteria)). Copy this template into `docs/handoff.md` at step 4.4:
 
-- [ ] **Startup commands** that were actually run, with their output (Compose up, user provisioning, first sign-in).
+- [ ] **Startup commands** that were actually run, with their output (Compose up, inviting a person in Keycloak, first sign-in).
 - [ ] **Checks actually run:** for each check in the spec's table, the command, the result, and a link to the CI run.
 - [ ] **Verified commit:** the SHA, the CI run URL and the image build result, including the image ID and size.
 - [ ] **Supported formats:** CSV, XLS (BIFF), XLSX, text PDF and scanned PDF, plus known exclusions such as HTML disguised as XLS.
@@ -904,7 +885,7 @@ Each item below has a working default that the plan builds on. The user, as prod
 | 2 | `adopt_as_opening` flag on `POST /balance-snapshots` | Add it. It is the explicit owner action that A05 needs. | 2.8 |
 | 3 | `allow_cloud_processing` owner setting | Add it, defaulting to **false**. §6 says external inference is used only when the owner selects cloud processing. The README quickstart turns it on. | 3.5 |
 | 4 | `allow_negative` account flag | Add it, defaulting to **false**. A09 needs over-debits rejected. Overdraft and margin accounts can opt in. | 2.5 |
-| 5 | `csrf_token` field on `GET /auth/me` for session callers | Add it, so that script clients using a session can find their CSRF token. | 1.4 |
+| 5 | `csrf_token` field on `GET /auth/me` for session callers | Withdrawn: [ADR-0017](decisions/0017-keycloak-oidc-local-authorization.md) removed sessions. `GET /auth/me` returns `issuer` and `subject` instead. | — |
 | 6 | "XLS" files that are really HTML or SpreadsheetML | v1 rejects them with `unsupported_format` and the detail `xls_is_html`, and advises saving as XLSX or CSV. | 3.3 |
 | 7 | How long idempotency keys are kept | Indefinitely in v1. A purge job comes later. | 2.5 |
 | 8 | Business dates | Dates are calendar dates as stated in the statement, with no time-zone conversion. `recorded_at` is UTC `timestamptz`. | 2.1 |
@@ -920,4 +901,6 @@ Each item below has a working default that the plan builds on. The user, as prod
 | Ambiguous lot attribution | No FIFO default; flagged `unresolved` for review; resolved later by a correction | [accounting.md](accounting.md#lots-and-cost-lineage) |
 | Decimal precision for crypto | `NUMERIC(38,18)`; input with more than 18 decimals rejected; rounding only on output | [data-model.md](data-model.md#conventions) |
 | Unreliable model output | Python validation of every cited value; the owner reviews everything; controlled model in CI and a separate real-model evaluation | [import-pipeline.md](import-pipeline.md#validation-checks) |
+| Delayed revocation of access tokens | Five-minute tokens; `users disable` ends access at the next request; refresh-token rotation | [security.md](security.md#revocation) |
+| An identity provider outage | Keys cached and used up to an hour past their lifetime; `503` and recovery without a restart | [security.md](security.md#signing-keys) |
 | Prompt injection through document text | Document text is treated as data; tools are read-only; the application owns every write | [security.md](security.md#llm-data-handling-and-prompt-injection) |

@@ -6,19 +6,19 @@ This document explains how the checks in [spec §7](../portfolio-ledger-spec-en.
 
 | Layer | Directory | Runs against | Purpose |
 |---|---|---|---|
-| Unit | `tests/unit/` | No database and no network | Accounting rules on `Decimal` values, readers on fixture files, checks, matching, rediff, logging redaction, architecture rules |
+| Unit | `tests/unit/` | No database and no network | Accounting rules on `Decimal` values, access-token validation and the signing keys' cache, readers on fixture files, checks, matching, rediff, logging redaction, architecture rules |
 | Integration | `tests/integration/` | Real PostgreSQL, under the runtime roles | Routes, RLS, grants, definer functions, leases, idempotency, concurrent transactions |
 | Acceptance | `tests/acceptance/` | The HTTP API (TestClient or `live_server`) plus an in-process worker | One file per scenario A01–A14, plus the stage demos |
-| Smoke | `tests/smoke/` | A running Compose stack built from the real image | A15, and the PDF/OCR readers inside the image |
+| Smoke | `tests/smoke/` | A running Compose stack built from the real image, with Keycloak | A15, sign-in through Keycloak end to end, and the PDF/OCR readers inside the image |
 
-Fast tests cover the accounting rules. Routes, RLS and concurrency always use real PostgreSQL. **They never use SQLite or mocks.**
+Fast tests cover the accounting rules. Routes, RLS and concurrency always use real PostgreSQL. **They never use SQLite or mocks.** Tokens come from a stand-in OpenID Connect provider that serves real HTTP ([Identity provider](#identity-provider)), and the smoke tests sign in at the real Keycloak.
 
 ## Markers
 
 | Marker | Meaning | Default |
 |---|---|---|
 | `ocr` | Needs Tesseract and the Docling models | Skipped locally when Tesseract is missing. In CI, `PORTLED_REQUIRE_OCR_TESTS=1` turns a skip into a failure. |
-| `smoke` | Needs `PORTLED_SMOKE_BASE_URL` pointing at a running stack | Excluded by `addopts = "-m 'not smoke'"`. The CI `image` job runs these. |
+| `smoke` | Needs `PORTLED_SMOKE_BASE_URL` pointing at a running stack, and for the Keycloak tests `PORTLED_SMOKE_KEYCLOAK_URL` and `PORTLED_SMOKE_KEYCLOAK_ADMIN_PASSWORD` | Excluded by `addopts = "-m 'not smoke'"`. The CI `image` job runs these. |
 
 ## Database fixtures
 
@@ -37,7 +37,7 @@ Fast tests cover the accounting rules. Routes, RLS and concurrency always use re
    - Setting any of them selects this mode. The host and the password are then required, so a partial setup stops the run instead of reaching some other server.
    - If none is set, each pytest process starts its own `postgres:18` container through **testcontainers** and runs `psql` inside it. So `uv run pytest` works on any machine with Docker running. Under xdist, each worker gets its own container.
    - Point them only at a throwaway server. The run creates the `portled_*` roles there and resets their passwords.
-2. **Roles.** It runs `deploy/postgres/bootstrap-roles.sql` through `psql` once per session, which means once per xdist worker. This is the same script that production uses.
+2. **Roles.** It runs `deploy/postgres/bootstrap-roles.sql` and `deploy/postgres/bootstrap-keycloak.sql` through `psql` once per session, which means once per xdist worker. These are the same scripts that production uses.
    - Workers that share a server take turns, under a PostgreSQL advisory lock. Two runs at once can both find a role missing and both try to create it.
    - Every role gets the run's ID (`testrun_uid`) as its password. All xdist workers share that ID, so a worker that reruns the bootstrap leaves the other workers' passwords unchanged.
 3. **Database per xdist worker.** It creates `portled_test_<worker>`, or `portled_test_master` without `-n`. The database gets the same owner and `CONNECT` grants that the bootstrap gives `portled`. Then the fixture runs `alembic upgrade head` on it as `portled_migrator`, in a subprocess, as the Compose `migrate` service does. The database is dropped when the session ends. A database left behind by a crashed run is dropped before the new one is created.
@@ -46,14 +46,57 @@ Fast tests cover the accounting rules. Routes, RLS and concurrency always use re
 4. **Engines per role.** It provides `api_engine` and `worker_engine`. Application code under test always uses these runtime-role engines. The superuser URL is used only for setup and teardown, and no fixture exposes it.
    - `api_uow` is a `UnitOfWork` on `api_engine`.
    - `single_connection_engine` signs in as `portled_api` with a pool of one connection, so consecutive transactions share one server session. The pool-reuse tests use it.
-5. **Isolation by owner, not by truncation.** Every test creates fresh users with random logins. `make_user("alice")` creates a user named `alice-<random>`, with a random password and the default `owner_settings`, and returns its `OwnerId`. It calls `create_user` in `auth/service.py`, the service behind `users create`, so test users are made as an administrator makes them. Row policies keep the users' data apart. xdist workers never collide, and tables are not truncated between tests.
-   - `make_credentials("alice")` makes a user the same way and returns its `OwnerId`, login and password, for tests that sign in.
-6. **The app.** `api_settings` points the API at this worker's database as `portled_api`, with a random secret key, served over HTTPS at `https://ledger.example`. `local_api_settings` is the same API in local HTTP mode at `http://127.0.0.1:8000`. A route test builds the app with `create_app(api_settings)` and calls it through `TestClient`.
-   - **`clock`.** A `FixedClock` that starts at 2026-12-01 09:00 UTC. A test that needs time to pass calls `clock.advance(...)`, never `sleep`.
-   - **`browser` and `open_browser`.** A `Browser` is a `TestClient` on `create_app(settings, clock)` at the settings' public URL. It keeps cookies, reads the hidden `_csrf` from `GET /login` (`form_token()`, `sign_in()`, `sign_out()`) and doesn't follow redirects. `issue_token(body)` and `revoke_token(id)` call the token endpoints with that token in `X-CSRF-Token`, as the signed-in page's script does. Each browser has a random address from `2001:db8::/32`, so the per-address sign-in limit that one test reaches never refuses another's sign-ins. `open_browser()` opens another one, `open_browser(local_api_settings)` one in local HTTP mode.
+5. **Isolation by owner, not by truncation.** Every test creates fresh users for fresh identities. `make_user("alice")` provisions the identity `alice-<random>` of `TEST_ISSUER` and returns its user's `OwnerId`. It calls `user_for` in `auth/service.py`, which provisions a user on an identity's first request, so test users are made as the API makes them. Row policies keep the users' data apart. xdist workers never collide, and tables are not truncated between tests.
+6. **The app.** `api_settings` points the API at this worker's database as `portled_api`, trusts the test's own [identity provider](#identity-provider), and is served over HTTPS at `https://ledger.example`. `local_api_settings` is the same API in local HTTP mode at `http://127.0.0.1:8000`. A route test builds the app with `create_app(api_settings)` and calls it through `TestClient`.
+   - **`clock`.** A `FixedClock` that starts at 2026-12-01 09:00 UTC. A test that needs time to pass calls `clock.advance(...)`, never `sleep`. It moves the signing keys' cache. Token lifetimes are checked by PyJWT against real time, so a test makes an expired token by giving it a past `exp`.
+   - **`client` and `open_client`.** A `TestClient` on `create_app(settings, clock)` at the settings' public URL, which doesn't follow redirects. Each app has a key cache of its own. `open_client(local_api_settings)` opens one in local HTTP mode.
    - **`live_server`.** Concurrency tests need real parallel connections, so this fixture starts uvicorn in a background thread on a free port, and returns the base URL.
    - The socket listens before the thread starts. A request sent at once waits in the backlog until uvicorn accepts it, so nothing polls for startup.
 7. **Worker in process.** `run_worker_until(stage, job_id)` runs the worker loop in a thread with the controlled model, until the job reaches the given stage.
+
+## Identity provider
+
+A stand-in OpenID Connect provider replaces Keycloak in the unit, integration and acceptance tests (`tests/conftest.py`). It is not a mock of the API's code: it signs real RS256 tokens and serves real HTTP.
+
+- **`identity_provider`.** A provider of the test's own, at `http://127.0.0.1:<port>/realm-<random>`, served by a session-wide `ThreadingHTTPServer`. It publishes its discovery document and JWKS at Keycloak's paths.
+  - `access_token(subject, roles=..., key=..., headers=..., claims=..., omit=...)` makes an access token as the realm's clients get one: `typ` `at+jwt`, audience `portled-api`, five minutes, role `portled-user`. A test changes headers or claims, or leaves claims out, to make each kind of invalid token.
+  - `bearer(subject, roles=...)` is the `Authorization` header of a new token.
+  - `rotate()` signs with a new key, of new RSA material, and publishes it beside the old ones. A test removes a key from `published` to retire it.
+  - `available = False` answers `503`, `delay` slows every response, and `discovery_changes` changes fields of the discovery document. `raw_responses` serves a response as it is, by path, so a test can send a redirect, a body that isn't JSON, or a `Content-Length` longer than the body, which cuts it short. `drip` sends a raw body one byte at a time. `requests` lists the paths the API fetched, so a test can count fetches.
+- **`offline_identity_provider`.** The same provider without a server, for unit tests, which hand its documents to `SigningKeys` through its `fetch` parameter.
+- **`unpublished_key`.** A key, of RSA material no provider uses, that no provider publishes, as an attacker would sign with.
+
+The RSA keys are made once per test process, because making one takes a while.
+
+## End-to-end tests with Keycloak
+
+`tests/smoke/test_oidc_end_to_end.py` runs against the Compose stack, Keycloak included. Nothing in it is mocked.
+
+- People sign in at Keycloak's own login page with the authorization code flow and PKCE, as `/docs` does: the test opens the authorization endpoint, posts the login form, takes the code from the redirect and exchanges it with the verifier. Keycloak's cookies are `Secure`; a browser sends them to `http://localhost`, a secure context, so the test sends them itself.
+- It covers: one user per person across sign-ins; two people, two users; a wrong password; no token, a tampered token, an ID token and a token of another realm (`401`); a person without the role, and a service account with client credentials, with or without `portled-user` (`403`, no user); refresh-token rotation and reuse; disabling a person in Keycloak; and the CORS that lets `/docs` sign in.
+- It makes its own people and clients through Keycloak's admin REST API as the bootstrap administrator, and deletes them at the end.
+- CI keeps its log, and a failing `assert` prints the arguments of every call inside it. So a call that takes a token or a code runs before the `assert`, which compares only the plain result.
+
+Run them on a throwaway Compose project, never on the stack whose data you keep. They provision Portled users that the run can't remove: it deletes the Keycloak identities, but the users and their settings stay in database `portled`. The project's own volumes go with it. Its ports are the same as the usual stack's, so stop that one first.
+
+Each step runs only if the one before it succeeded. If the project can't start, for example because something else holds its ports, the tests never run against whatever answers on those ports. The two `curl` calls wait, as CI does, until the API is ready and Keycloak serves the realm:
+
+```bash
+docker compose stop                      # your usual stack keeps its volumes
+docker compose -p portled-smoke up --build -d --wait \
+  && curl -fsS -o /dev/null --retry 30 --retry-delay 2 --retry-all-errors \
+    http://127.0.0.1:8000/health/ready \
+  && curl -fsS -o /dev/null --retry 60 --retry-delay 2 --retry-all-errors \
+    http://localhost:8080/realms/portled/.well-known/openid-configuration \
+  && PORTLED_SMOKE_BASE_URL=http://127.0.0.1:8000 \
+    PORTLED_SMOKE_KEYCLOAK_URL=http://localhost:8080 \
+    PORTLED_SMOKE_KEYCLOAK_ADMIN_PASSWORD="$(sed -n 's/^KEYCLOAK_ADMIN_PASSWORD=//p' .env)" \
+    uv run --locked pytest -m smoke tests/smoke
+docker compose -p portled-smoke down -v   # removes this project's volumes only
+docker compose start
+```
+
+The administrator's password works only until a permanent administrator replaces the temporary one ([operations.md](operations.md#first-administrator)). Never run these tests against production.
 
 ## Running the tests
 
@@ -67,10 +110,9 @@ PORTLED_TEST_DATABASE__HOST=localhost PORTLED_TEST_DATABASE__PASSWORD=… \
   uv run --locked pytest                                # on an existing throwaway server (needs psql)
 uv run --locked pytest tests/acceptance/test_a01_fx_deposit_interest.py -v
 
-# smoke, against the real image
-docker compose --env-file .env -f deploy/docker/compose.yaml -f deploy/docker/compose.ci.yaml up --build -d
-PORTLED_SMOKE_BASE_URL=http://127.0.0.1:8000 uv run --locked pytest -m smoke tests/smoke
 ```
+
+The smoke tests run against a throwaway Compose project, with the commands in [End-to-end tests with Keycloak](#end-to-end-tests-with-keycloak).
 
 CI runs the same commands ([operations.md](operations.md#ci-workflow)).
 
@@ -105,9 +147,9 @@ The steps that deliver each scenario are listed in [development-plan.md](develop
 | A10 | `tests/acceptance/test_a10_corrections_recovery.py` | A correction or void keeps the original and its reason. A stale revision gets `409`. A worker killed after a chunk resumes without duplicates. |
 | A11 | `tests/acceptance/test_a11_closed_account_access.py` | The history of a closed account. An older statement can be attached. A request without credentials gets `401`. Another owner gets `404`. |
 | A12 | `tests/acceptance/test_a12_api_worker_isolation.py` | Identical bytes and identical keys from two owners are independent. Foreign IDs and references return `404`. An owner override returns `422`. Lists, candidates and summaries contain only the caller's records. |
-| A13 | `tests/acceptance/test_a13_access_lifecycle.py` | Form sign-in. Two tokens. A missing CSRF token or a Bearer token on token creation gets `403`. An ended session, an expired token or a revoked token gets `401`. The other token keeps working. Secrets are never listed. |
+| A13 | `tests/acceptance/test_a13_access_lifecycle.py` (+ `tests/smoke/test_oidc_end_to_end.py`) | Alice and Boris reach only their own users and rows, every token of one identity reaches one user. No token, a tampered, expired or foreign-audience token and an ID token get `401`. A token without the role and a disabled user get `403`. Boris keeps his access when Alice is disabled. |
 | A14 | `tests/acceptance/test_a14_postgres_isolation.py` | A `SELECT` without `WHERE` returns only the owner's rows. A foreign reference is rejected. With no owner, there are zero rows and writes fail. A pooled connection is reused safely. The worker processes consecutive jobs for two owners. |
-| A15 | `tests/smoke/test_a15_compose_smoke.py` + `.github/workflows/ci.yml` | Every check passes. Migrations run before the API and the worker. Readiness, sign-in, a token request, a statement reaching review, and persistence across a restart. |
+| A15 | `tests/smoke/test_a15_compose_smoke.py` + `.github/workflows/ci.yml` | Every check passes. Migrations run before the API and the worker. Readiness, sign-in through Keycloak, a request with an access token, a statement reaching review, and persistence across a restart. |
 
 ### Concurrency tests
 

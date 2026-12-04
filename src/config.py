@@ -8,6 +8,7 @@ Two or more settings of one concern form a group, and a setting with no siblings
 stays a flat field (docs/decisions/0016-settings-groups.md).
 """
 
+import re
 from typing import Self
 from urllib.parse import urlsplit
 
@@ -22,8 +23,47 @@ from pydantic import (
 )
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-# The host names local HTTP mode serves (docs/security.md#sessions-and-cookies).
+# The host names local HTTP mode serves (docs/security.md#local-http-mode).
 LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+# The path a proxy serves the API under: none, or segments such as /ledger, of
+# letters, digits and -._~, none of them . or .. alone.
+_PATH_PREFIX = re.compile(r"(?:/(?!\.{1,2}(?:/|$))[A-Za-z0-9._~-]+)*")
+# The asymmetric JWS algorithms an access token may be signed with
+# (docs/security.md#access-tokens). A symmetric one would need a secret shared
+# with the identity provider, and "none" signs nothing.
+ASYMMETRIC_ALGORITHMS = frozenset(
+    {
+        "RS256",
+        "RS384",
+        "RS512",
+        "PS256",
+        "PS384",
+        "PS512",
+        "ES256",
+        "ES384",
+        "ES512",
+        "EdDSA",
+    }
+)
+
+
+def https_or_loopback_http(url: str) -> str:
+    """Return ``url`` if it is an ``https://`` URL, or ``http://`` on a loopback
+    host, and names a host and a valid port, if any. Raise ``ValueError`` if not."""
+    parts = urlsplit(url)
+    try:
+        # Reading the port checks it: a port that isn't a number from 0 to
+        # 65535 raises ValueError.
+        _ = parts.port
+    except ValueError:
+        raise ValueError("has a port that isn't valid") from None
+    if not parts.hostname:
+        raise ValueError("must name a host")
+    if parts.scheme == "https" or (
+        parts.scheme == "http" and parts.hostname in LOOPBACK_HOSTS
+    ):
+        return url
+    raise ValueError("must be an https:// URL, or http:// on a loopback address")
 
 
 class DatabaseSettings(BaseModel):
@@ -44,36 +84,75 @@ class DatabaseSettings(BaseModel):
     password: SecretStr
 
 
-class SessionSettings(BaseModel):
-    """How long a browser session lasts (docs/security.md#sessions-and-cookies).
-    Zero or less would end every session at once."""
+class OidcSettings(BaseModel):
+    """The OpenID Connect provider whose access tokens the API accepts
+    (docs/security.md#access-tokens). Every value here is trusted configuration:
+    none of it is ever taken from a token."""
 
-    ttl_seconds: PositiveInt = 28_800
-    idle_seconds: PositiveInt = 1_800
+    # Compared exactly with the iss claim and with the issuer of the discovery
+    # document. Browsers see it too, so it is https, or http on loopback.
+    issuer: str
+    # The aud value that names this API. A token meant for another API lacks it.
+    audience: str = "portled-api"
+    # Where the API itself reads the discovery document, when that differs from
+    # the issuer's address, as inside Compose. Defaults to the issuer's.
+    discovery_url: str | None = None
+    algorithms: list[str] = ["RS256"]
+    # The role an identity needs to use Portled at all.
+    required_role: str = "portled-user"
+    # The clients whose tokens act for a person, by the token's client_id, or
+    # azp without one. Only their tokens reach or provision a user: a service's
+    # client never does, whatever roles it holds (docs/security.md#local-users).
+    user_clients: list[str] = ["portled-swagger", "portled-cli"]
+    # How long the signing keys are used before they are fetched again.
+    jwks_cache_seconds: PositiveInt = 300
+    # The longest one request to the provider may take.
+    http_timeout_seconds: PositiveInt = 5
+    # The public client the API documentation signs in with. The /docs page
+    # writes it into its inline script, so it may hold only these characters.
+    swagger_client_id: str = Field(
+        default="portled-swagger", pattern=r"^[A-Za-z0-9._:-]{1,255}$"
+    )
 
+    @field_validator("issuer")
+    @classmethod
+    def _issuer_is_https_or_loopback_http(cls, issuer: str) -> str:
+        return https_or_loopback_http(issuer)
 
-class LoginThrottleSettings(BaseModel):
-    """Failed sign-ins allowed per key in each fixed window
-    (docs/security.md#rate-limiting). Zero or less would turn a limit off."""
+    @field_validator("discovery_url")
+    @classmethod
+    def _discovery_url_is_http_or_https(cls, url: str | None) -> str | None:
+        """Plain HTTP is allowed for a provider reached over a private network,
+        such as Compose's (docs/operations.md#identity-provider)."""
+        if url is None:
+            return None
+        parts = urlsplit(url)
+        if parts.scheme not in {"http", "https"} or not parts.hostname:
+            raise ValueError("must be an http:// or https:// URL that names a host")
+        return url
 
-    max_failures_per_login: PositiveInt = 5
-    max_failures_per_ip: PositiveInt = 30
-    window_seconds: PositiveInt = 900
-
-
-class TokenSettings(BaseModel):
-    """How long a personal API token may last, in days
-    (docs/security.md#personal-api-tokens). A default beyond the maximum would
-    issue tokens that the maximum forbids."""
-
-    default_ttl_days: PositiveInt = 90
-    max_ttl_days: PositiveInt = 365
+    @field_validator("algorithms")
+    @classmethod
+    def _only_asymmetric_algorithms(cls, algorithms: list[str]) -> list[str]:
+        if not algorithms:
+            raise ValueError("must name at least one algorithm")
+        if unsupported := sorted(set(algorithms) - ASYMMETRIC_ALGORITHMS):
+            raise ValueError(f"must be asymmetric JWS algorithms, not {unsupported}")
+        return algorithms
 
     @model_validator(mode="after")
-    def _default_within_the_maximum(self) -> Self:
-        if self.default_ttl_days > self.max_ttl_days:
-            raise ValueError("default_ttl_days must not exceed max_ttl_days")
+    def _the_documentation_signs_in_as_a_user_client(self) -> Self:
+        """Tokens of the documentation's client would otherwise all be refused."""
+        if self.swagger_client_id not in self.user_clients:
+            raise ValueError("user_clients must include swagger_client_id")
         return self
+
+    @property
+    def discovery_document_url(self) -> str:
+        """Where the API reads the provider's discovery document."""
+        return self.discovery_url or (
+            f"{self.issuer.rstrip('/')}/.well-known/openid-configuration"
+        )
 
 
 class ProcessSettings(BaseSettings):
@@ -104,54 +183,60 @@ class MigrationSettings(ProcessSettings):
 
 
 class CliSettings(ProcessSettings):
-    """``users create`` and ``users disable``, which sign in as ``portled_api``.
-    They need only the database, never the API's secret key."""
+    """``users disable`` and ``users link``, which sign in as ``portled_api``.
+    They name an identity of the API's identity provider."""
 
     database: DatabaseSettings = Field(default=...)
+    oidc: OidcSettings = Field(default=...)
 
 
 class ApiSettings(ProcessSettings):
     """The ``api`` service, which signs in as ``portled_api``."""
 
     database: DatabaseSettings = Field(default=...)
-    session: SessionSettings = Field(default_factory=SessionSettings)
-    login_throttle: LoginThrottleSettings = Field(default_factory=LoginThrottleSettings)
-    token: TokenSettings = Field(default_factory=TokenSettings)
-    # Keys the CSRF tokens and the sign-in limit's digests. A short key could
-    # be guessed.
-    secret_key: SecretStr = Field(default=..., min_length=32)
+    oidc: OidcSettings = Field(default=...)
     # A loopback http:// URL turns on local HTTP mode.
     public_url: str = "http://127.0.0.1:8000"
-    # The proxies whose X-Forwarded-For names the client, comma-separated
-    # addresses or networks (docs/security.md#rate-limiting).
-    trusted_proxies: str = ""
     max_upload_bytes: int = 26_214_400
 
     @field_validator("public_url")
     @classmethod
     def _https_or_loopback_http(cls, public_url: str) -> str:
-        """Plain HTTP is allowed only on loopback, so session cookies never travel
-        unencrypted over a network. The URL must name a host, and a port only if
-        it is a valid one."""
-        url = urlsplit(public_url)
-        try:
-            # Reading the port checks it: a port that isn't a number from 0 to
-            # 65535 raises ValueError.
-            _ = url.port
-        except ValueError:
-            raise ValueError("has a port that isn't valid") from None
-        if not url.hostname:
-            raise ValueError("must name a host")
-        if url.scheme == "https" or (
-            url.scheme == "http" and url.hostname in LOOPBACK_HOSTS
+        """Plain HTTP is allowed only on loopback, so access tokens never travel
+        unencrypted over a network. No trailing slash: the realm import and
+        /docs both append ``/docs/oauth2-redirect``, and Keycloak matches the
+        callback exactly, so a slash would make them disagree."""
+        if public_url.endswith("/"):
+            raise ValueError("must not end with a slash")
+        return https_or_loopback_http(public_url)
+
+    @field_validator("public_url")
+    @classmethod
+    def _path_is_a_plain_prefix(cls, public_url: str) -> str:
+        """The path goes, as it is, into the OpenAPI document's server and the
+        documentation's callback. So it can't be one that names another host,
+        as ``//elsewhere.example`` would, or that holds a query or a fragment."""
+        if (
+            "?" in public_url
+            or "#" in public_url
+            or not _PATH_PREFIX.fullmatch(urlsplit(public_url).path)
         ):
-            return public_url
-        raise ValueError("must be an https:// URL, or http:// on a loopback address")
+            raise ValueError(
+                "may have a path such as /ledger, of letters, digits and -._~, "
+                "but no query or fragment"
+            )
+        return public_url
 
     @property
     def local_http_mode(self) -> bool:
         """Whether the API is served over plain HTTP on loopback."""
         return urlsplit(self.public_url).scheme == "http"
+
+    @property
+    def public_path(self) -> str:
+        """The path prefix a proxy serves the API under, such as ``/ledger``, or
+        empty when it is served at the root."""
+        return urlsplit(self.public_url).path
 
 
 class WorkerSettings(ProcessSettings):
