@@ -12,6 +12,13 @@ from src.auth.access_tokens import AccessTokenValidator, InvalidAccessToken
 from src.auth.identity import AuthenticatedIdentity, CurrentUser
 from src.auth.service import AccountDisabled, user_for
 from src.auth.signing_keys import MIN_REFRESH_INTERVAL, IdentityProviderUnavailable
+from src.common.errors import (
+    ACCESS_DENIED,
+    ACCOUNT_DISABLED,
+    IDENTITY_PROVIDER_UNAVAILABLE,
+    INVALID_TOKEN,
+    NOT_AUTHENTICATED,
+)
 from src.db.uow import UnitOfWork
 
 logger = logging.getLogger(__name__)
@@ -53,9 +60,9 @@ def current_user_dependency(
         try:
             owner_id = user_for(uow, identity)
         except AccountDisabled:
-            logger.info("auth.access_denied", extra={"reason": "account_disabled"})
+            logger.info("auth.access_denied", extra={"reason": ACCOUNT_DISABLED})
             raise ApiError(
-                HTTPStatus.FORBIDDEN, "account_disabled", "The account is disabled."
+                HTTPStatus.FORBIDDEN, ACCOUNT_DISABLED, "The account is disabled."
             ) from None
         return CurrentUser(owner_id, identity)
 
@@ -68,7 +75,7 @@ def access_denied(reason: str) -> ApiError:
     logger.info("auth.access_denied", extra={"reason": reason})
     return ApiError(
         HTTPStatus.FORBIDDEN,
-        "access_denied",
+        ACCESS_DENIED,
         "This identity may not use Portled.",
         headers=INSUFFICIENT_SCOPE_CHALLENGE,
     )
@@ -86,7 +93,7 @@ def authenticated_identity(
     if authorization is None:
         raise ApiError(
             HTTPStatus.UNAUTHORIZED,
-            "not_authenticated",
+            NOT_AUTHENTICATED,
             "Send an access token in the Authorization header.",
             headers=BEARER_CHALLENGE,
         )
@@ -99,14 +106,14 @@ def authenticated_identity(
         logger.info("auth.token_rejected", extra={"reason": rejection.reason})
         raise ApiError(
             HTTPStatus.UNAUTHORIZED,
-            "invalid_token",
+            INVALID_TOKEN,
             "The access token is invalid or expired.",
             headers=INVALID_TOKEN_CHALLENGE,
         ) from None
     except IdentityProviderUnavailable:
         raise ApiError(
             HTTPStatus.SERVICE_UNAVAILABLE,
-            "identity_provider_unavailable",
+            IDENTITY_PROVIDER_UNAVAILABLE,
             "The access token can't be checked now. Try again later.",
             headers=_RETRY_AFTER,
         ) from None

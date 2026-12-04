@@ -1,8 +1,9 @@
 """The error envelope that every error response uses (docs/api.md#errors)."""
 
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from http import HTTPStatus
+from typing import cast
 
 from fastapi import Request
 from fastapi.exceptions import RequestValidationError
@@ -11,9 +12,19 @@ from pydantic import BaseModel
 from starlette.exceptions import HTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from src.common.errors import (
+    EXTRA_FORBIDDEN,
+    INTERNAL_SERVER_ERROR,
+    OWNER_OVERRIDE_FORBIDDEN,
+    VALIDATION_ERROR,
+)
+
 logger = logging.getLogger(__name__)
 
 INVALID_FIELDS_MESSAGE = "Request has invalid fields."
+# The owner comes from the access token. A request that names one is refused
+# wherever it does (docs/security.md#owner-override).
+OWNER_ID = "owner_id"
 
 
 class FieldError(BaseModel):
@@ -67,7 +78,7 @@ def invalid_fields(fields: Sequence[FieldError]) -> ApiError:
     such as one that depends on the current time."""
     return ApiError(
         HTTPStatus.UNPROCESSABLE_CONTENT,
-        "validation_error",
+        VALIDATION_ERROR,
         INVALID_FIELDS_MESSAGE,
         fields=fields,
     )
@@ -97,16 +108,30 @@ async def invalid_request(
     _request: Request, error: RequestValidationError
 ) -> JSONResponse:
     """422 ``validation_error``, listing each invalid field and its reason, but never
-    the value sent, which can be a password or document text."""
-    fields = [
-        FieldError(
-            path=field_path(detail["type"], detail["loc"]),
-            reason=detail["type"],
+    the value sent, which can be a password or document text.
+
+    Every ``owner_id`` key in the body is listed as an owner override
+    (docs/security.md#owner-override). Pydantic names one only where a model
+    refuses it as an unknown field, not inside an unknown field or a value of the
+    wrong type, so the body is searched as well.
+    """
+    fields: list[FieldError] = []
+    # By location, not by dotted path: a key may itself contain a dot.
+    listed_owners: set[tuple[str, ...]] = set()
+    for detail in error.errors():
+        reason = field_reason(detail["type"], detail["loc"])
+        fields.append(
+            FieldError(path=field_path(detail["type"], detail["loc"]), reason=reason)
         )
-        for detail in error.errors()
+        if reason == OWNER_OVERRIDE_FORBIDDEN:
+            listed_owners.add(tuple(map(str, detail["loc"][1:])))
+    fields += [
+        FieldError(path=".".join(location), reason=OWNER_OVERRIDE_FORBIDDEN)
+        for location in owner_id_locations(error.body)
+        if location not in listed_owners
     ]
     return JSONResponse(
-        envelope("validation_error", INVALID_FIELDS_MESSAGE, fields),
+        envelope(VALIDATION_ERROR, INVALID_FIELDS_MESSAGE, fields),
         status_code=HTTPStatus.UNPROCESSABLE_CONTENT,
     )
 
@@ -119,6 +144,50 @@ def field_path(reason: str, location: Sequence[int | str]) -> str:
         # FastAPI puts the character offset of the JSON error here. It names no field.
         return ""
     return ".".join(map(str, location[1:]))
+
+
+def field_reason(reason: str, location: Sequence[int | str]) -> str:
+    """Pydantic's error type, except for an ``owner_id`` that a model refuses as an
+    unknown field: it is an attempt to act as another owner, so it gets a reason
+    of its own."""
+    if reason == EXTRA_FORBIDDEN and location[-1] == OWNER_ID:
+        return OWNER_OVERRIDE_FORBIDDEN
+    return reason
+
+
+def owner_id_locations(value: object) -> Iterator[tuple[str, ...]]:
+    """Where each ``owner_id`` key is inside ``value``, a decoded JSON body,
+    relative to it, including one inside another's value. Array indexes are
+    written as text, as in a field's path.
+
+    It walks with a stack of its own, not by recursion: JSON can nest deeper than
+    Python's recursion limit, and a body is whatever was sent.
+    """
+    path: list[str] = []
+    branches = [iter(members(value))]
+    while branches:
+        member = next(branches[-1], None)
+        if member is None:
+            branches.pop()
+            if branches:
+                path.pop()
+            continue
+        key, inner = member
+        if key == OWNER_ID:
+            yield (*path, OWNER_ID)
+        path.append(str(key))
+        branches.append(iter(members(inner)))
+
+
+def members(value: object) -> Iterable[tuple[int | str, object]]:
+    """The keys and values of a JSON object, the indexes and items of an array, or
+    nothing for any other value."""
+    if isinstance(value, dict):
+        # Decoded JSON, so the keys are strings.
+        return cast(dict[str, object], value).items()
+    if isinstance(value, list):
+        return enumerate(cast(list[object], value))
+    return ()
 
 
 async def http_error(_request: Request, error: HTTPException) -> JSONResponse:
@@ -169,7 +238,7 @@ def log_unhandled(scope: Scope, unhandled: Exception) -> None:
         extra={
             "route": getattr(scope.get("route"), "path", None),
             "status": HTTPStatus.INTERNAL_SERVER_ERROR.value,
-            "reason": "internal_server_error",
+            "reason": INTERNAL_SERVER_ERROR,
             "exception": type(unhandled).__qualname__,
         },
     )

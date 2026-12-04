@@ -1,11 +1,12 @@
 """The FastAPI app factory, which uvicorn calls with ``--factory``
 (docs/architecture.md#runtime-processes)."""
 
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Callable, Iterable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from datetime import timedelta
+from http import HTTPStatus
 
-from fastapi import FastAPI
+from fastapi import APIRouter, Depends, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from sqlalchemy import Engine
 from starlette.exceptions import HTTPException
@@ -17,13 +18,16 @@ from src.api.documentation import documentation_router
 from src.api.health import readiness_router
 from src.api.local_mode import loopback_hosts_only
 from src.api.openapi import (
+    error_responses,
     publish_security_schemes,
     publish_validation_errors_as_envelopes,
 )
+from src.api.owner_guard import reject_owner_override
 from src.api.request_id import assign_request_id
 from src.api.security_headers import security_headers
 from src.auth.access_tokens import AccessTokenValidator
 from src.auth.dependencies import current_user_dependency
+from src.auth.identity import CurrentUser
 from src.auth.routes import auth_router
 from src.auth.signing_keys import SigningKeys
 from src.common.clock import Clock, SystemClock
@@ -89,10 +93,32 @@ def create_app(
             settings.public_path,
         )
     )
-    app.include_router(auth_router(current_user))
+    app.include_router(api_v1_router(current_user, [auth_router(current_user)]))
     publish_security_schemes(app, settings.oidc.issuer)
     publish_validation_errors_as_envelopes(app)
     return app
+
+
+def api_v1_router(
+    current_user: Callable[[Request], CurrentUser], features: Iterable[APIRouter]
+) -> APIRouter:
+    """The ``/api/v1`` routes of ``features``.
+
+    Each route authenticates its caller, then refuses an ``owner_id`` in the
+    query string, and only then are the query string and the body validated. So a
+    request without a token gets ``401`` even if it names an owner. FastAPI reads
+    and decodes a body before any dependency, though: a body that isn't valid
+    JSON gets ``422`` without a token too (docs/security.md#owner-override).
+    FastAPI calls ``current_user`` once per request, and the route that declares
+    it gets the same user.
+    """
+    router = APIRouter(
+        dependencies=[Depends(current_user), Depends(reject_owner_override)],
+        responses=error_responses(HTTPStatus.UNPROCESSABLE_CONTENT),
+    )
+    for feature in features:
+        router.include_router(feature)
+    return router
 
 
 def access_token_validator(oidc: OidcSettings, clock: Clock) -> AccessTokenValidator:
