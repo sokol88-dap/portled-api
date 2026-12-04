@@ -54,7 +54,7 @@ src/
     core/          PURE (pydantic allowed): DocumentDraft, checks, conventions, reconciliation, matching, rediff, stages, chunking
     readers/       csv, xlsx, xls, pdf (Docling)
     extraction/    PydanticAI agent, tools, versioned instructions, controlled model
-  api/             app factory, error envelope, pagination, owner-override guard, OpenAPI and its sign-in, health
+  api/             app factory, error envelope, shared wire types, pagination, owner-override guard, OpenAPI and its sign-in, health
   worker/          worker loop, signals, housekeeping
   cli/             Typer commands
 ```

@@ -9,6 +9,7 @@ from starlette.datastructures import Headers
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from src.api.errors import envelope
+from src.common.errors import INVALID_HOST
 from src.config import LOOPBACK_HOSTS
 
 # A whole Host header: a loopback name, IPv6 in brackets, and an optional port.
@@ -39,7 +40,7 @@ def loopback_hosts_only(app: ASGIApp) -> ASGIApp:
             await app(scope, receive, send)
             return
         refusal = JSONResponse(
-            envelope("invalid_host", "Local HTTP mode serves only loopback names."),
+            envelope(INVALID_HOST, "Local HTTP mode serves only loopback names."),
             status_code=HTTPStatus.BAD_REQUEST,
         )
         await refusal(scope, receive, send)

@@ -266,7 +266,7 @@ Steps 1.2 to 1.4 first shipped a sign-in form, server-side sessions with CSRF to
 - Opaque cursor pagination with an ID tie-breaker.
 - The reason-code catalogue ([api.md](api.md#reason-codes)).
 
-**Files.** `api/owner_guard.py`, `api/pagination.py`, `common/decimals.py`, `common/errors.py`
+**Files.** `api/owner_guard.py`, `api/pagination.py`, `api/schemas.py`, `api/errors.py`, `api/app.py`, `common/decimals.py`, `common/errors.py`
 
 **Done when.**
 - Unit tests cover decimal parsing and cursor round-trips.

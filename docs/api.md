@@ -8,21 +8,22 @@ This document adds the conventions and design decisions behind the [HTTP API con
 |---|---|
 | Base path | `/api/v1`. `GET /health/ready`, `/openapi.json`, `/docs` and `/docs/oauth2-redirect` live outside it. Paths match exactly: one with an extra trailing slash gets `404`, never a redirect ([security.md](security.md#http-security-headers)). |
 | Media types | Requests and responses use `application/json`. Uploads use `multipart/form-data`. |
-| Money, quantities, prices, rates | **Decimal strings** such as `"2700.00"` or `"0.005"`. A JSON number in one of these fields is rejected with `422 invalid_decimal`. So are an exponent, `NaN` and `Infinity`. More than 18 decimal places, or more than 38 digits, gives `422 scale_exceeded`. Responses keep the stored precision, and only valuation totals are rounded to minor units. |
-| Dates | `YYYY-MM-DD` business dates. `as_of` includes the whole business day. |
+| Money, quantities, prices, rates | **Decimal strings** such as `"2700.00"` or `"0.005"`: an optional `-`, ASCII digits, and optionally a point and more digits. A JSON number in one of these fields is rejected with `422 invalid_decimal`. So are an exponent, `NaN`, `Infinity`, a `+` sign, whitespace and a bare point such as `".5"`. More digits than `NUMERIC(38,18)` holds, which is more than 18 decimal places or more than 20 digits before the point, gives `422 scale_exceeded`. Leading zeros don't count as digits; trailing zeros after the point do, because they are kept. Responses never use an exponent. They keep the stored precision, and only valuation totals are rounded to minor units. OpenAPI publishes the same limits as the pattern `^-?0*[0-9]{1,20}(\.[0-9]{1,18})?$`. `DecimalStr` in `api/schemas.py`. |
+| Dates | `YYYY-MM-DD` business dates, `Date` in `api/schemas.py`. Any other form, or a day the calendar doesn't have, gives `422 invalid_date`. `as_of` includes the whole business day. |
 | Timestamps | RFC 3339 in UTC, for example `recorded_at`. |
 | IDs | UUIDv7 strings. |
 | Unknown values | `null`, together with a `status` or `reason` field. A known zero is `"0"`. |
-| Unknown fields | Rejected with `422 extra_forbidden`, because request models use `extra="forbid"`. |
+| Unknown fields | Rejected with `422 extra_forbidden`, because request models derive from `RequestModel` (`api/schemas.py`), which sets `extra="forbid"`. |
 | Credentials | Every `/api/v1` endpoint takes an access token from the identity provider in `Authorization: Bearer <token>` ([security.md](security.md#identity-and-access)). |
-| Owner | Never accepted from the client. `owner_id` anywhere in a request returns `422 owner_override_forbidden` ([security.md](security.md#owner-override)). |
+| Owner | Never accepted from the client. `owner_id` in the query string, or anywhere in a body the route takes, returns `422 owner_override_forbidden` ([security.md](security.md#owner-override)). |
 
 ### Pagination
 
 - These lists are paginated: operations, lots, import items, and the import list.
 - Each one has a deterministic order with an ID tie-breaker. For example, operations are ordered by `(occurred_on, id)`.
-- Parameters: `limit` (default 50, maximum 200) and `cursor`. The cursor is an opaque base64url value that encodes the last sort key.
+- Parameters: `limit` (default 50, maximum 200) and `cursor`. The cursor is an opaque base64url value that encodes the last sort key. A cursor that isn't written exactly as the API writes one gets `422`, with the field reason `invalid_cursor`: not base64url without padding, or not the compact JSON of a sort key. A cursor isn't signed, so a client can still write a valid one of its own. That only moves where its own list starts.
 - The response has the shape `{"items": [...], "next_cursor": "…" | null}`. The last page has `next_cursor: null`.
+- `api/pagination.py` provides `Page[T]`, the `Limit` parameter and `CursorPagination`. A repository fetches one row more than `limit` after the cursor's key. `CursorPagination.page` keeps `limit` rows, and the extra row, if there is one, means there is a next page.
 
 ### Idempotency
 
@@ -81,7 +82,7 @@ Every error uses the same envelope. FastAPI's default `422` body is replaced wit
 | 409 | `import_already_committed` | The import was already committed. This applies even with a new idempotency key. |
 | 409 | `candidate_already_linked` | Two items try to link the same target. |
 | 413 | `file_too_large` | The upload is larger than `PORTLED_MAX_UPLOAD_BYTES`. |
-| 422 | `validation_error` | Wraps field-level reasons: `missing`, `extra_forbidden`, `invalid_decimal`, `scale_exceeded`, `invalid_date`, `invalid_timestamp`, `unknown_currency`, `owner_override_forbidden`, `account_closed`, `empty_file`, `invalid_variant`. |
+| 422 | `validation_error` | Wraps field-level reasons: `missing`, `extra_forbidden`, `invalid_decimal`, `scale_exceeded`, `invalid_date`, `invalid_timestamp`, `invalid_cursor`, `unknown_currency`, `owner_override_forbidden`, `account_closed`, `empty_file`, `invalid_variant`. |
 | 500 | `internal_server_error` | An exception that nothing handled. |
 | 503 | `identity_provider_unavailable` | No trusted signing key can decide the access token, because the identity provider can't be reached. The response includes `Retry-After` ([security.md](security.md#signing-keys)). |
 | 503 | — | `/health/ready` while startup is incomplete. The body is `{"status":"starting"}`. |
@@ -271,7 +272,7 @@ The plan adds these to the spec's API surface. Each one is also listed under [op
 - **Servers.** When `PORTLED_PUBLIC_URL` has a path, such as `https://ledger.example/ledger`, the document names it as its one server, `{"url": "/ledger"}`, so **Try it out** sends each request, and its token, under the prefix. At the root it names no server.
 - **Security requirements per endpoint:** every `/api/v1` endpoint declares `[{oidc: []}, {bearerToken: []}]`, `ACCESS_TOKEN` in `api/openapi.py`. Both send the same access token. Each route states it through `openapi_extra`.
 - **Signing in from `/docs`.** Swagger UI's Authorize dialog lists one entry per grant type in the provider's discovery document. Use **authorization_code with PKCE**: the client ID `portled-swagger` (`PORTLED_OIDC__SWAGGER_CLIENT_ID`) is filled in, and no secret is needed. The page asks for the code in the fragment (`response_mode=fragment`), which never reaches the server. The provider sends the browser back to `<PORTLED_PUBLIC_URL>/docs/oauth2-redirect`, path prefix included, which must be registered for that client; a proxy that serves the API under a prefix strips it before the API. The other entries are refused by the client's settings in Keycloak.
-- **Errors.** Each route lists the error statuses it answers with, through `error_responses(...)` in `api/openapi.py`. FastAPI adds a `422` to any route that takes parameters, with a schema of its own. `publish_validation_errors_as_envelopes` points those at `ErrorEnvelope` too, and removes FastAPI's `HTTPValidationError` and `ValidationError` schemas.
+- **Errors.** Each route lists the error statuses it answers with, through `error_responses(...)` in `api/openapi.py`. Every `/api/v1` route lists `422`, because the owner guard can refuse its query string (`api_v1_router` in `api/app.py`). FastAPI adds a `422` to any route that takes parameters, with a schema of its own. `publish_validation_errors_as_envelopes` points those at `ErrorEnvelope` too, and removes FastAPI's `HTTPValidationError` and `ValidationError` schemas.
 - Operation variants are published as a `oneOf` with `discriminator.propertyName = "type"`.
 - Every error response references the shared `ErrorEnvelope` schema.
 - `tests/integration/api/test_openapi.py` checks that every route declares its security, its request and response types, and its error responses. So far it checks the security schemes, and each `/api/v1` route's security and error statuses.

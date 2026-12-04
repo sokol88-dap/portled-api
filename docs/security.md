@@ -136,9 +136,14 @@ The same rule applies to `PORTLED_OIDC__ISSUER`: it must be `https://`, or `http
 ## Owner override
 
 The owner is always taken from the local user of the validated token. A client that tries to supply one is rejected:
-- Request models use `extra="forbid"`. On top of that, a validator turns any `owner_id` key into the reason `owner_override_forbidden` instead of the generic `extra_forbidden`. The check covers nested objects too.
-- A router-level dependency checks query parameters and form or multipart fields for `owner_id`.
-- Either way the response is `422`, with `fields: [{"path": "owner_id", "reason": "owner_override_forbidden"}]`.
+- **Body, JSON or form.** A route declares its body as a model that derives from `RequestModel`, a form too (`Annotated[Upload, Form()]`). `RequestModel` sets `extra="forbid"`, so an `owner_id` key is refused at any depth of the model, and so is a form field or file named `owner_id`. The error envelope reports it with the reason `owner_override_forbidden` instead of the generic `extra_forbidden`, next to the other invalid fields (`field_reason` in `api/errors.py`). A model validator would stop at the `owner_id` and hide them.
+- **Anywhere else in the body.** Pydantic names an `owner_id` only where a model refuses it as an unknown field. It refuses an unknown field as a whole, and a value of the wrong type, such as an object where a list belongs, without looking inside. So whenever a request fails validation, the envelope searches the whole decoded body for `owner_id` keys, including one inside another's value, and lists each one it hasn't listed yet, with its full path, such as `metadata.tags.0.owner_id` (`owner_id_locations` in `api/errors.py`). It compares locations, not dotted paths, because a key may itself contain a dot. It walks the body without recursion, because JSON can nest deeper than Python's recursion limit. A body whose request models are all `RequestModel`s can't contain an `owner_id` and still pass validation.
+- **Query string.** `reject_owner_override` in `api/owner_guard.py` checks the query parameters, which no model sees. It is a dependency of every `/api/v1` route (`api_v1_router` in `api/app.py`). It declares `owner_id` as a query parameter that OpenAPI doesn't show and that always fails validation, so FastAPI lists the refusal together with the body's invalid fields, and the envelope adds every `owner_id` in the body.
+- **A body the route doesn't take** is never read, by the guard or anyone else, so nothing in it can name an owner. Reading it anyway would spool an upload to disk for nothing.
+- Either way the response is `422`, with `fields: [{"path": "owner_id", "reason": "owner_override_forbidden"}]`. A nested key has its full path, such as `lots.0.owner_id`.
+- **Order.** Each `/api/v1` route authenticates its caller before the guard runs and before the query string and the body are validated, so a request without a token gets `401` even when it names an owner. FastAPI reads and decodes a body before any dependency, though: a body that isn't valid JSON gets `422 json_invalid`, and a malformed form `400`, even without a token.
+- A request model has no field that takes arbitrary JSON. A body that passes validation isn't searched, so such a field would need a check of its own.
+- `tests/integration/api/test_owner_override.py` covers each case.
 
 ## Status-code semantics
 
@@ -221,3 +226,4 @@ Over HTTPS, responses also carry `Strict-Transport-Security: max-age=31536000`. 
 | Closed accounts and access to original files | A11: `tests/acceptance/test_a11_closed_account_access.py` |
 | RLS, composite FKs, pooled connections, worker role, the Keycloak database | A14: `tests/acceptance/test_a14_postgres_isolation.py`, plus `tests/integration/db/*` |
 | Log redaction | `tests/unit/test_logging_redaction.py` |
+| Owner override in a body, the query string or a form | `tests/integration/api/test_owner_override.py` |

@@ -52,8 +52,9 @@ def test_every_api_operation_declares_its_security(client: TestClient) -> None:
     assert security == {"GET /api/v1/auth/me": ACCESS_TOKEN}
 
 
-# The error statuses each operation documents.
-ERROR_STATUSES = {"GET /api/v1/auth/me": ["401", "403", "503"]}
+# The error statuses each operation documents. Every /api/v1 operation can answer
+# 422, because the owner guard refuses an owner_id in the query string.
+ERROR_STATUSES = {"GET /api/v1/auth/me": ["401", "403", "422", "503"]}
 ERROR_ENVELOPE = {"$ref": "#/components/schemas/ErrorEnvelope"}
 
 
