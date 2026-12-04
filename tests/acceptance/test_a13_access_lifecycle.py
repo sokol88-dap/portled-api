@@ -15,6 +15,8 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
+from src.auth import repository
+from src.auth.service import disable_user
 from src.auth.tables import users
 from src.catalog.tables import owner_settings
 from src.common.ids import OwnerId
@@ -38,6 +40,11 @@ def owner_of(client: TestClient, token: str) -> OwnerId:
     response = client.get(ME, headers=with_token(token))
     assert response.status_code == 200, response.text
     return OwnerId(UUID(response.json()["id"]))
+
+
+def is_provisioned(uow: UnitOfWork, issuer: str, subject: str) -> bool:
+    with uow.system_transaction() as session:
+        return repository.find_user(session, issuer, subject) is not None
 
 
 @pytest.fixture
@@ -79,14 +86,19 @@ def test_a_request_without_credentials_gets_401(client: TestClient) -> None:
     assert reason(client.get(ME)) == (401, "not_authenticated")
 
 
-def test_a_tampered_token_gets_401(client: TestClient, alices_token: str) -> None:
+def test_a_tampered_token_gets_401_and_creates_no_user(
+    client: TestClient,
+    api_uow: UnitOfWork,
+    identity_provider: IdentityProvider,
+    alices_token: str,
+) -> None:
     header, payload, signature = alices_token.split(".")
     tampered = ".".join([header, payload, signature[:-4] + "AAAA"])
 
-    assert reason(client.get(ME, headers=with_token(tampered))) == (
-        401,
-        "invalid_token",
-    )
+    response = client.get(ME, headers=with_token(tampered))
+
+    assert reason(response) == (401, "invalid_token")
+    assert not is_provisioned(api_uow, identity_provider.issuer, "alice-subject")
 
 
 @pytest.mark.parametrize(
@@ -98,8 +110,9 @@ def test_a_tampered_token_gets_401(client: TestClient, alices_token: str) -> Non
     ],
     ids=["expired", "another-audience", "id-token"],
 )
-def test_a_token_that_is_not_a_valid_access_token_for_portled_gets_401(
+def test_a_token_not_valid_for_portled_gets_401_and_creates_no_user(
     client: TestClient,
+    api_uow: UnitOfWork,
     identity_provider: IdentityProvider,
     headers: dict[str, object] | None,
     claims: dict[str, object],
@@ -108,28 +121,36 @@ def test_a_token_that_is_not_a_valid_access_token_for_portled_gets_401(
         "alice-subject", headers=headers, claims=claims
     )
 
-    assert reason(client.get(ME, headers=with_token(token))) == (
-        401,
-        "invalid_token",
-    )
+    response = client.get(ME, headers=with_token(token))
+
+    assert reason(response) == (401, "invalid_token")
+    assert not is_provisioned(api_uow, identity_provider.issuer, "alice-subject")
 
 
-def test_an_identity_without_the_portled_role_gets_403(
-    client: TestClient, identity_provider: IdentityProvider
+def test_an_identity_without_the_portled_role_gets_403_and_creates_no_user(
+    client: TestClient, api_uow: UnitOfWork, identity_provider: IdentityProvider
 ) -> None:
     headers = identity_provider.bearer("carol-subject", roles=["admin"])
 
-    assert reason(client.get(ME, headers=headers)) == (403, "access_denied")
+    response = client.get(ME, headers=headers)
+
+    assert reason(response) == (403, "access_denied")
+    assert not is_provisioned(api_uow, identity_provider.issuer, "carol-subject")
 
 
 def test_disabling_alice_ends_her_access_and_leaves_boris_his(
-    client: TestClient, api_uow: UnitOfWork, alices_token: str, boris_token: str
+    client: TestClient,
+    api_uow: UnitOfWork,
+    identity_provider: IdentityProvider,
+    alices_token: str,
+    boris_token: str,
 ) -> None:
-    alice = owner_of(client, alices_token)
+    # Their first requests make both users.
+    owner_of(client, alices_token)
     boris = owner_of(client, boris_token)
 
-    with api_uow.owner_transaction(alice) as session:
-        session.execute(users.update().values(status="disabled"))
+    # The service function behind the administrator's users disable command.
+    disable_user(api_uow, identity_provider.issuer, "alice-subject")
 
     assert reason(client.get(ME, headers=with_token(alices_token))) == (
         403,

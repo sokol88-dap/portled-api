@@ -105,7 +105,7 @@ flowchart LR
 ### 0.4 Test database infrastructure
 **Goal.** Integration tests that run against real PostgreSQL under the application's runtime roles.
 
-**Build.** `tests/integration/conftest.py`:
+**Build.** The database fixtures, in `tests/conftest.py`:
 - Run the bootstrap as superuser.
 - Create one database per xdist worker and migrate it as the migrator.
 - Provide per-role engines: `api_engine` and `worker_engine`.
@@ -113,7 +113,7 @@ flowchart LR
 
 Two fixtures from [testing.md](testing.md#database-fixtures) need things that later steps build, so they are added there: `live_server` in step 0.5, once `create_app` exists, and the `make_user` factory in step 1.1, once the `users` table exists.
 
-**Files.** `tests/conftest.py`, `tests/integration/conftest.py`
+**Files.** `tests/conftest.py`
 
 **Done when.** `tests/integration/db/test_role_privileges.py::test_runtime_roles_are_not_privileged` runs as `portled_api` and confirms `rolsuper = false` and `rolbypassrls = false`.
 
@@ -127,7 +127,7 @@ Two fixtures from [testing.md](testing.md#database-fixtures) need things that la
 - The request-ID middleware. It sets `src.logging.REQUEST_ID`, the placeholder from step 0.2, for each request.
 - The `live_server` test fixture, which runs uvicorn in a background thread on a free port, for concurrency tests.
 
-**Files.** `api/app.py`, `api/errors.py`, `api/health.py`, `api/request_id.py`, `common/ids.py`, `tests/integration/conftest.py`
+**Files.** `api/app.py`, `api/errors.py`, `api/health.py`, `api/request_id.py`, `common/ids.py`, `tests/conftest.py`
 
 **Done when.** `tests/integration/api/test_health.py` shows `503` before migrations and `200` after.
 
@@ -187,8 +187,8 @@ See [operations.md](operations.md#ci-workflow).
 **Build.**
 - `db/uow.py`, with `owner_transaction(owner_id)` and `system_transaction()`. They run `set_config('app.owner_id', …, true)` at the start of each transaction. There is no other way to get a session.
 - `migrations/helpers/rls.py::enable_owner_rls(table)` and `migrations/helpers/grants.py`.
-- The tables `users` (its policy compares `id`) and `owner_settings`, with only the columns this step uses: `users (id, login)` and `owner_settings (owner_id)`. Later steps add the rest ([data-model.md](data-model.md#tables)).
-- The `make_user` test factory, which creates fresh users with random logins.
+- The tables `users` (its policy compares `id`) and `owner_settings`, with only the columns this step uses: `users (id, login)` and `owner_settings (owner_id)`. Later steps add the rest, and revision 0006 replaces `login` with the identity columns ([data-model.md](data-model.md#users)).
+- The `make_user` test factory, which creates fresh users. Since step 1.2 it provisions each one for a new random identity through `user_for` ([testing.md](testing.md#database-fixtures)).
 
 **Files.** `db/uow.py`, `migrations/helpers/*`, `auth/tables.py`, `catalog/tables.py`, `tests/conftest.py`
 
