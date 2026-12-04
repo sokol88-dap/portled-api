@@ -1,29 +1,30 @@
 """Local HTTP mode serves only loopback host names
-(docs/security.md#sessions-and-cookies)."""
+(docs/security.md#local-http-mode)."""
 
 from typing import TYPE_CHECKING
 
 import pytest
+from fastapi.testclient import TestClient
 
 from src.config import ApiSettings
 
 if TYPE_CHECKING:
-    from conftest import Browser, OpenBrowser
+    from conftest import OpenClient
 
 
 @pytest.fixture
-def local_browser(
-    open_browser: OpenBrowser, local_api_settings: ApiSettings
-) -> Browser:
-    return open_browser(local_api_settings)
+def local_client(
+    open_client: OpenClient, local_api_settings: ApiSettings
+) -> TestClient:
+    return open_client(local_api_settings)
 
 
 @pytest.mark.parametrize(
     "host",
     ["127.0.0.1:8000", "localhost:8000", "LOCALHOST", "[::1]:8000"],
 )
-def test_a_loopback_host_is_served(local_browser: Browser, host: str) -> None:
-    response = local_browser.client.get("/health/ready", headers={"Host": host})
+def test_a_loopback_host_is_served(local_client: TestClient, host: str) -> None:
+    response = local_client.get("/health/ready", headers={"Host": host})
 
     assert response.status_code == 200
 
@@ -49,14 +50,14 @@ def test_a_loopback_host_is_served(local_browser: Browser, host: str) -> None:
         "path",
     ],
 )
-def test_any_other_host_gets_400(local_browser: Browser, host: str) -> None:
-    response = local_browser.client.get("/health/ready", headers={"Host": host})
+def test_any_other_host_gets_400(local_client: TestClient, host: str) -> None:
+    response = local_client.get("/health/ready", headers={"Host": host})
 
     assert response.status_code == 400
     assert response.json()["error"]["reason"] == "invalid_host"
 
 
-def test_over_https_the_host_is_not_checked(browser: Browser) -> None:
-    response = browser.client.get("/health/ready", headers={"Host": "ledger.example"})
+def test_over_https_the_host_is_not_checked(client: TestClient) -> None:
+    response = client.get("/health/ready", headers={"Host": "ledger.example"})
 
     assert response.status_code == 200

@@ -2,7 +2,7 @@
 
 These are the standing rules for every AI coding agent working in this repo: Claude Code, Codex, Cursor and any other tool that reads `AGENTS.md`. They apply to people too.
 
-This repo is the Portfolio Ledger service: a FastAPI API, a document-import worker and PostgreSQL 18 with row-level security.
+This repo is the Portfolio Ledger service: a FastAPI API, a document-import worker and PostgreSQL 18 with row-level security. Keycloak, a separate service, signs people in.
 
 - **Requirements:** `portfolio-ledger-spec-en.md` (the spec).
 - **Design:** `docs/`. Start with `docs/README.md`.
@@ -80,7 +80,7 @@ uv run --locked pytest            # integration tests need Docker, or PORTLED_TE
 
 Don't finish with a Pyright error, even in a test file. `pyproject.toml` (`[tool.pyright]`) configures both the command and Pylance, so a clean run means the editor shows no type problems either.
 
-From step 0.6 on, also run `hadolint deploy/docker/Dockerfile`. From step 0.7 on, also run `actionlint`.
+From step 0.6 on, also run `hadolint deploy/docker/Dockerfile`. From step 0.7 on, also run `actionlint`. A change to sign-in, Keycloak or Compose also runs the smoke tests against a stack of its own ([testing.md](docs/testing.md#end-to-end-tests-with-keycloak)).
 
 The pre-commit hook `.githooks/pre-commit` runs these checks before every commit, with `pytest tests/unit` in place of the full suite, so it needs no Docker.
 - Turn it on once per clone: `git config core.hooksPath .githooks`.
@@ -116,9 +116,16 @@ The full standard, with its reasons, is in `docs/engineering-practices.md`. In s
   - Money, quantities, prices and rates are `Decimal`, computed in `common.decimals.LEDGER_CONTEXT`.
   - The database type is `NUMERIC(38,18)`. The API uses decimal strings.
   - Never use `float`.
+- **Identity and access** ([ADR-0017](docs/decisions/0017-keycloak-oidc-local-authorization.md), [security.md](docs/security.md#identity-and-access)).
+  - Keycloak is the identity provider. It keeps every credential: passwords, MFA, sessions, refresh tokens. Portled never stores, checks or issues one.
+  - Integrate only through standard OpenID Connect and OAuth 2.0. Validate access tokens locally with the provider's public keys from discovery and its JWKS, through `auth/access_tokens.py` and `auth/signing_keys.py`. Never accept an ID token, and never call the provider per request.
+  - A local user is found by its identity, the pair (issuer, subject). Never identify or link users by email or user name.
+  - Every endpoint gets its caller from `current_user_dependency`, as a `CurrentUser`. Code outside `src/auth` never sees a token or a claim.
+  - Keycloak decides who may use Portled (the `portled-user` role). Portled decides everything about data: ownership is always enforced by the owner context and the row policies, and no role opens another owner's data. Only tokens of clients that act for a person (`PORTLED_OIDC__USER_CLIENTS`) reach a user; a service's client never does.
+  - Never add a login form, password handling, sessions, personal tokens or another authentication mechanism without a new ADR that supersedes ADR-0017.
 - **Owner context.** Every database session comes from `owner_transaction(owner_id)` or `system_transaction()`.
   - Never set `app.owner_id` any other way.
-  - Never take an owner ID from the client.
+  - Never take an owner ID from the client. It comes from the `CurrentUser` of a validated access token.
 - **Private tables.** Each one has `owner_id`, `UNIQUE (owner_id, id)` and composite foreign keys. Its migration calls `enable_owner_rls()` and `grant_runtime()`.
 - **Postings.** Every ledger posting goes through `ledger/posting_handler.py`.
 - **IDs.** Use UUIDv7 (`common.ids.new_id`).
@@ -128,7 +135,7 @@ The full standard, with its reasons, is in `docs/engineering-practices.md`. In s
   - Write each acceptance test, `tests/acceptance/test_aNN_*.py`, at the step that first delivers its behaviour.
   - Tests never call a real model. Use the controlled model or `TestModel`.
 - **Privacy.**
-  - Never log secrets, document text or model output.
+  - Never log secrets, tokens, `Authorization` headers, document text or model output.
   - Never commit real statements. `tests/fixtures/private/` is git-ignored.
   - Never name a real bank, broker, exchange or pension fund in code, tests, fixtures, examples or docs. Use fictional names made of a role and a letter, such as `Bank A` and `Broker B`.
 - **Versions.** Never write an action SHA or a version number from memory. Look it up, then record it in `docs/operations.md#pinned-tool-versions`.

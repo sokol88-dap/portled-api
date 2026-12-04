@@ -20,13 +20,14 @@ A test that passes on its first run proves nothing. Make it fail first. If the c
 
 | What you test | Layer | Where |
 |---|---|---|
-| Accounting rules, parsing, checks and matching, on plain values | Unit | `tests/unit/` |
-| Routes, RLS, grants, definer functions, leases, idempotency and concurrency | Integration, on real PostgreSQL under the runtime roles | `tests/integration/` |
+| Accounting rules, parsing, checks and matching, token validation, on plain values | Unit | `tests/unit/` |
+| Routes, RLS, grants, definer functions, the signing keys over HTTP, provisioning, leases, idempotency and concurrency | Integration, on real PostgreSQL under the runtime roles | `tests/integration/` |
 | A spec scenario A01–A15, over HTTP | Acceptance | `tests/acceptance/test_aNN_*.py` |
-| The built image, and OCR inside it | Smoke (`-m smoke`) | `tests/smoke/` |
+| The built image with Keycloak, sign-in end to end, and OCR inside the image | Smoke (`-m smoke`) | `tests/smoke/` |
 
 - Never use SQLite or mocks for routes, RLS or concurrency.
-- Replace only what can't run in a test: the model provider (use the controlled model or `TestModel`) and the clock (use `FixedClock`).
+- Replace only what can't run in a test: the model provider (use the controlled model or `TestModel`), the clock (use `FixedClock`), and Keycloak, outside the smoke tests (use the stand-in `identity_provider`, which signs real tokens and serves real HTTP, [testing.md](../../../docs/testing.md#identity-provider)).
+- A route test sends a token from `identity_provider.access_token(...)` or `identity_provider.bearer(...)`. Test each refusal through the API too: no token, an invalid token, a missing role, a disabled user.
 - Write each acceptance test at the step that first delivers its behaviour, and extend it in later steps.
 
 ## Write it well
@@ -35,7 +36,7 @@ A test that passes on its first run proves nothing. Make it fail first. If the c
 - **One behaviour per test.** Separate arrange, act and assert with blank lines.
 - **Repeated cases** use `pytest.mark.parametrize`, with readable `ids`.
 - **Properties over `Decimal` values** use Hypothesis, with at most 18 decimal places.
-- **Isolation** is by owner, not by truncating tables. Create fresh users with `make_user` (added in step 1.1).
+- **Isolation** is by owner, not by truncating tables. Create fresh users with `make_user`, which provisions a new identity, or with a token for a new subject. An endpoint that reads or writes private data has a test where Boris's token gets `404` for Alice's record.
 - **Concurrency tests** use real threads, a `threading.Barrier` and 20 repetitions, and assert on the end state. Never `sleep`.
 - **Fixtures** are synthetic or anonymised. Never commit real statements. `tests/fixtures/private/` is git-ignored. Institutions have fictional names such as `Bank A` and `Broker B`, never a real bank, broker or exchange.
 - **Markers:** `ocr` for tests that need Tesseract and Docling, `smoke` for tests that need a running stack. pytest runs in strict mode, so an unknown marker fails.

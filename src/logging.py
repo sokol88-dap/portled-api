@@ -6,6 +6,7 @@ docs/operations.md#observability.
 
 import json
 import logging
+import sys
 from collections.abc import Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -27,6 +28,10 @@ SENSITIVE_KEYS = frozenset(
         "secret",
         "_csrf",
         "api_key",
+        "access_token",
+        "refresh_token",
+        "id_token",
+        "client_secret",
     }
 )
 
@@ -104,3 +109,14 @@ def _extra_fields(record: logging.LogRecord) -> dict[str, object]:
         for key, value in vars(record).items()
         if key not in _STANDARD_RECORD_ATTRIBUTES
     }
+
+
+def log_as_json() -> None:
+    """Send the process's log lines to stdout as JSON, from INFO up.
+
+    It configures the root logger only if nothing has yet, as under uvicorn,
+    whose own loggers don't reach it, and Alembic. A test run's capture stays.
+    """
+    handler = logging.StreamHandler(sys.stdout)
+    handler.setFormatter(JsonFormatter())
+    logging.basicConfig(level=logging.INFO, handlers=[handler])

@@ -10,7 +10,7 @@ This document defines the physical PostgreSQL schema that implements the logical
 | IDs | `uuid` values in UUIDv7 format, generated in Python with `uuid.uuid7()`. The column default is `uuidv7()`. They are time-ordered, so they also work as the cursor tie-breaker ([ADR-0003](decisions/0003-uuidv7-ids.md)). |
 | Ownership | Every table that holds private data has `owner_id uuid NOT NULL REFERENCES users(id)`, `UNIQUE (owner_id, id)`, and row policies. |
 | References | References between private tables are **composite**. For example, `FOREIGN KEY (owner_id, account_id) REFERENCES accounts (owner_id, id)`. This applies to both legs of a transfer, to lot allocations and to evidence links. |
-| Indexes | Secondary indexes start with `owner_id`. The documented exceptions are the worker claim index on `import_jobs (stage, lease_expires_at)` and `login_throttle (window_started_at)`, which holds no owner data and finds the keys whose window has ended. |
+| Indexes | Secondary indexes start with `owner_id`. The documented exceptions are the worker claim index on `import_jobs (stage, lease_expires_at)`, and the unique index on `users (identity_issuer, identity_subject)`, which finds a user before any owner context exists. |
 | Quantities, amounts, prices | `NUMERIC(38,18)`: 20 integer digits and 18 decimals, which covers ETH down to wei. The API rejects input that would need more precision (`422 scale_exceeded`). Without that check, PostgreSQL would silently round it. |
 | Rates | `NUMERIC(12,8)` together with an explicit `rate_unit`. |
 | Dates | Business dates are `date`, the calendar date stated in the source. Timestamps are `timestamptz`, stored in UTC. |
@@ -34,20 +34,19 @@ These files belong to the baseline revision. A newer list arrives in a new revis
 
 The tables below show the full design. A table is created with only the columns its first step uses. Each later step adds the columns it needs in its own migration ([development-plan.md](development-plan.md)).
 
-### Authentication
+### Users
+
+Credentials, sessions and tokens live in Keycloak's own database, which Portled never reads ([ADR-0017](decisions/0017-keycloak-oidc-local-authorization.md)). Portled keeps one table about people:
 
 | Table | Key columns | Notes |
 |---|---|---|
-| `users` | `id`, `login`, `login_normalized` UNIQUE, `password_hash`, `status` (`active` \| `disabled`), `created_at`, `disabled_at` | `id` is the `owner_id`. The RLS policy compares `id`. |
-| `sessions` | `owner_id`, `id`, `secret_digest bytea` UNIQUE, `created_at`, `expires_at`, `last_seen_at`, `revoked_at` | Stores the SHA-256 of the cookie secret, never the secret itself. |
-| `api_tokens` | `owner_id`, `id`, `name`, `secret_digest bytea` UNIQUE, `created_at`, `expires_at`, `revoked_at`, `last_used_at` | The secret is shown once and only its digest is stored. |
-| `login_throttle` | PK `(scope, key_digest)`, `window_started_at`, `failures` | `scope` is `login` or `ip`. The key is stored as an HMAC-SHA256 digest keyed with `PORTLED_SECRET_KEY`. `failures` counts the attempts in the window that haven't succeeded. An attempt is refused when its count passes the limit, so no separate "blocked until" column is kept ([security.md](security.md#rate-limiting)). This is not owner data, so the table has no RLS; only the API role can change it. |
+| `users` | `id`, `identity_issuer`, `identity_subject`, `legacy_login` UNIQUE, `status` (`active` \| `disabled`), `created_at`, `disabled_at` | `id` is the `owner_id`. The RLS policy compares `id`. `(identity_issuer, identity_subject)` is UNIQUE across all owners, and a CHECK keeps both set or both `NULL`. A user from before revision 0006 has no identity until an administrator links one, and keeps its old normalised login in `legacy_login` only to be told apart ([operations.md](operations.md#upgrading-to-keycloak)). No credential of any kind is stored. |
 
 ### Catalog
 
 | Table | Key columns | Notes |
 |---|---|---|
-| `owner_settings` | `owner_id` PK, `display_currency`, `goal_currency`, `spending_currency`, `spending_country`, `allow_cloud_processing`, `updated_at` | One row per owner, created by `users create`. Currency columns reference `ref_currencies`. |
+| `owner_settings` | `owner_id` PK, `display_currency`, `goal_currency`, `spending_currency`, `spending_country`, `allow_cloud_processing`, `updated_at` | One row per owner, created with the user on its identity's first request ([security.md](security.md#local-users)). Currency columns reference `ref_currencies`. |
 | `institutions` | `owner_id`, `id`, `name`, `type` (`bank` \| `broker` \| `exchange` \| `pension_provider` \| `other`), `country_code` | |
 | `accounts` | `owner_id`, `id`, `institution_id` NULL, `kind` (`bank` \| `term_deposit` \| `wallet` \| `exchange` \| `brokerage` \| `pension`), `label`, `tracking_mode` (`ledger` \| `snapshot`), `custody_country` NULL, `opened_on` NULL, `closed_on` NULL, `allow_negative` | `institution_id` may be NULL for a self-custody wallet, or for a pension account whose provider is unknown. Renaming changes only `label`. |
 | `account_currencies` | `owner_id`, `account_id`, `currency_code` | Holds the currencies of a multicurrency account. |
@@ -137,10 +136,12 @@ Login roles are global to the cluster and have passwords, so they are created **
 | Role | Attributes | Purpose |
 |---|---|---|
 | `portled_migrator` | LOGIN, NOSUPERUSER, NOCREATEROLE, NOBYPASSRLS. Owns database `portled` and schema `portled`. | Runs Alembic and `users list`. It is the only role that owns tables. |
-| `portled_api` | LOGIN, NOSUPERUSER, NOBYPASSRLS, owns nothing | The API process, `users create` and `users disable`. |
+| `portled_api` | LOGIN, NOSUPERUSER, NOBYPASSRLS, owns nothing | The API process, `users disable` and `users link`. |
 | `portled_worker` | LOGIN, NOSUPERUSER, NOBYPASSRLS, owns nothing | The import worker. |
 | `portled_auth_lookup` | NOLOGIN | Owns the `auth_*` definer functions. |
 | `portled_job_dispatch` | NOLOGIN | Owns `claim_import_job`. |
+
+Keycloak has a role and a database of its own on the same server, made by `deploy/postgres/bootstrap-keycloak.sql`: the role `keycloak` (LOGIN, no other attributes) owns database `keycloak`, which revokes `CONNECT` from `PUBLIC`. Database `portled` grants `CONNECT` only to its own roles, so neither side can connect to the other's database. `tests/integration/db/test_role_privileges.py` checks this.
 
 The two function-owner roles are granted to the migrator with `WITH INHERIT FALSE, SET TRUE`. That lets the migrator run `ALTER FUNCTION … OWNER TO` without inheriting their privileges. The bootstrap also runs `REVOKE ALL ON DATABASE portled FROM PUBLIC` and grants `CONNECT` to the two runtime roles.
 
@@ -158,28 +159,25 @@ The first migration checks that the runtime roles exist and have neither `rolsup
 |---|---|---|
 | Schema `portled` | USAGE | USAGE |
 | `ref_*` | SELECT | SELECT |
-| `users`, `owner_settings`, `sessions`, `api_tokens` | SELECT, INSERT, UPDATE | — |
-| `login_throttle` | SELECT, INSERT, UPDATE, DELETE | — |
+| `users`, `owner_settings` | SELECT, INSERT, UPDATE | — |
 | Catalog tables | SELECT, INSERT, UPDATE | SELECT (for matching and catalog search) |
 | Ledger tables (`operations` … `quotes`) | SELECT, INSERT, UPDATE (UPDATE only for `operations.current_revision`/`status` and `movements.is_current`) | SELECT (for matching) |
 | `idempotency_keys` | SELECT, INSERT, UPDATE | — |
 | Import tables | SELECT, INSERT, UPDATE | SELECT, INSERT, UPDATE |
 | `alembic_version` (schema `public`) | SELECT (readiness) | — |
-| `auth_find_login`, `auth_resolve_session`, `auth_resolve_token` | EXECUTE | — |
+| `auth_find_identity` | EXECUTE | — |
 | `claim_import_job` | — | EXECUTE |
 
 Neither runtime role may execute `auth_list_users`. Only `portled_migrator` may ([ADR-0015](decisions/0015-user-administration-lookups.md)).
 
 ## SECURITY DEFINER functions
 
-Some lookups have to happen before an owner context exists: finding the user at login, resolving a session cookie or a Bearer token, claiming the next job, and the administrator's `users disable` and `users list`. They are done through narrow definer functions, not through a role with `BYPASSRLS` ([ADR-0004](decisions/0004-rls-roles-and-definer-functions.md), [ADR-0015](decisions/0015-user-administration-lookups.md)).
+Some lookups have to happen before an owner context exists: finding the user of a token's identity, claiming the next job, and the administrator's `users disable` and `users list`. They are done through narrow definer functions, not through a role with `BYPASSRLS` ([ADR-0004](decisions/0004-rls-roles-and-definer-functions.md), [ADR-0015](decisions/0015-user-administration-lookups.md), [ADR-0017](decisions/0017-keycloak-oidc-local-authorization.md)).
 
 | Function | Returns | Rules inside |
 |---|---|---|
-| `auth_find_login(login_normalized text)` | `user_id, password_hash, status` | Exact match only, so it cannot be used to list users. `users disable` and sign-in use it. |
-| `auth_list_users()` | `login, status, created_at, disabled_at` | Every user, ordered by `login_normalized`, for `users list`. Never the password hash. Only `portled_migrator` may call it. |
-| `auth_resolve_session(digest bytea, checked_at timestamptz, idle_timeout interval)` | `session_id, owner_id, login, last_seen_at` | Rejects a session that is revoked, past its absolute expiry or idle timeout as of `checked_at`, or whose user has `status <> 'active'`. The API passes the time from its `Clock` and the idle timeout from `PORTLED_SESSION__IDLE_SECONDS`, so tests move time with `FixedClock`. `last_seen_at` lets the API write it at most once every 5 minutes. `login` saves a second query for the signed-in page and `GET /auth/me`. |
-| `auth_resolve_token(digest bytea, checked_at timestamptz)` | `token_id, owner_id, login, last_used_at` | Rejects a token that is revoked, expired as of `checked_at`, or whose user has `status <> 'active'`. The API passes the time from its `Clock`, as for sessions, so tests let a token expire with `FixedClock`. `last_used_at` lets the API write it at most once every 5 minutes. `login` saves a second query for `GET /auth/me`. |
+| `auth_find_identity(issuer text, subject text)` | `user_id, status` | Exact match on both, so it cannot be used to list users. Every authenticated request and `users disable` use it. The API checks `status` itself, so a disabled user gets `403 account_disabled` rather than a new user. |
+| `auth_list_users()` | `user_id, identity_issuer, identity_subject, legacy_login, status, created_at, disabled_at` | Every user, oldest first, for `users list`. Only `portled_migrator` may call it: the API never needs to list users. |
 | `claim_import_job(worker text, lease_seconds int)` | `job_id, owner_id, lease_token, lease_expires_at` | `FOR UPDATE SKIP LOCKED` on claimable stages whose lease has expired ([import-pipeline.md](import-pipeline.md#jobs-leases-and-retries)). |
 
 Every definer function is hardened the same way:
@@ -190,7 +188,7 @@ Every definer function is hardened the same way:
 
 `tests/integration/db/test_definer_functions.py` finds every definer function in the catalog by its full signature, so an overload counts as a function of its own. It checks each one's owner, `search_path` and `EXECUTE` grants.
 
-Only `auth_list_users` lists users. It returns no hash, and only `portled_migrator` may call it: `portled_api` can read the hash of any login it names through `auth_find_login`, so a list would give it every hash. The other auth functions need an exact login or a secret's digest. The `users.status` check is what makes **disabling a user end all of their sessions and tokens** right away.
+Only `auth_list_users` lists users, and only `portled_migrator` may call it, so SQL that runs as `portled_api`, for example through an injection, needs an exact issuer and subject to find a user. The `users.status` the lookup returns is what makes **disabling a user end its access** at the next request.
 
 Only `auth/repository.py` calls the auth functions, which keeps all pre-authentication lookups inside the authentication module. The architecture test enforces this.
 

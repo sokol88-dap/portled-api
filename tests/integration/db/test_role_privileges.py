@@ -1,6 +1,11 @@
 """Roles, ownership and table grants (docs/data-model.md#roles-bootstrap-and-grants)."""
 
+from typing import TYPE_CHECKING
+
 from sqlalchemy import Engine, text
+
+if TYPE_CHECKING:
+    from conftest import WorkerDatabase
 
 # The role an engine signs in as, read through that engine. Any role can read
 # pg_roles, so the runtime roles can see their own attributes.
@@ -64,9 +69,6 @@ def test_the_api_has_exactly_the_documented_table_grants(api_engine: Engine) -> 
         "portled.ref_currencies": "SELECT",
         "portled.users": "INSERT, SELECT, UPDATE",
         "portled.owner_settings": "INSERT, SELECT, UPDATE",
-        "portled.sessions": "INSERT, SELECT, UPDATE",
-        "portled.api_tokens": "INSERT, SELECT, UPDATE",
-        "portled.login_throttle": "DELETE, INSERT, SELECT, UPDATE",
         "public.alembic_version": "SELECT",
     }
 
@@ -78,3 +80,36 @@ def test_the_worker_has_exactly_the_documented_table_grants(
         "portled.ref_countries": "SELECT",
         "portled.ref_currencies": "SELECT",
     }
+
+
+def test_keycloak_and_portled_cannot_reach_each_others_database(
+    api_engine: Engine, worker_database: WorkerDatabase
+) -> None:
+    """One server, two independent databases, each with roles of its own
+    (docs/operations.md#identity-provider)."""
+    portled_roles = ["portled_migrator", "portled_api", "portled_worker"]
+    with api_engine.connect() as connection:
+        reach = {
+            (role, database): connection.scalar(
+                text("SELECT has_database_privilege(:role, :database, 'CONNECT')"),
+                {"role": role, "database": database},
+            )
+            for role, database in [
+                *((role, "keycloak") for role in portled_roles),
+                ("keycloak", worker_database.name),
+                ("keycloak", "keycloak"),
+            ]
+        }
+        keycloak = connection.execute(
+            text(
+                "SELECT rolsuper, rolbypassrls, rolcreaterole, rolcreatedb"
+                " FROM pg_roles WHERE rolname = 'keycloak'"
+            )
+        ).one()
+
+    assert reach == {
+        **{(role, "keycloak"): False for role in portled_roles},
+        ("keycloak", worker_database.name): False,
+        ("keycloak", "keycloak"): True,
+    }
+    assert tuple(keycloak) == (False, False, False, False)

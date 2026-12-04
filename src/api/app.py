@@ -10,7 +10,6 @@ from fastapi.exceptions import RequestValidationError
 from sqlalchemy import Engine
 from starlette.exceptions import HTTPException
 from starlette.middleware import Middleware
-from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
 from src import __version__
 from src.api import errors
@@ -23,16 +22,15 @@ from src.api.openapi import (
 )
 from src.api.request_id import assign_request_id
 from src.api.security_headers import security_headers
-from src.auth.cookies import Cookies
-from src.auth.pages import login_page_router
-from src.auth.rate_limit import LoginThrottle, ThrottleLimits
+from src.auth.access_tokens import AccessTokenValidator
+from src.auth.dependencies import current_user_dependency
 from src.auth.routes import auth_router
-from src.auth.sessions import BrowserSessions, SessionPolicy
-from src.auth.tokens import PersonalTokens, TokenPolicy
+from src.auth.signing_keys import SigningKeys
 from src.common.clock import Clock, SystemClock
-from src.config import ApiSettings
+from src.config import ApiSettings, OidcSettings
 from src.db.engine import create_database_engine
 from src.db.uow import UnitOfWork
+from src.logging import log_as_json
 
 TITLE = "Portfolio Ledger"
 # FastAPI's default, where /docs loads the schema from.
@@ -43,32 +41,35 @@ def create_app(
     settings: ApiSettings | None = None, clock: Clock | None = None
 ) -> FastAPI:
     """Build the API. Uvicorn passes no arguments, so the settings come from the
-    environment and the time from the system clock."""
+    environment, the time from the system clock, and the API's own events, such
+    as a refused token, go to stdout as JSON."""
     if settings is None:
+        log_as_json()
         settings = ApiSettings()
     if clock is None:
         clock = SystemClock()
     engine = create_database_engine(settings.database)
-    uow = UnitOfWork(engine)
-    key = settings.secret_key.get_secret_value().encode()
-    sessions = browser_sessions(settings, uow, clock, key)
-    tokens = personal_tokens(settings, uow, clock)
-    cookies = Cookies(
-        secure=not settings.local_http_mode,
-        session_max_age=settings.session.ttl_seconds,
+    current_user = current_user_dependency(
+        access_token_validator(settings.oidc, clock),
+        UnitOfWork(engine),
+        settings.oidc.required_role,
+        settings.oidc.user_clients,
     )
     app = FastAPI(
         title=TITLE,
         version=__version__,
-        # /docs is served below, with a content policy of its own. The API has
-        # no OAuth2 flow, and ReDoc would need a looser policy.
+        # Behind a proxy that serves the API under a prefix, Try it out in /docs
+        # sends each request, and its token, under that prefix too. Without
+        # servers, OpenAPI's default is the root of the host.
+        servers=[{"url": settings.public_path}] if settings.public_path else None,
+        # /docs and its OAuth2 redirect page are served below, each with a
+        # content policy of its own. ReDoc would need a looser policy.
         docs_url=None,
         redoc_url=None,
         swagger_ui_oauth2_redirect_url=None,
         # A path with an extra trailing slash gets 404, not a redirect. Behind a
-        # proxy that ends TLS, the redirect would name http://, and a client that
-        # follows a 307 sends the sign-in form again, password included,
-        # unencrypted.
+        # proxy that ends TLS, the redirect would name http://, and a client
+        # that follows it would send its access token unencrypted.
         redirect_slashes=False,
         lifespan=disposing(engine),
         middleware=middleware(settings),
@@ -79,38 +80,33 @@ def create_app(
         },
     )
     app.include_router(readiness_router(engine))
-    app.include_router(documentation_router(TITLE, OPENAPI_URL))
-    app.include_router(login_page_router(sessions, cookies, key))
-    app.include_router(auth_router(sessions, tokens, cookies, key))
-    publish_security_schemes(app, cookies.session_name)
+    app.include_router(
+        documentation_router(
+            TITLE,
+            OPENAPI_URL,
+            settings.oidc.swagger_client_id,
+            settings.oidc.issuer,
+            settings.public_path,
+        )
+    )
+    app.include_router(auth_router(current_user))
+    publish_security_schemes(app, settings.oidc.issuer)
     publish_validation_errors_as_envelopes(app)
     return app
 
 
-def browser_sessions(
-    settings: ApiSettings, uow: UnitOfWork, clock: Clock, key: bytes
-) -> BrowserSessions:
-    throttle = settings.login_throttle
-    limits = ThrottleLimits(
-        per_login=throttle.max_failures_per_login,
-        per_ip=throttle.max_failures_per_ip,
-        window=timedelta(seconds=throttle.window_seconds),
+def access_token_validator(oidc: OidcSettings, clock: Clock) -> AccessTokenValidator:
+    keys = SigningKeys(
+        discovery_url=oidc.discovery_document_url,
+        issuer=oidc.issuer,
+        algorithms=oidc.algorithms,
+        cache_lifetime=timedelta(seconds=oidc.jwks_cache_seconds),
+        timeout=oidc.http_timeout_seconds,
+        clock=clock,
     )
-    policy = SessionPolicy(
-        lifetime=timedelta(seconds=settings.session.ttl_seconds),
-        idle_timeout=timedelta(seconds=settings.session.idle_seconds),
+    return AccessTokenValidator(
+        keys, issuer=oidc.issuer, audience=oidc.audience, algorithms=oidc.algorithms
     )
-    return BrowserSessions(uow, clock, policy, LoginThrottle(uow, clock, limits, key))
-
-
-def personal_tokens(
-    settings: ApiSettings, uow: UnitOfWork, clock: Clock
-) -> PersonalTokens:
-    policy = TokenPolicy(
-        default_lifetime=timedelta(days=settings.token.default_ttl_days),
-        max_lifetime=timedelta(days=settings.token.max_ttl_days),
-    )
-    return PersonalTokens(uow, clock, policy)
 
 
 def middleware(settings: ApiSettings) -> list[Middleware]:
@@ -121,8 +117,6 @@ def middleware(settings: ApiSettings) -> list[Middleware]:
         Middleware(assign_request_id),
         Middleware(security_headers, over_https=not settings.local_http_mode),
         Middleware(errors.answer_unhandled_errors),
-        # Uvicorn runs with --no-proxy-headers, so only these proxies are trusted.
-        Middleware(ProxyHeadersMiddleware, trusted_hosts=settings.trusted_proxies),
     ]
     if settings.local_http_mode:
         stack.append(Middleware(loopback_hosts_only))

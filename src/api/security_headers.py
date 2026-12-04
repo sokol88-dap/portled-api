@@ -3,8 +3,8 @@
 from starlette.datastructures import MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-# connect-src lets the page's own script call this origin's API. Without it,
-# default-src 'none' blocks fetch(), and the sign-out button does nothing.
+# The API serves JSON. The only pages, /docs and its OAuth2 redirect, set
+# policies of their own.
 CONTENT_SECURITY_POLICY = (
     "default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'self';"
     " img-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"

@@ -4,15 +4,17 @@ The hardening test finds the functions in the catalog, so one that a later
 migration adds fails the test until the expectation names it.
 """
 
-import secrets
 from dataclasses import dataclass
 
 from sqlalchemy import Engine, text
 
 from src.auth import repository
-from src.auth.service import create_user
-from src.catalog.core.settings import OwnerSettings
+from src.auth.identity import AuthenticatedIdentity
+from src.auth.service import user_for
+from src.common.ids import new_id
 from src.db.uow import UnitOfWork
+
+ISSUER = "https://identity.example/realms/portled"
 
 # Each function by its full signature, so an overload is a function of its own.
 # EXECUTE as the ACL grants it. A NULL ACL means the defaults, which include
@@ -58,42 +60,51 @@ def test_every_definer_function_is_hardened(api_engine: Engine) -> None:
         }
 
     assert functions == {
-        "portled.auth_find_login(text)": auth_lookup("portled_api"),
+        "portled.auth_find_identity(text,text)": auth_lookup("portled_api"),
         "portled.auth_list_users()": auth_lookup("portled_migrator"),
-        "portled.auth_resolve_session(bytea,timestamp with time zone,interval)": (
-            auth_lookup("portled_api")
-        ),
-        "portled.auth_resolve_token(bytea,timestamp with time zone)": auth_lookup(
-            "portled_api"
-        ),
     }
 
 
-def test_auth_list_users_returns_no_password_hash(api_engine: Engine) -> None:
+def test_auth_list_users_returns_identities_and_statuses(api_engine: Engine) -> None:
     with api_engine.connect() as connection:
         result = connection.scalar(
             text("SELECT pg_get_function_result('portled.auth_list_users'::regproc)")
         )
 
     assert result == (
-        "TABLE(login text, status text, created_at timestamp with time zone,"
+        "TABLE(user_id uuid, identity_issuer text, identity_subject text,"
+        " legacy_login text, status text, created_at timestamp with time zone,"
         " disabled_at timestamp with time zone)"
     )
 
 
-def test_auth_find_login_matches_only_the_exact_normalized_login(
+def test_auth_find_identity_matches_only_the_exact_issuer_and_subject(
     api_uow: UnitOfWork,
 ) -> None:
-    login = f"alice-{secrets.token_hex(4)}"
-    alice = create_user(api_uow, login, "s3cret", OwnerSettings())
+    """It can't be used to list users: no pattern, prefix or case matches."""
+    subject = f"Alice-{new_id()}"
+    alice = user_for(
+        api_uow,
+        AuthenticatedIdentity(
+            ISSUER, subject, frozenset({"portled-user"}), "portled-swagger"
+        ),
+    )
+    candidates = [
+        (ISSUER, subject),
+        (ISSUER, subject.lower()),
+        (ISSUER, f"{subject[:-1]}_"),
+        (ISSUER, f"{subject[:6]}%"),
+        (f"{ISSUER}/", subject),
+        (ISSUER.upper(), subject),
+    ]
 
     with api_uow.system_transaction() as session:
         found = [
-            repository.find_user_id(session, candidate)
-            for candidate in (login, login.upper(), f"{login[:-1]}_", f"{login[:6]}%")
+            repository.find_user(session, issuer, candidate)
+            for issuer, candidate in candidates
         ]
 
-    assert found == [alice, None, None, None]
+    assert [user and user.user_id for user in found] == [alice] + [None] * 5
 
 
 def test_the_lookup_role_can_neither_create_objects_nor_read_whole_tables(
@@ -104,9 +115,9 @@ def test_the_lookup_role_can_neither_create_objects_nor_read_whole_tables(
             text(
                 "SELECT has_schema_privilege('portled_auth_lookup', 'portled', 'CREATE'),"
                 " has_table_privilege('portled_auth_lookup', 'portled.users', 'SELECT'),"
-                " has_table_privilege('portled_auth_lookup', 'portled.sessions', 'SELECT'),"
-                " has_table_privilege('portled_auth_lookup', 'portled.api_tokens', 'SELECT')"
+                " has_table_privilege("
+                "   'portled_auth_lookup', 'portled.owner_settings', 'SELECT')"
             )
         ).one()
 
-    assert tuple(privileges) == (False, False, False, False)
+    assert tuple(privileges) == (False, False, False)

@@ -19,9 +19,11 @@ A review finds the problems that matter, and backs each one with evidence. It is
 1. **Correctness.** Does it do what the step says? Trace one real input through the code. Look for wrong results, unhandled cases, off-by-one dates, lost `Decimal` precision, wrong transaction boundaries and races.
 2. **Spec and docs.** Behaviour, names, status codes and reason codes match the spec and `docs/`. A deviation is a finding unless the docs were updated in the same change.
 3. **Security and isolation.**
-   - The owner ID never comes from the client. Sessions come only from `owner_transaction` or `system_transaction`, and nothing else sets `app.owner_id`.
+   - The owner ID never comes from the client. It comes from the `CurrentUser` that `current_user_dependency` returns. Sessions come only from `owner_transaction` or `system_transaction`, and nothing else sets `app.owner_id`.
+   - Every new endpoint depends on `current_user_dependency`. No code outside `src/auth` reads a token, a claim or a Keycloak-specific field. No login form, password check, session, personal token or custom token issuance comes back without an ADR that supersedes ADR-0017.
+   - Token validation keeps its checks: an allowed asymmetric algorithm, the signature, `typ` `at+jwt`, the exact issuer, the audience, the times. Nothing trusts an unverified claim or takes a URL or algorithm from a token.
    - A new private table has `owner_id`, `UNIQUE (owner_id, id)` and composite foreign keys, and its migration calls `enable_owner_rls()` and `grant_runtime()`.
-   - No SQL is built from strings. Secrets are compared in constant time. No secrets, document text or model output reach the logs.
+   - No SQL is built from strings. Secrets are compared in constant time. No secrets, tokens, `Authorization` headers, document text or model output reach the logs.
 4. **Tests.**
    - Each Done when item has a test that would fail without the change.
    - Each test is in the right layer.

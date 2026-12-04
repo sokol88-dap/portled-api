@@ -4,6 +4,8 @@ names in docs/operations.md#observability."""
 import io
 import json
 import logging
+import subprocess
+import sys
 from collections.abc import Mapping
 from datetime import datetime, timedelta
 from uuid import UUID
@@ -38,7 +40,7 @@ def write_log(
     ("field", "value"),
     [
         pytest.param(
-            "Authorization", "Bearer plt_not-a-real-token", id="authorization"
+            "Authorization", "Bearer eyJnot-a-real-access-token", id="authorization"
         ),
         pytest.param("Cookie", "portled_session=not-a-real-session", id="cookie"),
         pytest.param(
@@ -47,11 +49,15 @@ def write_log(
             id="set-cookie",
         ),
         pytest.param("password", "not-a-real-password", id="password"),
-        pytest.param("token", "plt_not-a-real-token", id="token"),
+        pytest.param("token", "not-a-real-token", id="token"),
         pytest.param("secret", "not-a-real-secret", id="secret"),
         pytest.param("_csrf", "not-a-real-csrf-token", id="csrf-form-field"),
         pytest.param("X-CSRF-Token", "not-a-real-csrf-token", id="csrf-header"),
         pytest.param("api_key", "not-a-real-api-key", id="api-key"),
+        pytest.param("access_token", "eyJnot-a-real-token", id="access-token"),
+        pytest.param("refresh_token", "eyJnot-a-real-token", id="refresh-token"),
+        pytest.param("id_token", "eyJnot-a-real-token", id="id-token"),
+        pytest.param("client_secret", "not-a-real-secret", id="client-secret"),
     ],
 )
 def test_sensitive_field_is_redacted(field: str, value: str) -> None:
@@ -103,7 +109,7 @@ def test_field_names_match_without_regard_to_case() -> None:
     line = write_log(
         "request.received",
         extra={
-            "AUTHORIZATION": "Bearer plt_upper-case",
+            "AUTHORIZATION": "Bearer upper-case-token",
             "Password": "mixed-case",
         },
     )
@@ -164,3 +170,27 @@ def test_request_id_of_the_current_request_is_written() -> None:
         REQUEST_ID.reset(reset_token)
 
     assert json.loads(line)["request_id"] == request_id
+
+
+def test_a_process_logs_its_events_to_stdout_as_redacted_json() -> None:
+    """As uvicorn runs the API: a new process, whose root logger nothing has
+    configured yet (docs/operations.md#observability)."""
+    script = (
+        "import logging; from src.logging import log_as_json; log_as_json();"
+        " logging.getLogger('src.auth.dependencies').info('auth.token_rejected',"
+        " extra={'reason': 'expired', 'authorization': 'Bearer eyJnot-a-token'})"
+    )
+
+    result = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, check=True
+    )
+
+    [line] = result.stdout.splitlines()
+    fields = json.loads(line)
+    assert (fields["level"], fields["event"], fields["reason"]) == (
+        "INFO",
+        "auth.token_rejected",
+        "expired",
+    )
+    assert fields["authorization"] == REDACTED
+    assert "eyJnot-a-token" not in result.stdout + result.stderr

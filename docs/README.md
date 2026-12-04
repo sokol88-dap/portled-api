@@ -13,8 +13,8 @@ If a document here disagrees with the spec, the spec wins. Fix the document.
 
 | Stage | Scope | Status |
 |---|---|---|
-| 0. Foundation | Tooling, config, roles and baseline migration, test DB, app and readiness, Docker and Compose, CI | Not started |
-| 1. Identity and catalog | RLS, users, sign-in, tokens, institutions, accounts, assets, deposit terms, settings | Not started |
+| 0. Foundation | Tooling, config, roles and baseline migration, test DB, app and readiness, Docker and Compose, CI | Done: steps 0.1–0.7 merged |
+| 1. Identity and catalog | RLS, Keycloak and local users, access tokens, institutions, accounts, assets, deposit terms, settings | In progress: 1.1–1.4 done, authentication rebuilt on Keycloak ([ADR-0017](decisions/0017-keycloak-oidc-local-authorization.md)); 1.5–1.8 not started |
 | 2. Manual accounting | Ledger, transfers, lots, restrictions, snapshots, corrections, valuation | Not started |
 | 3. Documents | Intake, worker, readers, extraction, checks, matching, review, commit | Not started |
 | 4. Build and acceptance | Image hardening, Compose smoke test, A01–A15, evaluation, handoff | Not started |
@@ -28,11 +28,11 @@ Update this table when a stage's *Done when* checks pass in CI.
 | 1 | [development-plan.md](development-plan.md) | The ordered steps, what *done* means for each one, the acceptance matrix, demos, the handoff checklist and the open decisions |
 | 2 | [architecture.md](architecture.md) | Processes, module layout, layering, request lifecycle, and the trace of one transfer |
 | 3 | [data-model.md](data-model.md) | Tables, keys, row-level security, roles, grants, definer functions and the owner context |
-| 4 | [security.md](security.md) | Passwords, sessions, CSRF, tokens, rate limiting, isolation, logging, file privacy and the LLM posture |
+| 4 | [security.md](security.md) | Keycloak and access tokens, signing keys, local users and their lifecycle, revocation, isolation, logging, file privacy and the LLM posture |
 | 5 | [accounting.md](accounting.md) | Operation variants, transit, lots, availability, balances, corrections, concurrency, idempotency, valuation and worked examples |
 | 6 | [api.md](api.md) | Conventions, errors and reason codes, auth for each endpoint, examples, spec additions and OpenAPI |
 | 7 | [import-pipeline.md](import-pipeline.md) | Stages, leases, intake, readers, chunking, the PydanticAI agent, model configuration, checks, matching, review, commit and re-extraction |
-| 8 | [operations.md](operations.md) | Environment variables, Compose, upgrades, backups, the image, CI and model selection |
+| 8 | [operations.md](operations.md) | Environment variables, Compose, Keycloak (realm, people, tokens, production, troubleshooting), upgrades, backups, the image, CI, vulnerability scanning and model selection |
 | 9 | [testing.md](testing.md) | Test layers, database fixtures, running the tests, the A01–A15 matrix and the extraction evaluation |
 | 10 | [engineering-practices.md](engineering-practices.md) | How code is written and reviewed: Clean Code, SOLID, KISS, DRY, YAGNI, PEP 8, docstrings, type annotations, and which tool enforces each practice |
 | 11 | [build-prompts.md](build-prompts.md) | The prompt for each step, plus the ship, review, CI-fix and stage-gate prompts. The standing rules for every AI agent are in [`AGENTS.md`](../AGENTS.md), and the agent skills are in `.agents/skills/`. |
@@ -44,19 +44,20 @@ Update this table when a stage's *Done when* checks pass in CI.
 | [0001](decisions/0001-python-3-14.md) | Python 3.14 everywhere |
 | [0002](decisions/0002-sync-sqlalchemy.md) | Synchronous SQLAlchemy with psycopg 3 |
 | [0003](decisions/0003-uuidv7-ids.md) | UUIDv7 identifiers |
-| [0004](decisions/0004-rls-roles-and-definer-functions.md) | Row-level security, separate roles, SECURITY DEFINER lookups |
+| [0004](decisions/0004-rls-roles-and-definer-functions.md) | Row-level security, separate roles, SECURITY DEFINER lookups. Its lookups are `auth_find_identity` and `auth_list_users` since [0017](decisions/0017-keycloak-oidc-local-authorization.md). |
 | [0005](decisions/0005-derived-balances.md) | Balances are derived, not stored |
 | [0006](decisions/0006-holders-buckets-transit.md) | Holders, buckets, and a transit holder for each transfer |
 | [0007](decisions/0007-unsplit-lots-with-allocations.md) | Lots are never split; allocations move portions |
-| [0008](decisions/0008-db-backed-login-throttle.md) | Login rate limiting stored in PostgreSQL |
-| [0009](decisions/0009-hmac-csrf-tokens.md) | Stateless HMAC CSRF tokens |
+| [0008](decisions/0008-db-backed-login-throttle.md) | Login rate limiting stored in PostgreSQL. **Superseded** by [0017](decisions/0017-keycloak-oidc-local-authorization.md): Keycloak's brute-force protection. |
+| [0009](decisions/0009-hmac-csrf-tokens.md) | Stateless HMAC CSRF tokens. **Superseded** by [0017](decisions/0017-keycloak-oidc-local-authorization.md): the API has no cookies. |
 | [0010](decisions/0010-docling-tesseract-cpu-torch.md) | Docling with Tesseract OCR and CPU-only torch |
 | [0011](decisions/0011-file-then-row-intake.md) | Durable file first, then database rows |
 | [0012](decisions/0012-controlled-model-in-ci.md) | Controlled model responses in CI, real model run separately. Its `PORTLED_EXTRACTION_MODEL` is named `PORTLED_EXTRACTION__MODEL` since [0016](decisions/0016-settings-groups.md). |
 | [0013](decisions/0013-idempotency-in-write-transaction.md) | Idempotency keys inside the write transaction |
 | [0014](decisions/0014-modules-directly-in-src.md) | The modules sit directly in `src/`, which is the package |
-| [0015](decisions/0015-user-administration-lookups.md) | User administration through definer functions |
-| [0016](decisions/0016-settings-groups.md) | Settings of one concern form a group |
+| [0015](decisions/0015-user-administration-lookups.md) | User administration through definer functions. `users create` is gone and `users link` is new since [0017](decisions/0017-keycloak-oidc-local-authorization.md); `users list` still runs only as `portled_migrator`. |
+| [0016](decisions/0016-settings-groups.md) | Settings of one concern form a group. Its session, throttle and token groups are gone since [0017](decisions/0017-keycloak-oidc-local-authorization.md). |
+| [0017](decisions/0017-keycloak-oidc-local-authorization.md) | Keycloak as the identity provider, standard OpenID Connect, local token validation, and authorization inside Portled |
 
 **Writing a new ADR.** Copy the shape of an existing one: Status, Spec reference, Context, Decision, Consequences, and Alternatives considered where there were any. Give it the next number. Never rewrite an accepted ADR. Add a new one that supersedes it.
 
@@ -64,8 +65,11 @@ Update this table when a stage's *Done when* checks pass in CI.
 
 | Term | Meaning |
 |---|---|
-| **Owner** | A signed-in user. `users.id` is the `owner_id` that scopes every private row. |
-| **Owner context** | The transaction-local setting `app.owner_id`, set from the verified session or token, or from the trusted job record in the worker. Row policies compare every private row against it. |
+| **Identity** | A person or service at the identity provider, named by the pair (issuer, subject) of its access tokens. |
+| **Local user** | Portled's user of an identity, provisioned on its first request. `users.id` is the `owner_id` that scopes every private row. |
+| **Owner** | A signed-in local user. |
+| **Owner context** | The transaction-local setting `app.owner_id`, set from the local user of a validated access token, or from the trusted job record in the worker. Row policies compare every private row against it. |
+| **Access token** | A short-lived JWT from the identity provider (RFC 9068), sent as `Authorization: Bearer`. The API validates it locally. |
 | **Holder** | Where a quantity sits: either an account, or the transit holder of one specific transfer. |
 | **Bucket** | The stored availability class of a quantity: `available`, `blocked` or `in_transit`. Contractual and pension restrictions are derived, not stored. |
 | **Operation / revision** | An operation is one real-world event with a stable ID. A revision is an immutable version of its facts. Corrections add revisions. |

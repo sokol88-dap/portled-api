@@ -17,21 +17,79 @@ services:
     image: postgres:18.7-trixie@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
     environment:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?see .env.example}
-      # Read by the initdb script, which runs only on a new volume.
+      # Read by the initdb scripts, which run only on a new volume.
       PORTLED_DB_PASSWORD: ${PORTLED_DB_PASSWORD:?see .env.example}
+      KEYCLOAK_DB_PASSWORD: ${KEYCLOAK_DB_PASSWORD:?see .env.example}
     volumes:
       # PostgreSQL 18 keeps its data in a versioned directory below this path.
       # A volume at /var/lib/postgresql/data would not hold it.
       - pgdata:/var/lib/postgresql
       - ../postgres/initdb:/docker-entrypoint-initdb.d:ro
       - ../postgres/bootstrap-roles.sql:/opt/portled/bootstrap-roles.sql:ro
+      - ../postgres/bootstrap-keycloak.sql:/opt/portled/bootstrap-keycloak.sql:ro
     healthcheck:
       # Over TCP, because the server listens only on its socket while the initdb
-      # script runs. So the check passes once the roles exist.
+      # scripts run. So the check passes once the roles and databases exist.
       test: ["CMD", "pg_isready", "--host=127.0.0.1", "--username=postgres", "--dbname=portled"]
       interval: 2s
       timeout: 5s
       retries: 30
+    restart: unless-stopped
+
+  # The identity provider: an independent service with its own database and
+  # role in the same server (docs/operations.md#identity-provider). It runs in
+  # production mode: `start`, never `start-dev`.
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.8.2@sha256:7e66a96e4739239070aeaf72e4c5decf0f7f682cfc725b9f7ea2b336eaba38b3
+    # Imports deploy/keycloak/import/portled-realm.json when the realm doesn't
+    # exist yet. An existing realm is left as it is.
+    command: ["start", "--import-realm"]
+    environment:
+      KC_DB: postgres
+      KC_DB_URL_HOST: db
+      KC_DB_URL_DATABASE: keycloak
+      KC_DB_USERNAME: keycloak
+      KC_DB_PASSWORD: ${KEYCLOAK_DB_PASSWORD:?see .env.example}
+      # The one address browsers, the issuer of every token and the API's
+      # PORTLED_OIDC__ISSUER all use.
+      KC_HOSTNAME: ${KEYCLOAK_PUBLIC_URL:-http://localhost:8080}
+      # Requests from inside Compose, such as the API's discovery, get the
+      # backchannel endpoints at the address they used: keycloak:8080.
+      KC_HOSTNAME_BACKCHANNEL_DYNAMIC: "true"
+      # Plain HTTP, published on loopback only. In production a TLS proxy sits
+      # in front (docs/operations.md#keycloak-in-production).
+      KC_HTTP_ENABLED: "true"
+      KC_HEALTH_ENABLED: "true"
+      # One node. A cluster needs the distributed cache.
+      KC_CACHE: local
+      # A temporary administrator, made on the first start only. Make a
+      # permanent one, then delete it (docs/operations.md#first-administrator).
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:?see .env.example}
+      # Read by the realm import, for the documentation client's redirect URI.
+      PORTLED_PUBLIC_URL: ${PORTLED_PUBLIC_URL:-http://127.0.0.1:8000}
+    volumes:
+      - ../keycloak/import:/opt/keycloak/data/import:ro
+    ports:
+      - "127.0.0.1:8080:8080"
+    healthcheck:
+      # The image has no curl. The management interface, on 9000, is never
+      # published. Only the status line counts: a 503 for an overall DOWN can
+      # still list single checks that are UP. $$ keeps Compose from expanding
+      # the shell's variable.
+      test:
+        - CMD
+        - bash
+        - -c
+        - 'exec 3<>/dev/tcp/127.0.0.1/9000 && printf ''GET /health/ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n'' >&3 && IFS= read -r status <&3 && [[ $$status == "HTTP/1."?" 200 "* ]]'
+      interval: 5s
+      timeout: 5s
+      retries: 60
+      start_period: 20s
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
 
   migrate:
     <<: *app
@@ -48,17 +106,22 @@ services:
     environment:
       PORTLED_DATABASE__USER: portled_api
       PORTLED_DATABASE__PASSWORD: ${PORTLED_DB_PASSWORD:?see .env.example}
-      PORTLED_SECRET_KEY: ${PORTLED_SECRET_KEY:?see .env.example}
-      # Optional. An empty value leaves the API's default.
+      # The issuer every access token names. The API reads the provider's
+      # discovery document at the service name instead, inside Compose's network
+      # (docs/operations.md#identity-provider). It never waits for Keycloak to
+      # start: the keys are fetched on the first request that needs them.
+      PORTLED_OIDC__ISSUER: ${KEYCLOAK_PUBLIC_URL:-http://localhost:8080}/realms/portled
+      PORTLED_OIDC__DISCOVERY_URL: http://keycloak:8080/realms/portled/.well-known/openid-configuration
+      # Optional. An empty value leaves the API's default
+      # (docs/operations.md#environment-variables).
       PORTLED_PUBLIC_URL: ${PORTLED_PUBLIC_URL:-}
-      PORTLED_TRUSTED_PROXIES: ${PORTLED_TRUSTED_PROXIES:-}
-      PORTLED_SESSION__TTL_SECONDS: ${PORTLED_SESSION__TTL_SECONDS:-}
-      PORTLED_SESSION__IDLE_SECONDS: ${PORTLED_SESSION__IDLE_SECONDS:-}
-      PORTLED_LOGIN_THROTTLE__MAX_FAILURES_PER_LOGIN: ${PORTLED_LOGIN_THROTTLE__MAX_FAILURES_PER_LOGIN:-}
-      PORTLED_LOGIN_THROTTLE__MAX_FAILURES_PER_IP: ${PORTLED_LOGIN_THROTTLE__MAX_FAILURES_PER_IP:-}
-      PORTLED_LOGIN_THROTTLE__WINDOW_SECONDS: ${PORTLED_LOGIN_THROTTLE__WINDOW_SECONDS:-}
-      PORTLED_TOKEN__DEFAULT_TTL_DAYS: ${PORTLED_TOKEN__DEFAULT_TTL_DAYS:-}
-      PORTLED_TOKEN__MAX_TTL_DAYS: ${PORTLED_TOKEN__MAX_TTL_DAYS:-}
+      PORTLED_OIDC__AUDIENCE: ${PORTLED_OIDC__AUDIENCE:-}
+      PORTLED_OIDC__ALGORITHMS: ${PORTLED_OIDC__ALGORITHMS:-}
+      PORTLED_OIDC__REQUIRED_ROLE: ${PORTLED_OIDC__REQUIRED_ROLE:-}
+      PORTLED_OIDC__USER_CLIENTS: ${PORTLED_OIDC__USER_CLIENTS:-}
+      PORTLED_OIDC__JWKS_CACHE_SECONDS: ${PORTLED_OIDC__JWKS_CACHE_SECONDS:-}
+      PORTLED_OIDC__HTTP_TIMEOUT_SECONDS: ${PORTLED_OIDC__HTTP_TIMEOUT_SECONDS:-}
+      PORTLED_OIDC__SWAGGER_CLIENT_ID: ${PORTLED_OIDC__SWAGGER_CLIENT_ID:-}
     volumes:
       - originals:/var/lib/portled/files
     ports:
@@ -66,6 +129,7 @@ services:
     depends_on:
       migrate:
         condition: service_completed_successfully
+    restart: unless-stopped
 
   worker:
     <<: *app
@@ -78,6 +142,7 @@ services:
     depends_on:
       migrate:
         condition: service_completed_successfully
+    restart: unless-stopped
 
 volumes:
   pgdata:

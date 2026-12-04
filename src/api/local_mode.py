@@ -1,5 +1,5 @@
 """Local HTTP mode serves only loopback host names
-(docs/security.md#sessions-and-cookies)."""
+(docs/security.md#local-http-mode)."""
 
 import re
 from http import HTTPStatus

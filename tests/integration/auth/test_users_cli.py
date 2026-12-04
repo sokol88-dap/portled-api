@@ -1,35 +1,34 @@
-"""``portfolio-ledger users``: create and disable run as ``portled_api``, list as
-``portled_migrator``, against real PostgreSQL (docs/security.md#passwords,
-docs/operations.md#managing-users).
+"""``portfolio-ledger users``: disable and link run as ``portled_api``, list as
+``portled_migrator``, against real PostgreSQL (docs/operations.md#managing-users).
 
-The password goes in on stdin, the path a script takes when stdin isn't a
-terminal. It never goes in argv.
+People and their credentials live in the identity provider. These commands act
+on the local users that identities sign in as.
 """
 
-import secrets
+from datetime import datetime
 from typing import TYPE_CHECKING
 
 import pytest
-from argon2 import PasswordHasher
-from sqlalchemy import Row, select
+from sqlalchemy import select
 from typer.testing import CliRunner, Result
 
-from src.auth import repository
+from src.auth.identity import AuthenticatedIdentity
+from src.auth.service import AccountDisabled, user_for
 from src.auth.tables import users
-from src.catalog.tables import owner_settings
 from src.cli.main import app
-from src.common.ids import OwnerId
+from src.common.ids import OwnerId, new_id
 from src.db.uow import UnitOfWork
 
 if TYPE_CHECKING:
     from conftest import WorkerDatabase
 
-PASSWORD = "correct horse battery staple"
+ISSUER = "https://identity.example/realms/portled"
+ROLES = frozenset({"portled-user"})
 
 
-def database_env(worker_database: WorkerDatabase, role: str) -> dict[str, str]:
+def cli_env(worker_database: WorkerDatabase, role: str) -> dict[str, str]:
     """The variables the CLI reads in a container that signs in as ``role``,
-    aimed at this worker's database."""
+    aimed at this worker's database and the provider at ``ISSUER``."""
     database = worker_database.settings_for(role)
     return {
         "PORTLED_DATABASE__HOST": database.host,
@@ -37,253 +36,168 @@ def database_env(worker_database: WorkerDatabase, role: str) -> dict[str, str]:
         "PORTLED_DATABASE__NAME": database.name,
         "PORTLED_DATABASE__USER": database.user,
         "PORTLED_DATABASE__PASSWORD": database.password.get_secret_value(),
+        "PORTLED_OIDC__ISSUER": ISSUER,
     }
 
 
 @pytest.fixture
-def cli_env(worker_database: WorkerDatabase) -> dict[str, str]:
+def api_env(worker_database: WorkerDatabase) -> dict[str, str]:
     """As in the ``api`` container."""
-    return database_env(worker_database, "portled_api")
+    return cli_env(worker_database, "portled_api")
 
 
 @pytest.fixture
 def migrator_env(worker_database: WorkerDatabase) -> dict[str, str]:
     """As in the ``migrate`` container."""
-    return database_env(worker_database, "portled_migrator")
+    return cli_env(worker_database, "portled_migrator")
 
 
-@pytest.fixture
-def login() -> str:
-    return f"alice-{secrets.token_hex(4)}"
+def run(env: dict[str, str], *args: str) -> Result:
+    return CliRunner().invoke(app, ["users", *args], env=env)
 
 
-def run(env: dict[str, str], *args: str, stdin: str = "") -> Result:
-    return CliRunner().invoke(app, ["users", *args], input=stdin, env=env)
+def identity(subject: str, issuer: str = ISSUER) -> AuthenticatedIdentity:
+    return AuthenticatedIdentity(issuer, subject, ROLES, "portled-swagger")
 
 
-def create(env: dict[str, str], login: str, *options: str) -> Result:
-    return run(env, "create", login, *options, stdin=f"{PASSWORD}\n")
+def new_subject() -> str:
+    return f"subject-{new_id()}"
 
 
-def owner_of(api_uow: UnitOfWork, login: str) -> OwnerId:
-    with api_uow.system_transaction() as session:
-        owner = repository.find_user_id(session, login)
-    assert owner is not None
-    return owner
+def disabled_at(uow: UnitOfWork, owner: OwnerId) -> datetime | None:
+    with uow.owner_transaction(owner) as session:
+        moment: datetime | None = session.scalar(select(users.c.disabled_at))
+    return moment
 
 
-def stored_user(api_uow: UnitOfWork, login: str) -> Row[tuple[object, ...]]:
-    with api_uow.owner_transaction(owner_of(api_uow, login)) as session:
-        return session.execute(select(users)).one()
-
-
-def stored_settings(api_uow: UnitOfWork, login: str) -> tuple[object, ...]:
-    with api_uow.owner_transaction(owner_of(api_uow, login)) as session:
-        row = session.execute(
-            select(
-                owner_settings.c.display_currency,
-                owner_settings.c.goal_currency,
-                owner_settings.c.spending_currency,
-                owner_settings.c.spending_country,
-            )
-        ).one()
-    return tuple(row)
-
-
-# users create
-
-
-def test_create_reports_the_normalized_login(
-    cli_env: dict[str, str], login: str
+def test_list_shows_each_user_with_its_identity_and_status(
+    migrator_env: dict[str, str], api_uow: UnitOfWork
 ) -> None:
-    result = create(cli_env, f"  {login.upper()} ")
-
-    assert result.exit_code == 0
-    assert result.output == f"Created user {login}.\n"
-
-
-def test_create_stores_the_login_its_normalized_form_and_an_argon2id_hash(
-    cli_env: dict[str, str], api_uow: UnitOfWork, login: str
-) -> None:
-    create(cli_env, login.upper())
-
-    user = stored_user(api_uow, login)
-    assert (user.login, user.login_normalized, user.status) == (
-        login.upper(),
-        login,
-        "active",
-    )
-    assert user.disabled_at is None
-    assert user.password_hash.startswith("$argon2id$")
-    assert PasswordHasher().verify(user.password_hash, PASSWORD)
-
-
-def test_create_never_echoes_the_password(cli_env: dict[str, str], login: str) -> None:
-    result = create(cli_env, login)
-
-    assert PASSWORD not in result.output
-
-
-def test_create_gives_the_owner_usd_settings_by_default(
-    cli_env: dict[str, str], api_uow: UnitOfWork, login: str
-) -> None:
-    create(cli_env, login)
-
-    assert stored_settings(api_uow, login) == ("USD", "USD", None, None)
-
-
-def test_create_stores_the_currencies_and_country_given(
-    cli_env: dict[str, str], api_uow: UnitOfWork, login: str
-) -> None:
-    create(
-        cli_env,
-        login,
-        "--display-currency=EUR",
-        "--goal-currency=GEL",
-        "--spending-currency=GEL",
-        "--spending-country=GE",
-    )
-
-    assert stored_settings(api_uow, login) == ("EUR", "GEL", "GEL", "GE")
-
-
-def test_a_login_that_normalizes_to_a_taken_one_is_rejected_as_a_duplicate(
-    cli_env: dict[str, str], api_uow: UnitOfWork, login: str
-) -> None:
-    create(cli_env, login)
-    first = owner_of(api_uow, login)
-
-    result = create(cli_env, login.capitalize())
-
-    assert result.exit_code == 1
-    assert result.output == f"Error: the login {login} is taken.\n"
-    assert owner_of(api_uow, login) == first
-
-
-def test_an_invalid_login_is_rejected(cli_env: dict[str, str]) -> None:
-    result = create(cli_env, "al")
-
-    assert result.exit_code == 1
-    assert result.output == (
-        "Error: 'al' is not a valid login. After normalisation a login has 3 to 64"
-        " characters from a-z, 0-9, '.', '_' and '-'.\n"
-    )
-
-
-def test_an_empty_password_is_rejected(cli_env: dict[str, str], login: str) -> None:
-    result = run(cli_env, "create", login, stdin="\n")
-
-    assert result.exit_code == 1
-    assert result.output == "Error: the password must not be empty.\n"
-
-
-def test_a_password_longer_than_sign_in_takes_is_rejected(
-    cli_env: dict[str, str], login: str
-) -> None:
-    result = run(cli_env, "create", login, stdin=f"{'x' * 1025}\n")
-
-    assert result.exit_code == 1
-    assert result.output == (
-        "Error: the password must not be longer than 1024 characters.\n"
-    )
-
-
-@pytest.mark.parametrize(
-    "options, codes",
-    [
-        (["--display-currency=usd"], "usd"),
-        (["--spending-country=XX"], "XX"),
-        (
-            ["--goal-currency=ABC", "--spending-currency=GEL", "--spending-country=XX"],
-            "ABC, XX",
-        ),
-        (["--display-currency=GE", "--spending-country=GE"], "GE"),
-    ],
-    ids=[
-        "lowercase-currency",
-        "unknown-country",
-        "only-the-unknown-ones",
-        "country-code-as-currency",
-    ],
-)
-def test_codes_missing_from_the_iso_lists_are_named_and_rejected(
-    cli_env: dict[str, str], login: str, options: list[str], codes: str
-) -> None:
-    result = create(cli_env, login, *options)
-
-    assert result.exit_code == 1
-    assert result.output == (
-        f"Error: not in the ISO 4217 currency or ISO 3166-1 country list: {codes}.\n"
-    )
-    assert run(cli_env, "disable", login).exit_code == 1
-
-
-# users disable
-
-
-def test_disable_marks_the_user_disabled(
-    cli_env: dict[str, str], api_uow: UnitOfWork, login: str
-) -> None:
-    create(cli_env, login)
-
-    result = run(cli_env, "disable", login.upper())
-
-    assert result.exit_code == 0
-    assert result.output == f"Disabled user {login}.\n"
-    user = stored_user(api_uow, login)
-    assert user.status == "disabled"
-    assert user.disabled_at is not None
-
-
-def test_disabling_a_disabled_user_keeps_the_first_disabled_at(
-    cli_env: dict[str, str], api_uow: UnitOfWork, login: str
-) -> None:
-    create(cli_env, login)
-    run(cli_env, "disable", login)
-    first = stored_user(api_uow, login).disabled_at
-
-    result = run(cli_env, "disable", login)
-
-    assert result.exit_code == 0
-    assert stored_user(api_uow, login).disabled_at == first
-
-
-def test_disabling_an_unknown_login_fails(cli_env: dict[str, str], login: str) -> None:
-    result = run(cli_env, "disable", login)
-
-    assert result.exit_code == 1
-    assert result.output == f"Error: no user has the login {login}.\n"
-
-
-# users list
-
-
-def test_list_shows_each_user_with_its_status_and_no_password_hash(
-    cli_env: dict[str, str], migrator_env: dict[str, str], login: str
-) -> None:
-    disabled = f"boris-{secrets.token_hex(4)}"
-    create(cli_env, login)
-    create(cli_env, disabled)
-    run(cli_env, "disable", disabled)
+    subject = new_subject()
+    owner = user_for(api_uow, identity(subject))
 
     result = run(migrator_env, "list")
 
-    assert result.exit_code == 0
+    assert result.exit_code == 0, result.output
     lines = result.output.splitlines()
-    assert lines[0] == "login\tstatus\tcreated_at\tdisabled_at"
-    rows = {line.split("\t")[0]: line.split("\t")[1:] for line in lines[1:]}
-    assert rows[login][0] == "active"
-    assert rows[login][2] == ""
-    assert rows[disabled][0] == "disabled"
-    assert rows[disabled][2] != ""
-    assert "$argon2" not in result.output
+    assert lines[0] == (
+        "id\tissuer\tsubject\tlegacy_login\tstatus\tcreated_at\tdisabled_at"
+    )
+    [line] = [line for line in lines if line.startswith(str(owner))]
+    fields = line.split("\t")
+    assert fields[:5] == [str(owner), ISSUER, subject, "", "active"]
+    assert fields[5].endswith("+00:00")
+    assert fields[6] == ""
 
 
-def test_list_is_refused_to_portled_api(cli_env: dict[str, str]) -> None:
-    result = run(cli_env, "list")
+def test_list_refuses_to_run_as_the_api_role(api_env: dict[str, str]) -> None:
+    result = run(api_env, "list")
 
     assert result.exit_code == 1
-    assert result.output == (
-        "Error: only portled_migrator may list users."
-        " Run users list in the migrate service.\n"
-    )
+    assert "only portled_migrator may list users" in result.output
+
+
+def test_disable_ends_the_users_access_at_its_next_request(
+    api_env: dict[str, str], api_uow: UnitOfWork
+) -> None:
+    subject = new_subject()
+    user_for(api_uow, identity(subject))
+
+    result = run(api_env, "disable", subject)
+
+    assert result.exit_code == 0, result.output
+    assert result.output == f"Disabled the user of {subject}.\n"
+    with pytest.raises(AccountDisabled):
+        user_for(api_uow, identity(subject))
+
+
+def test_disabling_twice_keeps_the_first_time(
+    api_env: dict[str, str], api_uow: UnitOfWork
+) -> None:
+    subject = new_subject()
+    owner = user_for(api_uow, identity(subject))
+    run(api_env, "disable", subject)
+    first = disabled_at(api_uow, owner)
+
+    again = run(api_env, "disable", subject)
+
+    assert again.exit_code == 0
+    assert first is not None
+    assert disabled_at(api_uow, owner) == first
+
+
+def test_disable_names_only_identities_of_the_configured_issuer(
+    api_env: dict[str, str], api_uow: UnitOfWork
+) -> None:
+    subject = new_subject()
+    user_for(api_uow, identity(subject))
+    elsewhere = user_for(api_uow, identity(subject, issuer=f"{ISSUER}-b"))
+
+    run(api_env, "disable", subject)
+
+    assert disabled_at(api_uow, elsewhere) is None
+
+
+def test_disable_of_an_unknown_identity_fails(api_env: dict[str, str]) -> None:
+    subject = new_subject()
+
+    result = run(api_env, "disable", subject)
+
+    assert result.exit_code == 1
+    assert f"Error: no user has the identity {subject}." in result.output
+
+
+def test_link_makes_another_identity_sign_in_as_an_existing_user(
+    api_env: dict[str, str], api_uow: UnitOfWork
+) -> None:
+    """As when an identity was deleted from the provider and made again, and
+    its owner's data must stay theirs (docs/operations.md#linking-an-identity)."""
+    old_subject, new = new_subject(), new_subject()
+    owner = user_for(api_uow, identity(old_subject))
+
+    result = run(api_env, "link", str(owner), new)
+
+    assert result.exit_code == 0, result.output
+    assert result.output == f"Linked user {owner} to {new}.\n"
+    assert user_for(api_uow, identity(new)) == owner
+    # The old identity no longer reaches the data: it would get a user of its own.
+    assert user_for(api_uow, identity(old_subject)) != owner
+
+
+def test_link_to_an_identity_that_another_user_has_fails(
+    api_env: dict[str, str], api_uow: UnitOfWork
+) -> None:
+    taken = new_subject()
+    user_for(api_uow, identity(taken))
+    other = user_for(api_uow, identity(new_subject()))
+
+    result = run(api_env, "link", str(other), taken)
+
+    assert result.exit_code == 1
+    assert f"Error: the identity {taken} belongs to another user." in result.output
+
+
+def test_link_of_an_unknown_user_fails(api_env: dict[str, str]) -> None:
+    unknown = new_id()
+
+    result = run(api_env, "link", str(unknown), new_subject())
+
+    assert result.exit_code == 1
+    assert f"Error: no user has the ID {unknown}." in result.output
+
+
+@pytest.mark.parametrize(
+    "subject", ["", "x" * 256, "alice\nboris"], ids=["empty", "too-long", "line-break"]
+)
+def test_link_to_a_subject_no_token_could_carry_fails_and_keeps_the_identity(
+    api_env: dict[str, str], api_uow: UnitOfWork, subject: str
+) -> None:
+    """As when a shell variable holding the subject is empty."""
+    kept = new_subject()
+    owner = user_for(api_uow, identity(kept))
+
+    result = run(api_env, "link", str(owner), subject)
+
+    assert result.exit_code == 1
+    assert "is not a valid subject" in result.output
+    assert user_for(api_uow, identity(kept)) == owner

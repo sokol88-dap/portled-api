@@ -9,14 +9,11 @@ license-files = ["LICENSE"]
 requires-python = ">=3.14,<3.15"
 dependencies = [
     "alembic==1.20.1",
-    "argon2-cffi==25.1.0",
     "fastapi==0.165.0",
     "psycopg[binary]==3.3.9",
     "pydantic==2.14.4",
-    # The version pydantic 2.14.4 requires. Move both together.
-    "pydantic-core==2.50.5",
     "pydantic-settings==2.16.3",
-    "python-multipart==0.0.34",
+    "pyjwt[crypto]==2.15.1",
     "sqlalchemy==2.1.9",
     "typer==0.29.3",
     "uvicorn==0.55.0",
@@ -29,6 +26,7 @@ document-import-worker = "src.worker.main:main"
 [dependency-groups]
 dev = [
     "coverage==7.18.0",
+    "cryptography==51.0.0",
     "httpx2==2.17.0",
     "mypy==2.4.1",
     "pyright[nodejs]==1.1.414",

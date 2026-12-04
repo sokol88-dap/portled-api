@@ -4,19 +4,23 @@ This document describes how the service is put together: its processes, its modu
 
 ## Runtime processes
 
-Every process runs from **one Docker image**. They differ only in the command they start with.
+Every Portled process runs from **one Docker image**. They differ only in the command they start with. Keycloak, the identity provider, is a separate service with its own image and database ([ADR-0017](decisions/0017-keycloak-oidc-local-authorization.md)).
 
 | Process | Command | Database role | Responsibility |
 |---|---|---|---|
 | `migrate` (one-shot) | `alembic upgrade head` | `portled_migrator` | Creates and upgrades the schema, the row policies, the functions and the grants. |
-| `api` | `uvicorn src.api.app:create_app --factory --host 0.0.0.0 --port 8000 --no-proxy-headers` | `portled_api` | Serves the HTTP API, `/login` and `/health/ready`. Accepts uploads, records review decisions, commits imports. |
+| `api` | `uvicorn src.api.app:create_app --factory --host 0.0.0.0 --port 8000 --no-proxy-headers` | `portled_api` | Serves the HTTP API, `/docs` and `/health/ready`. Validates access tokens locally and provisions local users. Accepts uploads, records review decisions, commits imports. |
 | `worker` | `document-import-worker` | `portled_worker` | Claims import jobs. Reads, extracts, checks and matches documents, then saves drafts. Never posts to the ledger. |
-| CLI | `portfolio-ledger …` | `portled_api`; `portled_migrator` for `users list` | Runs admin tasks: `users create`, `users disable`, `users list`, `files sweep-orphans` and `db check`. `users list` runs in the `migrate` service ([ADR-0015](decisions/0015-user-administration-lookups.md)). |
+| CLI | `portfolio-ledger …` | `portled_api`; `portled_migrator` for `users list` | Runs admin tasks: `users list`, `users disable`, `users link`, `files sweep-orphans` and `db check`. `users list` runs in the `migrate` service ([ADR-0015](decisions/0015-user-administration-lookups.md)). |
+| `keycloak` | `start --import-realm` | its own role `keycloak`, in database `keycloak` | Signs people in and issues tokens. Keeps every credential, session and token. Imports `deploy/keycloak/import/portled-realm.json` when the realm doesn't exist. |
 
 ```mermaid
 flowchart LR
-    B["Browser or API client"] -->|"HTTPS (or loopback HTTP)"| API["api<br/>FastAPI"]
-    API -->|"portled_api role"| DB[("PostgreSQL 18")]
+    B["Browser or API client"] -->|"OIDC sign-in: code flow + PKCE,<br/>device grant"| KC["keycloak<br/>identity provider"]
+    B -->|"HTTPS (or loopback HTTP)<br/>Bearer access token"| API["api<br/>FastAPI"]
+    API -.->|"discovery and JWKS,<br/>cached; never per request"| KC
+    KC -->|"keycloak role"| KDB[("database keycloak")]
+    API -->|"portled_api role"| DB[("PostgreSQL 18<br/>database portled")]
     API -->|"write and read originals"| FS[("originals volume")]
     W["worker<br/>document-import-worker"] -->|"portled_worker role"| DB
     W -->|"read originals"| FS
@@ -25,7 +29,7 @@ flowchart LR
     ADM["Administrator"] -->|"docker compose exec api portfolio-ledger"| API
 ```
 
-PostgreSQL holds all of the state that the API and the worker coordinate through: jobs, leases, draft revisions and progress. There is no message broker.
+PostgreSQL holds all of the state that the API and the worker coordinate through: jobs, leases, draft revisions and progress. There is no message broker. Keycloak's database lives on the same server but is a separate database with its own role, which the portled roles cannot reach ([data-model.md](data-model.md#roles-bootstrap-and-grants)).
 
 ## Source layout
 
@@ -38,7 +42,7 @@ src/
   logging.py       JSON formatter + redaction filter
   db/              engine per role, unit of work (owner_transaction / system_transaction), declarative base
   migrations/      Alembic env, versions, helpers (enable_owner_rls, grants)
-  auth/            passwords, sessions, tokens, CSRF, rate limiting, login page, identity dependencies
+  auth/            access-token validation, signing keys (discovery + JWKS), the current-user dependency, local users
   catalog/         institutions, accounts, assets, deposit terms, owner settings
     core/          PURE: owner settings, terms in effect, maturity
   ledger/          operations, movements, lots, balance snapshots, corrections, idempotency
@@ -50,7 +54,7 @@ src/
     core/          PURE (pydantic allowed): DocumentDraft, checks, conventions, reconciliation, matching, rediff, stages, chunking
     readers/       csv, xlsx, xls, pdf (Docling)
     extraction/    PydanticAI agent, tools, versioned instructions, controlled model
-  api/             app factory, error envelope, JSON bodies read after the identity check, pagination, owner-override guard, OpenAPI, health
+  api/             app factory, error envelope, pagination, owner-override guard, OpenAPI and its sign-in, health
   worker/          worker loop, signals, housekeeping
   cli/             Typer commands
 ```
@@ -93,7 +97,7 @@ It also rejects float literals and `float(...)` calls ([coding conventions](#cod
 
 The same test enforces three more rules:
 - Only `db/uow.py` opens sessions or names `app.owner_id` ([data-model.md](data-model.md#owner-context-per-transaction)).
-- The pre-authentication lookup functions (`auth_find_login`, `auth_resolve_session`, `auth_resolve_token`) are referenced only in `auth/repository.py`.
+- The pre-authentication lookup functions (`auth_find_identity`, `auth_list_users`) are referenced only in `auth/repository.py`.
 - The worker claim function `claim_import_job` is referenced only in `imports/jobs.py`.
 
 ## Request lifecycle
@@ -103,13 +107,16 @@ sequenceDiagram
     participant C as Client
     participant R as routes.py
     participant D as auth.dependencies
+    participant K as SigningKeys (cache)
     participant S as service.py
     participant U as UnitOfWork
     participant PG as PostgreSQL
-    C->>R: POST /api/v1/operations (Bearer or cookie + CSRF)
-    R->>D: resolve_identity()
-    D->>PG: auth_resolve_token(digest, now) [SECURITY DEFINER]
-    PG-->>D: owner_id
+    C->>R: POST /api/v1/operations (Authorization: Bearer access token)
+    R->>D: current_user()
+    D->>K: key(kid) - from memory; discovery + JWKS only when stale or unknown
+    D->>D: verify signature, typ, iss, aud, exp; require the portled-user role
+    D->>PG: auth_find_identity(iss, sub) [SECURITY DEFINER]
+    PG-->>D: owner_id, status (or provision the user on first use)
     R->>R: owner-override guard, parse discriminated union
     R->>S: create_operation(identity, command, idempotency_key)
     S->>U: owner_transaction(owner_id)
@@ -121,7 +128,7 @@ sequenceDiagram
 ```
 
 The rules this lifecycle follows:
-- **Identity first.** Every financial endpoint depends on `Identity` (`auth/identity.py`). An identity is a `SessionIdentity`, from the session cookie, or a `TokenIdentity`, from a Bearer token: its type is the kind of credential. Both hold `owner_id` and `login`. Only a `SessionIdentity` holds `session_id`, which derives the CSRF token and is what sign-out ends. Session-only endpoints accept only a `SessionIdentity` ([security.md](security.md#identity-resolution)).
+- **Identity first.** Every financial endpoint depends on the dependency that `auth/dependencies.py::current_user_dependency` builds, and receives a `CurrentUser` (`auth/identity.py`): the local `owner_id` and the `AuthenticatedIdentity` of the token. Services and repositories receive the `owner_id`, never a token or a claim ([security.md](security.md#identity-and-access)).
 - **Owner context.** It is set once per transaction, with `set_config(..., true)`, which lasts only until the transaction ends ([data-model.md](data-model.md#owner-context-per-transaction)).
 - **Who owns the transaction.**
   - Services open it.
@@ -168,7 +175,8 @@ Narrow interfaces exist only where the implementation really varies ([spec §7](
 |---|---|---|
 | `OriginalFileStore` | `imports/files.py` | `LocalFileStore` (a volume namespaced by owner). An object store can be added later. |
 | Extraction model | `imports/extraction/agent.py` | Any PydanticAI model string from `PORTLED_EXTRACTION__MODEL` (default `anthropic:claude-opus-5-5`), or `controlled` for CI ([ADR-0012](decisions/0012-controlled-model-in-ci.md)). |
-| `Clock` | `common/clock.py` | `SystemClock`, and `FixedClock` for tests (token expiry, leases, rate-limit windows). |
+| `Clock` | `common/clock.py` | `SystemClock`, and `FixedClock` for tests (the signing keys' cache, leases). |
+| Identity provider | `auth/signing_keys.py`, `auth/access_tokens.py` | Any OpenID Connect provider that issues RFC 9068 access tokens: its issuer, audience and algorithms are settings, `PORTLED_OIDC__*`. Keycloak in Compose. |
 
 Readers are chosen by format, through a small registry. They are plain functions, not plugins.
 
@@ -186,4 +194,4 @@ Readers are chosen by format, through a small registry. They are plain functions
 
 ## Configuration overview
 
-All settings come from environment variables prefixed with `PORTLED_`. Each process reads its own settings class, and signs in as its own database role. In Compose the three login roles share one password ([operations.md](operations.md#environment-variables)). Provider credentials such as `ANTHROPIC_API_KEY` are configured outside the image. The full list is in [operations.md](operations.md#environment-variables).
+All settings come from environment variables prefixed with `PORTLED_`. Each process reads its own settings class, and signs in as its own database role. The API and the CLI also read the identity provider's settings, `PORTLED_OIDC__*`. In Compose the three login roles share one password ([operations.md](operations.md#environment-variables)). Provider credentials such as `ANTHROPIC_API_KEY` are configured outside the image. The full list is in [operations.md](operations.md#environment-variables).
