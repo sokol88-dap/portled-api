@@ -17,7 +17,8 @@ ACCESS_TOKEN: list[dict[str, list[str]]] = [{"oidc": []}, {"bearerToken": []}]
 
 # The error statuses each operation documents. Every /api/v1 operation can answer
 # 422, because the owner guard refuses an owner_id in the query string. 404 means
-# a record, or one a command refers to, is missing or another owner's.
+# a record, or one a command refers to, is missing or another owner's. 409 means
+# an asset identifier sent is already another asset's.
 AUTHENTICATED = ["401", "403", "422", "503"]
 ABOUT_A_RECORD = ["401", "403", "404", "422", "503"]
 ERROR_STATUSES = {
@@ -30,6 +31,10 @@ ERROR_STATUSES = {
     "POST /api/v1/accounts": ABOUT_A_RECORD,
     "GET /api/v1/accounts/{account_id}": ABOUT_A_RECORD,
     "PATCH /api/v1/accounts/{account_id}": ABOUT_A_RECORD,
+    "GET /api/v1/assets": AUTHENTICATED,
+    "POST /api/v1/assets": ["401", "403", "409", "422", "503"],
+    "GET /api/v1/assets/{asset_id}": ABOUT_A_RECORD,
+    "PATCH /api/v1/assets/{asset_id}": ["401", "403", "404", "409", "422", "503"],
 }
 
 

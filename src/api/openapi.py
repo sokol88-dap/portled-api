@@ -29,6 +29,10 @@ _ERROR_DESCRIPTIONS = {
         "not_found: the record, or one the request refers to, is missing or"
         " belongs to another owner."
     ),
+    HTTPStatus.CONFLICT: (
+        "asset_identifier_exists: an identifier sent is already another asset's."
+        " asset_id names that asset."
+    ),
     HTTPStatus.UNPROCESSABLE_CONTENT: (
         "validation_error: fields lists each invalid field and its reason."
     ),

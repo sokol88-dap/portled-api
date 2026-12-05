@@ -77,6 +77,27 @@ def test_the_list_filters_by_country_and_type(
     assert [institution["name"] for institution in response.json()] == expected
 
 
+@pytest.mark.parametrize(
+    ("query", "field"),
+    [
+        ({"country": "XX"}, {"path": "country", "reason": "unknown_country"}),
+        ({"country": "ge"}, {"path": "country", "reason": "string_pattern_mismatch"}),
+        ({"typ": "bank"}, {"path": "typ", "reason": "extra_forbidden"}),
+    ],
+    ids=["unknown-country", "lowercase-country", "unknown-filter"],
+)
+def test_an_invalid_filter_is_refused(
+    client: TestClient,
+    alice: dict[str, str],
+    bank_a: str,
+    query: dict[str, str],
+    field: dict[str, str],
+) -> None:
+    response = client.get(INSTITUTIONS, params=query, headers=alice)
+
+    assert invalid_fields(response) == (422, [field])
+
+
 def test_a_change_sets_only_the_fields_sent_and_keeps_the_id(
     client: TestClient, alice: dict[str, str], bank_a: str
 ) -> None:
@@ -123,6 +144,10 @@ def test_a_change_cannot_clear_a_field(
         ),
         ({**BANK_A, "type": "casino"}, {"path": "type", "reason": "literal_error"}),
         ({**BANK_A, "name": ""}, {"path": "name", "reason": "string_too_short"}),
+        (
+            {**BANK_A, "name": "Bank\u0000A"},
+            {"path": "name", "reason": "string_pattern_mismatch"},
+        ),
         ({"name": "Bank A", "type": "bank"}, {"path": "country", "reason": "missing"}),
     ],
     ids=[
@@ -130,6 +155,7 @@ def test_a_change_cannot_clear_a_field(
         "lowercase-country",
         "unknown-type",
         "empty-name",
+        "nul-in-name",
         "no-country",
     ],
 )

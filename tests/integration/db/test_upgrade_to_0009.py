@@ -1,0 +1,127 @@
+"""Upgrading a database whose accounts hold currencies to revision 0009, which
+adds assets (docs/operations.md#upgrading-to-assets).
+
+Before 0009 an account held its currencies without any fiat asset. The upgrade
+gives each owner the fiat asset of every currency its accounts hold, as opening
+such an account now does.
+"""
+
+from collections.abc import Iterator, Sequence
+from typing import TYPE_CHECKING
+
+import pytest
+from sqlalchemy import text
+
+from src.auth.identity import AuthenticatedIdentity
+from src.auth.service import user_for
+from src.catalog import schemas, service
+from src.catalog.repository import ensure_fiat_assets
+from src.common.ids import OwnerId, new_id
+from src.db.engine import create_database_engine
+from src.db.uow import UnitOfWork
+
+if TYPE_CHECKING:
+    from conftest import WorkerDatabase
+
+ISSUER = "https://identity.example/realms/portled"
+ROLES = frozenset({"portled-user"})
+CLIENT = "portled-swagger"
+
+
+@pytest.fixture
+def database(unmigrated_database: WorkerDatabase) -> WorkerDatabase:
+    """A database for one test, at revision 0008."""
+    unmigrated_database.migrate("0008")
+    return unmigrated_database
+
+
+@pytest.fixture
+def uow(database: WorkerDatabase) -> Iterator[UnitOfWork]:
+    """Transactions as ``portled_api`` on that database."""
+    engine = create_database_engine(database.settings_for("portled_api"))
+    yield UnitOfWork(engine)
+    engine.dispose()
+
+
+def add_owner(uow: UnitOfWork, name: str) -> OwnerId:
+    return user_for(
+        uow, AuthenticatedIdentity(ISSUER, f"{name}-{new_id()}", ROLES, CLIENT)
+    )
+
+
+def add_wallet_before_0009(
+    uow: UnitOfWork, owner: OwnerId, currencies: Sequence[str]
+) -> None:
+    """Write a wallet that holds ``currencies``, as revision 0008 had it."""
+    account_id = new_id()
+    with uow.owner_transaction(owner) as session:
+        session.execute(
+            text(
+                "INSERT INTO portled.accounts (owner_id, id, kind, label, tracking_mode)"
+                " VALUES (:owner, :id, 'wallet', 'Wallet', 'ledger')"
+            ),
+            {"owner": owner, "id": account_id},
+        )
+        for code in currencies:
+            session.execute(
+                text(
+                    "INSERT INTO portled.account_currencies"
+                    " (owner_id, account_id, currency_code)"
+                    " VALUES (:owner, :account, :code)"
+                ),
+                {"owner": owner, "account": account_id, "code": code},
+            )
+
+
+def fiat_assets(uow: UnitOfWork, owner: OwnerId) -> list[tuple[str, str | None]]:
+    """The name and the currency of each of ``owner``'s assets."""
+    every_asset = schemas.AssetFilters()
+    return sorted(
+        (asset.name, asset.fiat_code)
+        for asset in service.list_assets(uow, owner, every_asset)
+    )
+
+
+def test_each_owner_gets_a_fiat_asset_per_currency_its_accounts_hold(
+    database: WorkerDatabase, uow: UnitOfWork
+) -> None:
+    alice = add_owner(uow, "alice")
+    add_wallet_before_0009(uow, alice, ["GEL", "USD"])
+    add_wallet_before_0009(uow, alice, ["USD"])
+    boris = add_owner(uow, "boris")
+    add_wallet_before_0009(uow, boris, ["USD"])
+    carol = add_owner(uow, "carol")
+    add_wallet_before_0009(uow, carol, [])
+
+    database.migrate("0009")
+
+    assert fiat_assets(uow, alice) == [("Lari", "GEL"), ("US Dollar", "USD")]
+    assert fiat_assets(uow, boris) == [("US Dollar", "USD")]
+    assert fiat_assets(uow, carol) == []
+    with uow.owner_transaction(alice) as session:
+        lari = ensure_fiat_assets(session, alice, ["GEL"])["GEL"]
+    lari_found = service.list_assets(
+        uow, alice, schemas.AssetFilters.model_validate({"identifier": "GEL"})
+    )
+    assert [asset.id for asset in lari_found] == [lari]
+
+
+def test_the_upgrade_leaves_row_level_security_forced(
+    database: WorkerDatabase, uow: UnitOfWork
+) -> None:
+    add_wallet_before_0009(uow, add_owner(uow, "alice"), ["GEL"])
+
+    database.migrate("0009")
+
+    with uow.system_transaction() as session:
+        forced = session.execute(
+            text(
+                "SELECT relname, relforcerowsecurity FROM pg_class"
+                " WHERE oid IN ('portled.account_currencies'::regclass,"
+                " 'portled.assets'::regclass)"
+            )
+        ).all()
+    assert sorted(tuple(row) for row in forced) == [
+        ("account_currencies", True),
+        ("assets", True),
+    ]

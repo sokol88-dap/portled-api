@@ -293,7 +293,7 @@ Steps 1.2 to 1.4 first shipped a sign-in form, server-side sessions with CSRF to
 
 **Build.**
 - Tables `assets` and `asset_identifiers`. Identifier schemes: ISIN, ticker plus exchange, network plus contract address.
-- Fiat assets are created per owner automatically, through `ensure_fiat_asset`.
+- Fiat assets are created per owner automatically, through `ensure_fiat_assets`.
 - `GET /assets` searches by class, name or identifier. `POST`, `GET` and `PATCH` are also provided.
 - If an identifier is already registered, `POST` returns `409 asset_identifier_exists` with the existing ID.
 - A shared display name alone never merges two assets.
@@ -853,7 +853,7 @@ Every criterion in [spec §8](../portfolio-ledger-spec-en.md#8-acceptance-criter
 | A09 | Concurrency and rollback | 2.5, 3.9 | `tests/acceptance/test_a09_concurrency_rollback.py` | `live_server` + PostgreSQL |
 | A10 | Corrections and worker recovery | 2.9, 3.5 | `tests/acceptance/test_a10_corrections_recovery.py` | HTTP + worker |
 | A11 | Closed account history and file access | 2.11, 3.1 | `tests/acceptance/test_a11_closed_account_access.py` | HTTP |
-| A12 | Isolation through the API and the worker | 1.6, 2.4, 2.11, 3.1–3.9 | `tests/acceptance/test_a12_api_worker_isolation.py` | HTTP + worker |
+| A12 | Isolation through the API and the worker | 1.6, 1.7, 2.4, 2.11, 3.1–3.9 | `tests/acceptance/test_a12_api_worker_isolation.py` | HTTP + worker |
 | A13 | Access lifecycle | 1.2–1.4, 2.11 | `tests/acceptance/test_a13_access_lifecycle.py`, `tests/smoke/test_oidc_end_to_end.py` | HTTP + stand-in provider; Keycloak |
 | A14 | Isolation in PostgreSQL | 1.1, 2.1, 3.2 | `tests/acceptance/test_a14_postgres_isolation.py` | PostgreSQL under runtime roles |
 | A15 | Build and startup | 0.6, 0.7, 4.1, 4.2 | `tests/smoke/test_a15_compose_smoke.py` + `ci.yml` | Compose + built image |

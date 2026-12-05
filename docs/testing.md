@@ -153,10 +153,12 @@ The steps that deliver each scenario are listed in [development-plan.md](develop
 
 ### Concurrency tests
 
-A09 and A14 use real threads, each with its own connection, against `live_server` or the role engines. They are not simulated.
+A09 and A14 use real threads, each with its own connection, against `live_server` or the role engines. They are not simulated. The races in `tests/integration` work the same way: first requests of one identity (`auth/test_provisioning.py`), one fiat asset needed at once (`catalog/test_fiat_assets.py`), one identifier registered at once (`catalog/test_assets.py`), and two changes that swap identifiers (`catalog/test_asset_concurrency.py`).
 - A `threading.Barrier` releases the requests at the same moment.
 - Each test repeats the race 20 times, to make an ordering it would otherwise miss more likely.
 - The assertions are about end state, such as how many rows exist and the final balance. They do not depend on timing.
+
+A change committed in the middle of a read is placed exactly, not raced. `after_the_first_asset_query` in `catalog/test_asset_concurrency.py` listens for `after_cursor_execute` on the role engine, and commits the change in a transaction of its own right after the read's first statement on `assets`. A read that takes a second statement would then see half the change.
 
 ### Failure injection
 
