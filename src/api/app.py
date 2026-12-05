@@ -30,7 +30,9 @@ from src.auth.dependencies import current_user_dependency
 from src.auth.identity import CurrentUser
 from src.auth.routes import auth_router
 from src.auth.signing_keys import SigningKeys
+from src.catalog.routes import catalog_router
 from src.common.clock import Clock, SystemClock
+from src.common.errors import InvalidField, NotFound
 from src.config import ApiSettings, OidcSettings
 from src.db.engine import create_database_engine
 from src.db.uow import UnitOfWork
@@ -53,9 +55,10 @@ def create_app(
     if clock is None:
         clock = SystemClock()
     engine = create_database_engine(settings.database)
+    uow = UnitOfWork(engine)
     current_user = current_user_dependency(
         access_token_validator(settings.oidc, clock),
-        UnitOfWork(engine),
+        uow,
         settings.oidc.required_role,
         settings.oidc.user_clients,
     )
@@ -81,6 +84,8 @@ def create_app(
             RequestValidationError: errors.invalid_request,
             HTTPException: errors.http_error,
             errors.ApiError: errors.api_error,
+            NotFound: errors.not_found,
+            InvalidField: errors.invalid_field,
         },
     )
     app.include_router(readiness_router(engine))
@@ -93,7 +98,11 @@ def create_app(
             settings.public_path,
         )
     )
-    app.include_router(api_v1_router(current_user, [auth_router(current_user)]))
+    app.include_router(
+        api_v1_router(
+            current_user, [auth_router(current_user), catalog_router(current_user, uow)]
+        )
+    )
     publish_security_schemes(app, settings.oidc.issuer)
     publish_validation_errors_as_envelopes(app)
     return app

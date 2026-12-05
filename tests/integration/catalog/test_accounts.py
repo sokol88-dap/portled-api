@@ -1,0 +1,317 @@
+"""An owner's accounts over HTTP: create, close, rename, list with filters, and
+isolation between owners (docs/api.md#catalog-and-settings)."""
+
+from typing import TYPE_CHECKING
+
+import httpx2
+import pytest
+from fastapi.testclient import TestClient
+
+from src.common.ids import new_id
+
+if TYPE_CHECKING:
+    from conftest import IdentityProvider
+
+INSTITUTIONS = "/api/v1/institutions"
+ACCOUNTS = "/api/v1/accounts"
+WALLET = {"kind": "wallet", "label": "Hot wallet", "tracking_mode": "ledger"}
+PENSION = {"kind": "pension", "label": "Pension", "tracking_mode": "snapshot"}
+
+
+def created(response: httpx2.Response) -> dict[str, object]:
+    assert response.status_code == 201, response.text
+    body: dict[str, object] = response.json()
+    return body
+
+
+def invalid_fields(response: httpx2.Response) -> tuple[int, list[dict[str, str]]]:
+    fields: list[dict[str, str]] = response.json()["error"]["fields"]
+    return response.status_code, fields
+
+
+@pytest.fixture
+def alice(identity_provider: IdentityProvider) -> dict[str, str]:
+    return identity_provider.bearer("alice")
+
+
+@pytest.fixture
+def boris(identity_provider: IdentityProvider) -> dict[str, str]:
+    return identity_provider.bearer("boris")
+
+
+@pytest.fixture
+def bank_a(client: TestClient, alice: dict[str, str]) -> str:
+    """The ID of Alice's Bank A."""
+    body = {"name": "Bank A", "type": "bank", "country": "GE"}
+    response = client.post(INSTITUTIONS, json=body, headers=alice)
+    assert response.status_code == 201, response.text
+    institution_id: str = response.json()["id"]
+    return institution_id
+
+
+@pytest.mark.parametrize("owner", ["alice", "boris"])
+def test_each_owner_creates_and_closes_an_account(
+    client: TestClient, identity_provider: IdentityProvider, owner: str
+) -> None:
+    headers = identity_provider.bearer(owner)
+    account = created(client.post(ACCOUNTS, json=WALLET, headers=headers))
+
+    closed = client.patch(
+        f"{ACCOUNTS}/{account['id']}", json={"closed_on": "2026-11-30"}, headers=headers
+    )
+
+    assert account["status"] == "open"
+    assert closed.status_code == 200
+    assert closed.json() == {**account, "closed_on": "2026-11-30", "status": "closed"}
+    assert client.get(f"{ACCOUNTS}/{account['id']}", headers=headers).json() == (
+        closed.json()
+    )
+
+
+def test_boris_gets_404_for_alices_account(
+    client: TestClient, alice: dict[str, str], boris: dict[str, str]
+) -> None:
+    account = created(client.post(ACCOUNTS, json=WALLET, headers=alice))
+
+    response = client.get(f"{ACCOUNTS}/{account['id']}", headers=boris)
+
+    assert response.status_code == 404
+    assert response.json()["error"]["reason"] == "not_found"
+
+
+def test_each_list_contains_only_its_owners_accounts(
+    client: TestClient, alice: dict[str, str], boris: dict[str, str]
+) -> None:
+    alices = created(client.post(ACCOUNTS, json=WALLET, headers=alice))
+    boriss = created(client.post(ACCOUNTS, json=PENSION, headers=boris))
+
+    seen_by_alice = client.get(ACCOUNTS, headers=alice).json()
+    seen_by_boris = client.get(ACCOUNTS, headers=boris).json()
+
+    assert seen_by_alice == [alices]
+    assert seen_by_boris == [boriss]
+
+
+def test_an_account_records_what_the_owner_states(
+    client: TestClient, alice: dict[str, str], bank_a: str
+) -> None:
+    body = {
+        "kind": "term_deposit",
+        "label": "Term deposit 41",
+        "tracking_mode": "ledger",
+        "institution_id": bank_a,
+        "currencies": ["USD", "GEL"],
+        "custody_country": "GE",
+        "opened_on": "2026-10-02",
+    }
+
+    account = created(client.post(ACCOUNTS, json=body, headers=alice))
+
+    assert account == {
+        **body,
+        "id": account["id"],
+        "currencies": ["GEL", "USD"],
+        "closed_on": None,
+        "status": "open",
+    }
+
+
+def test_a_pension_account_needs_no_institution_or_balance(
+    client: TestClient, alice: dict[str, str]
+) -> None:
+    account = created(client.post(ACCOUNTS, json=PENSION, headers=alice))
+
+    assert account == {
+        **PENSION,
+        "id": account["id"],
+        "institution_id": None,
+        "currencies": [],
+        "custody_country": None,
+        "opened_on": None,
+        "closed_on": None,
+        "status": "open",
+    }
+
+
+def test_a_pension_provider_is_recorded_once_it_is_known(
+    client: TestClient, alice: dict[str, str], bank_a: str
+) -> None:
+    account = created(client.post(ACCOUNTS, json=PENSION, headers=alice))
+
+    response = client.patch(
+        f"{ACCOUNTS}/{account['id']}", json={"institution_id": bank_a}, headers=alice
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {**account, "institution_id": bank_a}
+
+
+def test_renaming_an_account_changes_only_its_label(
+    client: TestClient, alice: dict[str, str]
+) -> None:
+    account = created(client.post(ACCOUNTS, json=WALLET, headers=alice))
+
+    response = client.patch(
+        f"{ACCOUNTS}/{account['id']}", json={"label": "Cold wallet"}, headers=alice
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {**account, "label": "Cold wallet"}
+    assert client.get(ACCOUNTS, headers=alice).json() == [response.json()]
+
+
+def test_a_repeated_currency_is_kept_once(
+    client: TestClient, alice: dict[str, str]
+) -> None:
+    body = {**WALLET, "currencies": ["USD", "USD"]}
+
+    account = created(client.post(ACCOUNTS, json=body, headers=alice))
+
+    assert account["currencies"] == ["USD"]
+
+
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        ({}, ["Deposit", "Brokerage", "Wallet"]),
+        ({"kind": "wallet"}, ["Wallet"]),
+        ({"status": "open"}, ["Deposit", "Wallet"]),
+        ({"status": "closed"}, ["Brokerage"]),
+        ({"institution_id": "{bank_a}"}, ["Deposit", "Brokerage"]),
+        ({"institution_id": "{bank_a}", "status": "open"}, ["Deposit"]),
+    ],
+    ids=["all", "kind", "open", "closed", "institution", "institution-and-status"],
+)
+def test_the_list_filters_by_institution_kind_and_status(
+    client: TestClient,
+    alice: dict[str, str],
+    bank_a: str,
+    query: dict[str, str],
+    expected: list[str],
+) -> None:
+    at_bank_a = {"tracking_mode": "ledger", "institution_id": bank_a}
+    deposit = {**at_bank_a, "kind": "term_deposit", "label": "Deposit"}
+    created(client.post(ACCOUNTS, json=deposit, headers=alice))
+    brokerage = {**at_bank_a, "kind": "brokerage", "label": "Brokerage"}
+    brokerage_id = created(client.post(ACCOUNTS, json=brokerage, headers=alice))["id"]
+    client.patch(
+        f"{ACCOUNTS}/{brokerage_id}", json={"closed_on": "2026-11-30"}, headers=alice
+    )
+    created(client.post(ACCOUNTS, json={**WALLET, "label": "Wallet"}, headers=alice))
+    params = {name: value.format(bank_a=bank_a) for name, value in query.items()}
+
+    response = client.get(ACCOUNTS, params=params, headers=alice)
+
+    assert response.status_code == 200
+    assert [account["label"] for account in response.json()] == expected
+
+
+@pytest.mark.parametrize(
+    ("body", "field"),
+    [
+        (
+            {**WALLET, "currencies": ["USD", "ZZZ"]},
+            {"path": "currencies", "reason": "unknown_currency"},
+        ),
+        (
+            {**WALLET, "custody_country": "XX"},
+            {"path": "custody_country", "reason": "unknown_country"},
+        ),
+        (
+            {**WALLET, "opened_on": "2026-02-30"},
+            {"path": "opened_on", "reason": "invalid_date"},
+        ),
+        ({**WALLET, "kind": "savings"}, {"path": "kind", "reason": "literal_error"}),
+        (
+            {**WALLET, "tracking_mode": "manual"},
+            {"path": "tracking_mode", "reason": "literal_error"},
+        ),
+        ({**WALLET, "label": ""}, {"path": "label", "reason": "string_too_short"}),
+        (
+            {"kind": "wallet", "label": "Hot wallet"},
+            {"path": "tracking_mode", "reason": "missing"},
+        ),
+        (
+            {**WALLET, "closed_on": "2026-11-30"},
+            {"path": "closed_on", "reason": "extra_forbidden"},
+        ),
+    ],
+    ids=[
+        "unknown-currency",
+        "unknown-custody-country",
+        "impossible-date",
+        "unknown-kind",
+        "unknown-tracking-mode",
+        "empty-label",
+        "no-tracking-mode",
+        "closed-at-creation",
+    ],
+)
+def test_an_invalid_account_is_refused(
+    client: TestClient,
+    alice: dict[str, str],
+    body: dict[str, object],
+    field: dict[str, str],
+) -> None:
+    response = client.post(ACCOUNTS, json=body, headers=alice)
+
+    assert invalid_fields(response) == (422, [field])
+
+
+@pytest.mark.parametrize(
+    ("change", "field"),
+    [
+        ({"closed_on": None}, "closed_on"),
+        ({"label": None}, "label"),
+        ({"institution_id": None}, "institution_id"),
+        ({"kind": "bank"}, "kind"),
+    ],
+    ids=["reopen", "clear-label", "clear-institution", "change-kind"],
+)
+def test_a_change_is_limited_to_label_closing_date_and_institution(
+    client: TestClient, alice: dict[str, str], change: dict[str, object], field: str
+) -> None:
+    account = created(client.post(ACCOUNTS, json=WALLET, headers=alice))
+
+    response = client.patch(f"{ACCOUNTS}/{account['id']}", json=change, headers=alice)
+
+    status, fields = invalid_fields(response)
+    assert status == 422
+    assert [error["path"] for error in fields] == [field]
+
+
+def test_an_account_at_an_institution_that_does_not_exist_gets_404(
+    client: TestClient, alice: dict[str, str]
+) -> None:
+    body = {**WALLET, "institution_id": str(new_id())}
+
+    response = client.post(ACCOUNTS, json=body, headers=alice)
+
+    assert response.status_code == 404
+    assert response.json()["error"]["reason"] == "not_found"
+
+
+def test_a_change_to_an_institution_that_does_not_exist_gets_404(
+    client: TestClient, alice: dict[str, str]
+) -> None:
+    account = created(client.post(ACCOUNTS, json=PENSION, headers=alice))
+
+    response = client.patch(
+        f"{ACCOUNTS}/{account['id']}",
+        json={"institution_id": str(new_id())},
+        headers=alice,
+    )
+
+    assert response.status_code == 404
+    assert response.json()["error"]["reason"] == "not_found"
+    assert client.get(f"{ACCOUNTS}/{account['id']}", headers=alice).json() == account
+
+
+@pytest.mark.parametrize("method", ["GET", "PATCH"])
+def test_an_account_that_does_not_exist_gets_404(
+    client: TestClient, alice: dict[str, str], method: str
+) -> None:
+    response = client.request(method, f"{ACCOUNTS}/{new_id()}", json={}, headers=alice)
+
+    assert response.status_code == 404
+    assert response.json()["error"]["reason"] == "not_found"

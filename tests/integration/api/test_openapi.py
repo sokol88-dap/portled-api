@@ -15,6 +15,24 @@ if TYPE_CHECKING:
 ACCESS_TOKEN: list[dict[str, list[str]]] = [{"oidc": []}, {"bearerToken": []}]
 
 
+# The error statuses each operation documents. Every /api/v1 operation can answer
+# 422, because the owner guard refuses an owner_id in the query string. 404 means
+# a record, or one a command refers to, is missing or another owner's.
+AUTHENTICATED = ["401", "403", "422", "503"]
+ABOUT_A_RECORD = ["401", "403", "404", "422", "503"]
+ERROR_STATUSES = {
+    "GET /api/v1/auth/me": AUTHENTICATED,
+    "GET /api/v1/institutions": AUTHENTICATED,
+    "POST /api/v1/institutions": AUTHENTICATED,
+    "GET /api/v1/institutions/{institution_id}": ABOUT_A_RECORD,
+    "PATCH /api/v1/institutions/{institution_id}": ABOUT_A_RECORD,
+    "GET /api/v1/accounts": AUTHENTICATED,
+    "POST /api/v1/accounts": ABOUT_A_RECORD,
+    "GET /api/v1/accounts/{account_id}": ABOUT_A_RECORD,
+    "PATCH /api/v1/accounts/{account_id}": ABOUT_A_RECORD,
+}
+
+
 def api_operations(client: TestClient) -> dict[str, dict[str, Any]]:
     """Each operation under ``/api/v1`` by method and path, such as
     ``GET /api/v1/auth/me``."""
@@ -49,12 +67,9 @@ def test_every_api_operation_declares_its_security(client: TestClient) -> None:
         for operation, details in api_operations(client).items()
     }
 
-    assert security == {"GET /api/v1/auth/me": ACCESS_TOKEN}
+    assert security == dict.fromkeys(ERROR_STATUSES, ACCESS_TOKEN)
 
 
-# The error statuses each operation documents. Every /api/v1 operation can answer
-# 422, because the owner guard refuses an owner_id in the query string.
-ERROR_STATUSES = {"GET /api/v1/auth/me": ["401", "403", "422", "503"]}
 ERROR_ENVELOPE = {"$ref": "#/components/schemas/ErrorEnvelope"}
 
 
