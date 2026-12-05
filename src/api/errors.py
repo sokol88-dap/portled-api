@@ -17,6 +17,8 @@ from src.common.errors import (
     INTERNAL_SERVER_ERROR,
     OWNER_OVERRIDE_FORBIDDEN,
     VALIDATION_ERROR,
+    InvalidField,
+    NotFound,
 )
 
 logger = logging.getLogger(__name__)
@@ -89,6 +91,18 @@ async def api_error(_request: Request, error: ApiError) -> JSONResponse:
         envelope(error.reason, error.message, error.fields),
         status_code=error.status,
         headers=error.headers,
+    )
+
+
+async def not_found(_request: Request, _error: NotFound) -> JSONResponse:
+    """404 ``not_found``, the answer to a route that doesn't exist too, so another
+    owner's record looks like no record at all."""
+    return status_error(HTTPStatus.NOT_FOUND)
+
+
+async def invalid_field(request: Request, error: InvalidField) -> JSONResponse:
+    return await api_error(
+        request, invalid_fields([FieldError(path=error.path, reason=error.reason)])
     )
 
 

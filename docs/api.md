@@ -57,6 +57,7 @@ Every error uses the same envelope. FastAPI's default `422` body is replaced wit
 - Errors that the framework raises, and exceptions that nothing handles, are named after their HTTP status: `not_found`, `method_not_allowed` or `internal_server_error`. A `405` keeps its `Allow` header.
 - An unhandled exception gets `500 internal_server_error` with a generic message. Its log line names the route and the exception's class, never its message or the request body ([operations.md](operations.md#observability)).
 - An error body never echoes a submitted value, which can be a token or document text.
+- A service raises `NotFound` or `InvalidField` from `common/errors.py`. The app answers `NotFound` with `404 not_found`, the same answer as an unknown route, and `InvalidField` with `422 validation_error`, naming the field and its reason. `InvalidField` is for a value only the database can refuse, such as a country code that `ref_countries` doesn't hold.
 - Errors include only details of objects the current owner can see.
 
 ### Reason codes
@@ -82,7 +83,7 @@ Every error uses the same envelope. FastAPI's default `422` body is replaced wit
 | 409 | `import_already_committed` | The import was already committed. This applies even with a new idempotency key. |
 | 409 | `candidate_already_linked` | Two items try to link the same target. |
 | 413 | `file_too_large` | The upload is larger than `PORTLED_MAX_UPLOAD_BYTES`. |
-| 422 | `validation_error` | Wraps field-level reasons: `missing`, `extra_forbidden`, `invalid_decimal`, `scale_exceeded`, `invalid_date`, `invalid_timestamp`, `invalid_cursor`, `unknown_currency`, `owner_override_forbidden`, `account_closed`, `empty_file`, `invalid_variant`. |
+| 422 | `validation_error` | Wraps field-level reasons: `missing`, `extra_forbidden`, `invalid_decimal`, `scale_exceeded`, `invalid_date`, `invalid_timestamp`, `invalid_cursor`, `unknown_currency`, `unknown_country`, `owner_override_forbidden`, `account_closed`, `empty_file`, `invalid_variant`. |
 | 500 | `internal_server_error` | An exception that nothing handled. |
 | 503 | `identity_provider_unavailable` | No trusted signing key can decide the access token, because the identity provider can't be reached. The response includes `Retry-After` ([security.md](security.md#signing-keys)). |
 | 503 | — | `/health/ready` while startup is incomplete. The body is `{"status":"starting"}`. |
@@ -121,6 +122,12 @@ Signing in, signing out, and issuing, refreshing and revoking tokens happen at t
 | `PATCH /assets/{id}` | B | Descriptive fields and identifiers. The ID stays the same. |
 | `GET /settings` | B | `{display_currency, goal_currency, spending_currency, spending_country, allow_cloud_processing}` |
 | `PATCH /settings` | B | Each field can be changed on its own. An unknown currency returns `422 unknown_currency`. |
+
+- **Lists.** `GET /institutions` and `GET /accounts` return a JSON array, oldest first. They aren't paginated: a catalog is small.
+- **Records.** An institution is `{id, name, type, country}`. An account is `{id, institution_id, kind, label, tracking_mode, currencies, custody_country, opened_on, closed_on, status}`. `status` is `open` until the account has a `closed_on`, then `closed`. `currencies` are in alphabetical order, and a currency sent twice is held once.
+- **Codes.** `country`, `custody_country` and each currency are upper-case ISO codes. A code of the right form that the reference list doesn't hold gets `422 unknown_country` or `unknown_currency`.
+- **Changes.** A `PATCH` sets only the fields it sends. `null` is refused (`422`): no field can be cleared, and a closed account isn't reopened. Renaming an account keeps its ID.
+- **Other owners.** Another owner's institution or account gets `404`, as a missing one does. So does a command that refers to one, such as an account at Alice's institution created by Boris: the composite foreign key refuses it ([data-model.md](data-model.md#conventions)).
 
 ### Ledger and portfolio
 

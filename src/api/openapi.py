@@ -25,6 +25,10 @@ _ERROR_DESCRIPTIONS = {
         " Portled requires, or its token wasn't issued to a client that acts for"
         " a person. account_disabled: the local account is disabled."
     ),
+    HTTPStatus.NOT_FOUND: (
+        "not_found: the record, or one the request refers to, is missing or"
+        " belongs to another owner."
+    ),
     HTTPStatus.UNPROCESSABLE_CONTENT: (
         "validation_error: fields lists each invalid field and its reason."
     ),

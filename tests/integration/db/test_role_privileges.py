@@ -69,6 +69,9 @@ def test_the_api_has_exactly_the_documented_table_grants(api_engine: Engine) -> 
         "portled.ref_currencies": "SELECT",
         "portled.users": "INSERT, SELECT, UPDATE",
         "portled.owner_settings": "INSERT, SELECT, UPDATE",
+        "portled.institutions": "INSERT, SELECT, UPDATE",
+        "portled.accounts": "INSERT, SELECT, UPDATE",
+        "portled.account_currencies": "INSERT, SELECT, UPDATE",
         "public.alembic_version": "SELECT",
     }
 
@@ -79,6 +82,9 @@ def test_the_worker_has_exactly_the_documented_table_grants(
     assert table_grants(worker_engine) == {
         "portled.ref_countries": "SELECT",
         "portled.ref_currencies": "SELECT",
+        "portled.institutions": "SELECT",
+        "portled.accounts": "SELECT",
+        "portled.account_currencies": "SELECT",
     }
 
 

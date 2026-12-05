@@ -68,7 +68,7 @@ Each feature package that has an HTTP surface contains the same set of files:
 | `repository.py` | Queries. Receives an open session and never commits. | `tables`, `db` |
 | `service.py` | Use cases. Opens the owner transaction and calls core and the repository. | everything in the feature |
 | `schemas.py` | Pydantic wire models: requests, responses, discriminated unions | `api`, `common` |
-| `routes.py` | HTTP handlers. They parse the request, call the service and build the response. Nothing else. | `service`, `schemas`, `api` |
+| `routes.py` | HTTP handlers. They parse the request, call the service and build the response. Nothing else. A feature's routes come from a function such as `catalog_router(current_user, uow)`, which `api/app.py` calls. | `service`, `schemas`, `api`, and for the router's arguments `auth.identity` and `db.uow` |
 
 ## Layering and the purity rule
 
