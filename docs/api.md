@@ -13,7 +13,8 @@ This document adds the conventions and design decisions behind the [HTTP API con
 | Timestamps | RFC 3339 in UTC, for example `recorded_at`. |
 | IDs | UUIDv7 strings. |
 | Unknown values | `null`, together with a `status` or `reason` field. A known zero is `"0"`. |
-| Unknown fields | Rejected with `422 extra_forbidden`, because request models derive from `RequestModel` (`api/schemas.py`), which sets `extra="forbid"`. |
+| Unknown fields | Rejected with `422 extra_forbidden` in a body, and in the query string of a route that takes filters, because request and filter models derive from `RequestModel` (`api/schemas.py`), which sets `extra="forbid"`. A route with no query parameters ignores the query string, except an `owner_id`. |
+| Text | A name, a label or a search is at least one character long, and never holds the NUL character, which PostgreSQL can't store. Either one gets `422`: `string_too_short` or `string_pattern_mismatch`. `Text` in `api/schemas.py`. |
 | Credentials | Every `/api/v1` endpoint takes an access token from the identity provider in `Authorization: Bearer <token>` ([security.md](security.md#identity-and-access)). |
 | Owner | Never accepted from the client. `owner_id` in the query string, or anywhere in a body the route takes, returns `422 owner_override_forbidden` ([security.md](security.md#owner-override)). |
 
@@ -52,12 +53,13 @@ Every error uses the same envelope. FastAPI's default `422` body is replaced wit
 ```
 
 - `reason` is machine-readable and stable. `message` is meant for people and may change.
-- `fields[].path` uses dotted paths with list indexes, for example `lots.0.quantity`. It leaves out where the field was sent (body, query string or path). An empty path means the whole body.
+- `fields[].path` uses dotted paths with list indexes, for example `lots.0.quantity`. It leaves out where the field was sent (body, query string or path). An empty path means the whole body. Inside a discriminated union, Pydantic names the variant after the index, for example `identifiers.0.ticker.exchange`. An `owner_id` in a JSON body is the exception: it is named by its place in the body, such as `identifiers.0.owner_id`, and listed after the other fields. A field refused twice for one reason is listed once.
 - `fields[].reason` is a field-level reason from the [table below](#reason-codes), or else Pydantic's error type, such as `string_type`. A body that is not valid JSON gives one field with an empty path and the reason `json_invalid`.
 - Errors that the framework raises, and exceptions that nothing handles, are named after their HTTP status: `not_found`, `method_not_allowed` or `internal_server_error`. A `405` keeps its `Allow` header.
 - An unhandled exception gets `500 internal_server_error` with a generic message. Its log line names the route and the exception's class, never its message or the request body ([operations.md](operations.md#observability)).
 - An error body never echoes a submitted value, which can be a token or document text.
-- A service raises `NotFound` or `InvalidField` from `common/errors.py`. The app answers `NotFound` with `404 not_found`, the same answer as an unknown route, and `InvalidField` with `422 validation_error`, naming the field and its reason. `InvalidField` is for a value only the database can refuse, such as a country code that `ref_countries` doesn't hold.
+- A service raises `NotFound`, `InvalidFields` (or `InvalidField` for one field) or `AssetIdentifierExists` from `common/errors.py`. The app answers `NotFound` with `404 not_found`, the same answer as an unknown route, `InvalidFields` with `422 validation_error`, naming each field and its reason, and `AssetIdentifierExists` with `409 asset_identifier_exists`. `InvalidFields` is for a value whose answer depends on what the database holds, such as a country code that `ref_countries` doesn't hold, or a change that the stored record rules out.
+- `409 asset_identifier_exists` adds `asset_id` to the error: the owner's asset that has the identifier. No other error has it.
 - Errors include only details of objects the current owner can see.
 
 ### Reason codes
@@ -77,13 +79,13 @@ Every error uses the same envelope. FastAPI's default `422` body is replaced wit
 | 409 | `lot_not_available` | A lot allocation is more than the lot's portion at that holder. |
 | 409 | `lot_allocation_conflict` | A correction or void would break later allocations. |
 | 409 | `opening_exists` | A second opening was sent without `adopt_as_opening`. |
-| 409 | `asset_identifier_exists` | The identifier is already registered. The response includes the existing asset ID. |
+| 409 | `asset_identifier_exists` | An identifier sent is already another asset's. The error's `asset_id` names that asset. |
 | 409 | `import_not_in_review` | A review or commit action was sent while the import is in another stage. |
 | 409 | `unresolved_items` | The commit includes items that have no decision. The IDs are listed. |
 | 409 | `import_already_committed` | The import was already committed. This applies even with a new idempotency key. |
 | 409 | `candidate_already_linked` | Two items try to link the same target. |
 | 413 | `file_too_large` | The upload is larger than `PORTLED_MAX_UPLOAD_BYTES`. |
-| 422 | `validation_error` | Wraps field-level reasons: `missing`, `extra_forbidden`, `invalid_decimal`, `scale_exceeded`, `invalid_date`, `invalid_timestamp`, `invalid_cursor`, `unknown_currency`, `unknown_country`, `owner_override_forbidden`, `account_closed`, `empty_file`, `invalid_variant`. |
+| 422 | `validation_error` | Wraps field-level reasons: `missing`, `extra_forbidden`, `invalid_decimal`, `scale_exceeded`, `invalid_date`, `invalid_timestamp`, `invalid_cursor`, `unknown_currency`, `unknown_country`, `invalid_isin`, `closed_before_opened`, `institution_change_forbidden`, `owner_override_forbidden`, `account_closed`, `empty_file`, `invalid_variant`. |
 | 500 | `internal_server_error` | An exception that nothing handled. |
 | 503 | `identity_provider_unavailable` | No trusted signing key can decide the access token, because the identity provider can't be reached. The response includes `Retry-After` ([security.md](security.md#signing-keys)). |
 | 503 | — | `/health/ready` while startup is incomplete. The body is `{"status":"starting"}`. |
@@ -113,21 +115,43 @@ Signing in, signing out, and issuing, refreshing and revoking tokens happen at t
 | `GET /institutions/{id}` | B | |
 | `PATCH /institutions/{id}` | B | Partial update of the metadata. |
 | `GET /accounts` | B | Filters: `institution_id`, `kind`, `status` (`open` \| `closed`), `maturity_from`, `maturity_to`. |
-| `POST /accounts` | B | Body `{kind, label, tracking_mode, institution_id?, currencies?, custody_country?, opened_on?, allow_negative?}`. `institution_id` can be omitted for a wallet, or for a pension account whose provider is unknown. |
+| `POST /accounts` | B | Body `{kind, label, tracking_mode, institution_id?, currencies?, custody_country?, opened_on?, allow_negative?}`. `institution_id` can be omitted only for a wallet, or for a pension account whose provider is unknown. Any other kind without one gets `422` with `missing`. Each currency gets the owner's [fiat asset](#assets), if the owner has none yet. |
 | `GET /accounts/{id}` | B | Optional `as_of`. Returns the details, the status, and the deposit terms in effect on that date. |
 | `PATCH /accounts/{id}` | B | Accepts `label`, `closed_on`, `institution_id` (to record a pension provider once it is known), or `terms` with `effective_on`. The last one adds a new terms version. |
-| `GET /assets` | B | Filters: `class`, `q` (name), `identifier` (ISIN, ticker or contract). |
-| `POST /assets` | B | Body `{class, name, identifiers[]}`. If an identifier already exists, the response is `409 asset_identifier_exists` with the existing ID. |
+| `GET /assets` | B | Filters: `class` (`fiat` \| `security` \| `crypto`), `q` (part of the name, in any case), `identifier` (an identifier's value of any scheme, each compared in its scheme's canonical form, or a fiat asset's currency code). |
+| `POST /assets` | B | Body `{class, name, identifiers?}`, where `class` is `security` or `crypto`. Returns `201 {id, …}`. If another asset has one of the identifiers, the response is `409 asset_identifier_exists` with that asset's ID. |
 | `GET /assets/{id}` | B | |
-| `PATCH /assets/{id}` | B | Descriptive fields and identifiers. The ID stays the same. |
+| `PATCH /assets/{id}` | B | Accepts `name`, and `identifiers`, which replaces all of the asset's identifiers. The ID and the class stay the same. An identifier of another asset gets `409 asset_identifier_exists`, and nothing changes. |
 | `GET /settings` | B | `{display_currency, goal_currency, spending_currency, spending_country, allow_cloud_processing}` |
 | `PATCH /settings` | B | Each field can be changed on its own. An unknown currency returns `422 unknown_currency`. |
 
-- **Lists.** `GET /institutions` and `GET /accounts` return a JSON array, oldest first. They aren't paginated: a catalog is small.
-- **Records.** An institution is `{id, name, type, country}`. An account is `{id, institution_id, kind, label, tracking_mode, currencies, custody_country, opened_on, closed_on, status}`. `status` is `open` until the account has a `closed_on`, then `closed`. `currencies` are in alphabetical order, and a currency sent twice is held once.
-- **Codes.** `country`, `custody_country` and each currency are upper-case ISO codes. A code of the right form that the reference list doesn't hold gets `422 unknown_country` or `unknown_currency`.
+- **Lists.** `GET /institutions`, `GET /accounts` and `GET /assets` return a JSON array, oldest first, of the records that match every filter sent. They aren't paginated: a catalog is small. An unknown query parameter gets `422 extra_forbidden`.
+- **Records.** An institution is `{id, name, type, country}`. An account is `{id, institution_id, kind, label, tracking_mode, currencies, custody_country, opened_on, closed_on, status}`. `status` is `open` until the account has a `closed_on`, then `closed`. `currencies` are in alphabetical order, and a currency sent twice is held once. An asset is `{id, class, name, fiat_code, identifiers}`.
+- **Codes.** `country`, `custody_country` and each currency are upper-case ISO codes, in a body and in the `country` filter. A code of the right form that the reference list doesn't hold gets `422 unknown_country` or `unknown_currency`. An unknown currency is named by its place in the list, such as `currencies.1`.
 - **Changes.** A `PATCH` sets only the fields it sends. `null` is refused (`422`): no field can be cleared, and a closed account isn't reopened. Renaming an account keeps its ID.
-- **Other owners.** Another owner's institution or account gets `404`, as a missing one does. So does a command that refers to one, such as an account at Alice's institution created by Boris: the composite foreign key refuses it ([data-model.md](data-model.md#conventions)).
+  - `closed_on` before the account's `opened_on` gets `422 closed_before_opened`.
+  - `institution_id` records a pension account's provider when the account has none. Any other change of institution gets `422 institution_change_forbidden`. Sending the institution the account already has changes nothing.
+- **Other owners.** Another owner's institution, account or asset gets `404`, as a missing one does. So does a command that refers to one, such as an account at Alice's institution created by Boris: the composite foreign key refuses it ([data-model.md](data-model.md#conventions)).
+
+#### Assets
+
+One security or cryptoasset has one asset in an owner's catalog, whichever broker or wallet holds it ([spec §3](../portfolio-ledger-spec-en.md#3-data-model)). Its identifiers find it.
+
+- **Identifiers.** Each one is a `scheme` and a `value`, plus what qualifies it:
+
+  | `scheme` | Fields | Canonical form |
+  |---|---|---|
+  | `isin` | `value` | Upper case. The form and the check digit of ISO 6166 are verified, or the field gets `422 invalid_isin`. |
+  | `ticker` | `value`, `exchange` | Both in upper case. The same ticker on another exchange is another identifier. |
+  | `contract` | `value`, `network` | The network in lower case. A hexadecimal address (`0x…` or `0X…`) in lower case; any other address as sent, because its case matters. |
+
+  Whitespace around a value is removed. An identifier is stored and compared in canonical form (`catalog/core/identifiers.py`), so one written in two ways is the same identifier, and is held once. An asset lists its identifiers in order of scheme and value.
+- **Limits.** Each value, exchange and network has at most 128 characters in canonical form, or the field gets `422 too_long`. A change of case can lengthen a value: 64 `ß` make a ticker of 128 `S`. An asset has at most 100 identifiers, or `identifiers` gets `422 too_long`.
+- **Search.** `identifier` takes the canonical form of each scheme, and each scheme is compared only in its own: `abcd` finds the ticker `ABCD` and the address `abcd`, but not the address `ABCD`. A value finds an ISIN only if registration would accept it as one, and a currency code only if it is three ASCII letters, in either case.
+- **Unique per owner.** No two of an owner's assets share an identifier. Another owner can register the same one, and never learns of the first: `409 asset_identifier_exists` names only the caller's own asset.
+- **One write at a time.** A request that writes an owner's identifiers first takes that owner's lock, `lock_identifiers` (`catalog/repository.py`), a transaction-level advisory lock. Two changes that swap identifiers then both get `409`, where at once they could deadlock. A read sees a change whole or not at all.
+- **Names.** A display name is never compared. Two assets with the same name stay two assets until an identifier says otherwise.
+- **Fiat assets.** Each owner has one fiat asset per currency, with the currency's ISO 4217 code in `fiat_code` and its ISO name. `ensure_fiat_assets` (`catalog/repository.py`) creates it the first time the owner uses the currency, which is when an account first lists it, together with the account's other currencies. Requests that need the same one at once get the same asset. A fiat asset is never registered with `POST /assets`.
 
 ### Ledger and portfolio
 

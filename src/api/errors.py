@@ -4,6 +4,7 @@ import logging
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from http import HTTPStatus
 from typing import cast
+from uuid import UUID
 
 from fastapi import Request
 from fastapi.exceptions import RequestValidationError
@@ -13,11 +14,13 @@ from starlette.exceptions import HTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from src.common.errors import (
+    ASSET_IDENTIFIER_EXISTS,
     EXTRA_FORBIDDEN,
     INTERNAL_SERVER_ERROR,
     OWNER_OVERRIDE_FORBIDDEN,
     VALIDATION_ERROR,
-    InvalidField,
+    AssetIdentifierExists,
+    InvalidFields,
     NotFound,
 )
 
@@ -40,6 +43,8 @@ class ErrorDetail(BaseModel):
     reason: str
     message: str
     fields: list[FieldError]
+    # Only with asset_identifier_exists: the asset that has the identifier.
+    asset_id: UUID | None = None
 
 
 class ErrorEnvelope(BaseModel):
@@ -49,10 +54,16 @@ class ErrorEnvelope(BaseModel):
 
 
 def envelope(
-    reason: str, message: str, fields: Sequence[FieldError] = ()
+    reason: str,
+    message: str,
+    fields: Sequence[FieldError] = (),
+    asset_id: UUID | None = None,
 ) -> dict[str, object]:
-    detail = ErrorDetail(reason=reason, message=message, fields=list(fields))
-    return ErrorEnvelope(error=detail).model_dump()
+    """The body of an error response. ``asset_id`` is left out unless given."""
+    detail = ErrorDetail(
+        reason=reason, message=message, fields=list(fields), asset_id=asset_id
+    )
+    return ErrorEnvelope(error=detail).model_dump(mode="json", exclude_none=True)
 
 
 class ApiError(Exception):
@@ -100,9 +111,26 @@ async def not_found(_request: Request, _error: NotFound) -> JSONResponse:
     return status_error(HTTPStatus.NOT_FOUND)
 
 
-async def invalid_field(request: Request, error: InvalidField) -> JSONResponse:
+async def refused_fields(request: Request, error: InvalidFields) -> JSONResponse:
     return await api_error(
-        request, invalid_fields([FieldError(path=error.path, reason=error.reason)])
+        request,
+        invalid_fields(
+            [FieldError(path=path, reason=reason) for path, reason in error.fields]
+        ),
+    )
+
+
+async def asset_identifier_exists(
+    _request: Request, error: AssetIdentifierExists
+) -> JSONResponse:
+    """409 ``asset_identifier_exists``, naming the asset that has the identifier."""
+    return JSONResponse(
+        envelope(
+            ASSET_IDENTIFIER_EXISTS,
+            "An identifier sent belongs to another asset.",
+            asset_id=error.asset_id,
+        ),
+        status_code=HTTPStatus.CONFLICT,
     )
 
 
@@ -127,22 +155,33 @@ async def invalid_request(
     Every ``owner_id`` key in the body is listed as an owner override
     (docs/security.md#owner-override). Pydantic names one only where a model
     refuses it as an unknown field, not inside an unknown field or a value of the
-    wrong type, so the body is searched as well.
+    wrong type, so a JSON body is searched instead, and each one found is listed
+    by its place in the body, after the other fields. Pydantic's own location
+    would add a union variant's name, which is no key of the body. A form isn't
+    searched, so Pydantic's listing of one in a form stays.
+
+    A field refused twice for one reason is listed once: the owner guard and the
+    query-string model both refuse an ``owner_id`` in the query string.
     """
+    searched = isinstance(error.body, dict | list)
     fields: list[FieldError] = []
     # By location, not by dotted path: a key may itself contain a dot.
-    listed_owners: set[tuple[str, ...]] = set()
+    listed: set[tuple[tuple[int | str, ...], str]] = set()
     for detail in error.errors():
-        reason = field_reason(detail["type"], detail["loc"])
+        location = detail["loc"]
+        reason = field_reason(detail["type"], location)
+        found_by_search = searched and location[0] == "body"
+        if reason == OWNER_OVERRIDE_FORBIDDEN and found_by_search:
+            continue
+        if (tuple(location), reason) in listed:
+            continue
+        listed.add((tuple(location), reason))
         fields.append(
-            FieldError(path=field_path(detail["type"], detail["loc"]), reason=reason)
+            FieldError(path=field_path(detail["type"], location), reason=reason)
         )
-        if reason == OWNER_OVERRIDE_FORBIDDEN:
-            listed_owners.add(tuple(map(str, detail["loc"][1:])))
     fields += [
         FieldError(path=".".join(location), reason=OWNER_OVERRIDE_FORBIDDEN)
         for location in owner_id_locations(error.body)
-        if location not in listed_owners
     ]
     return JSONResponse(
         envelope(VALIDATION_ERROR, INVALID_FIELDS_MESSAGE, fields),

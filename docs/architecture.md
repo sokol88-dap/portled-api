@@ -44,7 +44,7 @@ src/
   migrations/      Alembic env, versions, helpers (enable_owner_rls, grants)
   auth/            access-token validation, signing keys (discovery + JWKS), the current-user dependency, local users
   catalog/         institutions, accounts, assets, deposit terms, owner settings
-    core/          PURE: owner settings, terms in effect, maturity
+    core/          PURE: owner settings, account rules, canonical asset identifiers, terms in effect, maturity
   ledger/          operations, movements, lots, balance snapshots, corrections, idempotency
     core/          PURE: commands, posting plans, balances, lots, invariants, corrections
     posting_handler.py   the single posting path (manual entry and import commit)
@@ -67,7 +67,7 @@ Each feature package that has an HTTP surface contains the same set of files:
 | `tables.py` | SQLAlchemy table definitions | `db` |
 | `repository.py` | Queries. Receives an open session and never commits. | `tables`, `db` |
 | `service.py` | Use cases. Opens the owner transaction and calls core and the repository. | everything in the feature |
-| `schemas.py` | Pydantic wire models: requests, responses, discriminated unions | `api`, `common` |
+| `schemas.py` | Pydantic wire models: requests, responses, discriminated unions | `api`, `common`, and the feature's `core` for a rule that validation applies, such as the canonical form of an identifier |
 | `routes.py` | HTTP handlers. They parse the request, call the service and build the response. Nothing else. A feature's routes come from a function such as `catalog_router(current_user, uow)`, which `api/app.py` calls. | `service`, `schemas`, `api`, and for the router's arguments `auth.identity` and `db.uow` |
 
 ## Layering and the purity rule

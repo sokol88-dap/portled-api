@@ -1,5 +1,5 @@
-"""``/api/v1/institutions`` and ``/api/v1/accounts``: the caller's catalog
-(docs/api.md#catalog-and-settings)."""
+"""``/api/v1/institutions``, ``/api/v1/accounts`` and ``/api/v1/assets``: the
+caller's catalog (docs/api.md#catalog-and-settings)."""
 
 from collections.abc import Callable
 from http import HTTPStatus
@@ -15,10 +15,14 @@ from src.catalog.schemas import (
     Account,
     AccountChanges,
     AccountFilters,
+    Asset,
+    AssetChanges,
+    AssetFilters,
     Institution,
     InstitutionChanges,
     InstitutionFilters,
     NewAccount,
+    NewAsset,
     NewInstitution,
 )
 from src.db.uow import UnitOfWork
@@ -31,6 +35,21 @@ _ABOUT_A_RECORD = error_responses(
     HTTPStatus.UNAUTHORIZED,
     HTTPStatus.FORBIDDEN,
     HTTPStatus.NOT_FOUND,
+    HTTPStatus.SERVICE_UNAVAILABLE,
+)
+# A command that sends asset identifiers also answers 409, when another asset
+# has one of them.
+_SENDING_IDENTIFIERS = error_responses(
+    HTTPStatus.UNAUTHORIZED,
+    HTTPStatus.FORBIDDEN,
+    HTTPStatus.CONFLICT,
+    HTTPStatus.SERVICE_UNAVAILABLE,
+)
+_SENDING_IDENTIFIERS_FOR_A_RECORD = error_responses(
+    HTTPStatus.UNAUTHORIZED,
+    HTTPStatus.FORBIDDEN,
+    HTTPStatus.NOT_FOUND,
+    HTTPStatus.CONFLICT,
     HTTPStatus.SERVICE_UNAVAILABLE,
 )
 
@@ -124,5 +143,40 @@ def catalog_router(
     ) -> Account:
         account = service.change_account(uow, user.owner_id, account_id, changes)
         return Account.model_validate(account)
+
+    @router.get("/assets", openapi_extra=ACCESS_TOKEN, responses=_AUTHENTICATED)
+    def list_assets(
+        user: Annotated[CurrentUser, caller],
+        filters: Annotated[AssetFilters, Query()],
+    ) -> list[Asset]:
+        """The caller's assets that match every filter sent, oldest first."""
+        found = service.list_assets(uow, user.owner_id, filters)
+        return [Asset.model_validate(asset) for asset in found]
+
+    @router.post(
+        "/assets",
+        status_code=HTTPStatus.CREATED,
+        openapi_extra=ACCESS_TOKEN,
+        responses=_SENDING_IDENTIFIERS,
+    )
+    def create_asset(user: Annotated[CurrentUser, caller], new: NewAsset) -> Asset:
+        return Asset.model_validate(service.create_asset(uow, user.owner_id, new))
+
+    @router.get(
+        "/assets/{asset_id}", openapi_extra=ACCESS_TOKEN, responses=_ABOUT_A_RECORD
+    )
+    def get_asset(user: Annotated[CurrentUser, caller], asset_id: UUID) -> Asset:
+        return Asset.model_validate(service.get_asset(uow, user.owner_id, asset_id))
+
+    @router.patch(
+        "/assets/{asset_id}",
+        openapi_extra=ACCESS_TOKEN,
+        responses=_SENDING_IDENTIFIERS_FOR_A_RECORD,
+    )
+    def change_asset(
+        user: Annotated[CurrentUser, caller], asset_id: UUID, changes: AssetChanges
+    ) -> Asset:
+        asset = service.change_asset(uow, user.owner_id, asset_id, changes)
+        return Asset.model_validate(asset)
 
     return router
