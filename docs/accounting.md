@@ -75,7 +75,7 @@ Every leg records three dates:
 |---|---|
 | `available` | The stored `available` bucket, minus the contractual and pension portions below |
 | `blocked` | The stored `blocked` bucket, changed only by `restrict` and `release` |
-| `contractually_restricted` | Derived from the stored `available` quantity in a `term_deposit` account, when the deposit terms in effect on the date say early withdrawal is not allowed before maturity |
+| `contractually_restricted` | Derived from the stored `available` quantity in a `term_deposit` account, when the deposit terms in effect on the date say early withdrawal is not allowed before maturity (`early_withdrawal = not_allowed`, [api.md](api.md#deposit-terms)) |
 | `pension_restricted` | Derived from the whole quantity of a `pension` account |
 | `in_transit` | The stored `in_transit` bucket, held by transit holders |
 

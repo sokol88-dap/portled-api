@@ -35,6 +35,8 @@ ERROR_STATUSES = {
     "POST /api/v1/assets": ["401", "403", "409", "422", "503"],
     "GET /api/v1/assets/{asset_id}": ABOUT_A_RECORD,
     "PATCH /api/v1/assets/{asset_id}": ["401", "403", "404", "409", "422", "503"],
+    "GET /api/v1/settings": AUTHENTICATED,
+    "PATCH /api/v1/settings": AUTHENTICATED,
 }
 
 

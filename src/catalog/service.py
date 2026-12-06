@@ -1,5 +1,5 @@
-"""The owner's institutions, accounts and assets
-(docs/api.md#catalog-and-settings).
+"""The owner's institutions, accounts with their deposit terms, assets and
+settings (docs/api.md#catalog-and-settings).
 
 Each use case runs in the caller's owner transaction, whose row policy hides
 every other owner's rows. Another owner's record is therefore found nowhere,
@@ -7,9 +7,10 @@ and a reference to one breaks a composite foreign key: both are ``NotFound``,
 as a record that doesn't exist is (docs/security.md#status-code-semantics).
 """
 
-from collections.abc import Generator, Iterable, Sequence
+from collections.abc import Collection, Generator, Iterable, Sequence
 from contextlib import contextmanager
 from dataclasses import replace
+from datetime import date
 from uuid import UUID
 
 from psycopg.errors import CheckViolation, ForeignKeyViolation
@@ -18,11 +19,23 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from src.catalog import repository, schemas
-from src.catalog.core.accounts import may_record_institution
+from src.catalog.core.accounts import (
+    has_deposit_terms,
+    may_record_institution,
+    status_on,
+)
+from src.catalog.core.deposit_terms import (
+    DepositTerms,
+    ExpectedPayment,
+    matures_between,
+    terms_in_effect,
+)
 from src.catalog.core.identifiers import search_forms
+from src.catalog.core.settings import OwnerSettings
 from src.common.errors import (
     CLOSED_BEFORE_OPENED,
     INSTITUTION_CHANGE_FORBIDDEN,
+    NOT_A_TERM_DEPOSIT,
     UNKNOWN_COUNTRY,
     UNKNOWN_CURRENCY,
     AssetIdentifierExists,
@@ -82,19 +95,32 @@ def change_institution(
 
 
 def list_accounts(
-    uow: UnitOfWork, owner: OwnerId, filters: schemas.AccountFilters
+    uow: UnitOfWork, owner: OwnerId, filters: schemas.AccountFilters, today: date
 ) -> list[repository.Account]:
+    """The accounts that match every filter, each shown for ``today``. The status
+    filter compares the status today, and the maturity range the maturity of the
+    deposit terms in effect today."""
     with uow.owner_transaction(owner) as session:
-        return repository.list_accounts(
-            session, filters.institution_id, filters.kind, filters.status
+        found = repository.list_accounts(session, filters.institution_id, filters.kind)
+    shown = [_on(account, today) for account in found]
+    return [
+        account
+        for account in shown
+        if (filters.status is None or account.status == filters.status)
+        and (
+            (filters.maturity_from is None and filters.maturity_to is None)
+            or matures_between(
+                account.terms, filters.maturity_from, filters.maturity_to
+            )
         )
+    ]
 
 
 def create_account(
-    uow: UnitOfWork, owner: OwnerId, new: schemas.NewAccount
+    uow: UnitOfWork, owner: OwnerId, new: schemas.NewAccount, today: date
 ) -> repository.Account:
-    """Open the account. Each of its currencies gets the owner's fiat asset, if
-    the owner has none yet."""
+    """Open the account, and show it for ``today``. Each of its currencies gets
+    the owner's fiat asset, if the owner has none yet."""
     account = repository.Account(
         id=new_id(),
         institution_id=new.institution_id,
@@ -109,37 +135,78 @@ def create_account(
     with _database_refusals(), uow.owner_transaction(owner) as session:
         _ensure_fiat_assets(session, owner, new.currencies)
         repository.insert_account(session, owner, account)
-    return account
+    return _on(account, today)
 
 
 def get_account(
-    uow: UnitOfWork, owner: OwnerId, account_id: UUID
+    uow: UnitOfWork, owner: OwnerId, account_id: UUID, on: date
 ) -> repository.Account:
+    """The account, with its status and deposit terms on the day ``on``."""
     with uow.owner_transaction(owner) as session:
-        account = repository.find_account(session, account_id)
-    if account is None:
-        raise NotFound()
-    return account
+        account = _found(repository.find_account(session, account_id))
+    return _on(account, on)
 
 
 def change_account(
-    uow: UnitOfWork, owner: OwnerId, account_id: UUID, changes: schemas.AccountChanges
+    uow: UnitOfWork,
+    owner: OwnerId,
+    account_id: UUID,
+    changes: schemas.AccountChanges,
+    today: date,
 ) -> repository.Account:
-    """Change the account's label, closing date or pension provider. Its ID stays
-    the same, so its history stays with it."""
+    """Change the account's label, closing date or pension provider, or add a
+    version of the deposit terms of a term deposit. Its ID stays the same, so its
+    history stays with it. The account comes back shown for ``today``."""
     with _database_refusals(), uow.owner_transaction(owner) as session:
-        account = repository.find_account(session, account_id, for_update=True)
-        if account is None:
-            raise NotFound()
+        account = _found(repository.find_account(session, account_id, for_update=True))
+        if changes.terms is not MISSING and not has_deposit_terms(account.kind):
+            raise InvalidField("terms", NOT_A_TERM_DEPOSIT)
         # model_dump leaves out the fields the request left out.
-        changed = replace(account, **changes.model_dump())
+        changed = replace(account, **changes.model_dump(exclude={"terms"}))
         if changed.institution_id is not None and not may_record_institution(
             account.kind, account.institution_id, changed.institution_id
         ):
             raise InvalidField("institution_id", INSTITUTION_CHANGE_FORBIDDEN)
         if changed != account:
             repository.update_account(session, changed)
-    return changed
+        if changes.terms is not MISSING:
+            _put_deposit_terms(session, owner, account_id, changes.terms)
+            # Read back, so the terms come back as they are stored and as any
+            # later read shows them.
+            changed = _found(repository.find_account(session, account_id))
+    return _on(changed, today)
+
+
+def get_settings(uow: UnitOfWork, owner: OwnerId) -> OwnerSettings:
+    with uow.owner_transaction(owner) as session:
+        return repository.find_owner_settings(session, owner)
+
+
+def change_settings(
+    uow: UnitOfWork, owner: OwnerId, changes: schemas.SettingsChanges
+) -> OwnerSettings:
+    """Change each setting sent, and only those. Each code sent that its
+    reference list doesn't hold is refused, and then nothing changes."""
+    # model_dump leaves out the settings the request left out.
+    given = repository.SettingsChanges(**changes.model_dump())
+    currencies = [
+        (name, code)
+        for name, code in (
+            ("display_currency", given.display_currency),
+            ("goal_currency", given.goal_currency),
+            ("spending_currency", given.spending_currency),
+        )
+        if code is not None
+    ]
+    with uow.owner_transaction(owner) as session:
+        refused = _unknown_currencies(session, currencies)
+        if given.spending_country is not None and not repository.country_exists(
+            session, given.spending_country
+        ):
+            refused.append(("spending_country", UNKNOWN_COUNTRY))
+        if refused:
+            raise InvalidFields(*refused)
+        return repository.update_owner_settings(session, owner, given)
 
 
 def list_assets(
@@ -206,19 +273,76 @@ def change_asset(
     return changed
 
 
+def _found(account: repository.Account | None) -> repository.Account:
+    if account is None:
+        raise NotFound()
+    return account
+
+
+def _on(account: repository.Account, day: date) -> repository.Account:
+    """``account`` as it is shown for ``day``: with its status that day and the
+    deposit terms in effect then."""
+    return replace(
+        account,
+        status=status_on(account.closed_on, day),
+        terms=terms_in_effect(account.terms_versions, day),
+    )
+
+
+def _put_deposit_terms(
+    session: Session, owner: OwnerId, account_id: UUID, sent: schemas.DepositTerms
+) -> None:
+    """Store ``sent`` as the version of the account's terms of its date. Its
+    expected payments are terms of the contract: they are stored with it, and
+    post nothing."""
+    terms = DepositTerms(
+        **sent.model_dump(exclude={"expected_payments"}),
+        expected_payments=tuple(
+            ExpectedPayment(**payment.model_dump())
+            for payment in sent.expected_payments
+        ),
+    )
+    refused = _unknown_currencies(
+        session,
+        [
+            (f"terms.expected_payments.{index}.currency", payment.currency)
+            for index, payment in enumerate(terms.expected_payments)
+        ],
+    )
+    if refused:
+        raise InvalidFields(*refused)
+    repository.put_deposit_terms(session, owner, account_id, terms)
+
+
+def _unknown_currencies(
+    session: Session, sent: Sequence[tuple[str, str]]
+) -> list[tuple[str, str]]:
+    """The fields of ``sent`` whose currency the ISO 4217 list doesn't hold,
+    as ``_refused`` gives them."""
+    known = repository.known_currencies(session, {code for _, code in sent})
+    return _refused(sent, known)
+
+
+def _refused(
+    sent: Iterable[tuple[str, str]], known: Collection[str]
+) -> list[tuple[str, str]]:
+    """Each field of ``sent``, a path and a currency code, whose code isn't one
+    of ``known``, with the reason that refuses it."""
+    return [(path, UNKNOWN_CURRENCY) for path, code in sent if code not in known]
+
+
 def _ensure_fiat_assets(
     session: Session, owner: OwnerId, currencies: Sequence[str]
 ) -> None:
     """Make sure the owner has the fiat asset of each currency. A code that the
     ISO 4217 list doesn't hold is refused by its place in ``currencies``."""
     assets = repository.ensure_fiat_assets(session, owner, currencies)
-    unknown = [
-        (f"currencies.{index}", UNKNOWN_CURRENCY)
-        for index, code in enumerate(currencies)
-        if code not in assets
-    ]
-    if unknown:
-        raise InvalidFields(*unknown)
+    refused = _refused(
+        ((f"currencies.{index}", code) for index, code in enumerate(currencies)),
+        assets,
+    )
+    if refused:
+        raise InvalidFields(*refused)
 
 
 def _distinct(

@@ -5,7 +5,7 @@ refer to Alice's records, and gets the ``404`` that a record that doesn't exist
 gets. Each list holds only its caller's records, and an owner named in a request
 is refused.
 
-Covered so far: institutions, accounts and assets. Not covered yet: the ledger
+Covered so far: institutions, accounts with their deposit terms, and assets. Not covered yet: the ledger
 (step 2.11), files (step 3.1) and imports (steps 3.7 and 3.9).
 """
 
@@ -26,6 +26,7 @@ ASSETS = "/api/v1/assets"
 BANK_A = {"name": "Bank A", "type": "bank", "country": "GE"}
 DEPOSIT = {"kind": "term_deposit", "label": "Deposit", "tracking_mode": "ledger"}
 PENSION = {"kind": "pension", "label": "Pension", "tracking_mode": "snapshot"}
+TERMS = {"effective_on": "2026-10-02", "rate": "4.00", "rate_unit": "percent_per_year"}
 # A synthetic ISIN with a valid check digit.
 SHARE = {
     "class": "security",
@@ -76,6 +77,7 @@ def alices_share(client: TestClient, alice: dict[str, str]) -> dict[str, object]
         ("GET", ACCOUNTS, None),
         ("PATCH", ACCOUNTS, {"label": "Mine now"}),
         ("PATCH", ACCOUNTS, {"closed_on": "2026-11-30"}),
+        ("PATCH", ACCOUNTS, {"terms": TERMS}),
         ("GET", ASSETS, None),
         ("PATCH", ASSETS, {"name": "Mine now"}),
         ("PATCH", ASSETS, {"identifiers": []}),
@@ -86,6 +88,7 @@ def alices_share(client: TestClient, alice: dict[str, str]) -> dict[str, object]
         "get-account",
         "rename",
         "close",
+        "add-terms",
         "get-asset",
         "rename-asset",
         "clear-identifiers",

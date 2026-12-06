@@ -8,8 +8,8 @@ This document adds the conventions and design decisions behind the [HTTP API con
 |---|---|
 | Base path | `/api/v1`. `GET /health/ready`, `/openapi.json`, `/docs` and `/docs/oauth2-redirect` live outside it. Paths match exactly: one with an extra trailing slash gets `404`, never a redirect ([security.md](security.md#http-security-headers)). |
 | Media types | Requests and responses use `application/json`. Uploads use `multipart/form-data`. |
-| Money, quantities, prices, rates | **Decimal strings** such as `"2700.00"` or `"0.005"`: an optional `-`, ASCII digits, and optionally a point and more digits. A JSON number in one of these fields is rejected with `422 invalid_decimal`. So are an exponent, `NaN`, `Infinity`, a `+` sign, whitespace and a bare point such as `".5"`. More digits than `NUMERIC(38,18)` holds, which is more than 18 decimal places or more than 20 digits before the point, gives `422 scale_exceeded`. Leading zeros don't count as digits; trailing zeros after the point do, because they are kept. Responses never use an exponent. They keep the stored precision, and only valuation totals are rounded to minor units. OpenAPI publishes the same limits as the pattern `^-?0*[0-9]{1,20}(\.[0-9]{1,18})?$`. `DecimalStr` in `api/schemas.py`. |
-| Dates | `YYYY-MM-DD` business dates, `Date` in `api/schemas.py`. Any other form, or a day the calendar doesn't have, gives `422 invalid_date`. `as_of` includes the whole business day. |
+| Money, quantities, prices, rates | **Decimal strings** such as `"2700.00"` or `"0.005"`: an optional `-`, ASCII digits, and optionally a point and more digits. A JSON number in one of these fields is rejected with `422 invalid_decimal`. So are an exponent, `NaN`, `Infinity`, a `+` sign, whitespace and a bare point such as `".5"`. More digits than `NUMERIC(38,18)` holds, which is more than 18 decimal places or more than 20 digits before the point, gives `422 scale_exceeded`. A rate is held in `NUMERIC(12,8)`, so for a rate the limits are 8 decimal places and 4 digits before the point (`RateStr`, pattern `^-?0*[0-9]{1,4}(\.[0-9]{1,8})?$`). Leading zeros don't count as digits; trailing zeros after the point do, because they are kept. Responses never use an exponent. They keep the stored precision, and only valuation totals are rounded to minor units. OpenAPI publishes the same limits as the pattern `^-?0*[0-9]{1,20}(\.[0-9]{1,18})?$`. `DecimalStr` in `api/schemas.py`. |
+| Dates | `YYYY-MM-DD` business dates, `Date` in `api/schemas.py`. Any other form, or a day the calendar doesn't have, gives `422 invalid_date`. `as_of` includes the whole business day. Where a date defaults to today, today is the current date in UTC. |
 | Timestamps | RFC 3339 in UTC, for example `recorded_at`. |
 | IDs | UUIDv7 strings. |
 | Unknown values | `null`, together with a `status` or `reason` field. A known zero is `"0"`. |
@@ -85,7 +85,7 @@ Every error uses the same envelope. FastAPI's default `422` body is replaced wit
 | 409 | `import_already_committed` | The import was already committed. This applies even with a new idempotency key. |
 | 409 | `candidate_already_linked` | Two items try to link the same target. |
 | 413 | `file_too_large` | The upload is larger than `PORTLED_MAX_UPLOAD_BYTES`. |
-| 422 | `validation_error` | Wraps field-level reasons: `missing`, `extra_forbidden`, `invalid_decimal`, `scale_exceeded`, `invalid_date`, `invalid_timestamp`, `invalid_cursor`, `unknown_currency`, `unknown_country`, `invalid_isin`, `closed_before_opened`, `institution_change_forbidden`, `owner_override_forbidden`, `account_closed`, `empty_file`, `invalid_variant`. |
+| 422 | `validation_error` | Wraps field-level reasons: `missing`, `extra_forbidden`, `invalid_decimal`, `scale_exceeded`, `invalid_date`, `invalid_timestamp`, `invalid_cursor`, `unknown_currency`, `unknown_country`, `invalid_isin`, `closed_before_opened`, `institution_change_forbidden`, `not_a_term_deposit`, `owner_override_forbidden`, `account_closed`, `empty_file`, `invalid_variant`. |
 | 500 | `internal_server_error` | An exception that nothing handled. |
 | 503 | `identity_provider_unavailable` | No trusted signing key can decide the access token, because the identity provider can't be reached. The response includes `Retry-After` ([security.md](security.md#signing-keys)). |
 | 503 | — | `/health/ready` while startup is incomplete. The body is `{"status":"starting"}`. |
@@ -114,24 +114,47 @@ Signing in, signing out, and issuing, refreshing and revoking tokens happen at t
 | `POST /institutions` | B | Body `{name, type, country}`. Returns `201 {id, …}`. |
 | `GET /institutions/{id}` | B | |
 | `PATCH /institutions/{id}` | B | Partial update of the metadata. |
-| `GET /accounts` | B | Filters: `institution_id`, `kind`, `status` (`open` \| `closed`), `maturity_from`, `maturity_to`. |
+| `GET /accounts` | B | Filters: `institution_id`, `kind`, `status` (`open` \| `closed`), `maturity_from`, `maturity_to`. `status` compares each account's status today. The maturity range compares the `maturity_on` of the [deposit terms](#deposit-terms) in effect today, and both bounds count. An account without such terms, or whose terms state no maturity, matches no range. |
 | `POST /accounts` | B | Body `{kind, label, tracking_mode, institution_id?, currencies?, custody_country?, opened_on?, allow_negative?}`. `institution_id` can be omitted only for a wallet, or for a pension account whose provider is unknown. Any other kind without one gets `422` with `missing`. Each currency gets the owner's [fiat asset](#assets), if the owner has none yet. |
-| `GET /accounts/{id}` | B | Optional `as_of`. Returns the details, the status, and the deposit terms in effect on that date. |
-| `PATCH /accounts/{id}` | B | Accepts `label`, `closed_on`, `institution_id` (to record a pension provider once it is known), or `terms` with `effective_on`. The last one adds a new terms version. |
+| `GET /accounts/{id}` | B | Optional `as_of`, by default today. Returns the details, and the status and the [deposit terms](#deposit-terms) in effect on that date. |
+| `PATCH /accounts/{id}` | B | Accepts `label`, `closed_on`, `institution_id` (to record a pension provider once it is known), and, for a term deposit only, `terms`: a version of the [deposit terms](#deposit-terms) with its `effective_on`. Returns the account as it is today. |
 | `GET /assets` | B | Filters: `class` (`fiat` \| `security` \| `crypto`), `q` (part of the name, in any case), `identifier` (an identifier's value of any scheme, each compared in its scheme's canonical form, or a fiat asset's currency code). |
 | `POST /assets` | B | Body `{class, name, identifiers?}`, where `class` is `security` or `crypto`. Returns `201 {id, …}`. If another asset has one of the identifiers, the response is `409 asset_identifier_exists` with that asset's ID. |
 | `GET /assets/{id}` | B | |
 | `PATCH /assets/{id}` | B | Accepts `name`, and `identifiers`, which replaces all of the asset's identifiers. The ID and the class stay the same. An identifier of another asset gets `409 asset_identifier_exists`, and nothing changes. |
-| `GET /settings` | B | `{display_currency, goal_currency, spending_currency, spending_country, allow_cloud_processing}` |
-| `PATCH /settings` | B | Each field can be changed on its own. An unknown currency returns `422 unknown_currency`. |
+| `GET /settings` | B | `{display_currency, goal_currency, spending_currency, spending_country, allow_cloud_processing}`. A new owner has `USD`, `USD`, `null`, `null` and `false`. |
+| `PATCH /settings` | B | Each field can be changed on its own, and the others keep their values. An unknown currency returns `422 unknown_currency`, and an unknown `spending_country` `422 unknown_country`, each named by its field. `allow_cloud_processing` is `true` or `false`; anything else gets `422 bool_type`. Returns the settings as they are now. |
 
 - **Lists.** `GET /institutions`, `GET /accounts` and `GET /assets` return a JSON array, oldest first, of the records that match every filter sent. They aren't paginated: a catalog is small. An unknown query parameter gets `422 extra_forbidden`.
-- **Records.** An institution is `{id, name, type, country}`. An account is `{id, institution_id, kind, label, tracking_mode, currencies, custody_country, opened_on, closed_on, status}`. `status` is `open` until the account has a `closed_on`, then `closed`. `currencies` are in alphabetical order, and a currency sent twice is held once. An asset is `{id, class, name, fiat_code, identifiers}`.
+- **Records.** An institution is `{id, name, type, country}`. An account is `{id, institution_id, kind, label, tracking_mode, currencies, custody_country, opened_on, closed_on, status, terms}`, where `status` and `terms` are those of the day the account is shown for: the `as_of` of `GET /accounts/{id}`, and today for every other response. `status` is `open` before the account's `closed_on`, and `closed` from that day on, so an account closed on a later day is still open today. `terms` is the version of its [deposit terms](#deposit-terms) in effect on that day, or `null`. `currencies` are in alphabetical order, and a currency sent twice is held once. An asset is `{id, class, name, fiat_code, identifiers}`.
 - **Codes.** `country`, `custody_country` and each currency are upper-case ISO codes, in a body and in the `country` filter. A code of the right form that the reference list doesn't hold gets `422 unknown_country` or `unknown_currency`. An unknown currency is named by its place in the list, such as `currencies.1`.
 - **Changes.** A `PATCH` sets only the fields it sends. `null` is refused (`422`): no field can be cleared, and a closed account isn't reopened. Renaming an account keeps its ID.
   - `closed_on` before the account's `opened_on` gets `422 closed_before_opened`.
   - `institution_id` records a pension account's provider when the account has none. Any other change of institution gets `422 institution_change_forbidden`. Sending the institution the account already has changes nothing.
 - **Other owners.** Another owner's institution, account or asset gets `404`, as a missing one does. So does a command that refers to one, such as an account at Alice's institution created by Boris: the composite foreign key refuses it ([data-model.md](data-model.md#conventions)).
+
+#### Deposit terms
+
+A term deposit's contract terms are versioned by the date each version takes effect ([spec §3](../portfolio-ledger-spec-en.md#3-data-model)). Only an account of kind `term_deposit` has them. `terms` sent for any other account gets `422 not_a_term_deposit`, and nothing in the request changes: terms would give the account a maturity, and a version is never removed. The version in effect on a day is the latest one whose `effective_on` is on or before it (`catalog/core/deposit_terms.py::terms_in_effect`). Before the first version, an account has no terms in effect.
+
+- **A version** is `{effective_on, rate, rate_unit, maturity_on, compounding, top_ups, renewal, early_withdrawal, notes, expected_payments}`. `effective_on`, `rate` and `rate_unit` are required. Every other term is optional, and `null` when the contract doesn't state it:
+
+  | Term | Values |
+  |---|---|
+  | `rate` | A [rate](#conventions): a decimal string of at most 4 digits before the point and 8 after it. |
+  | `rate_unit` | `percent_per_year` |
+  | `maturity_on` | A date. |
+  | `compounding` | `none`, `daily`, `monthly`, `quarterly`, `annually` |
+  | `top_ups` | `true` or `false`: whether the deposit takes top-ups. |
+  | `renewal` | `none`, `automatic` |
+  | `early_withdrawal` | `allowed`, `with_penalty`, `not_allowed` |
+  | `notes` | Text. |
+  | `expected_payments` | A list of `{due_on, amount, currency, kind}`, where `kind` is `interest` or `principal`. By default empty. |
+
+- **Adding a version.** `PATCH /accounts/{id}` with `terms` stores the version of its `effective_on`. A version sent for a date that already has one replaces it, expected payments included, so sending the same terms again changes nothing and a mistake can be corrected. A `PATCH` can change the label and add terms at once.
+- **Expected payments** are terms of the contract, such as the 80 GEL of interest in [A01](../portfolio-ledger-spec-en.md#8-acceptance-criteria). They are stored with their version only, and never post a movement or create an asset. A currency the ISO 4217 list doesn't hold gets `422 unknown_currency`, named by its place, such as `terms.expected_payments.1.currency`. Nothing is stored then.
+- **Precision.** A rate comes back with the 8 decimal places of `NUMERIC(12,8)`, and an amount with the 18 of `NUMERIC(38,18)`: `"4.00"` is returned as `"4.00000000"` ([conventions](#conventions)).
+- **One read.** An account and its terms are read in one statement, so a read sees a change of both whole or not at all. A `PATCH` locks the account first, in a statement of its own, and only then reads it: one that waited for another's lock reads what that one committed.
 
 #### Assets
 

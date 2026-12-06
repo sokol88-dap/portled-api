@@ -5,6 +5,7 @@ not at all, and two changes that swap identifiers both get 409
 import threading
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
+from dataclasses import replace
 from typing import TYPE_CHECKING
 from uuid import UUID
 
@@ -12,7 +13,7 @@ import pytest
 from sqlalchemy import Connection, Engine, event
 
 from src.catalog import schemas, service
-from src.catalog.repository import Asset
+from src.catalog.repository import Asset, Identifier
 from src.common.errors import AssetIdentifierExists
 from src.common.ids import OwnerId
 from src.db.uow import UnitOfWork
@@ -105,6 +106,12 @@ def test_a_read_sees_a_change_made_while_it_runs_whole_or_not_at_all(
         seen = read(api_uow, owner, before)
 
     assert seen == [before]
+    # The change did run while the read was under way, and committed.
+    assert service.get_asset(api_uow, owner, before.id) == replace(
+        before,
+        name="Share S, renamed",
+        identifiers=(Identifier(scheme="isin", value=OTHER_ISIN),),
+    )
 
 
 def swap_at_once(

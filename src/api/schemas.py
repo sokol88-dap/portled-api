@@ -2,9 +2,10 @@
 decimal strings and business dates (docs/api.md#conventions)."""
 
 import re
+from collections.abc import Callable
 from datetime import date
 from decimal import Decimal
-from typing import Annotated, Final
+from typing import Annotated, Final, LiteralString
 
 from pydantic import (
     BaseModel,
@@ -19,6 +20,7 @@ from pydantic_core import PydanticCustomError
 
 from src.common.decimals import (
     STORABLE_DECIMAL_STRING,
+    STORABLE_RATE_STRING,
     InvalidDecimal,
     format_decimal,
     parse_decimal,
@@ -28,6 +30,10 @@ from src.common.errors import INVALID_DATE, INVALID_DECIMAL
 _DECIMAL_MESSAGE: Final = (
     'Send a decimal string such as "2700.00", without an exponent, with at most'
     " 20 digits before the point and 18 after it."
+)
+_RATE_MESSAGE: Final = (
+    'Send a rate as a decimal string such as "4.25", without an exponent, with at'
+    " most 4 digits before the point and 8 after it."
 )
 _DATE_MESSAGE: Final = "Send a date as YYYY-MM-DD."
 # YYYY-MM-DD only. date.fromisoformat() alone would also take 20261130 and
@@ -44,27 +50,40 @@ class RequestModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
-def _decimal(value: object) -> Decimal:
-    """A decimal string, or a ``Decimal`` the service computed, held to the same
-    rules. A JSON number is refused: it arrives as an int or a float, and a float
-    may already have lost digits."""
-    if isinstance(value, Decimal):
-        value = format_decimal(value)
-    if not isinstance(value, str):
-        raise PydanticCustomError(INVALID_DECIMAL, _DECIMAL_MESSAGE)
-    try:
-        return parse_decimal(value)
-    except InvalidDecimal as invalid:
-        raise PydanticCustomError(invalid.reason, _DECIMAL_MESSAGE) from None
+def _decimal_within(
+    storable: re.Pattern[str], message: LiteralString
+) -> Callable[[object], Decimal]:
+    """The validator of a decimal string that ``storable`` holds."""
+
+    def decimal(value: object) -> Decimal:
+        """A decimal string, or a ``Decimal`` the service computed, held to the
+        same rules. A JSON number is refused: it arrives as an int or a float,
+        and a float may already have lost digits."""
+        if isinstance(value, Decimal):
+            value = format_decimal(value)
+        if not isinstance(value, str):
+            raise PydanticCustomError(INVALID_DECIMAL, message)
+        try:
+            return parse_decimal(value, storable)
+        except InvalidDecimal as invalid:
+            raise PydanticCustomError(invalid.reason, message) from None
+
+    return decimal
 
 
-# Money, a quantity, a price or a rate: a Decimal in Python, a decimal string on
-# the wire.
+# Money, a quantity or a price: a Decimal in Python, a decimal string on the wire.
 DecimalStr = Annotated[
     Decimal,
-    PlainValidator(_decimal),
+    PlainValidator(_decimal_within(STORABLE_DECIMAL_STRING, _DECIMAL_MESSAGE)),
     PlainSerializer(format_decimal, return_type=str, when_used="json"),
     WithJsonSchema({"type": "string", "pattern": STORABLE_DECIMAL_STRING.pattern}),
+]
+# A rate, such as an interest rate in percent a year, which NUMERIC(12,8) holds.
+RateStr = Annotated[
+    Decimal,
+    PlainValidator(_decimal_within(STORABLE_RATE_STRING, _RATE_MESSAGE)),
+    PlainSerializer(format_decimal, return_type=str, when_used="json"),
+    WithJsonSchema({"type": "string", "pattern": STORABLE_RATE_STRING.pattern}),
 ]
 
 

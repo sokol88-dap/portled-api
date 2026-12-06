@@ -10,12 +10,15 @@ from typing import Any
 from uuid import UUID
 
 from sqlalchemy import (
+    ARRAY,
+    BindParameter,
     ColumnElement,
     Row,
     Select,
     String,
     Uuid,
     and_,
+    any_,
     column,
     delete,
     exists,
@@ -25,11 +28,11 @@ from sqlalchemy import (
     or_,
     select,
     update,
-    values,
 )
 from sqlalchemy.dialects.postgresql import insert as upsert
 from sqlalchemy.orm import Session
 
+from src.catalog.core.deposit_terms import DepositTerms, ExpectedPayment
 from src.catalog.core.identifiers import SearchForms
 from src.catalog.core.settings import OwnerSettings
 from src.catalog.tables import (
@@ -37,6 +40,8 @@ from src.catalog.tables import (
     accounts,
     asset_identifiers,
     assets,
+    deposit_expected_payments,
+    deposit_terms,
     institutions,
     owner_settings,
     ref_countries,
@@ -68,7 +73,13 @@ class InstitutionChanges:
 @dataclass(frozen=True, slots=True)
 class Account:
     """An account of the owner's catalog. ``currencies`` are ISO 4217 codes, in
-    alphabetical order."""
+    alphabetical order. ``terms_versions`` are every version of its deposit
+    terms, oldest first.
+
+    ``status`` and ``terms`` are the account's status and the deposit terms in
+    effect on the day it is shown for. The service sets them for that day, and
+    they are ``None`` until it does.
+    """
 
     id: UUID
     institution_id: UUID | None
@@ -79,12 +90,20 @@ class Account:
     opened_on: date | None
     closed_on: date | None
     currencies: tuple[str, ...]
+    terms_versions: tuple[DepositTerms, ...] = ()
+    status: str | None = None
+    terms: DepositTerms | None = None
 
-    @property
-    def status(self) -> str:
-        """``open`` until the account has a closing date, then ``closed``. The
-        status filter of ``list_accounts`` follows the same rule."""
-        return "open" if self.closed_on is None else "closed"
+
+@dataclass(frozen=True, slots=True)
+class SettingsChanges:
+    """The settings to set. ``None`` keeps a setting as it is."""
+
+    display_currency: str | None = None
+    goal_currency: str | None = None
+    spending_currency: str | None = None
+    spending_country: str | None = None
+    allow_cloud_processing: bool | None = None
 
 
 @dataclass(frozen=True, slots=True, order=True)
@@ -128,16 +147,58 @@ _CURRENCIES = (
     .where(account_currencies.c.account_id == accounts.c.id)
     .scalar_subquery()
 )
-_ACCOUNTS = select(
-    accounts.c.id,
-    accounts.c.institution_id,
-    accounts.c.kind,
-    accounts.c.label,
-    accounts.c.tracking_mode,
-    accounts.c.custody_country,
-    accounts.c.opened_on,
-    accounts.c.closed_on,
-    _CURRENCIES.label("currencies"),
+# Each account once per expected payment of each version of its terms, with
+# NULLs where it has no version or a version has no payment, oldest account
+# first and each one's versions oldest first. One statement reads an account and
+# its terms from one snapshot, so a change committed meanwhile is seen whole or
+# not at all.
+_ACCOUNTS = (
+    select(
+        accounts.c.id,
+        accounts.c.institution_id,
+        accounts.c.kind,
+        accounts.c.label,
+        accounts.c.tracking_mode,
+        accounts.c.custody_country,
+        accounts.c.opened_on,
+        accounts.c.closed_on,
+        _CURRENCIES.label("currencies"),
+        deposit_terms.c.id.label("terms_id"),
+        deposit_terms.c.effective_on,
+        deposit_terms.c.maturity_on,
+        deposit_terms.c.rate,
+        deposit_terms.c.rate_unit,
+        deposit_terms.c.compounding,
+        deposit_terms.c.top_ups,
+        deposit_terms.c.renewal,
+        deposit_terms.c.early_withdrawal,
+        deposit_terms.c.notes,
+        deposit_expected_payments.c.due_on,
+        deposit_expected_payments.c.amount,
+        deposit_expected_payments.c.currency_code,
+        deposit_expected_payments.c.kind.label("payment_kind"),
+    )
+    .select_from(
+        accounts.outerjoin(
+            deposit_terms,
+            and_(
+                deposit_terms.c.owner_id == accounts.c.owner_id,
+                deposit_terms.c.account_id == accounts.c.id,
+            ),
+        ).outerjoin(
+            deposit_expected_payments,
+            and_(
+                deposit_expected_payments.c.owner_id == deposit_terms.c.owner_id,
+                deposit_expected_payments.c.terms_id == deposit_terms.c.id,
+            ),
+        )
+    )
+    .order_by(
+        accounts.c.id,
+        deposit_terms.c.effective_on,
+        deposit_expected_payments.c.due_on,
+        deposit_expected_payments.c.id,
+    )
 )
 # Each asset once per identifier, or once with NULLs if it has none, oldest asset
 # first. One statement reads an asset and its identifiers from one snapshot, so a
@@ -177,8 +238,60 @@ def insert_owner_settings(
             goal_currency=settings.goal_currency,
             spending_currency=settings.spending_currency,
             spending_country=settings.spending_country,
+            allow_cloud_processing=settings.allow_cloud_processing,
         )
     )
+
+
+def find_owner_settings(session: Session, owner: OwnerId) -> OwnerSettings:
+    """``owner``'s settings, which every user has from its first request."""
+    row = session.execute(
+        select(
+            owner_settings.c.display_currency,
+            owner_settings.c.goal_currency,
+            owner_settings.c.spending_currency,
+            owner_settings.c.spending_country,
+            owner_settings.c.allow_cloud_processing,
+        ).where(owner_settings.c.owner_id == owner)
+    ).one()
+    return OwnerSettings(
+        display_currency=row.display_currency,
+        goal_currency=row.goal_currency,
+        spending_currency=row.spending_currency,
+        spending_country=row.spending_country,
+        allow_cloud_processing=row.allow_cloud_processing,
+    )
+
+
+def update_owner_settings(
+    session: Session, owner: OwnerId, changes: SettingsChanges
+) -> OwnerSettings:
+    """Apply ``changes``, record when, and return ``owner``'s settings as they are
+    now. One statement sets only the settings that change, so two changes of
+    different settings at once both last.
+
+    The time is the clock's when the row is written, not the start of the
+    transaction, as ``now()`` would give: a transaction that starts first can
+    write last, and its change is then the latest.
+    """
+    values = {
+        column: value
+        for column, value in (
+            (owner_settings.c.display_currency, changes.display_currency),
+            (owner_settings.c.goal_currency, changes.goal_currency),
+            (owner_settings.c.spending_currency, changes.spending_currency),
+            (owner_settings.c.spending_country, changes.spending_country),
+            (owner_settings.c.allow_cloud_processing, changes.allow_cloud_processing),
+        )
+        if value is not None
+    }
+    if values:
+        session.execute(
+            update(owner_settings)
+            .where(owner_settings.c.owner_id == owner)
+            .values({**values, owner_settings.c.updated_at: func.clock_timestamp()})
+        )
+    return find_owner_settings(session, owner)
 
 
 def insert_institution(
@@ -198,6 +311,23 @@ def insert_institution(
 def country_exists(session: Session, code: str) -> bool:
     """Whether ``code`` is in the ISO 3166-1 reference list."""
     return bool(session.scalar(select(exists().where(ref_countries.c.code == code))))
+
+
+def known_currencies(session: Session, codes: Collection[str]) -> set[str]:
+    """Those of ``codes`` that the ISO 4217 reference list holds."""
+    return set(
+        session.scalars(
+            select(ref_currencies.c.code).where(
+                ref_currencies.c.code == any_(_codes(codes))
+            )
+        )
+    )
+
+
+def _codes(codes: Collection[str]) -> BindParameter[Sequence[str]]:
+    """``codes`` as one array parameter. A statement takes at most 65,535
+    parameters, and an IN list would take one per code."""
+    return literal(list(codes), ARRAY(String))
 
 
 def find_institution(session: Session, institution_id: UUID) -> Institution | None:
@@ -278,27 +408,28 @@ def find_account(
     """The account, or ``None`` if the owner has no such account. ``for_update``
     locks it until the transaction ends, so a change decided from it can't race
     another."""
-    query = _ACCOUNTS.where(accounts.c.id == account_id)
     if for_update:
-        query = query.with_for_update(of=accounts)
-    row = session.execute(query).one_or_none()
-    return None if row is None else _account(row)
+        # Locked first, then read: each statement sees what was committed when
+        # it starts. One statement that read and locked at once would see the
+        # terms as they were before it waited for the lock.
+        session.execute(
+            select(accounts.c.id).where(accounts.c.id == account_id).with_for_update()
+        )
+    found = _accounts(session, _ACCOUNTS.where(accounts.c.id == account_id))
+    return found[0] if found else None
 
 
 def list_accounts(
-    session: Session, institution_id: UUID | None, kind: str | None, status: str | None
+    session: Session, institution_id: UUID | None, kind: str | None
 ) -> list[Account]:
-    """The accounts at ``institution_id``, of ``kind`` and with ``status``, each
-    one ``None`` for any, oldest first."""
-    query = _ACCOUNTS.order_by(accounts.c.id)
+    """The accounts at ``institution_id`` and of ``kind``, each one ``None`` for
+    any, oldest first."""
+    query = _ACCOUNTS
     if institution_id is not None:
         query = query.where(accounts.c.institution_id == institution_id)
     if kind is not None:
         query = query.where(accounts.c.kind == kind)
-    if status is not None:
-        is_open = accounts.c.closed_on.is_(None)
-        query = query.where(is_open if status == "open" else ~is_open)
-    return [_account(row) for row in session.execute(query)]
+    return _accounts(session, query)
 
 
 def update_account(session: Session, account: Account) -> None:
@@ -313,6 +444,63 @@ def update_account(session: Session, account: Account) -> None:
             institution_id=account.institution_id,
         )
     )
+
+
+def put_deposit_terms(
+    session: Session, owner: OwnerId, account_id: UUID, terms: DepositTerms
+) -> None:
+    """Make ``terms`` the version of the account's deposit terms that takes
+    effect on ``terms.effective_on``, with its expected payments. A version of
+    that date is replaced in place, with its payments, so sending the same terms
+    again changes nothing."""
+    stated = {
+        "maturity_on": terms.maturity_on,
+        "rate": terms.rate,
+        "rate_unit": terms.rate_unit,
+        "compounding": terms.compounding,
+        "top_ups": terms.top_ups,
+        "renewal": terms.renewal,
+        "early_withdrawal": terms.early_withdrawal,
+        "notes": terms.notes,
+    }
+    statement = upsert(deposit_terms).values(
+        owner_id=owner,
+        id=new_id(),
+        account_id=account_id,
+        effective_on=terms.effective_on,
+        **stated,
+    )
+    terms_id = session.scalars(
+        statement.on_conflict_do_update(
+            index_elements=[
+                deposit_terms.c.owner_id,
+                deposit_terms.c.account_id,
+                deposit_terms.c.effective_on,
+            ],
+            set_={name: statement.excluded[name] for name in stated},
+        ).returning(deposit_terms.c.id)
+    ).one()
+    session.execute(
+        delete(deposit_expected_payments).where(
+            deposit_expected_payments.c.terms_id == terms_id
+        )
+    )
+    if terms.expected_payments:
+        session.execute(
+            insert(deposit_expected_payments),
+            [
+                {
+                    "owner_id": owner,
+                    "id": new_id(),
+                    "terms_id": terms_id,
+                    "due_on": payment.due_on,
+                    "amount": payment.amount,
+                    "currency_code": payment.currency,
+                    "kind": payment.kind,
+                }
+                for payment in terms.expected_payments
+            ],
+        )
 
 
 def ensure_fiat_assets(
@@ -331,8 +519,13 @@ def ensure_fiat_assets(
     """
     if not currencies:
         return {}
-    sent = values(column("id", Uuid), column("code", String), name="sent").data(
-        [(new_id(), code) for code in sorted(set(currencies))]
+    codes = sorted(set(currencies))
+    # Each code once, with an ID for its asset, as two arrays: two parameters
+    # however many codes there are.
+    sent = (
+        func.unnest(literal([new_id() for _ in codes], ARRAY(Uuid)), _codes(codes))
+        .table_valued(column("id", Uuid), column("code", String))
+        .render_derived(name="sent")
     )
     session.execute(
         upsert(assets)
@@ -355,7 +548,7 @@ def ensure_fiat_assets(
     )
     found = session.execute(
         select(assets.c.fiat_code, assets.c.id).where(
-            assets.c.fiat_code.in_(currencies)
+            assets.c.fiat_code == any_(_codes(codes))
         )
     )
     return {code: asset_id for code, asset_id in found}
@@ -516,17 +709,61 @@ def _institution(row: Row[*tuple[Any, ...]]) -> Institution:
     )
 
 
-def _account(row: Row[*tuple[Any, ...]]) -> Account:
+def _accounts(session: Session, query: Select[*tuple[Any, ...]]) -> list[Account]:
+    """The accounts that ``query``, ``_ACCOUNTS`` with conditions, selects. Its
+    rows are in order of account, then of version, so the rows of one account,
+    and of one of its versions, are next to each other."""
+    rows = session.execute(query)
+    return [_account(list(group)) for _, group in groupby(rows, key=attrgetter("id"))]
+
+
+def _account(rows: Sequence[Row[*tuple[Any, ...]]]) -> Account:
+    """An account from its rows of ``_ACCOUNTS``."""
+    first = rows[0]
+    versions = groupby(rows, key=attrgetter("terms_id"))
     return Account(
-        id=row.id,
-        institution_id=row.institution_id,
-        kind=row.kind,
-        label=row.label,
-        tracking_mode=row.tracking_mode,
-        custody_country=row.custody_country,
-        opened_on=row.opened_on,
-        closed_on=row.closed_on,
-        currencies=tuple(sorted(row.currencies or ())),
+        id=first.id,
+        institution_id=first.institution_id,
+        kind=first.kind,
+        label=first.label,
+        tracking_mode=first.tracking_mode,
+        custody_country=first.custody_country,
+        opened_on=first.opened_on,
+        closed_on=first.closed_on,
+        currencies=tuple(sorted(first.currencies or ())),
+        terms_versions=tuple(
+            _deposit_terms(list(version))
+            for terms_id, version in versions
+            if terms_id is not None
+        ),
+    )
+
+
+def _deposit_terms(rows: Sequence[Row[*tuple[Any, ...]]]) -> DepositTerms:
+    """A version of deposit terms from its rows of ``_ACCOUNTS``: one per
+    expected payment, or one without a payment. A payment always has a due
+    date."""
+    first = rows[0]
+    return DepositTerms(
+        effective_on=first.effective_on,
+        rate=first.rate,
+        rate_unit=first.rate_unit,
+        maturity_on=first.maturity_on,
+        compounding=first.compounding,
+        top_ups=first.top_ups,
+        renewal=first.renewal,
+        early_withdrawal=first.early_withdrawal,
+        notes=first.notes,
+        expected_payments=tuple(
+            ExpectedPayment(
+                due_on=row.due_on,
+                amount=row.amount,
+                currency=row.currency_code,
+                kind=row.payment_kind,
+            )
+            for row in rows
+            if row.due_on is not None
+        ),
     )
 
 

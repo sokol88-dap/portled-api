@@ -113,6 +113,7 @@ def test_an_account_records_what_the_owner_states(
         "currencies": ["GEL", "USD"],
         "closed_on": None,
         "status": "open",
+        "terms": None,
     }
 
 
@@ -130,6 +131,7 @@ def test_a_pension_account_needs_no_institution_or_balance(
         "opened_on": None,
         "closed_on": None,
         "status": "open",
+        "terms": None,
     }
 
 
@@ -237,6 +239,50 @@ def test_an_account_cannot_close_before_it_opened(
         [{"path": "closed_on", "reason": "closed_before_opened"}],
     )
     assert client.get(f"{ACCOUNTS}/{account['id']}", headers=alice).json() == account
+
+
+@pytest.mark.parametrize(
+    ("as_of", "status"),
+    [("2026-11-29", "open"), ("2026-11-30", "closed"), ("2027-01-01", "closed")],
+    ids=["day-before-closing", "closing-day", "later"],
+)
+def test_an_account_is_shown_with_its_status_on_the_day_asked_for(
+    client: TestClient, alice: dict[str, str], as_of: str, status: str
+) -> None:
+    account = created(client.post(ACCOUNTS, json=WALLET, headers=alice))
+    client.patch(
+        f"{ACCOUNTS}/{account['id']}", json={"closed_on": "2026-11-30"}, headers=alice
+    )
+
+    response = client.get(
+        f"{ACCOUNTS}/{account['id']}", params={"as_of": as_of}, headers=alice
+    )
+
+    assert response.status_code == 200
+    assert response.json()["status"] == status
+
+
+def test_an_account_that_closes_later_is_open_until_then(
+    client: TestClient, alice: dict[str, str]
+) -> None:
+    """The tests' day is 1 December 2026. The status filter compares today."""
+    account = created(client.post(ACCOUNTS, json=WALLET, headers=alice))
+
+    closing = client.patch(
+        f"{ACCOUNTS}/{account['id']}", json={"closed_on": "2026-12-31"}, headers=alice
+    )
+
+    assert closing.json()["status"] == "open"
+    listed = {
+        status: [
+            found["id"]
+            for found in client.get(
+                ACCOUNTS, params={"status": status}, headers=alice
+            ).json()
+        ]
+        for status in ("open", "closed")
+    }
+    assert listed == {"open": [account["id"]], "closed": []}
 
 
 def test_renaming_an_account_changes_only_its_label(
@@ -403,10 +449,11 @@ def test_an_invalid_account_is_refused(
         ({"label": None}, "label"),
         ({"institution_id": None}, "institution_id"),
         ({"kind": "bank"}, "kind"),
+        ({"terms": None}, "terms"),
     ],
-    ids=["reopen", "clear-label", "clear-institution", "change-kind"],
+    ids=["reopen", "clear-label", "clear-institution", "change-kind", "clear-terms"],
 )
-def test_a_change_is_limited_to_label_closing_date_and_institution(
+def test_a_change_is_limited_to_label_closing_date_institution_and_terms(
     client: TestClient, alice: dict[str, str], change: dict[str, object], field: str
 ) -> None:
     account = created(client.post(ACCOUNTS, json=WALLET, headers=alice))

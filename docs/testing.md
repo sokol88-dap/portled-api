@@ -158,7 +158,7 @@ A09 and A14 use real threads, each with its own connection, against `live_server
 - Each test repeats the race 20 times, to make an ordering it would otherwise miss more likely.
 - The assertions are about end state, such as how many rows exist and the final balance. They do not depend on timing.
 
-A change committed in the middle of a read is placed exactly, not raced. `after_the_first_asset_query` in `catalog/test_asset_concurrency.py` listens for `after_cursor_execute` on the role engine, and commits the change in a transaction of its own right after the read's first statement on `assets`. A read that takes a second statement would then see half the change.
+A change committed in the middle of a read is placed exactly, not raced. `after_the_first_asset_query` in `catalog/test_asset_concurrency.py` listens for `after_cursor_execute` on the role engine, and commits the change in a transaction of its own right after the read's first statement on `assets`. A read that takes a second statement would then see half the change. A change that waits for another's lock is placed the same way: in `catalog/test_account_concurrency.py`, the first change stops right after it writes its terms, starts the second one, and goes on to commit only once `pg_stat_activity` shows a transaction of the test's database waiting for a lock. It asks again at once, without sleeping, within a time limit.
 
 ### Failure injection
 

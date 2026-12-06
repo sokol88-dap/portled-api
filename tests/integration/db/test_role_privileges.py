@@ -74,6 +74,8 @@ def test_the_api_has_exactly_the_documented_table_grants(api_engine: Engine) -> 
         "portled.account_currencies": "INSERT, SELECT, UPDATE",
         "portled.assets": "INSERT, SELECT, UPDATE",
         "portled.asset_identifiers": "DELETE, INSERT, SELECT, UPDATE",
+        "portled.deposit_terms": "INSERT, SELECT, UPDATE",
+        "portled.deposit_expected_payments": "DELETE, INSERT, SELECT",
         "public.alembic_version": "SELECT",
     }
 
@@ -89,6 +91,8 @@ def test_the_worker_has_exactly_the_documented_table_grants(
         "portled.account_currencies": "SELECT",
         "portled.assets": "SELECT",
         "portled.asset_identifiers": "SELECT",
+        "portled.deposit_terms": "SELECT",
+        "portled.deposit_expected_payments": "SELECT",
     }
 
 

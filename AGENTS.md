@@ -114,7 +114,8 @@ The full standard, with its reasons, is in `docs/engineering-practices.md`. In s
 - **Pure core.** Code in `common/` and in `core/` packages imports only the stdlib, `common` and other `core` packages. `imports/core` may also use pydantic. `tests/unit/test_architecture.py` enforces this ([architecture.md](docs/architecture.md#layering-and-the-purity-rule)).
 - **Numbers.**
   - Money, quantities, prices and rates are `Decimal`, computed in `common.decimals.LEDGER_CONTEXT`.
-  - The database type is `NUMERIC(38,18)`. The API uses decimal strings.
+  - The database type is `NUMERIC(38,18)`, except for a rate, which is `NUMERIC(12,8)` with its `rate_unit` ([data-model.md](docs/data-model.md#conventions)).
+  - The API uses decimal strings: `DecimalStr`, and `RateStr` for a rate. One that needs more digits than its column holds gets `422 scale_exceeded`.
   - Never use `float`.
 - **Identity and access** ([ADR-0017](docs/decisions/0017-keycloak-oidc-local-authorization.md), [security.md](docs/security.md#identity-and-access)).
   - Keycloak is the identity provider. It keeps every credential: passwords, MFA, sessions, refresh tokens. Portled never stores, checks or issues one.
