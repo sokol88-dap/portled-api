@@ -32,7 +32,7 @@ from src.auth.routes import auth_router
 from src.auth.signing_keys import SigningKeys
 from src.catalog.routes import catalog_router
 from src.common.clock import Clock, SystemClock
-from src.common.errors import InvalidField, NotFound
+from src.common.errors import AssetIdentifierExists, InvalidFields, NotFound
 from src.config import ApiSettings, OidcSettings
 from src.db.engine import create_database_engine
 from src.db.uow import UnitOfWork
@@ -85,7 +85,8 @@ def create_app(
             HTTPException: errors.http_error,
             errors.ApiError: errors.api_error,
             NotFound: errors.not_found,
-            InvalidField: errors.invalid_field,
+            InvalidFields: errors.refused_fields,
+            AssetIdentifierExists: errors.asset_identifier_exists,
         },
     )
     app.include_router(readiness_router(engine))

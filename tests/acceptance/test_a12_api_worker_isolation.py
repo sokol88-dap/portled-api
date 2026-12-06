@@ -5,7 +5,7 @@ refer to Alice's records, and gets the ``404`` that a record that doesn't exist
 gets. Each list holds only its caller's records, and an owner named in a request
 is refused.
 
-Covered so far: institutions and accounts. Not covered yet: the ledger
+Covered so far: institutions, accounts and assets. Not covered yet: the ledger
 (step 2.11), files (step 3.1) and imports (steps 3.7 and 3.9).
 """
 
@@ -22,9 +22,16 @@ if TYPE_CHECKING:
 
 INSTITUTIONS = "/api/v1/institutions"
 ACCOUNTS = "/api/v1/accounts"
+ASSETS = "/api/v1/assets"
 BANK_A = {"name": "Bank A", "type": "bank", "country": "GE"}
 DEPOSIT = {"kind": "term_deposit", "label": "Deposit", "tracking_mode": "ledger"}
 PENSION = {"kind": "pension", "label": "Pension", "tracking_mode": "snapshot"}
+# A synthetic ISIN with a valid check digit.
+SHARE = {
+    "class": "security",
+    "name": "Share S",
+    "identifiers": [{"scheme": "isin", "value": "XS0000000017"}],
+}
 
 
 def created(response: httpx2.Response) -> dict[str, object]:
@@ -56,6 +63,11 @@ def alices_deposit(
     return created(client.post(ACCOUNTS, json=body, headers=alice))
 
 
+@pytest.fixture
+def alices_share(client: TestClient, alice: dict[str, str]) -> dict[str, object]:
+    return created(client.post(ASSETS, json=SHARE, headers=alice))
+
+
 @pytest.mark.parametrize(
     ("method", "collection", "change"),
     [
@@ -64,8 +76,20 @@ def alices_deposit(
         ("GET", ACCOUNTS, None),
         ("PATCH", ACCOUNTS, {"label": "Mine now"}),
         ("PATCH", ACCOUNTS, {"closed_on": "2026-11-30"}),
+        ("GET", ASSETS, None),
+        ("PATCH", ASSETS, {"name": "Mine now"}),
+        ("PATCH", ASSETS, {"identifiers": []}),
     ],
-    ids=["get-institution", "rename-institution", "get-account", "rename", "close"],
+    ids=[
+        "get-institution",
+        "rename-institution",
+        "get-account",
+        "rename",
+        "close",
+        "get-asset",
+        "rename-asset",
+        "clear-identifiers",
+    ],
 )
 def test_boris_gets_for_alices_record_the_404_of_a_record_that_does_not_exist(
     client: TestClient,
@@ -73,11 +97,16 @@ def test_boris_gets_for_alices_record_the_404_of_a_record_that_does_not_exist(
     boris: dict[str, str],
     alices_bank: dict[str, object],
     alices_deposit: dict[str, object],
+    alices_share: dict[str, object],
     method: str,
     collection: str,
-    change: dict[str, str] | None,
+    change: dict[str, object] | None,
 ) -> None:
-    alices = alices_bank if collection == INSTITUTIONS else alices_deposit
+    alices = {
+        INSTITUTIONS: alices_bank,
+        ACCOUNTS: alices_deposit,
+        ASSETS: alices_share,
+    }[collection]
 
     foreign = client.request(
         method, f"{collection}/{alices['id']}", json=change, headers=boris
@@ -123,22 +152,47 @@ def test_each_list_holds_only_its_callers_records(
     boris: dict[str, str],
     alices_bank: dict[str, object],
     alices_deposit: dict[str, object],
+    alices_share: dict[str, object],
 ) -> None:
     boriss_bank = created(client.post(INSTITUTIONS, json=BANK_A, headers=boris))
     boriss_pension = created(client.post(ACCOUNTS, json=PENSION, headers=boris))
+    boriss_share = created(client.post(ASSETS, json=SHARE, headers=boris))
+    # Alice's deposit holds GEL, so she has its fiat asset. Boris has none.
+    alices_lari = client.get(ASSETS, params={"class": "fiat"}, headers=alice).json()
 
     lists = {
         owner: (
             client.get(INSTITUTIONS, headers=headers).json(),
             client.get(ACCOUNTS, headers=headers).json(),
+            client.get(ASSETS, headers=headers).json(),
         )
         for owner, headers in (("alice", alice), ("boris", boris))
     }
 
+    assert [asset["fiat_code"] for asset in alices_lari] == ["GEL"]
     assert lists == {
-        "alice": ([alices_bank], [alices_deposit]),
-        "boris": ([boriss_bank], [boriss_pension]),
+        "alice": ([alices_bank], [alices_deposit], [*alices_lari, alices_share]),
+        "boris": ([boriss_bank], [boriss_pension], [boriss_share]),
     }
+
+
+def test_an_identifier_of_alices_never_conflicts_with_boriss(
+    client: TestClient,
+    alice: dict[str, str],
+    boris: dict[str, str],
+    alices_share: dict[str, object],
+) -> None:
+    """Identifiers are unique per owner. A 409 would also give Boris the ID of
+    Alice's asset."""
+    boriss_share = created(client.post(ASSETS, json=SHARE, headers=boris))
+
+    found = client.get(
+        ASSETS, params={"identifier": "XS0000000017"}, headers=boris
+    ).json()
+
+    assert boriss_share["id"] != alices_share["id"]
+    assert found == [boriss_share]
+    assert client.get(ASSETS, headers=alice).json() == [alices_share]
 
 
 def test_the_same_name_in_two_catalogs_makes_two_independent_records(
@@ -171,10 +225,11 @@ def refused_owner_override(response: httpx2.Response) -> bool:
     ]
 
 
-@pytest.mark.parametrize("path", [INSTITUTIONS, ACCOUNTS])
+@pytest.mark.parametrize("path", [INSTITUTIONS, ACCOUNTS, ASSETS])
 def test_boris_cannot_list_alices_records_by_naming_her(
     client: TestClient,
     alices_deposit: dict[str, object],
+    alices_share: dict[str, object],
     boris: dict[str, str],
     alice_id: str,
     path: str,
@@ -186,8 +241,8 @@ def test_boris_cannot_list_alices_records_by_naming_her(
 
 @pytest.mark.parametrize(
     ("path", "body"),
-    [(INSTITUTIONS, BANK_A), (ACCOUNTS, PENSION)],
-    ids=["institution", "account"],
+    [(INSTITUTIONS, BANK_A), (ACCOUNTS, PENSION), (ASSETS, SHARE)],
+    ids=["institution", "account", "asset"],
 )
 def test_boris_cannot_add_a_record_to_alices_catalog_by_naming_her(
     client: TestClient,
@@ -195,7 +250,7 @@ def test_boris_cannot_add_a_record_to_alices_catalog_by_naming_her(
     boris: dict[str, str],
     alice_id: str,
     path: str,
-    body: dict[str, str],
+    body: dict[str, object],
 ) -> None:
     response = client.post(path, json={**body, "owner_id": alice_id}, headers=boris)
 

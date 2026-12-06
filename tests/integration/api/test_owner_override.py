@@ -297,8 +297,8 @@ def test_owner_ids_in_the_query_string_and_the_body_are_all_listed(
 def test_a_key_with_a_dot_is_not_taken_for_a_listed_path(
     probe_client: TestClient, identity_provider: IdentityProvider
 ) -> None:
-    """Pydantic lists ``lots.0.owner_id``. The key ``lots.0`` holds another
-    ``owner_id``, whose path reads the same but which is a second one."""
+    """The key ``lots.0`` holds a second ``owner_id``, whose path reads the same
+    as the one in the first lot. Both are listed, after the other fields."""
     response = probe_client.post(
         ORDERS,
         json={
@@ -312,8 +312,8 @@ def test_a_key_with_a_dot_is_not_taken_for_a_listed_path(
         422,
         "validation_error",
         [
-            {"path": "lots.0.owner_id", "reason": "owner_override_forbidden"},
             {"path": "lots.0", "reason": "extra_forbidden"},
+            {"path": "lots.0.owner_id", "reason": "owner_override_forbidden"},
             {"path": "lots.0.owner_id", "reason": "owner_override_forbidden"},
         ],
     )

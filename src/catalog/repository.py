@@ -1,22 +1,48 @@
 """Queries on the catalog tables. Each one runs in the session owner's context,
 whose row policy hides every other owner's rows."""
 
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from datetime import date
+from itertools import groupby
+from operator import attrgetter
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import Row, func, insert, select, update
+from sqlalchemy import (
+    ColumnElement,
+    Row,
+    Select,
+    String,
+    Uuid,
+    and_,
+    column,
+    delete,
+    exists,
+    func,
+    insert,
+    literal,
+    or_,
+    select,
+    update,
+    values,
+)
+from sqlalchemy.dialects.postgresql import insert as upsert
 from sqlalchemy.orm import Session
 
+from src.catalog.core.identifiers import SearchForms
 from src.catalog.core.settings import OwnerSettings
 from src.catalog.tables import (
     account_currencies,
     accounts,
+    asset_identifiers,
+    assets,
     institutions,
     owner_settings,
+    ref_countries,
+    ref_currencies,
 )
-from src.common.ids import OwnerId
+from src.common.ids import OwnerId, new_id
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,13 +87,32 @@ class Account:
         return "open" if self.closed_on is None else "closed"
 
 
-@dataclass(frozen=True, slots=True)
-class AccountChanges:
-    """The fields to set. ``None`` keeps a field as it is."""
+@dataclass(frozen=True, slots=True, order=True)
+class Identifier:
+    """An identifier of an asset, in canonical form. A ticker has its
+    ``exchange``, a contract its ``network``, and an ISIN neither.
 
-    label: str | None = None
-    closed_on: date | None = None
-    institution_id: UUID | None = None
+    Identifiers sort by scheme, then value. Two of one scheme have the same
+    fields set, so ``None`` is never compared with text.
+    """
+
+    scheme: str
+    value: str
+    exchange: str | None = None
+    network: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class Asset:
+    """An asset of the owner's catalog. ``fiat_code`` is the ISO 4217 code of a
+    fiat asset, and ``None`` for any other. ``identifiers`` are in order of
+    scheme and value."""
+
+    id: UUID
+    asset_class: str
+    name: str
+    fiat_code: str | None
+    identifiers: tuple[Identifier, ...]
 
 
 _INSTITUTIONS = select(
@@ -93,6 +138,31 @@ _ACCOUNTS = select(
     accounts.c.opened_on,
     accounts.c.closed_on,
     _CURRENCIES.label("currencies"),
+)
+# Each asset once per identifier, or once with NULLs if it has none, oldest asset
+# first. One statement reads an asset and its identifiers from one snapshot, so a
+# change committed meanwhile is seen whole or not at all.
+_ASSETS = (
+    select(
+        assets.c.id,
+        assets.c.asset_class,
+        assets.c.name,
+        assets.c.fiat_code,
+        asset_identifiers.c.scheme,
+        asset_identifiers.c.value_normalized,
+        asset_identifiers.c.exchange,
+        asset_identifiers.c.network,
+    )
+    .select_from(
+        assets.outerjoin(
+            asset_identifiers,
+            and_(
+                asset_identifiers.c.owner_id == assets.c.owner_id,
+                asset_identifiers.c.asset_id == assets.c.id,
+            ),
+        )
+    )
+    .order_by(assets.c.id)
 )
 
 
@@ -123,6 +193,11 @@ def insert_institution(
             country_code=institution.country,
         )
     )
+
+
+def country_exists(session: Session, code: str) -> bool:
+    """Whether ``code`` is in the ISO 3166-1 reference list."""
+    return bool(session.scalar(select(exists().where(ref_countries.c.code == code))))
 
 
 def find_institution(session: Session, institution_id: UUID) -> Institution | None:
@@ -186,14 +261,27 @@ def insert_account(session: Session, owner: OwnerId, account: Account) -> None:
         session.execute(
             insert(account_currencies),
             [
-                {"owner_id": owner, "account_id": account.id, "currency_code": code}
+                {
+                    "owner_id": owner,
+                    "id": new_id(),
+                    "account_id": account.id,
+                    "currency_code": code,
+                }
                 for code in account.currencies
             ],
         )
 
 
-def find_account(session: Session, account_id: UUID) -> Account | None:
-    row = session.execute(_ACCOUNTS.where(accounts.c.id == account_id)).one_or_none()
+def find_account(
+    session: Session, account_id: UUID, *, for_update: bool = False
+) -> Account | None:
+    """The account, or ``None`` if the owner has no such account. ``for_update``
+    locks it until the transaction ends, so a change decided from it can't race
+    another."""
+    query = _ACCOUNTS.where(accounts.c.id == account_id)
+    if for_update:
+        query = query.with_for_update(of=accounts)
+    row = session.execute(query).one_or_none()
     return None if row is None else _account(row)
 
 
@@ -213,25 +301,212 @@ def list_accounts(
     return [_account(row) for row in session.execute(query)]
 
 
-def update_account(
-    session: Session, account_id: UUID, changes: AccountChanges
-) -> Account | None:
-    """Apply ``changes`` and return the account as it is now, or ``None`` if the
-    owner has no such account."""
-    values = {
-        column: value
-        for column, value in (
-            (accounts.c.label, changes.label),
-            (accounts.c.closed_on, changes.closed_on),
-            (accounts.c.institution_id, changes.institution_id),
+def update_account(session: Session, account: Account) -> None:
+    """Store the label, closing date and institution of ``account``, the only
+    fields that change once it is open."""
+    session.execute(
+        update(accounts)
+        .where(accounts.c.id == account.id)
+        .values(
+            label=account.label,
+            closed_on=account.closed_on,
+            institution_id=account.institution_id,
         )
-        if value is not None
-    }
-    if values:
+    )
+
+
+def ensure_fiat_assets(
+    session: Session, owner: OwnerId, currencies: Collection[str]
+) -> dict[str, UUID]:
+    """The IDs of ``owner``'s fiat assets of ``currencies``, by code, each one
+    created with the currency's ISO name if the owner has none yet. A code that
+    the ISO 4217 reference list doesn't hold is left out. The session must be in
+    ``owner``'s context.
+
+    Two transactions that create the same one at once meet at the unique index on
+    ``(owner_id, fiat_code)``: the second waits for the first and inserts nothing
+    once it commits, and the select that follows finds the first one's asset. The
+    insert takes the codes in order, so two that create the same two never wait
+    for each other the other way round.
+    """
+    if not currencies:
+        return {}
+    sent = values(column("id", Uuid), column("code", String), name="sent").data(
+        [(new_id(), code) for code in sorted(set(currencies))]
+    )
+    session.execute(
+        upsert(assets)
+        .from_select(
+            ["owner_id", "id", "asset_class", "name", "fiat_code"],
+            select(
+                literal(owner),
+                sent.c.id,
+                literal("fiat"),
+                ref_currencies.c.name,
+                ref_currencies.c.code,
+            )
+            .join_from(sent, ref_currencies, ref_currencies.c.code == sent.c.code)
+            .order_by(ref_currencies.c.code),
+        )
+        .on_conflict_do_nothing(
+            index_elements=[assets.c.owner_id, assets.c.fiat_code],
+            index_where=assets.c.fiat_code.is_not(None),
+        )
+    )
+    found = session.execute(
+        select(assets.c.fiat_code, assets.c.id).where(
+            assets.c.fiat_code.in_(currencies)
+        )
+    )
+    return {code: asset_id for code, asset_id in found}
+
+
+def insert_asset(session: Session, owner: OwnerId, asset: Asset) -> None:
+    """Insert ``asset`` without its identifiers, which ``insert_identifiers``
+    adds."""
+    session.execute(
+        insert(assets).values(
+            owner_id=owner,
+            id=asset.id,
+            asset_class=asset.asset_class,
+            name=asset.name,
+            fiat_code=asset.fiat_code,
+        )
+    )
+
+
+def lock_identifiers(session: Session, owner: OwnerId) -> None:
+    """Wait until no other transaction writes ``owner``'s asset identifiers, and
+    make every later one wait until this transaction ends.
+
+    The writes of one owner's identifiers then run one at a time. Two at once
+    could each wait for a row the other holds, when one frees an identifier and
+    takes another's while the other does the reverse, and PostgreSQL would end
+    one of them as a deadlock. Take the lock before any other of the
+    transaction's locks, so every writer takes them in the same order.
+    """
+    key = func.hashtextextended(f"portled.asset_identifiers {owner}", 0)
+    session.execute(select(func.pg_advisory_xact_lock(key)))
+
+
+def insert_identifiers(
+    session: Session,
+    owner: OwnerId,
+    asset_id: UUID,
+    identifiers: Sequence[Identifier],
+) -> UUID | None:
+    """Give ``asset_id`` these distinct ``identifiers``. Returns ``None``, or the
+    ID of another asset that has one of them already, in which case the caller
+    must roll the transaction back. The caller holds ``lock_identifiers``.
+
+    A conflicting row is updated to the value it has, which changes nothing but
+    returns its asset in the same statement that found it.
+    """
+    if not identifiers:
+        return None
+    statement = upsert(asset_identifiers).values(
+        [
+            {
+                "owner_id": owner,
+                "id": new_id(),
+                "asset_id": asset_id,
+                "scheme": identifier.scheme,
+                "value_normalized": identifier.value,
+                "exchange": identifier.exchange,
+                "network": identifier.network,
+            }
+            for identifier in identifiers
+        ]
+    )
+    holders = session.scalars(
+        statement.on_conflict_do_update(
+            index_elements=[
+                asset_identifiers.c.owner_id,
+                asset_identifiers.c.scheme,
+                asset_identifiers.c.value_normalized,
+                asset_identifiers.c.exchange,
+                asset_identifiers.c.network,
+            ],
+            set_={"asset_id": asset_identifiers.c.asset_id},
+        ).returning(asset_identifiers.c.asset_id)
+    )
+    return next((holder for holder in holders if holder != asset_id), None)
+
+
+def find_asset(
+    session: Session, asset_id: UUID, *, for_update: bool = False
+) -> Asset | None:
+    """The asset, or ``None`` if the owner has no such asset. ``for_update`` locks
+    it until the transaction ends, so two changes to it can't interleave."""
+    if for_update:
+        # Locked first, then read: each statement sees what was committed when
+        # it starts, so the read sees the change of a transaction that held the
+        # lock before this one.
         session.execute(
-            update(accounts).where(accounts.c.id == account_id).values(values)
+            select(assets.c.id).where(assets.c.id == asset_id).with_for_update()
         )
-    return find_account(session, account_id)
+    found = _assets(session, _ASSETS.where(assets.c.id == asset_id))
+    return found[0] if found else None
+
+
+def list_assets(
+    session: Session,
+    asset_class: str | None,
+    name_part: str | None,
+    identifier: SearchForms | None,
+) -> list[Asset]:
+    """The assets of ``asset_class``, whose name contains ``name_part`` in any
+    case, and that have ``identifier`` as an identifier or a currency code, each
+    one ``None`` for any, oldest first. Each kind of identifier is compared in its
+    own form."""
+    query = _ASSETS
+    if asset_class is not None:
+        query = query.where(assets.c.asset_class == asset_class)
+    if name_part is not None:
+        query = query.where(assets.c.name.icontains(name_part, autoescape=True))
+    if identifier is not None:
+        query = query.where(_identified_by(identifier))
+    return _assets(session, query)
+
+
+def _identified_by(identifier: SearchForms) -> ColumnElement[bool]:
+    """The condition that an asset has ``identifier``, in the form of the scheme
+    of one of its identifiers, or as its currency code."""
+    forms = {"ticker": identifier.ticker, "contract": identifier.contract_address}
+    if identifier.isin is not None:
+        forms["isin"] = identifier.isin
+    identified = select(asset_identifiers.c.asset_id).where(
+        or_(
+            *(
+                and_(
+                    asset_identifiers.c.scheme == scheme,
+                    asset_identifiers.c.value_normalized == form,
+                )
+                for scheme, form in forms.items()
+            )
+        )
+    )
+    if identifier.currency is None:
+        return assets.c.id.in_(identified)
+    return or_(assets.c.id.in_(identified), assets.c.fiat_code == identifier.currency)
+
+
+def rename_asset(session: Session, asset_id: UUID, name: str) -> None:
+    session.execute(update(assets).where(assets.c.id == asset_id).values(name=name))
+
+
+def delete_identifiers(session: Session, asset_id: UUID) -> None:
+    """Remove every identifier of ``asset_id``."""
+    session.execute(
+        delete(asset_identifiers).where(asset_identifiers.c.asset_id == asset_id)
+    )
+
+
+def _assets(session: Session, query: Select[*tuple[Any, ...]]) -> list[Asset]:
+    """The assets that ``query``, ``_ASSETS`` with conditions, selects. Its rows
+    are in order of asset, so the rows of one asset are next to each other."""
+    rows = session.execute(query)
+    return [_asset(list(group)) for _, group in groupby(rows, key=attrgetter("id"))]
 
 
 # The columns of a Core table are untyped, so a row's values are Any.
@@ -252,4 +527,28 @@ def _account(row: Row[*tuple[Any, ...]]) -> Account:
         opened_on=row.opened_on,
         closed_on=row.closed_on,
         currencies=tuple(sorted(row.currencies or ())),
+    )
+
+
+def _asset(rows: Sequence[Row[*tuple[Any, ...]]]) -> Asset:
+    """An asset from its rows of ``_ASSETS``: one per identifier, or one without
+    an identifier."""
+    first = rows[0]
+    return Asset(
+        id=first.id,
+        asset_class=first.asset_class,
+        name=first.name,
+        fiat_code=first.fiat_code,
+        identifiers=tuple(
+            sorted(_identifier(row) for row in rows if row.scheme is not None)
+        ),
+    )
+
+
+def _identifier(row: Row[*tuple[Any, ...]]) -> Identifier:
+    return Identifier(
+        scheme=row.scheme,
+        value=row.value_normalized,
+        exchange=row.exchange,
+        network=row.network,
     )

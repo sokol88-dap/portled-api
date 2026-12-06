@@ -341,6 +341,28 @@ The API logs why it refuses a token, as `auth.token_rejected` with a `reason`, n
 
 Production upgrades only go forward. Downgrade scripts exist for development, but they are not a rollback strategy. To roll back, restore the backup.
 
+### Upgrading to the account rules
+
+Revision 0008 adds two checks to `accounts`. An account created under revision 0007 that breaks one stops the upgrade, which then changes nothing:
+- a bank, term deposit, exchange or brokerage account without an institution
+- an account whose `closed_on` is before its `opened_on`
+
+List them first. The superuser sees every owner's rows:
+```bash
+docker compose exec db psql -U postgres portled -c "SELECT id, owner_id, kind, opened_on, closed_on FROM portled.accounts WHERE (institution_id IS NULL AND kind NOT IN ('wallet', 'pension')) OR closed_on < opened_on"
+```
+While the API still runs the old version, have each owner correct such an account with `PATCH /accounts/{id}`: give it its institution, or a later `closed_on`. The new version allows only a pension provider to be recorded later. Then upgrade. The revision also gives each row of `account_currencies` an `id` of its own.
+
+### Upgrading to assets
+
+Revision 0009 adds assets. It gives each owner the fiat asset of every currency its accounts hold, with the currency's ISO name, as opening such an account now does ([api.md](api.md#assets)).
+
+Stop the API before you run `migrate`. The old API opens accounts without fiat assets, so an account it opened after the migration would hold a currency that no asset stands for:
+```bash
+docker compose stop api
+```
+Then follow [the usual steps](#upgrading-an-existing-database) from step 4. Step 5 starts the new API.
+
 ### Upgrading to Keycloak
 
 Revision 0006 replaces logins, passwords, sessions and personal tokens with Keycloak's identities ([ADR-0017](decisions/0017-keycloak-oidc-local-authorization.md)). It is destructive for credentials and keeps all data:

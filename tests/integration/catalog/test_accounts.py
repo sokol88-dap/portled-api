@@ -133,6 +133,21 @@ def test_a_pension_account_needs_no_institution_or_balance(
     }
 
 
+@pytest.mark.parametrize("kind", ["bank", "term_deposit", "exchange", "brokerage"])
+def test_an_account_held_at_an_institution_needs_one(
+    client: TestClient, alice: dict[str, str], kind: str
+) -> None:
+    body = {"kind": kind, "label": "Account", "tracking_mode": "ledger"}
+
+    response = client.post(ACCOUNTS, json=body, headers=alice)
+
+    assert invalid_fields(response) == (
+        422,
+        [{"path": "institution_id", "reason": "missing"}],
+    )
+    assert client.get(ACCOUNTS, headers=alice).json() == []
+
+
 def test_a_pension_provider_is_recorded_once_it_is_known(
     client: TestClient, alice: dict[str, str], bank_a: str
 ) -> None:
@@ -144,6 +159,84 @@ def test_a_pension_provider_is_recorded_once_it_is_known(
 
     assert response.status_code == 200
     assert response.json() == {**account, "institution_id": bank_a}
+
+
+def test_a_known_pension_provider_is_sent_again_without_a_change(
+    client: TestClient, alice: dict[str, str], bank_a: str
+) -> None:
+    body = {**PENSION, "institution_id": bank_a}
+    account = created(client.post(ACCOUNTS, json=body, headers=alice))
+
+    response = client.patch(
+        f"{ACCOUNTS}/{account['id']}", json={"institution_id": bank_a}, headers=alice
+    )
+
+    assert response.status_code == 200
+    assert response.json() == account
+
+
+@pytest.mark.parametrize(
+    ("kind", "at_bank_a"),
+    [("pension", True), ("bank", True), ("wallet", False)],
+    ids=["known-pension-provider", "bank", "wallet"],
+)
+def test_no_other_account_changes_institution(
+    client: TestClient, alice: dict[str, str], bank_a: str, kind: str, at_bank_a: bool
+) -> None:
+    """Only a pension account's provider is recorded later, once it is known.
+    Another account stays where it was opened (docs/api.md#catalog-and-settings)."""
+    body = {"kind": kind, "label": "Account", "tracking_mode": "ledger"}
+    if at_bank_a:
+        body["institution_id"] = bank_a
+    account = created(client.post(ACCOUNTS, json=body, headers=alice))
+    bank_c = {"name": "Bank C", "type": "bank", "country": "CA"}
+    bank_c_id = created(client.post(INSTITUTIONS, json=bank_c, headers=alice))["id"]
+
+    response = client.patch(
+        f"{ACCOUNTS}/{account['id']}", json={"institution_id": bank_c_id}, headers=alice
+    )
+
+    assert invalid_fields(response) == (
+        422,
+        [{"path": "institution_id", "reason": "institution_change_forbidden"}],
+    )
+    assert client.get(f"{ACCOUNTS}/{account['id']}", headers=alice).json() == account
+
+
+@pytest.mark.parametrize(
+    "closed_on", ["2026-10-02", "2026-11-30"], ids=["same-day", "later"]
+)
+def test_an_account_closes_on_or_after_the_day_it_opened(
+    client: TestClient, alice: dict[str, str], closed_on: str
+) -> None:
+    account = created(
+        client.post(ACCOUNTS, json={**WALLET, "opened_on": "2026-10-02"}, headers=alice)
+    )
+
+    response = client.patch(
+        f"{ACCOUNTS}/{account['id']}", json={"closed_on": closed_on}, headers=alice
+    )
+
+    assert response.status_code == 200
+    assert response.json()["closed_on"] == closed_on
+
+
+def test_an_account_cannot_close_before_it_opened(
+    client: TestClient, alice: dict[str, str]
+) -> None:
+    account = created(
+        client.post(ACCOUNTS, json={**WALLET, "opened_on": "2026-10-02"}, headers=alice)
+    )
+
+    response = client.patch(
+        f"{ACCOUNTS}/{account['id']}", json={"closed_on": "2026-10-01"}, headers=alice
+    )
+
+    assert invalid_fields(response) == (
+        422,
+        [{"path": "closed_on", "reason": "closed_before_opened"}],
+    )
+    assert client.get(f"{ACCOUNTS}/{account['id']}", headers=alice).json() == account
 
 
 def test_renaming_an_account_changes_only_its_label(
@@ -206,12 +299,52 @@ def test_the_list_filters_by_institution_kind_and_status(
     assert [account["label"] for account in response.json()] == expected
 
 
+def test_an_unknown_filter_is_refused(
+    client: TestClient, alice: dict[str, str]
+) -> None:
+    created(client.post(ACCOUNTS, json=WALLET, headers=alice))
+
+    response = client.get(ACCOUNTS, params={"stats": "closed"}, headers=alice)
+
+    assert invalid_fields(response) == (
+        422,
+        [{"path": "stats", "reason": "extra_forbidden"}],
+    )
+
+
+def test_each_unknown_currency_is_named_by_its_place_in_the_list(
+    client: TestClient, alice: dict[str, str]
+) -> None:
+    body = {**WALLET, "currencies": ["ZZZ", "USD", "YYY"]}
+
+    response = client.post(ACCOUNTS, json=body, headers=alice)
+
+    assert invalid_fields(response) == (
+        422,
+        [
+            {"path": "currencies.0", "reason": "unknown_currency"},
+            {"path": "currencies.2", "reason": "unknown_currency"},
+        ],
+    )
+
+
+def test_the_currencies_are_published_as_a_list(client: TestClient) -> None:
+    """A currency sent twice is held once, so the list may repeat one."""
+    schemas = client.get("/openapi.json").json()["components"]["schemas"]
+
+    assert schemas["NewAccount"]["properties"]["currencies"] == {
+        "type": "array",
+        "items": {"type": "string", "pattern": "^[A-Z]{3}$"},
+        "title": "Currencies",
+    }
+
+
 @pytest.mark.parametrize(
     ("body", "field"),
     [
         (
             {**WALLET, "currencies": ["USD", "ZZZ"]},
-            {"path": "currencies", "reason": "unknown_currency"},
+            {"path": "currencies.1", "reason": "unknown_currency"},
         ),
         (
             {**WALLET, "custody_country": "XX"},
@@ -228,6 +361,10 @@ def test_the_list_filters_by_institution_kind_and_status(
         ),
         ({**WALLET, "label": ""}, {"path": "label", "reason": "string_too_short"}),
         (
+            {**WALLET, "label": "Hot\u0000wallet"},
+            {"path": "label", "reason": "string_pattern_mismatch"},
+        ),
+        (
             {"kind": "wallet", "label": "Hot wallet"},
             {"path": "tracking_mode", "reason": "missing"},
         ),
@@ -243,6 +380,7 @@ def test_the_list_filters_by_institution_kind_and_status(
         "unknown-kind",
         "unknown-tracking-mode",
         "empty-label",
+        "nul-in-label",
         "no-tracking-mode",
         "closed-at-creation",
     ],

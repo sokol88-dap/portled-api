@@ -3,9 +3,22 @@
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import MISSING, BaseModel, ConfigDict, StringConstraints
+from pydantic import (
+    MISSING,
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    ValidationInfo,
+    field_validator,
+)
+from pydantic_core import PydanticCustomError
 
-from src.api.schemas import Date, RequestModel
+from src.api.schemas import Date, RequestModel, Text
+from src.catalog.core import identifiers
+from src.catalog.core.accounts import KINDS_WITHOUT_INSTITUTION
+from src.common import errors
 
 type InstitutionType = Literal[
     "bank", "broker", "exchange", "pension_provider", "other"
@@ -17,16 +30,27 @@ type AccountKind = Literal[
 # pension savings, from their statements (docs/accounting.md#balances).
 type TrackingMode = Literal["ledger", "snapshot"]
 type AccountStatus = Literal["open", "closed"]
+type AssetClass = Literal["fiat", "security", "crypto"]
+# The classes an owner registers. A fiat asset is created on first use instead.
+type RegisteredClass = Literal["security", "crypto"]
 
 # An ISO 3166-1 alpha-2 or ISO 4217 code. A code of the right form that the
 # reference list doesn't hold gets unknown_country or unknown_currency.
 CountryCode = Annotated[str, StringConstraints(pattern=r"^[A-Z]{2}$")]
 CurrencyCode = Annotated[str, StringConstraints(pattern=r"^[A-Z]{3}$")]
-Name = Annotated[str, StringConstraints(min_length=1)]
+# An identifier, or a part of one, without the whitespace around it.
+IdentifierText = Annotated[Text, StringConstraints(strip_whitespace=True)]
+# The parts of an identifier together form a key of the unique index, which holds
+# at most 2,704 bytes. Each part is limited in the canonical form that is stored,
+# since a change of case can lengthen it: 128 characters are at most 512 bytes.
+_STORED_LENGTH = StringConstraints(max_length=128)
+# An asset is known by a few identifiers. The limit also keeps the insert of all
+# of them well within PostgreSQL's limit on parameters.
+IDENTIFIERS_PER_ASSET = 100
 
 
 class NewInstitution(RequestModel):
-    name: Name
+    name: Text
     type: InstitutionType
     country: CountryCode
 
@@ -35,12 +59,12 @@ class InstitutionChanges(RequestModel):
     """The fields to change. A field left out keeps its value, and none can be
     cleared."""
 
-    name: Name | MISSING = MISSING
+    name: Text | MISSING = MISSING
     type: InstitutionType | MISSING = MISSING
     country: CountryCode | MISSING = MISSING
 
 
-class InstitutionFilters(BaseModel):
+class InstitutionFilters(RequestModel):
     """The query string of the institution list. A filter left out matches
     every institution."""
 
@@ -58,17 +82,32 @@ class Institution(BaseModel):
 
 
 class NewAccount(RequestModel):
-    """A new account. ``institution_id`` is left out for a self-custody wallet,
-    or for a pension account whose provider is unknown. A currency listed twice
-    is held once."""
+    """A new account. ``institution_id`` is left out only for a self-custody
+    wallet, or for a pension account whose provider is unknown. A currency listed
+    twice is held once."""
 
     kind: AccountKind
-    label: Name
+    label: Text
     tracking_mode: TrackingMode
-    institution_id: UUID | None = None
-    currencies: frozenset[CurrencyCode] = frozenset()
+    # Validated even when left out, to check it against the kind.
+    institution_id: UUID | None = Field(default=None, validate_default=True)
+    currencies: list[CurrencyCode] = Field(default_factory=list[CurrencyCode])
     custody_country: CountryCode | None = None
     opened_on: Date | None = None
+
+    @field_validator("institution_id")
+    @classmethod
+    def _named_where_the_kind_needs_one(
+        cls, institution_id: UUID | None, info: ValidationInfo
+    ) -> UUID | None:
+        # kind is validated first. It is missing from data only if it was
+        # invalid, and its own error says so.
+        kind = info.data.get("kind")
+        if institution_id is None and kind not in (None, *KINDS_WITHOUT_INSTITUTION):
+            raise PydanticCustomError(
+                errors.MISSING, "Name the institution that holds this account."
+            )
+        return institution_id
 
 
 class AccountChanges(RequestModel):
@@ -77,12 +116,12 @@ class AccountChanges(RequestModel):
     pension provider once it is known. A new label renames the account, which
     keeps its ID."""
 
-    label: Name | MISSING = MISSING
+    label: Text | MISSING = MISSING
     closed_on: Date | MISSING = MISSING
     institution_id: UUID | MISSING = MISSING
 
 
-class AccountFilters(BaseModel):
+class AccountFilters(RequestModel):
     """The query string of the account list. A filter left out matches every
     account."""
 
@@ -106,3 +145,112 @@ class Account(BaseModel):
     opened_on: Date | None
     closed_on: Date | None
     status: AccountStatus
+
+
+def _isin(value: str) -> str:
+    try:
+        return identifiers.canonical_isin(value)
+    except identifiers.InvalidIsin:
+        raise PydanticCustomError(
+            errors.INVALID_ISIN,
+            "Send an ISIN of 12 characters whose check digit matches.",
+        ) from None
+
+
+# The parts of identifiers, each in the canonical form it is compared in. An
+# ISIN's form fixes its length.
+Isin = Annotated[IdentifierText, AfterValidator(_isin)]
+Symbol = Annotated[
+    IdentifierText, AfterValidator(identifiers.canonical_symbol), _STORED_LENGTH
+]
+Network = Annotated[
+    IdentifierText, AfterValidator(identifiers.canonical_network), _STORED_LENGTH
+]
+ContractAddress = Annotated[
+    IdentifierText,
+    AfterValidator(identifiers.canonical_contract_address),
+    _STORED_LENGTH,
+]
+
+
+class IsinIdentifier(RequestModel):
+    """An ISIN, which names a security wherever it trades."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    scheme: Literal["isin"]
+    value: Isin
+
+
+class TickerIdentifier(RequestModel):
+    """A ticker, which names a security only on its exchange."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    scheme: Literal["ticker"]
+    value: Symbol
+    exchange: Symbol
+
+
+class ContractIdentifier(RequestModel):
+    """A token's contract address, which names it only on its network."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    scheme: Literal["contract"]
+    value: ContractAddress
+    network: Network
+
+
+AssetIdentifier = Annotated[
+    IsinIdentifier | TickerIdentifier | ContractIdentifier,
+    Field(discriminator="scheme"),
+]
+SentIdentifiers = Annotated[
+    list[AssetIdentifier], Field(max_length=IDENTIFIERS_PER_ASSET)
+]
+
+
+class NewAsset(RequestModel):
+    """A security or a cryptoasset, and the identifiers it is known by. An
+    identifier sent twice is held once. A name shared with another asset never
+    makes the two one asset."""
+
+    asset_class: RegisteredClass = Field(alias="class")
+    name: Text
+    identifiers: SentIdentifiers = Field(default_factory=list[AssetIdentifier])
+
+
+class AssetChanges(RequestModel):
+    """The fields to change. A field left out keeps its value, and none can be
+    cleared. ``identifiers`` replaces all of the asset's identifiers. The class
+    never changes, and neither does the ID."""
+
+    name: Text | MISSING = MISSING
+    identifiers: SentIdentifiers | MISSING = MISSING
+
+
+class AssetFilters(RequestModel):
+    """The query string of the asset list. ``q`` is part of the name, in any
+    case. ``identifier`` is the value of an identifier of any scheme, or a fiat
+    asset's currency code. A filter left out matches every asset."""
+
+    asset_class: AssetClass | None = Field(default=None, alias="class")
+    q: Text | None = None
+    identifier: IdentifierText | None = None
+
+
+class Asset(BaseModel):
+    """An asset. A fiat asset has its currency in ``fiat_code``, and no other
+    asset has one. The identifiers are in canonical form, in order of scheme and
+    value."""
+
+    model_config = ConfigDict(
+        from_attributes=True, validate_by_name=True, serialize_by_alias=True
+    )
+
+    id: UUID
+    asset_class: AssetClass = Field(alias="class")
+    name: str
+    fiat_code: str | None
+    identifiers: list[AssetIdentifier]

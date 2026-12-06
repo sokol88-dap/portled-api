@@ -7,11 +7,11 @@ Create Date: 2026-12-04 15:00:00.000000
 """
 
 from collections.abc import Sequence
-from uuid import UUID
 
 import sqlalchemy as sa
 from alembic import op
 
+from src.migrations.helpers.columns import id_column, owner_column
 from src.migrations.helpers.grants import Privilege, grant_runtime
 from src.migrations.helpers.rls import enable_owner_rls
 
@@ -24,18 +24,6 @@ depends_on: str | Sequence[str] | None = None
 # (docs/data-model.md#roles-bootstrap-and-grants).
 API_PRIVILEGES: Sequence[Privilege] = ("SELECT", "INSERT", "UPDATE")
 WORKER_PRIVILEGES: Sequence[Privilege] = ("SELECT",)
-
-
-def owner_column() -> sa.Column[UUID]:
-    return sa.Column(
-        "owner_id", sa.Uuid, sa.ForeignKey("portled.users.id"), nullable=False
-    )
-
-
-def id_column() -> sa.Column[UUID]:
-    return sa.Column(
-        "id", sa.Uuid, primary_key=True, server_default=sa.text("uuidv7()")
-    )
 
 
 def upgrade() -> None:

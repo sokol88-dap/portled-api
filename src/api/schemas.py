@@ -12,6 +12,7 @@ from pydantic import (
     ConfigDict,
     PlainSerializer,
     PlainValidator,
+    StringConstraints,
     WithJsonSchema,
 )
 from pydantic_core import PydanticCustomError
@@ -35,9 +36,10 @@ _ISO_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 
 
 class RequestModel(BaseModel):
-    """The base of every request body, JSON or form. An unknown field is refused,
-    which also refuses an ``owner_id``: the error envelope reports that one as an
-    owner override (docs/security.md#owner-override)."""
+    """The base of every request body, JSON or form, and of every query string. An
+    unknown field is refused, which also refuses an ``owner_id``: the error
+    envelope reports that one as an owner override
+    (docs/security.md#owner-override)."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -81,3 +83,10 @@ def _business_date(value: object) -> date:
 
 # A business date: the calendar date the source states, written YYYY-MM-DD.
 Date = Annotated[date, BeforeValidator(_business_date)]
+
+# Text that PostgreSQL can store: its text type can't hold the NUL character,
+# which psycopg would refuse only once the query is sent.
+_STORABLE_TEXT: Final = r"^[^\x00]*$"
+
+# A name, a label or a search: text of at least one character.
+Text = Annotated[str, StringConstraints(min_length=1, pattern=_STORABLE_TEXT)]
