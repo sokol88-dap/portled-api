@@ -2,15 +2,15 @@
 ``/api/v1/settings``: the caller's catalog and settings
 (docs/api.md#catalog-and-settings)."""
 
-from collections.abc import Callable
 from datetime import date
 from http import HTTPStatus
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, Query
 
 from src.api.openapi import ACCESS_TOKEN, error_responses
+from src.auth.dependencies import CurrentUserDependency
 from src.auth.identity import CurrentUser
 from src.catalog import service
 from src.catalog.schemas import (
@@ -61,7 +61,7 @@ _SENDING_IDENTIFIERS_FOR_A_RECORD = error_responses(
 
 
 def catalog_router(
-    current_user: Callable[[Request], CurrentUser], uow: UnitOfWork, clock: Clock
+    current_user: CurrentUserDependency, uow: UnitOfWork, clock: Clock
 ) -> APIRouter:
     router = APIRouter(prefix="/api/v1", tags=["catalog"])
     caller = Depends(current_user)
@@ -71,12 +71,12 @@ def catalog_router(
         return clock.now().date()
 
     @router.get("/institutions", openapi_extra=ACCESS_TOKEN, responses=_AUTHENTICATED)
-    def list_institutions(
+    async def list_institutions(
         user: Annotated[CurrentUser, caller],
         filters: Annotated[InstitutionFilters, Query()],
     ) -> list[Institution]:
         """The caller's institutions, oldest first."""
-        found = service.list_institutions(uow, user.owner_id, filters)
+        found = await service.list_institutions(uow, user.owner_id, filters)
         return [Institution.model_validate(institution) for institution in found]
 
     @router.post(
@@ -85,10 +85,10 @@ def catalog_router(
         openapi_extra=ACCESS_TOKEN,
         responses=_AUTHENTICATED,
     )
-    def create_institution(
+    async def create_institution(
         user: Annotated[CurrentUser, caller], new: NewInstitution
     ) -> Institution:
-        institution = service.create_institution(uow, user.owner_id, new)
+        institution = await service.create_institution(uow, user.owner_id, new)
         return Institution.model_validate(institution)
 
     @router.get(
@@ -96,10 +96,10 @@ def catalog_router(
         openapi_extra=ACCESS_TOKEN,
         responses=_ABOUT_A_RECORD,
     )
-    def get_institution(
+    async def get_institution(
         user: Annotated[CurrentUser, caller], institution_id: UUID
     ) -> Institution:
-        institution = service.get_institution(uow, user.owner_id, institution_id)
+        institution = await service.get_institution(uow, user.owner_id, institution_id)
         return Institution.model_validate(institution)
 
     @router.patch(
@@ -107,24 +107,24 @@ def catalog_router(
         openapi_extra=ACCESS_TOKEN,
         responses=_ABOUT_A_RECORD,
     )
-    def change_institution(
+    async def change_institution(
         user: Annotated[CurrentUser, caller],
         institution_id: UUID,
         changes: InstitutionChanges,
     ) -> Institution:
-        institution = service.change_institution(
+        institution = await service.change_institution(
             uow, user.owner_id, institution_id, changes
         )
         return Institution.model_validate(institution)
 
     @router.get("/accounts", openapi_extra=ACCESS_TOKEN, responses=_AUTHENTICATED)
-    def list_accounts(
+    async def list_accounts(
         user: Annotated[CurrentUser, caller],
         filters: Annotated[AccountFilters, Query()],
     ) -> list[Account]:
         """The caller's accounts, oldest first, each with the deposit terms in
         effect today."""
-        found = service.list_accounts(uow, user.owner_id, filters, today())
+        found = await service.list_accounts(uow, user.owner_id, filters, today())
         return [Account.model_validate(account) for account in found]
 
     @router.post(
@@ -133,16 +133,16 @@ def catalog_router(
         openapi_extra=ACCESS_TOKEN,
         responses=_ABOUT_A_RECORD,
     )
-    def create_account(
+    async def create_account(
         user: Annotated[CurrentUser, caller], new: NewAccount
     ) -> Account:
-        account = service.create_account(uow, user.owner_id, new, today())
+        account = await service.create_account(uow, user.owner_id, new, today())
         return Account.model_validate(account)
 
     @router.get(
         "/accounts/{account_id}", openapi_extra=ACCESS_TOKEN, responses=_ABOUT_A_RECORD
     )
-    def get_account(
+    async def get_account(
         user: Annotated[CurrentUser, caller],
         account_id: UUID,
         query: Annotated[AccountQuery, Query()],
@@ -151,29 +151,29 @@ def catalog_router(
         ``as_of``, by default today."""
         on = today() if query.as_of is None else query.as_of
         return Account.model_validate(
-            service.get_account(uow, user.owner_id, account_id, on)
+            await service.get_account(uow, user.owner_id, account_id, on)
         )
 
     @router.patch(
         "/accounts/{account_id}", openapi_extra=ACCESS_TOKEN, responses=_ABOUT_A_RECORD
     )
-    def change_account(
+    async def change_account(
         user: Annotated[CurrentUser, caller], account_id: UUID, changes: AccountChanges
     ) -> Account:
         """Change the account, or add a version of its deposit terms. The account
         comes back with the terms in effect today."""
-        account = service.change_account(
+        account = await service.change_account(
             uow, user.owner_id, account_id, changes, today()
         )
         return Account.model_validate(account)
 
     @router.get("/assets", openapi_extra=ACCESS_TOKEN, responses=_AUTHENTICATED)
-    def list_assets(
+    async def list_assets(
         user: Annotated[CurrentUser, caller],
         filters: Annotated[AssetFilters, Query()],
     ) -> list[Asset]:
         """The caller's assets that match every filter sent, oldest first."""
-        found = service.list_assets(uow, user.owner_id, filters)
+        found = await service.list_assets(uow, user.owner_id, filters)
         return [Asset.model_validate(asset) for asset in found]
 
     @router.post(
@@ -182,35 +182,39 @@ def catalog_router(
         openapi_extra=ACCESS_TOKEN,
         responses=_SENDING_IDENTIFIERS,
     )
-    def create_asset(user: Annotated[CurrentUser, caller], new: NewAsset) -> Asset:
-        return Asset.model_validate(service.create_asset(uow, user.owner_id, new))
+    async def create_asset(
+        user: Annotated[CurrentUser, caller], new: NewAsset
+    ) -> Asset:
+        return Asset.model_validate(await service.create_asset(uow, user.owner_id, new))
 
     @router.get(
         "/assets/{asset_id}", openapi_extra=ACCESS_TOKEN, responses=_ABOUT_A_RECORD
     )
-    def get_asset(user: Annotated[CurrentUser, caller], asset_id: UUID) -> Asset:
-        return Asset.model_validate(service.get_asset(uow, user.owner_id, asset_id))
+    async def get_asset(user: Annotated[CurrentUser, caller], asset_id: UUID) -> Asset:
+        return Asset.model_validate(
+            await service.get_asset(uow, user.owner_id, asset_id)
+        )
 
     @router.patch(
         "/assets/{asset_id}",
         openapi_extra=ACCESS_TOKEN,
         responses=_SENDING_IDENTIFIERS_FOR_A_RECORD,
     )
-    def change_asset(
+    async def change_asset(
         user: Annotated[CurrentUser, caller], asset_id: UUID, changes: AssetChanges
     ) -> Asset:
-        asset = service.change_asset(uow, user.owner_id, asset_id, changes)
+        asset = await service.change_asset(uow, user.owner_id, asset_id, changes)
         return Asset.model_validate(asset)
 
     @router.get("/settings", openapi_extra=ACCESS_TOKEN, responses=_AUTHENTICATED)
-    def get_settings(user: Annotated[CurrentUser, caller]) -> Settings:
-        return Settings.model_validate(service.get_settings(uow, user.owner_id))
+    async def get_settings(user: Annotated[CurrentUser, caller]) -> Settings:
+        return Settings.model_validate(await service.get_settings(uow, user.owner_id))
 
     @router.patch("/settings", openapi_extra=ACCESS_TOKEN, responses=_AUTHENTICATED)
-    def change_settings(
+    async def change_settings(
         user: Annotated[CurrentUser, caller], changes: SettingsChanges
     ) -> Settings:
-        settings = service.change_settings(uow, user.owner_id, changes)
+        settings = await service.change_settings(uow, user.owner_id, changes)
         return Settings.model_validate(settings)
 
     return router

@@ -18,6 +18,7 @@ This document covers configuration, local runtime, the Docker image, upgrades an
 | `KEYCLOAK_DB_PASSWORD` | `db` bootstrap, `keycloak` | `change-me`. The password of the role `keycloak`, which reaches only database `keycloak`. | yes |
 | `KEYCLOAK_ADMIN_PASSWORD` | `keycloak` | `change-me`. The temporary administrator `admin`, made on Keycloak's first start only ([First administrator](#first-administrator)). | yes |
 | `KEYCLOAK_PUBLIC_URL` | `keycloak`, `api` | `http://localhost:8080`. Where browsers reach Keycloak. Every token names `<this>/realms/portled` as its issuer, and Compose gives the API that as `PORTLED_OIDC__ISSUER`. Production: `https://` ([Keycloak in production](#keycloak-in-production)). | no |
+| `PORTLED_DATABASE__DRIVER` | `migrate`, `api`, CLI, `worker` | `asyncpg`. The driver SQLAlchemy reaches PostgreSQL through: `asyncpg` or `psycopg`. An image holds only the driver it was built with, and sets this variable to it. In `.env`, it picks the driver Compose builds the image with ([Database driver](#database-driver)). Any other value stops the process at start, or the build. | no |
 | `PORTLED_DATABASE__HOST` / `__PORT` / `__NAME` | `migrate`, `api`, CLI, `worker` | `db` / `5432` / `portled` | no |
 | `PORTLED_DATABASE__USER` | `migrate`, `api`, CLI, `worker` | The process's own role: `portled_migrator`, `portled_api` or `portled_worker`. No default. | no |
 | `PORTLED_DATABASE__PASSWORD` | `migrate`, `api`, CLI, `worker` | That role's password. Compose sets it from `PORTLED_DB_PASSWORD`. No default. | yes |
@@ -42,14 +43,14 @@ This document covers configuration, local runtime, the Docker image, upgrades an
 | `PORTLED_JOBS__LEASE_SECONDS` / `__POLL_SECONDS` / `__MAX_ATTEMPTS` | `worker` | `120` / `2` / `3` | no |
 | `PORTLED_LOG_LEVEL` | all | `INFO` | no |
 
-Compose passes every optional `PORTLED_OIDC__*` variable to `api` as `${VAR:-}`, so a value set in `.env` reaches the API, and one left empty keeps the default. Only `PORTLED_OIDC__ISSUER` and `PORTLED_OIDC__DISCOVERY_URL` are set by Compose itself.
+Compose passes every optional `PORTLED_OIDC__*` variable to `api` as `${VAR:-}`, so a value set in `.env` reaches the API, and one left empty keeps the default. Only `PORTLED_OIDC__ISSUER` and `PORTLED_OIDC__DISCOVERY_URL` are set by Compose itself. `PORTLED_DATABASE__DRIVER` in `.env` is a build argument instead: it picks the driver the image holds, and the image sets the variable for every service.
 
 Every process reads the same `PORTLED_DATABASE__*` variables, and each one signs in as its own role. In Compose the three portled login roles share one password, `PORTLED_DB_PASSWORD`, so `.env` holds four secrets: that one, the superuser's, Keycloak's database password and Keycloak's first administrator's.
 
 - **The cost.** `api` and `worker` hold a password that also signs in as `portled_migrator`, which owns the tables and could turn off row-level security. RLS still stops a bug in application code, because each process connects as its own role. It doesn't stop someone who has taken over the `api` or `worker` container.
 - **Separate passwords** stay possible. The bootstrap still takes one password per role, so a cluster set up by hand can be given three ([Database roles](#database-roles)).
 
-Options such as `sslmode` come from libpq's own variables, for example `PGSSLMODE`.
+Options such as `sslmode` come from libpq's own variables, for example `PGSSLMODE`. psycopg reads all of them, through libpq. asyncpg, the default driver, reads only some: the `PGSSL*` TLS variables and `PGTARGETSESSIONATTRS` among them ([TLS to the database](#tls-to-the-database)). It ignores the others, such as `PGOPTIONS`, `PGCONNECT_TIMEOUT` and `PGAPPNAME`, so a server setting like `statement_timeout` given through `PGOPTIONS` takes effect only with psycopg.
 
 Each process reads its own settings class in `src.config`: `MigrationSettings`, `ApiSettings`, `WorkerSettings`, or `CliSettings` for `users disable` and `users link`, which need the database and the issuer of the identities they name.
 - An optional variable that Compose passes as `${VAR:-}` arrives empty when `.env` leaves it empty, and an empty value counts as not given, so the default applies.
@@ -81,6 +82,32 @@ The roles and their grants are described in [data-model.md](data-model.md#roles-
   - Each of the three variables must be given and must not be empty. Otherwise the script stops before it changes anything.
   - Don't pass `--single-transaction`. The script creates database `portled` if it is missing, and `CREATE DATABASE` cannot run inside a transaction block.
   - The script turns off psql's statement echo, so `-a` or `-e` cannot copy a password into a log.
+
+## Database driver
+
+Every process reaches PostgreSQL through async SQLAlchemy, with one of two drivers ([ADR-0018](decisions/0018-async-sqlalchemy-with-asyncpg.md)). Each driver is an extra of the package, and an image holds exactly one:
+
+| Driver | Extra and build argument `DATABASE_DRIVER` | Image size on 2026-12-07 |
+|---|---|---|
+| asyncpg, the default | `asyncpg` | 344 MB |
+| psycopg 3, in its async mode | `psycopg` | 346 MB |
+
+The sizes are before step 3.4 adds torch and the OCR models. An image that held both drivers was 365 MB.
+
+- **Choosing the driver.** Set `PORTLED_DATABASE__DRIVER=psycopg` in `.env`, then run `docker compose up --build -d`. Compose builds the image with that driver alone. Without Compose, run `docker build --build-arg DATABASE_DRIVER=psycopg --file deploy/docker/Dockerfile .`.
+- **Using it.** The image sets `PORTLED_DATABASE__DRIVER` to the driver it holds, so `migrate`, `api`, `worker` and the CLI use it with nothing more to set.
+- **A driver the image lacks.** A process given the other driver, as in `docker run -e PORTLED_DATABASE__DRIVER=…`, stops at start with `ModuleNotFoundError`. A build given a name that isn't an extra stops at its first `uv sync`.
+- **Outside Docker.** `uv sync --locked --group dev` installs both drivers, so the tests can check each one. A runtime install names its driver: `uv sync --locked --no-dev --extra asyncpg`.
+
+### TLS to the database
+
+Compose's `db` is reached over Compose's own network, without TLS. A database elsewhere, such as a managed one, should be reached with TLS that verifies the server.
+
+- **Both drivers read libpq's variables.** Give the processes `PGSSLMODE=verify-full` and `PGSSLROOTCERT=<a CA file>`. The image holds the system's CA roots at `/etc/ssl/certs/ca-certificates.crt`, for a server whose certificate a public CA signed. Compose passes neither variable, so add them to the services that need them.
+- **`PGSSLROOTCERT=system` works only with psycopg.** libpq reads it as the system's CA roots, verifies the server by default, and refuses any mode but `verify-full`. asyncpg reads it as a file name: without `PGSSLMODE` it would not verify the server at all, and with `PGSSLMODE=disable` it would connect without TLS. So a process on asyncpg refuses it at start, in any mode, and says to name the CA file instead.
+- **asyncpg needs `PGSSLMODE` with a CA file.** libpq checks the server against a CA file whenever it has one: the file `PGSSLROOTCERT` names, or else `~/.postgresql/root.crt` if it exists. asyncpg reads either file only with `PGSSLMODE` set to `require`, `verify-ca` or `verify-full`. Without it, or below `require`, asyncpg accepts any certificate. So a process on asyncpg that has such a file and no such mode refuses to start.
+- **`PGSSLMODE=disable` turns TLS off for both drivers**, so they don't differ, and a process on asyncpg starts whatever CA file it has. `PGSSLROOTCERT=system` is still refused, as libpq refuses it.
+- **libpq's demands that asyncpg never reads.** A process on asyncpg refuses to start when one of these would make libpq enforce something: `PGREQUIRESSL=1` without `PGSSLMODE` (TLS, so set `PGSSLMODE` instead), `PGCHANNELBINDING=require`, `PGGSSENCMODE=require`, any `PGREQUIREAUTH`, any `PGSSLCRLDIR`, or any `PGSERVICE`. asyncpg reads a service file only from a connection string, which SQLAlchemy never gives it, so the `sslmode` and `sslrootcert` of a service would be lost: set them as `PGSSLMODE` and `PGSSLROOTCERT` instead. A deployment that needs one of the others uses psycopg.
 
 ## Compose
 
@@ -405,7 +432,7 @@ docker compose exec db psql -U postgres portled
 
 | Stage | Base | Does |
 |---|---|---|
-| `builder` | `python:3.14.10-slim-trixie` (pinned by digest) + uv from `ghcr.io/astral-sh/uv:<pinned>` | Runs `uv sync --locked --no-dev --no-install-project`, then copies the source and runs `uv sync --locked --no-dev --no-editable`. The project is installed as a package, so `.venv` holds the application and its migrations. Torch comes from the PyTorch CPU index. Downloads the Docling layout and TableFormer models into a model cache. |
+| `builder` | `python:3.14.10-slim-trixie` (pinned by digest) + uv from `ghcr.io/astral-sh/uv:<pinned>` | Runs `uv sync --locked --no-dev --no-install-project`, then copies the source and runs `uv sync --locked --no-dev --no-editable`. Both add `--extra <driver>`, from the build argument `DATABASE_DRIVER`, by default `asyncpg` ([Database driver](#database-driver)). The project is installed as a package, so `.venv` holds the application and its migrations. Torch comes from the PyTorch CPU index. Downloads the Docling layout and TableFormer models into a model cache. |
 | `runtime` | `python:3.14.10-slim-trixie` (pinned by digest) | Installs `tesseract-ocr`, `tesseract-ocr-eng`, `tesseract-ocr-rus` and `tesseract-ocr-kat` with apt, using `--no-install-recommends`. Copies `.venv` and the model cache from `builder`, and `alembic.ini` from the build context. Creates the user `portled` (uid 10001) and `/var/lib/portled/files`, owned by it, so a new `originals` volume is writable. Sets `HF_HUB_OFFLINE=1` and `OMP_NUM_THREADS`. Runs as `USER 10001:10001`. The default command serves the API. |
 
 - **One image.** The same image runs `migrate`, `api`, `worker` and the CLI. Only the command differs.
@@ -471,21 +498,21 @@ flowchart LR
 | Check | Command |
 |---|---|
 | Dependencies | `uv lock --check`, then `uv sync --locked --group dev` |
-| Dependency vulnerabilities | `pip-audit` on the locked runtime dependencies ([Vulnerability scanning](#vulnerability-scanning)) |
+| Dependency vulnerabilities | `pip-audit` on the locked runtime dependencies, with both drivers ([Vulnerability scanning](#vulnerability-scanning)) |
 | Lint and format | `uv run --locked ruff check .` and `uv run --locked ruff format --check .` |
 | Types | `uv run --locked mypy src`, `uv run --locked mypy tests` and `uv run --locked pyright` |
 | Behaviour | `uv run --locked pytest` (PostgreSQL service, `-n auto`, `--cov`) |
 | Test coverage | `uv run --locked coverage report`, written to the job summary: the total, then the modules not fully covered ([testing.md](testing.md#coverage)) |
 | Build files | `actionlint` and `hadolint deploy/docker/Dockerfile` at pinned versions |
-| Image | `docker build`, a Compose smoke test with Keycloak, a restart, and a persistence check |
-| Image vulnerabilities | Trivy on the images the stack runs ([Vulnerability scanning](#vulnerability-scanning)) |
+| Image | `docker build`, a check that each image holds only the driver it was built with and starts on it, a Compose smoke test with Keycloak, a restart, and a persistence check |
+| Image vulnerabilities | Trivy on the images the stack runs, and on the psycopg image ([Vulnerability scanning](#vulnerability-scanning)) |
 
 - **Runner.** Both jobs run on the [pinned](#pinned-tool-versions) `ubuntu-26.04` image, never on `ubuntu-latest`, so GitHub can't move the build to a new Ubuntu release unannounced.
   - Its PostgreSQL 18 client is the `psql` the integration tests run the role bootstrap with ([testing.md](testing.md#database-fixtures)).
   - actionlint 1.7.12 predates that label and reports it as unknown. `.github/actionlint.yaml` lists it, which is actionlint's way to accept a label it doesn't know.
 - **Test database.** The `checks` job starts the pinned `postgres:18` image as a service and points `PORTLED_TEST_DATABASE__HOST` and `__PASSWORD` at it. The service's superuser password exists only in the workflow, and nothing outlives the job.
 - **Linters.** actionlint and hadolint run from their Docker images, pinned by tag and digest. The actionlint image includes shellcheck, so it checks the `run:` scripts too.
-- **One image.** The `image` job runs `docker build` once, then `docker compose up --no-build`, so Compose runs that image. Then `curl --retry` waits for `/health/ready` and for the realm's discovery document.
+- **One image.** The `image` job runs `docker build` once, then `docker compose up --no-build`, so Compose runs that image. Before that, it checks that the image holds asyncpg alone, and that the CLI loads and the app is built on asyncpg with the image's own settings. It also builds `portfolio-ledger:psycopg` with `DATABASE_DRIVER=psycopg`, and checks the same of it with psycopg ([Database driver](#database-driver)). Then `curl --retry` waits for `/health/ready` and for the realm's discovery document.
 - **End to end.** The `image` job runs `pytest -m smoke tests/smoke` against the stack: people sign in at Keycloak's own login page and call the API ([testing.md](testing.md#end-to-end-tests-with-keycloak)). It reads the Keycloak administrator's password from `.env` and masks it in the log.
 - **Secrets in CI.** The `image` job copies `.env.example` to `.env` and replaces every `change-me` with a random value. A secret that `.env.example` gains later needs no change to the workflow.
 - **OCR in CI.** The `checks` job installs Tesseract and its language packs with apt. It caches the Docling models with `actions/cache`, keyed on the Docling version.
@@ -497,16 +524,16 @@ flowchart LR
 
 | What | Tool | Fails the build on |
 |---|---|---|
-| The runtime dependencies in `uv.lock` | `pip-audit`, run with `uvx`, on `uv export --no-dev` with hashes | Any known vulnerability |
-| `portfolio-ledger:local` and the Keycloak image | Trivy, from its pinned image | A critical vulnerability that has a fix |
-| Every image the stack runs | Trivy | Nothing: the high and critical ones that have a fix go to the job summary |
+| The runtime dependencies in `uv.lock`, with both drivers | `pip-audit`, run with `uvx`, on `uv export --no-dev --all-extras` with hashes | Any known vulnerability |
+| `portfolio-ledger:local`, `portfolio-ledger:psycopg` and the Keycloak image | Trivy, from its pinned image | A critical vulnerability that has a fix |
+| Every image the stack runs, and `portfolio-ledger:psycopg` | Trivy | Nothing: the high and critical ones that have a fix go to the job summary |
 
 - The images this repository builds or adds are a gate. The PostgreSQL image is only reported: on 2026-12-04 its only critical finding is in the Go runtime of its `gosu` binary. Move its pin when a newer image fixes it.
 - On 2026-12-04 the gate passes. The high findings are in the base images' own packages (`pip`'s bundled libraries and Debian's in the Python image; `guava` and `sqlite-libs` in Keycloak's), not in Portled's dependencies.
 - Run the same locally:
 
   ```bash
-  uv export --locked --no-dev --no-emit-project --format requirements-txt > /tmp/requirements.txt
+  uv export --locked --no-dev --all-extras --no-emit-project --format requirements-txt > /tmp/requirements.txt
   uvx --from pip-audit==2.10.1 pip-audit --disable-pip --require-hashes --strict -r /tmp/requirements.txt
   docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
     aquasec/trivy:0.77.0 image --scanners vuln --ignore-unfixed --severity HIGH,CRITICAL portfolio-ledger:local
@@ -523,6 +550,9 @@ Pin these at step 0.1, 0.6 or 0.7, using the release that is current at that tim
 | PostgreSQL | Compose `db` image, CI service image, `SERVER_IMAGE` in `tests/conftest.py` | 18.7. Image `postgres:18.7-trixie@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328` (looked up 2026-12-02) |
 | Keycloak | Compose `keycloak` image | 26.8.2 (released 2026-11-05, the latest release on 2026-12-04). Image `quay.io/keycloak/keycloak:26.8.2@sha256:7e66a96e4739239070aeaf72e4c5decf0f7f682cfc725b9f7ea2b336eaba38b3` (looked up 2026-12-04) |
 | PyJWT, cryptography | `pyjwt[crypto]` in `dependencies`, `cryptography` in the `dev` group, both locked in `uv.lock` | PyJWT 2.15.1 (released 2026-09-28) and cryptography 51.0.0 (released 2026-12-02), both looked up 2026-12-04. PyJWT is pure Python. cryptography ships `cp311-abi3` wheels, which CPython 3.14 installs. The tests use cryptography directly to make RSA keys, so the `dev` group pins it too. |
+| asyncpg, greenlet | the extra `asyncpg` and `sqlalchemy[asyncio]` in `dependencies`, locked in `uv.lock` | asyncpg 0.32.0 (released 2026-10-06), the latest release on 2026-12-07. `sqlalchemy[asyncio]` brings greenlet 3.5.6 (released 2026-09-14). Both ship CPython 3.14 wheels for x86_64 and aarch64 Linux and for macOS ([ADR-0018](decisions/0018-async-sqlalchemy-with-asyncpg.md)). |
+| psycopg | the extra `psycopg` in `pyproject.toml`, locked in `uv.lock`. The `dev` group installs both drivers' extras. | 3.3.9 (released 2026-11-12, looked up 2026-12-07), with `psycopg-binary` 3.3.9, which ships CPython 3.14 wheels. |
+| anyio | `dev` group of `pyproject.toml`, locked in `uv.lock` | 4.16.0 (released 2026-11-01, looked up 2026-12-07), the version FastAPI's Starlette already brings. Pure Python. Its pytest plugin runs the async tests ([testing.md](testing.md#async-tests)). |
 | pip-audit | `ci.yml`, `checks` job, run with `uvx --from pip-audit==<x.y.z>` | 2.10.1 (released 2026-06-10, looked up 2026-12-04) |
 | Trivy | `ci.yml`, `image` job | 0.77.0 (released 2026-12-01). Image `aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36` (looked up 2026-12-04) |
 | coverage, pytest-cov | `dev` group of `pyproject.toml`, locked in `uv.lock` | coverage 7.18.0 (released 2026-11-29) and pytest-cov 7.1.0 (released 2026-03-21), both looked up 2026-12-03. coverage ships wheels for CPython 3.14, and pytest-cov is pure Python. |

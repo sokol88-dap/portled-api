@@ -111,6 +111,7 @@ The full standard, with its reasons, is in `docs/engineering-practices.md`. In s
   - Add a library only when this step's code, tests or checks use it. Leave out anything a later step will need.
   - Before you lock, check that it publishes wheels for Python 3.14 ([ADR-0001](docs/decisions/0001-python-3-14.md)).
   - Pin every direct dependency with `==`: runtime, the `dev` group and the build backend. `uv.lock` pins the transitive ones.
+  - The `dev` group's `portfolio-ledger[asyncpg,psycopg]` has no pin. It is this project with both driver extras, not a dependency, and each driver's extra pins it.
 - **Pure core.** Code in `common/` and in `core/` packages imports only the stdlib, `common` and other `core` packages. `imports/core` may also use pydantic. `tests/unit/test_architecture.py` enforces this ([architecture.md](docs/architecture.md#layering-and-the-purity-rule)).
 - **Numbers.**
   - Money, quantities, prices and rates are `Decimal`, computed in `common.decimals.LEDGER_CONTEXT`.
@@ -124,6 +125,9 @@ The full standard, with its reasons, is in `docs/engineering-practices.md`. In s
   - Every endpoint gets its caller from `current_user_dependency`, as a `CurrentUser`. Code outside `src/auth` never sees a token or a claim.
   - Keycloak decides who may use Portled (the `portled-user` role). Portled decides everything about data: ownership is always enforced by the owner context and the row policies, and no role opens another owner's data. Only tokens of clients that act for a person (`PORTLED_OIDC__USER_CLIENTS`) reach a user; a service's client never does.
   - Never add a login form, password handling, sessions, personal tokens or another authentication mechanism without a new ADR that supersedes ADR-0017.
+- **Database drivers** ([ADR-0018](docs/decisions/0018-async-sqlalchemy-with-asyncpg.md)).
+  - SQLAlchemy is async. asyncpg and psycopg are each an extra, and asyncpg is the default. An image holds the one driver it was built with (`DATABASE_DRIVER`).
+  - Only `src/db` may import a driver. Read what PostgreSQL refused through `db/errors.py`, never through a driver's exception classes.
 - **Owner context.** Every database session comes from `owner_transaction(owner_id)` or `system_transaction()`.
   - Never set `app.owner_id` any other way.
   - Never take an owner ID from the client. It comes from the `CurrentUser` of a validated access token.

@@ -2,7 +2,8 @@
 
 from typing import TYPE_CHECKING
 
-from sqlalchemy import Engine, text
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncEngine
 
 if TYPE_CHECKING:
     from conftest import WorkerDatabase
@@ -14,17 +15,17 @@ SIGNED_IN_ROLE = text(
 )
 
 
-def signed_in_role(engine: Engine) -> tuple[object, ...]:
+async def signed_in_role(engine: AsyncEngine) -> tuple[object, ...]:
     """The row as the database returned it. The test asserts the exact values,
     including that each flag is ``False`` and not ``NULL``."""
-    with engine.connect() as connection:
-        return tuple(connection.execute(SIGNED_IN_ROLE).one())
+    async with engine.connect() as connection:
+        return tuple((await connection.execute(SIGNED_IN_ROLE)).one())
 
 
-def test_runtime_roles_are_not_privileged(
-    api_engine: Engine, worker_engine: Engine
+async def test_runtime_roles_are_not_privileged(
+    api_engine: AsyncEngine, worker_engine: AsyncEngine
 ) -> None:
-    roles = [signed_in_role(api_engine), signed_in_role(worker_engine)]
+    roles = [await signed_in_role(api_engine), await signed_in_role(worker_engine)]
 
     assert roles == [
         ("portled_api", False, False),
@@ -32,9 +33,9 @@ def test_runtime_roles_are_not_privileged(
     ]
 
 
-def test_the_migrator_owns_schema_portled(api_engine: Engine) -> None:
-    with api_engine.connect() as connection:
-        owner = connection.scalar(
+async def test_the_migrator_owns_schema_portled(api_engine: AsyncEngine) -> None:
+    async with api_engine.connect() as connection:
+        owner = await connection.scalar(
             text(
                 "SELECT nspowner::regrole::text FROM pg_namespace WHERE nspname = 'portled'"
             )
@@ -56,15 +57,18 @@ TABLE_GRANTS = text(
 )
 
 
-def table_grants(engine: Engine) -> dict[str, str]:
-    with engine.connect() as connection:
+async def table_grants(engine: AsyncEngine) -> dict[str, str]:
+    async with engine.connect() as connection:
         return {
-            table: privileges for table, privileges in connection.execute(TABLE_GRANTS)
+            table: privileges
+            for table, privileges in await connection.execute(TABLE_GRANTS)
         }
 
 
-def test_the_api_has_exactly_the_documented_table_grants(api_engine: Engine) -> None:
-    assert table_grants(api_engine) == {
+async def test_the_api_has_exactly_the_documented_table_grants(
+    api_engine: AsyncEngine,
+) -> None:
+    assert await table_grants(api_engine) == {
         "portled.ref_countries": "SELECT",
         "portled.ref_currencies": "SELECT",
         "portled.users": "INSERT, SELECT, UPDATE",
@@ -80,10 +84,10 @@ def test_the_api_has_exactly_the_documented_table_grants(api_engine: Engine) -> 
     }
 
 
-def test_the_worker_has_exactly_the_documented_table_grants(
-    worker_engine: Engine,
+async def test_the_worker_has_exactly_the_documented_table_grants(
+    worker_engine: AsyncEngine,
 ) -> None:
-    assert table_grants(worker_engine) == {
+    assert await table_grants(worker_engine) == {
         "portled.ref_countries": "SELECT",
         "portled.ref_currencies": "SELECT",
         "portled.institutions": "SELECT",
@@ -96,15 +100,15 @@ def test_the_worker_has_exactly_the_documented_table_grants(
     }
 
 
-def test_keycloak_and_portled_cannot_reach_each_others_database(
-    api_engine: Engine, worker_database: WorkerDatabase
+async def test_keycloak_and_portled_cannot_reach_each_others_database(
+    api_engine: AsyncEngine, worker_database: WorkerDatabase
 ) -> None:
     """One server, two independent databases, each with roles of its own
     (docs/operations.md#identity-provider)."""
     portled_roles = ["portled_migrator", "portled_api", "portled_worker"]
-    with api_engine.connect() as connection:
+    async with api_engine.connect() as connection:
         reach = {
-            (role, database): connection.scalar(
+            (role, database): await connection.scalar(
                 text("SELECT has_database_privilege(:role, :database, 'CONNECT')"),
                 {"role": role, "database": database},
             )
@@ -114,10 +118,12 @@ def test_keycloak_and_portled_cannot_reach_each_others_database(
                 ("keycloak", "keycloak"),
             ]
         }
-        keycloak = connection.execute(
-            text(
-                "SELECT rolsuper, rolbypassrls, rolcreaterole, rolcreatedb"
-                " FROM pg_roles WHERE rolname = 'keycloak'"
+        keycloak = (
+            await connection.execute(
+                text(
+                    "SELECT rolsuper, rolbypassrls, rolcreaterole, rolcreatedb"
+                    " FROM pg_roles WHERE rolname = 'keycloak'"
+                )
             )
         ).one()
 

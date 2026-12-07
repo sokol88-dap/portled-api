@@ -1,12 +1,12 @@
 """``/api/v1/auth``: the caller's own user (docs/api.md#identity)."""
 
-from collections.abc import Callable
 from http import HTTPStatus
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Request, Response
+from fastapi import APIRouter, Depends, Response
 
 from src.api.openapi import ACCESS_TOKEN, error_responses
+from src.auth.dependencies import CurrentUserDependency
 from src.auth.identity import CurrentUser
 from src.auth.schemas import Me
 
@@ -14,7 +14,7 @@ from src.auth.schemas import Me
 _NOT_CACHED = {"Cache-Control": "no-store"}
 
 
-def auth_router(current_user: Callable[[Request], CurrentUser]) -> APIRouter:
+def auth_router(current_user: CurrentUserDependency) -> APIRouter:
     router = APIRouter(prefix="/api/v1/auth", tags=["auth"])
 
     @router.get(

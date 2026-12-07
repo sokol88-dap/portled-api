@@ -43,16 +43,28 @@ Fast tests cover the accounting rules. Routes, RLS and concurrency always use re
 3. **Database per xdist worker.** It creates `portled_test_<worker>`, or `portled_test_master` without `-n`. The database gets the same owner and `CONNECT` grants that the bootstrap gives `portled`. Then the fixture runs `alembic upgrade head` on it as `portled_migrator`, in a subprocess, as the Compose `migrate` service does. The database is dropped when the session ends. A database left behind by a crashed run is dropped before the new one is created.
    - `unmigrated_database` gives one test a database of its own, as the bootstrap leaves `portled` before the first migration: no schema and no `alembic_version`. The test can migrate it with `migrate()`. The readiness test uses it to see `503` before migrations and `200` after.
    - `database_server` creates and drops these databases. It keeps the superuser engine to itself.
-4. **Engines per role.** It provides `api_engine` and `worker_engine`. Application code under test always uses these runtime-role engines. The superuser URL is used only for setup and teardown, and no fixture exposes it.
+4. **Engines per role.** It provides `api_engine` and `worker_engine`, each an `AsyncEngine` on the default driver, asyncpg. Application code under test always uses these runtime-role engines. The superuser URL is used only for setup and teardown, and no fixture exposes it.
    - `api_uow` is a `UnitOfWork` on `api_engine`.
-   - `single_connection_engine` signs in as `portled_api` with a pool of one connection, so consecutive transactions share one server session. The pool-reuse tests use it.
-5. **Isolation by owner, not by truncation.** Every test creates fresh users for fresh identities. `make_user("alice")` provisions the identity `alice-<random>` of `TEST_ISSUER` and returns its user's `OwnerId`. It calls `user_for` in `auth/service.py`, which provisions a user on an identity's first request, so test users are made as the API makes them. Row policies keep the users' data apart. xdist workers never collide, and tables are not truncated between tests.
+   - `single_connection_engine` signs in as `portled_api` with a pool of one connection, so consecutive transactions share one server session. The pool-reuse tests use it. It comes from `create_database_engine(..., pool_size=1)`, so it reads and writes as every other engine does.
+5. **Isolation by owner, not by truncation.** Every test creates fresh users for fresh identities. `await make_user("alice")` provisions the identity `alice-<random>` of `TEST_ISSUER` and returns its user's `OwnerId`. It calls `user_for` in `auth/service.py`, which provisions a user on an identity's first request, so test users are made as the API makes them. Row policies keep the users' data apart. xdist workers never collide, and tables are not truncated between tests.
 6. **The app.** `api_settings` points the API at this worker's database as `portled_api`, trusts the test's own [identity provider](#identity-provider), and is served over HTTPS at `https://ledger.example`. `local_api_settings` is the same API in local HTTP mode at `http://127.0.0.1:8000`. A route test builds the app with `create_app(api_settings)` and calls it through `TestClient`.
    - **`clock`.** A `FixedClock` that starts at 2026-12-01 09:00 UTC. A test that needs time to pass calls `clock.advance(...)`, never `sleep`. It moves the signing keys' cache. Token lifetimes are checked by PyJWT against real time, so a test makes an expired token by giving it a past `exp`.
    - **`client` and `open_client`.** A `TestClient` on `create_app(settings, clock)` at the settings' public URL, which doesn't follow redirects. Each app has a key cache of its own. `open_client(local_api_settings)` opens one in local HTTP mode.
    - **`live_server`.** Concurrency tests need real parallel connections, so this fixture starts uvicorn in a background thread on a free port, and returns the base URL.
    - The socket listens before the thread starts. A request sent at once waits in the backlog until uvicorn accepts it, so nothing polls for startup.
 7. **Worker in process.** `run_worker_until(stage, job_id)` runs the worker loop in a thread with the controlled model, until the job reaches the given stage.
+
+## Async tests
+
+The application's database code is async ([ADR-0018](decisions/0018-async-sqlalchemy-with-asyncpg.md)), so a test that uses it is an `async def` test.
+
+- **Runner.** anyio's pytest plugin runs every async test and async fixture, with `anyio_mode = "auto"` in `pyproject.toml`, so no test needs a marker.
+- **One event loop.** The `anyio_backend` fixture in `tests/conftest.py` is session-scoped and returns `"asyncio"`. Every async test and fixture of a session runs on that one loop. A pooled connection belongs to the loop that opened it, so the session's engines work in every test.
+- **The app runs on a loop of its own.** `TestClient` runs the app on a loop in another thread, so a route test stays a plain `def` test unless it also awaits. The app uses the engine that `create_app` builds, never a test's engine. A fixture that gives the app an engine of its own disposes it on the client's loop, with `client.portal.call(engine.dispose)`.
+- **The CLI starts its own loop.** A test runs a command with `asyncio.to_thread`, because `asyncio.run` refuses to start inside a running loop.
+- **Events.** An async engine's events are those of `engine.sync_engine`, and a handler still gets a sync `Connection`.
+- **Both drivers.** The suite runs on asyncpg. `tests/integration/db/test_drivers.py` runs what depends on the driver on each one: the owner context, the database's refusals as the services read them, the first and last dates written on one driver and read on the other, the readiness check of a server that refuses connections, and the migrations up and down.
+- **libpq variables in your shell.** The engines read `PGSSLMODE`, `PGSSLROOTCERT` and the other libpq variables, and `~/.postgresql/root.crt`, from the environment the tests run in. Where those make asyncpg refuse to start ([TLS to the database](operations.md#tls-to-the-database)), run the suite with them unset and `PGSSLMODE=disable`: the test container has no TLS. The unit tests of the engine and the CLI set their own.
 
 ## Identity provider
 
@@ -153,12 +165,13 @@ The steps that deliver each scenario are listed in [development-plan.md](develop
 
 ### Concurrency tests
 
-A09 and A14 use real threads, each with its own connection, against `live_server` or the role engines. They are not simulated. The races in `tests/integration` work the same way: first requests of one identity (`auth/test_provisioning.py`), one fiat asset needed at once (`catalog/test_fiat_assets.py`), one identifier registered at once (`catalog/test_assets.py`), and two changes that swap identifiers (`catalog/test_asset_concurrency.py`).
-- A `threading.Barrier` releases the requests at the same moment.
+A09 and A14 race real transactions, each on a connection of its own. They are not simulated. The races in `tests/integration` work the same way: first requests of one identity (`auth/test_provisioning.py`), one fiat asset needed at once (`catalog/test_fiat_assets.py`), one identifier registered at once (`catalog/test_assets.py`), and two changes that swap identifiers (`catalog/test_asset_concurrency.py`).
+- **On the role engines**, each racer is an asyncio task, run with `asyncio.gather`. An `asyncio.Barrier` releases them at the same moment.
+- **Over HTTP**, against `live_server`, each racer is a thread, and a `threading.Barrier` releases them.
 - Each test repeats the race 20 times, to make an ordering it would otherwise miss more likely.
 - The assertions are about end state, such as how many rows exist and the final balance. They do not depend on timing.
 
-A change committed in the middle of a read is placed exactly, not raced. `after_the_first_asset_query` in `catalog/test_asset_concurrency.py` listens for `after_cursor_execute` on the role engine, and commits the change in a transaction of its own right after the read's first statement on `assets`. A read that takes a second statement would then see half the change. A change that waits for another's lock is placed the same way: in `catalog/test_account_concurrency.py`, the first change stops right after it writes its terms, starts the second one, and goes on to commit only once `pg_stat_activity` shows a transaction of the test's database waiting for a lock. It asks again at once, without sleeping, within a time limit.
+A change committed in the middle of a read is placed exactly, not raced. `after_the_first_asset_query` in `catalog/test_asset_concurrency.py` listens for `after_cursor_execute` on the role engine's `sync_engine`, and commits the change in a transaction of its own right after the read's first statement on `assets`. The handler is synchronous, so it runs the change with SQLAlchemy's `await_`, which holds the read where it is until the change is done. A read that takes a second statement would then see half the change. A change that waits for another's lock is placed the same way: in `catalog/test_account_concurrency.py`, the first change stops right after it writes its terms, starts the second one, and goes on to commit only once `pg_stat_activity` shows a transaction of the test's database waiting for a lock. It asks again at once, without sleeping, within a time limit.
 
 ### Failure injection
 

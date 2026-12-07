@@ -14,7 +14,8 @@ from typing import TYPE_CHECKING
 import httpx2
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import Connection, Engine, event
+from sqlalchemy import Connection, event
+from sqlalchemy.ext.asyncio import AsyncEngine
 
 from src.catalog import schemas, service
 from src.common.ids import new_id
@@ -239,7 +240,7 @@ _WRITE = re.compile(r"(?:INSERT INTO|UPDATE|DELETE FROM) (\S+)")
 
 
 @contextmanager
-def tables_written(engine: Engine) -> Generator[set[str]]:
+def tables_written(engine: AsyncEngine) -> Generator[set[str]]:
     """The tables that statements sent on ``engine`` insert into, update or
     delete from, while the block runs."""
     written: set[str] = set()
@@ -256,20 +257,21 @@ def tables_written(engine: Engine) -> Generator[set[str]]:
         if match is not None:
             written.add(match.group(1))
 
-    event.listen(engine, "before_cursor_execute", record)
+    # An async engine's events are those of the sync engine it wraps.
+    event.listen(engine.sync_engine, "before_cursor_execute", record)
     try:
         yield written
     finally:
-        event.remove(engine, "before_cursor_execute", record)
+        event.remove(engine.sync_engine, "before_cursor_execute", record)
 
 
-def test_terms_and_their_expected_payments_write_only_the_terms_tables(
-    api_engine: Engine, api_uow: UnitOfWork, make_user: MakeUser
+async def test_terms_and_their_expected_payments_write_only_the_terms_tables(
+    api_engine: AsyncEngine, api_uow: UnitOfWork, make_user: MakeUser
 ) -> None:
     """An expected payment, such as A01's 80 GEL of interest, is stored with the
     terms only, and never posts anything (spec §8, A01)."""
-    owner = make_user("alice")
-    bank_a = service.create_institution(
+    owner = await make_user("alice")
+    bank_a = await service.create_institution(
         api_uow,
         owner,
         schemas.NewInstitution(name="Bank A", type="bank", country="GE"),
@@ -282,11 +284,11 @@ def test_terms_and_their_expected_payments_write_only_the_terms_tables(
             "institution_id": str(bank_a.id),
         }
     )
-    account = service.create_account(api_uow, owner, deposit, TODAY)
+    account = await service.create_account(api_uow, owner, deposit, TODAY)
     change = schemas.AccountChanges.model_validate({"terms": OPENING_TERMS})
 
     with tables_written(api_engine) as written:
-        service.change_account(api_uow, owner, account.id, change, TODAY)
+        await service.change_account(api_uow, owner, account.id, change, TODAY)
 
     assert written == {
         "portled.deposit_terms",

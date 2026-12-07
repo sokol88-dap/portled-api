@@ -9,9 +9,9 @@ from typing import TYPE_CHECKING
 from uuid import UUID
 
 import pytest
-from sqlalchemy import Engine, func, insert, select, update
+from sqlalchemy import func, insert, select, update
 from sqlalchemy.exc import ProgrammingError
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from src.auth.tables import users
 from src.catalog.tables import owner_settings
@@ -25,30 +25,30 @@ SERVER_SESSION = select(func.pg_backend_pid())
 CURRENT_OWNER = select(func.portled.current_owner_id())
 
 
-def visible_owners(session: Session) -> tuple[list[UUID], list[UUID]]:
+async def visible_owners(session: AsyncSession) -> tuple[list[UUID], list[UUID]]:
     """The owners of every ``users`` and ``owner_settings`` row the session sees,
     read without a ``WHERE`` clause."""
     return (
-        list(session.scalars(select(users.c.id))),
-        list(session.scalars(select(owner_settings.c.owner_id))),
+        list(await session.scalars(select(users.c.id))),
+        list(await session.scalars(select(owner_settings.c.owner_id))),
     )
 
 
-def run_a_transaction_as(uow: UnitOfWork, owner: OwnerId) -> None:
+async def run_a_transaction_as(uow: UnitOfWork, owner: OwnerId) -> None:
     """Leave ``owner``'s context behind on the connection, if anything could."""
-    with uow.owner_transaction(owner) as session:
-        assert session.scalar(CURRENT_OWNER) == owner
+    async with uow.owner_transaction(owner) as session:
+        assert await session.scalar(CURRENT_OWNER) == owner
 
 
 @pytest.fixture
-def uow(single_connection_engine: Engine) -> UnitOfWork:
+def uow(single_connection_engine: AsyncEngine) -> UnitOfWork:
     return UnitOfWork(single_connection_engine)
 
 
-def test_alice_then_boris_then_no_owner_see_only_their_own_rows(
+async def test_alice_then_boris_then_no_owner_see_only_their_own_rows(
     uow: UnitOfWork, make_user: MakeUser
 ) -> None:
-    alice, boris = make_user("alice"), make_user("boris")
+    alice, boris = await make_user("alice"), await make_user("boris")
     server_sessions: list[int | None] = []
     seen: list[tuple[list[UUID], list[UUID]]] = []
 
@@ -57,49 +57,49 @@ def test_alice_then_boris_then_no_owner_see_only_their_own_rows(
         uow.owner_transaction(boris),
         uow.system_transaction(),
     ):
-        with transaction as session:
-            server_sessions.append(session.scalar(SERVER_SESSION))
-            seen.append(visible_owners(session))
+        async with transaction as session:
+            server_sessions.append(await session.scalar(SERVER_SESSION))
+            seen.append(await visible_owners(session))
 
     assert len(set(server_sessions)) == 1
     assert seen == [([alice], [alice]), ([boris], [boris]), ([], [])]
 
 
-def test_a_connection_back_in_the_pool_has_no_owner(
-    uow: UnitOfWork, single_connection_engine: Engine, make_user: MakeUser
+async def test_a_connection_back_in_the_pool_has_no_owner(
+    uow: UnitOfWork, single_connection_engine: AsyncEngine, make_user: MakeUser
 ) -> None:
-    run_a_transaction_as(uow, make_user("alice"))
+    await run_a_transaction_as(uow, await make_user("alice"))
 
-    with single_connection_engine.connect() as connection:
-        owner = connection.scalar(CURRENT_OWNER)
+    async with single_connection_engine.connect() as connection:
+        owner = await connection.scalar(CURRENT_OWNER)
 
     assert owner is None
 
 
-def test_after_alice_a_transaction_without_an_owner_cannot_insert(
+async def test_after_alice_a_transaction_without_an_owner_cannot_insert(
     uow: UnitOfWork, make_user: MakeUser
 ) -> None:
-    run_a_transaction_as(uow, make_user("alice"))
+    await run_a_transaction_as(uow, await make_user("alice"))
 
-    with (
-        pytest.raises(ProgrammingError, match="violates row-level security policy"),
-        uow.system_transaction() as session,
-    ):
-        session.execute(insert(users).values(id=new_id()))
+    with pytest.raises(ProgrammingError, match="violates row-level security policy"):
+        async with uow.system_transaction() as session:
+            await session.execute(insert(users).values(id=new_id()))
 
 
-def test_after_alice_a_transaction_without_an_owner_cannot_update(
+async def test_after_alice_a_transaction_without_an_owner_cannot_update(
     uow: UnitOfWork, make_user: MakeUser
 ) -> None:
-    alice = make_user("alice")
-    run_a_transaction_as(uow, alice)
+    alice = await make_user("alice")
+    await run_a_transaction_as(uow, alice)
 
-    with uow.system_transaction() as session:
-        changed = session.scalars(
-            update(users)
-            .where(users.c.id == alice)
-            .values(status="disabled")
-            .returning(users.c.id)
+    async with uow.system_transaction() as session:
+        changed = (
+            await session.scalars(
+                update(users)
+                .where(users.c.id == alice)
+                .values(status="disabled")
+                .returning(users.c.id)
+            )
         ).all()
 
     assert changed == []

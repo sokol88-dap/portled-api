@@ -16,7 +16,15 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Collection, Generator, Iterator, Mapping
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Collection,
+    Generator,
+    Iterator,
+    Mapping,
+)
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -35,6 +43,7 @@ from fastapi.testclient import TestClient
 from jwt.algorithms import RSAAlgorithm
 from pydantic import BaseModel, ConfigDict, SecretStr
 from sqlalchemy import URL, Connection, Engine, create_engine, make_url, text
+from sqlalchemy.ext.asyncio import AsyncEngine
 from testcontainers.community.postgres import PostgresContainer
 
 from src.api.app import create_app
@@ -42,7 +51,13 @@ from src.auth.identity import AuthenticatedIdentity
 from src.auth.service import user_for
 from src.common.clock import FixedClock
 from src.common.ids import OwnerId
-from src.config import ApiSettings, DatabaseSettings, OidcSettings, ProcessSettings
+from src.config import (
+    ApiSettings,
+    DatabaseDriver,
+    DatabaseSettings,
+    OidcSettings,
+    ProcessSettings,
+)
 from src.db.engine import create_database_engine
 from src.db.uow import UnitOfWork
 
@@ -62,7 +77,7 @@ USER_ROLE = "portled-user"
 # The issuer of the users that make_user creates without a provider to sign in at.
 TEST_ISSUER = "https://identity.example/realms/portled"
 
-type MakeUser = Callable[[str], OwnerId]
+type MakeUser = Callable[[str], Awaitable[OwnerId]]
 
 
 class SuperuserSettings(BaseModel):
@@ -125,17 +140,19 @@ class WorkerDatabase:
             password=SecretStr(self.role_password),
         )
 
-    def migrate(self, revision: str = "head") -> None:
-        """``alembic upgrade <revision>`` as ``portled_migrator``, in its own process
-        as the Compose ``migrate`` service runs it. That also keeps Alembic's
-        logging setup out of pytest."""
-        self._alembic("upgrade", revision)
+    def migrate(
+        self, revision: str = "head", driver: DatabaseDriver = "asyncpg"
+    ) -> None:
+        """``alembic upgrade <revision>`` as ``portled_migrator``, through
+        ``driver``, in its own process as the Compose ``migrate`` service runs it.
+        That also keeps Alembic's logging setup out of pytest."""
+        self._alembic("upgrade", revision, driver)
 
-    def downgrade(self, revision: str) -> None:
+    def downgrade(self, revision: str, driver: DatabaseDriver = "asyncpg") -> None:
         """``alembic downgrade <revision>``, as ``migrate`` runs it."""
-        self._alembic("downgrade", revision)
+        self._alembic("downgrade", revision, driver)
 
-    def _alembic(self, command: str, revision: str) -> None:
+    def _alembic(self, command: str, revision: str, driver: DatabaseDriver) -> None:
         subprocess.run(
             [
                 sys.executable,
@@ -147,6 +164,7 @@ class WorkerDatabase:
             ],
             env={
                 **os.environ,
+                "PORTLED_DATABASE__DRIVER": driver,
                 "PORTLED_DATABASE__HOST": self.host,
                 "PORTLED_DATABASE__PORT": str(self.port),
                 "PORTLED_DATABASE__NAME": self.name,
@@ -298,55 +316,69 @@ def unmigrated_database(
 
 
 @pytest.fixture(scope="session")
-def api_engine(worker_database: WorkerDatabase) -> Iterator[Engine]:
-    """Signs in as ``portled_api``, as the API and the CLI do."""
-    engine = create_database_engine(worker_database.settings_for("portled_api"))
-    yield engine
-    engine.dispose()
+def anyio_backend() -> str:
+    """Every async test and fixture runs on one asyncio event loop for the whole
+    session, so a session's engine can keep its pooled connections, which belong
+    to the loop that opened them (docs/testing.md#async-tests)."""
+    return "asyncio"
 
 
 @pytest.fixture(scope="session")
-def worker_engine(worker_database: WorkerDatabase) -> Iterator[Engine]:
+async def api_engine(worker_database: WorkerDatabase) -> AsyncIterator[AsyncEngine]:
+    """Signs in as ``portled_api``, as the API and the CLI do, through the default
+    driver."""
+    engine = create_database_engine(worker_database.settings_for("portled_api"))
+    yield engine
+    await engine.dispose()
+
+
+@pytest.fixture(scope="session")
+async def worker_engine(
+    worker_database: WorkerDatabase,
+) -> AsyncIterator[AsyncEngine]:
     """Signs in as ``portled_worker``, as the import worker does."""
     engine = create_database_engine(worker_database.settings_for("portled_worker"))
     yield engine
-    engine.dispose()
+    await engine.dispose()
 
 
 @pytest.fixture(scope="session")
-def api_uow(api_engine: Engine) -> UnitOfWork:
+def api_uow(api_engine: AsyncEngine) -> UnitOfWork:
     """Transactions as ``portled_api``, opened as the API and the CLI open them."""
     return UnitOfWork(api_engine)
 
 
 @pytest.fixture(scope="session")
-def single_connection_engine(api_engine: Engine) -> Iterator[Engine]:
+async def single_connection_engine(
+    worker_database: WorkerDatabase,
+) -> AsyncIterator[AsyncEngine]:
     """Signs in as ``portled_api`` with a pool of one connection, so consecutive
-    transactions run on the same server session."""
-    engine = create_engine(
-        api_engine.url, pool_size=1, max_overflow=0, hide_parameters=True
+    transactions run on the same server session. It is built as every engine
+    is, so it reads and writes as the API's does."""
+    engine = create_database_engine(
+        worker_database.settings_for("portled_api"), pool_size=1
     )
     yield engine
-    engine.dispose()
+    await engine.dispose()
 
 
 @pytest.fixture
 def make_user(api_uow: UnitOfWork) -> MakeUser:
     """Create a user for a new identity of ``TEST_ISSUER``: ``make_user("alice")``
-    provisions the identity ``alice-<random>`` and returns its user's ID.
+    provisions the identity ``alice-<random>`` and returns its user's ID. Await it.
 
     It goes through ``user_for``, which provisions a user on an identity's first
     request, so every test user is made as the API makes one.
     """
 
-    def make(name: str) -> OwnerId:
+    async def make(name: str) -> OwnerId:
         identity = AuthenticatedIdentity(
             TEST_ISSUER,
             f"{name}-{secrets.token_hex(4)}",
             frozenset({USER_ROLE}),
             client_id="portled-swagger",
         )
-        return user_for(api_uow, identity)
+        return await user_for(api_uow, identity)
 
     return make
 

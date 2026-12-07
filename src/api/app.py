@@ -6,9 +6,9 @@ from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from datetime import timedelta
 from http import HTTPStatus
 
-from fastapi import APIRouter, Depends, FastAPI, Request
+from fastapi import APIRouter, Depends, FastAPI
 from fastapi.exceptions import RequestValidationError
-from sqlalchemy import Engine
+from sqlalchemy.ext.asyncio import AsyncEngine
 from starlette.exceptions import HTTPException
 from starlette.middleware import Middleware
 
@@ -26,8 +26,7 @@ from src.api.owner_guard import reject_owner_override
 from src.api.request_id import assign_request_id
 from src.api.security_headers import security_headers
 from src.auth.access_tokens import AccessTokenValidator
-from src.auth.dependencies import current_user_dependency
-from src.auth.identity import CurrentUser
+from src.auth.dependencies import CurrentUserDependency, current_user_dependency
 from src.auth.routes import auth_router
 from src.auth.signing_keys import SigningKeys
 from src.catalog.routes import catalog_router
@@ -111,7 +110,7 @@ def create_app(
 
 
 def api_v1_router(
-    current_user: Callable[[Request], CurrentUser], features: Iterable[APIRouter]
+    current_user: CurrentUserDependency, features: Iterable[APIRouter]
 ) -> APIRouter:
     """The ``/api/v1`` routes of ``features``.
 
@@ -161,13 +160,13 @@ def middleware(settings: ApiSettings) -> list[Middleware]:
 
 
 def disposing(
-    engine: Engine,
+    engine: AsyncEngine,
 ) -> Callable[[FastAPI], AbstractAsyncContextManager[None]]:
     """A lifespan that closes ``engine``'s connections when the app shuts down."""
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncGenerator[None]:
         yield
-        engine.dispose()
+        await engine.dispose()
 
     return lifespan

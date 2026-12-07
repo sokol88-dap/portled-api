@@ -16,6 +16,7 @@ from src.auth.dependencies import current_user_dependency
 from src.common.clock import FixedClock
 from src.common.ids import new_id
 from src.config import ApiSettings
+from src.db.engine import create_database_engine
 from src.db.uow import UnitOfWork
 
 if TYPE_CHECKING:
@@ -43,17 +44,18 @@ class Upload(RequestModel):
 
 
 @pytest.fixture
-def probe_client(
-    api_settings: ApiSettings, api_uow: UnitOfWork, clock: FixedClock
-) -> Iterator[TestClient]:
+def probe_client(api_settings: ApiSettings, clock: FixedClock) -> Iterator[TestClient]:
     """The app, plus a feature of two probe routes that ``api_v1_router`` sets up
     as it does every ``/api/v1`` route: one takes a JSON body, and one a form.
     Their caller is authenticated as ``create_app`` authenticates it."""
     app = create_app(api_settings, clock)
     oidc = api_settings.oidc
+    # An engine of the probes' own: its connections belong to the event loop
+    # that the client runs the app on, so it is disposed there too.
+    engine = create_database_engine(api_settings.database)
     current_user = current_user_dependency(
         access_token_validator(oidc, clock),
-        api_uow,
+        UnitOfWork(engine),
         oidc.required_role,
         oidc.user_clients,
     )
@@ -70,6 +72,8 @@ def probe_client(
     app.include_router(api_v1_router(current_user, [probes]))
     with TestClient(app) as client:
         yield client
+        assert client.portal is not None
+        client.portal.call(engine.dispose)
 
 
 def invalid_fields(response: httpx2.Response) -> tuple[int, str, list[object]]:

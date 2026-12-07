@@ -10,9 +10,9 @@ from typing import TYPE_CHECKING
 from uuid import UUID
 
 import pytest
-from sqlalchemy import Engine, insert, select, update
+from sqlalchemy import insert, select, update
 from sqlalchemy.exc import ProgrammingError
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from src.auth.tables import users
 from src.catalog.tables import owner_settings
@@ -25,96 +25,92 @@ if TYPE_CHECKING:
 RLS_VIOLATION = "violates row-level security policy"
 
 
-def visible_owners(session: Session) -> tuple[list[UUID], list[UUID]]:
+async def visible_owners(session: AsyncSession) -> tuple[list[UUID], list[UUID]]:
     """The owners of every private row the session sees, read with no ``WHERE``."""
     return (
-        list(session.scalars(select(users.c.id))),
-        list(session.scalars(select(owner_settings.c.owner_id))),
+        list(await session.scalars(select(users.c.id))),
+        list(await session.scalars(select(owner_settings.c.owner_id))),
     )
 
 
-def test_a_select_without_where_returns_only_the_owners_rows(
+async def test_a_select_without_where_returns_only_the_owners_rows(
     api_uow: UnitOfWork, make_user: MakeUser
 ) -> None:
-    alice, boris = make_user("alice"), make_user("boris")
+    alice, boris = await make_user("alice"), await make_user("boris")
 
-    with api_uow.owner_transaction(alice) as session:
-        seen_by_alice = visible_owners(session)
-    with api_uow.owner_transaction(boris) as session:
-        seen_by_boris = visible_owners(session)
+    async with api_uow.owner_transaction(alice) as session:
+        seen_by_alice = await visible_owners(session)
+    async with api_uow.owner_transaction(boris) as session:
+        seen_by_boris = await visible_owners(session)
 
     assert seen_by_alice == ([alice], [alice])
     assert seen_by_boris == ([boris], [boris])
 
 
-def test_alice_cannot_insert_a_row_for_boris(
+async def test_alice_cannot_insert_a_row_for_boris(
     api_uow: UnitOfWork, make_user: MakeUser
 ) -> None:
-    alice = make_user("alice")
+    alice = await make_user("alice")
 
-    with (
-        pytest.raises(ProgrammingError, match=RLS_VIOLATION),
-        api_uow.owner_transaction(alice) as session,
-    ):
-        session.execute(insert(users).values(id=new_id()))
+    with pytest.raises(ProgrammingError, match=RLS_VIOLATION):
+        async with api_uow.owner_transaction(alice) as session:
+            await session.execute(insert(users).values(id=new_id()))
 
 
-def test_alice_cannot_move_her_row_to_boris(
+async def test_alice_cannot_move_her_row_to_boris(
     api_uow: UnitOfWork, make_user: MakeUser
 ) -> None:
-    alice, boris = make_user("alice"), make_user("boris")
+    alice, boris = await make_user("alice"), await make_user("boris")
 
-    with (
-        pytest.raises(ProgrammingError, match=RLS_VIOLATION),
-        api_uow.owner_transaction(alice) as session,
-    ):
-        session.execute(
-            update(owner_settings)
-            .where(owner_settings.c.owner_id == alice)
-            .values(owner_id=boris)
-        )
+    with pytest.raises(ProgrammingError, match=RLS_VIOLATION):
+        async with api_uow.owner_transaction(alice) as session:
+            await session.execute(
+                update(owner_settings)
+                .where(owner_settings.c.owner_id == alice)
+                .values(owner_id=boris)
+            )
 
 
-def test_an_owner_cannot_change_another_owners_row(
+async def test_an_owner_cannot_change_another_owners_row(
     api_uow: UnitOfWork, make_user: MakeUser
 ) -> None:
-    alice, boris = make_user("alice"), make_user("boris")
+    alice, boris = await make_user("alice"), await make_user("boris")
 
-    with api_uow.owner_transaction(alice) as session:
-        changed = session.scalars(
-            update(users)
-            .where(users.c.id == boris)
-            .values(status="disabled")
-            .returning(users.c.id)
+    async with api_uow.owner_transaction(alice) as session:
+        changed = (
+            await session.scalars(
+                update(users)
+                .where(users.c.id == boris)
+                .values(status="disabled")
+                .returning(users.c.id)
+            )
         ).all()
 
     assert changed == []
 
 
-def test_with_no_owner_a_select_returns_no_rows(
+async def test_with_no_owner_a_select_returns_no_rows(
     api_uow: UnitOfWork, make_user: MakeUser
 ) -> None:
-    make_user("alice")
+    await make_user("alice")
 
-    with api_uow.system_transaction() as session:
-        seen = visible_owners(session)
+    async with api_uow.system_transaction() as session:
+        seen = await visible_owners(session)
 
     assert seen == ([], [])
 
 
-def test_with_no_owner_a_write_fails(api_uow: UnitOfWork) -> None:
-    with (
-        pytest.raises(ProgrammingError, match=RLS_VIOLATION),
-        api_uow.system_transaction() as session,
-    ):
-        session.execute(insert(users).values(id=new_id()))
+async def test_with_no_owner_a_write_fails(api_uow: UnitOfWork) -> None:
+    with pytest.raises(ProgrammingError, match=RLS_VIOLATION):
+        async with api_uow.system_transaction() as session:
+            await session.execute(insert(users).values(id=new_id()))
 
 
-def test_a_pooled_connection_serves_alice_boris_and_no_owner_without_leaking(
-    single_connection_engine: Engine, make_user: MakeUser
+async def test_a_pooled_connection_serves_alice_boris_and_no_owner_without_leaking(
+    single_connection_engine: AsyncEngine, make_user: MakeUser
 ) -> None:
     uow = UnitOfWork(single_connection_engine)
-    alice, boris = make_user("alice"), make_user("boris")
+    alice, boris = await make_user("alice"), await make_user("boris")
     seen: list[tuple[list[UUID], list[UUID]]] = []
 
     for transaction in (
@@ -122,7 +118,7 @@ def test_a_pooled_connection_serves_alice_boris_and_no_owner_without_leaking(
         uow.owner_transaction(boris),
         uow.system_transaction(),
     ):
-        with transaction as session:
-            seen.append(visible_owners(session))
+        async with transaction as session:
+            seen.append(await visible_owners(session))
 
     assert seen == [([alice], [alice]), ([boris], [boris]), ([], [])]

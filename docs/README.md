@@ -42,7 +42,7 @@ Update this table when a stage's *Done when* checks pass in CI.
 | ADR | Decision |
 |---|---|
 | [0001](decisions/0001-python-3-14.md) | Python 3.14 everywhere |
-| [0002](decisions/0002-sync-sqlalchemy.md) | Synchronous SQLAlchemy with psycopg 3 |
+| [0002](decisions/0002-sync-sqlalchemy.md) | Synchronous SQLAlchemy with psycopg 3. **Superseded** by [0018](decisions/0018-async-sqlalchemy-with-asyncpg.md): async SQLAlchemy, with asyncpg by default. |
 | [0003](decisions/0003-uuidv7-ids.md) | UUIDv7 identifiers |
 | [0004](decisions/0004-rls-roles-and-definer-functions.md) | Row-level security, separate roles, SECURITY DEFINER lookups. Its lookups are `auth_find_identity` and `auth_list_users` since [0017](decisions/0017-keycloak-oidc-local-authorization.md). |
 | [0005](decisions/0005-derived-balances.md) | Balances are derived, not stored |
@@ -58,6 +58,7 @@ Update this table when a stage's *Done when* checks pass in CI.
 | [0015](decisions/0015-user-administration-lookups.md) | User administration through definer functions. `users create` is gone and `users link` is new since [0017](decisions/0017-keycloak-oidc-local-authorization.md); `users list` still runs only as `portled_migrator`. |
 | [0016](decisions/0016-settings-groups.md) | Settings of one concern form a group. Its session, throttle and token groups are gone since [0017](decisions/0017-keycloak-oidc-local-authorization.md). |
 | [0017](decisions/0017-keycloak-oidc-local-authorization.md) | Keycloak as the identity provider, standard OpenID Connect, local token validation, and authorization inside Portled |
+| [0018](decisions/0018-async-sqlalchemy-with-asyncpg.md) | Async SQLAlchemy, with asyncpg by default or psycopg, and each image built with one of them |
 
 **Writing a new ADR.** Copy the shape of an existing one: Status, Spec reference, Context, Decision, Consequences, and Alternatives considered where there were any. Give it the next number. Never rewrite an accepted ADR. Add a new one that supersedes it.
 

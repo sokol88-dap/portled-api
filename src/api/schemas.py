@@ -103,8 +103,8 @@ def _business_date(value: object) -> date:
 # A business date: the calendar date the source states, written YYYY-MM-DD.
 Date = Annotated[date, BeforeValidator(_business_date)]
 
-# Text that PostgreSQL can store: its text type can't hold the NUL character,
-# which psycopg would refuse only once the query is sent.
+# Text that PostgreSQL can store: its text type can't hold the NUL character.
+# Whichever the driver, a value with one would fail only once the query is sent.
 _STORABLE_TEXT: Final = r"^[^\x00]*$"
 
 # A name, a label or a search: text of at least one character.

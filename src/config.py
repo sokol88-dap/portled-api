@@ -9,7 +9,7 @@ stays a flat field (docs/decisions/0016-settings-groups.md).
 """
 
 import re
-from typing import Self
+from typing import Literal, Self
 from urllib.parse import urlsplit
 
 from pydantic import (
@@ -47,6 +47,12 @@ ASYMMETRIC_ALGORITHMS = frozenset(
 )
 
 
+# The drivers SQLAlchemy reaches PostgreSQL through. asyncpg is the default.
+# An image holds only the driver it was built with, and names it in this
+# setting (docs/decisions/0018-async-sqlalchemy-with-asyncpg.md).
+type DatabaseDriver = Literal["asyncpg", "psycopg"]
+
+
 def https_or_loopback_http(url: str) -> str:
     """Return ``url`` if it is an ``https://`` URL, or ``http://`` on a loopback
     host, and names a host and a valid port, if any. Raise ``ValueError`` if not."""
@@ -77,6 +83,7 @@ class DatabaseSettings(BaseModel):
     # the password among them.
     model_config = ConfigDict(hide_input_in_errors=True)
 
+    driver: DatabaseDriver = "asyncpg"
     host: str = "db"
     port: int = 5432
     name: str = "portled"

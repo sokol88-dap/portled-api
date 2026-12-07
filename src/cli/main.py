@@ -1,7 +1,8 @@
 """The ``portfolio-ledger`` admin command line."""
 
-from collections.abc import Generator
-from contextlib import contextmanager
+import asyncio
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Annotated, NoReturn
 from uuid import UUID
@@ -9,6 +10,7 @@ from uuid import UUID
 import typer
 
 from src import __version__
+from src.auth.repository import UserSummary
 from src.auth.service import (
     UserAdministrationError,
     disable_user,
@@ -61,14 +63,31 @@ def _fail(message: str) -> NoReturn:
     raise typer.Exit(1)
 
 
-@contextmanager
-def _unit_of_work(database: DatabaseSettings) -> Generator[UnitOfWork]:
+@asynccontextmanager
+async def _unit_of_work(database: DatabaseSettings) -> AsyncGenerator[UnitOfWork]:
     """Transactions as the role that ``database`` signs in as."""
     engine = create_database_engine(database)
     try:
         yield UnitOfWork(engine)
     finally:
-        engine.dispose()
+        await engine.dispose()
+
+
+async def _disable(database: DatabaseSettings, issuer: str, subject: str) -> None:
+    async with _unit_of_work(database) as uow:
+        await disable_user(uow, issuer, subject)
+
+
+async def _link(
+    database: DatabaseSettings, user_id: UUID, issuer: str, subject: str
+) -> None:
+    async with _unit_of_work(database) as uow:
+        await link_identity(uow, user_id, issuer, subject)
+
+
+async def _list(database: DatabaseSettings) -> list[UserSummary]:
+    async with _unit_of_work(database) as uow:
+        return await list_users(uow)
 
 
 @users_app.command("disable")
@@ -79,8 +98,7 @@ def users_disable(
     is refused, even with an access token that hasn't expired."""
     settings = CliSettings()
     try:
-        with _unit_of_work(settings.database) as uow:
-            disable_user(uow, settings.oidc.issuer, subject)
+        asyncio.run(_disable(settings.database, settings.oidc.issuer, subject))
     except UserAdministrationError as error:
         _fail(str(error))
     typer.echo(f"Disabled the user of {subject}.")
@@ -95,8 +113,7 @@ def users_link(
     as one from before the identity provider, and reach its data."""
     settings = CliSettings()
     try:
-        with _unit_of_work(settings.database) as uow:
-            link_identity(uow, user_id, settings.oidc.issuer, subject)
+        asyncio.run(_link(settings.database, user_id, settings.oidc.issuer, subject))
     except UserAdministrationError as error:
         _fail(str(error))
     typer.echo(f"Linked user {user_id} to {subject}.")
@@ -110,8 +127,7 @@ def users_list() -> None:
     It runs in the ``migrate`` service: only ``portled_migrator`` may list users.
     """
     try:
-        with _unit_of_work(MigrationSettings().database) as uow:
-            users = list_users(uow)
+        users = asyncio.run(_list(MigrationSettings().database))
     except UserAdministrationError as error:
         _fail(str(error))
     typer.echo("id\tissuer\tsubject\tlegacy_login\tstatus\tcreated_at\tdisabled_at")

@@ -36,9 +36,9 @@ def with_token(token: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
 
 
-def is_provisioned(uow: UnitOfWork, issuer: str, subject: str) -> bool:
-    with uow.system_transaction() as session:
-        return repository.find_user(session, issuer, subject) is not None
+async def is_provisioned(uow: UnitOfWork, issuer: str, subject: str) -> bool:
+    async with uow.system_transaction() as session:
+        return await repository.find_user(session, issuer, subject) is not None
 
 
 def test_a_valid_token_reaches_the_identitys_user(
@@ -90,7 +90,7 @@ def test_the_bearer_scheme_is_matched_without_regard_to_case(
     ],
     ids=["expired", "wrong-audience", "wrong-issuer", "id-token"],
 )
-def test_an_invalid_token_gets_401_and_provisions_no_one(
+async def test_an_invalid_token_gets_401_and_provisions_no_one(
     client: TestClient,
     identity_provider: IdentityProvider,
     api_uow: UnitOfWork,
@@ -104,7 +104,9 @@ def test_an_invalid_token_gets_401_and_provisions_no_one(
     response = client.get(ME, headers=with_token(token))
 
     assert refusal(response) == INVALID_TOKEN
-    assert not is_provisioned(api_uow, identity_provider.issuer, "rejected-subject")
+    assert not await is_provisioned(
+        api_uow, identity_provider.issuer, "rejected-subject"
+    )
 
 
 def test_a_token_signed_by_an_unknown_key_gets_401(
@@ -133,7 +135,7 @@ def test_the_401_never_says_why_the_token_is_invalid(
     [[], ["offline_access", "uma_authorization"], ["realm-admin", "admin"]],
     ids=["no-roles", "default-roles", "administrator-roles"],
 )
-def test_an_identity_without_the_portled_role_gets_403_and_provisions_no_one(
+async def test_an_identity_without_the_portled_role_gets_403_and_provisions_no_one(
     client: TestClient,
     identity_provider: IdentityProvider,
     api_uow: UnitOfWork,
@@ -150,7 +152,9 @@ def test_an_identity_without_the_portled_role_gets_403_and_provisions_no_one(
         "access_denied",
         'Bearer error="insufficient_scope"',
     )
-    assert not is_provisioned(api_uow, identity_provider.issuer, "roleless-subject")
+    assert not await is_provisioned(
+        api_uow, identity_provider.issuer, "roleless-subject"
+    )
 
 
 @pytest.mark.parametrize(
@@ -158,7 +162,7 @@ def test_an_identity_without_the_portled_role_gets_403_and_provisions_no_one(
     [{"azp": "nightly-export"}, {"client_id": "nightly-export", "azp": "x"}],
     ids=["azp", "client-id"],
 )
-def test_a_service_never_becomes_a_user_even_with_the_portled_role(
+async def test_a_service_never_becomes_a_user_even_with_the_portled_role(
     client: TestClient,
     identity_provider: IdentityProvider,
     api_uow: UnitOfWork,
@@ -175,7 +179,9 @@ def test_a_service_never_becomes_a_user_even_with_the_portled_role(
         "access_denied",
         'Bearer error="insufficient_scope"',
     )
-    assert not is_provisioned(api_uow, identity_provider.issuer, "service-subject")
+    assert not await is_provisioned(
+        api_uow, identity_provider.issuer, "service-subject"
+    )
 
 
 def test_a_token_that_names_no_client_gets_403(
@@ -205,20 +211,20 @@ def test_each_user_client_reaches_the_user(
     assert len(owners) == 1
 
 
-def test_a_disabled_user_gets_403_with_a_token_that_has_not_expired(
+async def test_a_disabled_user_gets_403_with_a_token_that_has_not_expired(
     client: TestClient, identity_provider: IdentityProvider, api_uow: UnitOfWork
 ) -> None:
     token = identity_provider.access_token("alice-subject")
     owner = OwnerId(UUID(client.get(ME, headers=with_token(token)).json()["id"]))
 
-    with api_uow.owner_transaction(owner) as session:
-        repository.disable_user(session)
+    async with api_uow.owner_transaction(owner) as session:
+        await repository.disable_user(session)
     response = client.get(ME, headers=with_token(token))
 
     assert refusal(response) == (403, "account_disabled", None)
 
 
-def test_a_disabled_users_refusal_is_logged_with_its_reason(
+async def test_a_disabled_users_refusal_is_logged_with_its_reason(
     client: TestClient,
     identity_provider: IdentityProvider,
     api_uow: UnitOfWork,
@@ -227,8 +233,8 @@ def test_a_disabled_users_refusal_is_logged_with_its_reason(
     """So an operator can see that ``users disable`` took effect."""
     token = identity_provider.access_token("boris-subject")
     owner = OwnerId(UUID(client.get(ME, headers=with_token(token)).json()["id"]))
-    with api_uow.owner_transaction(owner) as session:
-        repository.disable_user(session)
+    async with api_uow.owner_transaction(owner) as session:
+        await repository.disable_user(session)
 
     with caplog.at_level("INFO", logger="src.auth"):
         client.get(ME, headers=with_token(token))

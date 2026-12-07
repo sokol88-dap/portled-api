@@ -42,7 +42,7 @@ def test_ready_is_503_before_migrations_and_200_after(
     assert after == READY
 
 
-def test_ready_is_503_when_the_schema_is_newer_than_the_package(
+async def test_ready_is_503_when_the_schema_is_newer_than_the_package(
     api_settings: ApiSettings, unmigrated_database: WorkerDatabase
 ) -> None:
     # As when an older image serves a database that a newer image migrated.
@@ -50,9 +50,11 @@ def test_ready_is_503_when_the_schema_is_newer_than_the_package(
     migrator = create_database_engine(
         unmigrated_database.settings_for("portled_migrator")
     )
-    with migrator.begin() as connection:
-        connection.execute(text("UPDATE alembic_version SET version_num = '9999'"))
-    migrator.dispose()
+    async with migrator.begin() as connection:
+        await connection.execute(
+            text("UPDATE alembic_version SET version_num = '9999'")
+        )
+    await migrator.dispose()
 
     database = unmigrated_database.settings_for("portled_api")
     with api_client(api_settings, database) as client:

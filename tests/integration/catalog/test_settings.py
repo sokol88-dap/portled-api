@@ -166,37 +166,43 @@ def test_an_invalid_change_is_refused(
     assert ok(client.get(SETTINGS, headers=alice)) == DEFAULTS
 
 
-def updated_at(uow: UnitOfWork, owner: OwnerId) -> datetime:
-    with uow.owner_transaction(owner) as session:
-        changed: datetime = session.scalars(select(owner_settings.c.updated_at)).one()
+async def updated_at(uow: UnitOfWork, owner: OwnerId) -> datetime:
+    async with uow.owner_transaction(owner) as session:
+        changed: datetime = (
+            await session.scalars(select(owner_settings.c.updated_at))
+        ).one()
     return changed
 
 
-def test_a_change_records_when_it_was_made(
+async def test_a_change_records_when_it_was_made(
     client: TestClient, alice: dict[str, str], api_uow: UnitOfWork
 ) -> None:
     owner = OwnerId(UUID(str(ok(client.get("/api/v1/auth/me", headers=alice))["id"])))
-    before = updated_at(api_uow, owner)
+    before = await updated_at(api_uow, owner)
 
     ok(client.patch(SETTINGS, json={"spending_country": "GE"}, headers=alice))
 
-    assert updated_at(api_uow, owner) > before
+    assert await updated_at(api_uow, owner) > before
 
 
-def test_the_last_change_has_the_latest_time(
+async def test_the_last_change_has_the_latest_time(
     api_uow: UnitOfWork, make_user: MakeUser
 ) -> None:
     """A transaction that starts first can change the settings last. Its change is
     still the latest, and its time is later than the one before it."""
-    owner = make_user("alice")
-    with api_uow.owner_transaction(owner) as started_first:
-        with api_uow.owner_transaction(owner) as started_second:
-            repository.update_owner_settings(
-                started_second, owner, repository.SettingsChanges(goal_currency="EUR")
+    owner = await make_user("alice")
+    async with api_uow.owner_transaction(owner) as started_first:
+        async with api_uow.owner_transaction(owner) as started_second:
+            await repository.update_owner_settings(
+                started_second,
+                owner,
+                repository.SettingsChanges(goal_currency="EUR"),
             )
-        earlier_change = updated_at(api_uow, owner)
-        repository.update_owner_settings(
-            started_first, owner, repository.SettingsChanges(display_currency="GEL")
+        earlier_change = await updated_at(api_uow, owner)
+        await repository.update_owner_settings(
+            started_first,
+            owner,
+            repository.SettingsChanges(display_currency="GEL"),
         )
 
-    assert updated_at(api_uow, owner) > earlier_change
+    assert await updated_at(api_uow, owner) > earlier_change

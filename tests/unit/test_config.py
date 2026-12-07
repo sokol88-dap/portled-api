@@ -16,6 +16,7 @@ from src.config import (
 )
 
 DATABASE_VARIABLES = [
+    "PORTLED_DATABASE__DRIVER",
     "PORTLED_DATABASE__HOST",
     "PORTLED_DATABASE__PORT",
     "PORTLED_DATABASE__NAME",
@@ -117,7 +118,8 @@ def test_defaults_match_operations_md(monkeypatch: pytest.MonkeyPatch) -> None:
     settings = ApiSettings()
 
     database = settings.database
-    assert (database.host, database.port, database.name) == (
+    assert (database.driver, database.host, database.port, database.name) == (
+        "asyncpg",
         "db",
         5432,
         "portled",
@@ -163,6 +165,23 @@ def test_group_variables_are_read(monkeypatch: pytest.MonkeyPatch) -> None:
         "ledger",
         "portled_api",
     )
+
+
+def test_the_optional_psycopg_driver_may_be_chosen(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    set_environment(monkeypatch, {**ROLE, "PORTLED_DATABASE__DRIVER": "psycopg"})
+
+    assert ApiSettings().database.driver == "psycopg"
+
+
+def test_an_unknown_database_driver_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    set_environment(monkeypatch, {**ROLE, "PORTLED_DATABASE__DRIVER": "psycopg2"})
+
+    with pytest.raises(ValidationError, match="database.driver"):
+        ApiSettings()
 
 
 def test_a_group_variable_leaves_the_rest_of_its_group_at_the_defaults(

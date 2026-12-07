@@ -44,11 +44,11 @@ jobs:
       - run: uv lock --check
       - run: uv sync --locked --group dev
       - name: Audit the runtime dependencies
-        # Known vulnerabilities in what the image installs, from uv.lock
-        # (docs/operations.md#vulnerability-scanning).
+        # Known vulnerabilities in what an image installs, from uv.lock, with
+        # either driver (docs/operations.md#vulnerability-scanning).
         run: |
-          uv export --locked --no-dev --no-emit-project --format requirements-txt \
-            > "$RUNNER_TEMP/requirements.txt"
+          uv export --locked --no-dev --all-extras --no-emit-project \
+            --format requirements-txt > "$RUNNER_TEMP/requirements.txt"
           uvx --from pip-audit==2.10.1 pip-audit --disable-pip --require-hashes --strict \
             --requirement "$RUNNER_TEMP/requirements.txt"
       - run: uv run --locked ruff check .
@@ -91,6 +91,33 @@ jobs:
           persist-credentials: false
       - name: Build the image
         run: docker build --file deploy/docker/Dockerfile --tag portfolio-ledger:local .
+      - name: Each image holds only the driver it was built with, and starts on it
+        # (docs/operations.md#database-driver)
+        run: |
+          # The CLI loads, and the app is built with the image's own settings, so
+          # its engine loads the driver. An engine connects only when first used,
+          # so no database is needed.
+          start="import src.cli.main; from src.api.app import create_app;"
+          start+=" from src.config import ApiSettings; settings = ApiSettings();"
+          start+=" print(settings.database.driver); create_app(settings)"
+          check() {  # check <image> <its driver> <the other driver>
+            started="$(docker run --rm --env PORTLED_DATABASE__USER=portled_api \
+              --env PORTLED_DATABASE__PASSWORD=unused \
+              --env PORTLED_OIDC__ISSUER=https://identity.example/realms/portled \
+              "$1" python -c "$start")"
+            if [ "$started" != "$2" ]; then
+              echo "::error::$1 started on '$started', not $2."
+              exit 1
+            fi
+            if docker run --rm "$1" python -c "import $3"; then
+              echo "::error::$1 holds $3."
+              exit 1
+            fi
+          }
+          check portfolio-ledger:local asyncpg psycopg
+          docker build --file deploy/docker/Dockerfile \
+            --build-arg DATABASE_DRIVER=psycopg --tag portfolio-ledger:psycopg .
+          check portfolio-ledger:psycopg psycopg asyncpg
       - name: Fill in .env with random secrets
         # Every change-me placeholder, so a secret that .env.example gains
         # later needs no change here.
@@ -127,8 +154,8 @@ jobs:
           PORTLED_SMOKE_KEYCLOAK_ADMIN_PASSWORD="$admin_password" \
             uv run --locked pytest -m smoke tests/smoke
       - name: Scan the images for vulnerabilities
-        # A fixable critical vulnerability in the image this repository builds,
-        # or in Keycloak, fails the job. The fixable high and critical ones of
+        # A fixable critical vulnerability in an image this repository builds,
+        # with either driver, or in Keycloak, fails the job. The fixable high and critical ones of
         # every image the stack runs go to the job summary
         # (docs/operations.md#vulnerability-scanning).
         run: |
@@ -136,7 +163,9 @@ jobs:
             --volume "$RUNNER_TEMP/trivy:/root/.cache"
             aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
             image --quiet --scanners vuln --ignore-unfixed)
-          for image in $(docker compose config --images | sort -u); do
+          # The stack's images, and the psycopg build of this repository's.
+          for image in $( (docker compose config --images
+                           echo portfolio-ledger:psycopg) | sort -u); do
             {
               echo "### Fixable vulnerabilities in \`$image\`"
               echo '```'
@@ -144,7 +173,7 @@ jobs:
               echo '```'
             } >> "$GITHUB_STEP_SUMMARY"
           done
-          for image in portfolio-ledger:local \
+          for image in portfolio-ledger:local portfolio-ledger:psycopg \
             "$(docker compose config --images | grep '^quay.io/keycloak/')"; do
             "${trivy[@]}" --severity CRITICAL --exit-code 1 "$image"
           done

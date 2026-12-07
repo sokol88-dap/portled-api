@@ -195,18 +195,20 @@ Only `auth/repository.py` calls the auth functions, which keeps all pre-authenti
 ## Owner context per transaction
 
 ```python
-@contextmanager
-def owner_transaction(self, owner_id: OwnerId) -> Iterator[Session]:
-    with self._sessionmaker() as session, session.begin():
-        session.execute(select(func.set_config("app.owner_id", str(owner_id), True)))
+@asynccontextmanager
+async def owner_transaction(self, owner_id: OwnerId) -> AsyncIterator[AsyncSession]:
+    async with self._sessionmaker() as session, session.begin():
+        await session.execute(select(func.set_config("app.owner_id", str(owner_id), True)))
         yield session
 
-@contextmanager
-def system_transaction(self) -> Iterator[Session]:
-    with self._sessionmaker() as session, session.begin():
-        session.execute(select(func.set_config("app.owner_id", "", True)))
+@asynccontextmanager
+async def system_transaction(self) -> AsyncIterator[AsyncSession]:
+    async with self._sessionmaker() as session, session.begin():
+        await session.execute(select(func.set_config("app.owner_id", "", True)))
         yield session
 ```
+
+The sessions are async, through either driver ([ADR-0018](decisions/0018-async-sqlalchemy-with-asyncpg.md)).
 
 - Because `is_local = true`, the setting disappears at `COMMIT` or `ROLLBACK`. A pooled connection that is reused cannot carry one owner's context into the next transaction. This also stays correct behind PgBouncer in transaction mode.
 - These two context managers, on `db/uow.py::UnitOfWork`, are the only way to get a session. There is no global session and no `SET` (session-level) anywhere. `tests/unit/test_architecture.py` enforces this: only `db/uow.py` opens sessions or names `app.owner_id`.

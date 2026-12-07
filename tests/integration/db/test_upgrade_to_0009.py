@@ -6,7 +6,7 @@ gives each owner the fiat asset of every currency its accounts hold, as opening
 such an account now does.
 """
 
-from collections.abc import Iterator, Sequence
+from collections.abc import AsyncIterator, Sequence
 from typing import TYPE_CHECKING
 
 import pytest
@@ -32,26 +32,26 @@ def database(unmigrated_database: WorkerDatabase) -> WorkerDatabase:
 
 
 @pytest.fixture
-def uow(database: WorkerDatabase) -> Iterator[UnitOfWork]:
+async def uow(database: WorkerDatabase) -> AsyncIterator[UnitOfWork]:
     """Transactions as ``portled_api`` on that database."""
     engine = create_database_engine(database.settings_for("portled_api"))
     yield UnitOfWork(engine)
-    engine.dispose()
+    await engine.dispose()
 
 
-def add_owner(uow: UnitOfWork, name: str) -> OwnerId:
+async def add_owner(uow: UnitOfWork, name: str) -> OwnerId:
     """Write a user and its settings, as revision 0008 had them. Provisioning
     writes the settings of the latest revision, which 0008 doesn't have."""
     owner = OwnerId(new_id())
-    with uow.owner_transaction(owner) as session:
-        session.execute(
+    async with uow.owner_transaction(owner) as session:
+        await session.execute(
             text(
                 "INSERT INTO portled.users (id, identity_issuer, identity_subject)"
                 " VALUES (:owner, :issuer, :subject)"
             ),
             {"owner": owner, "issuer": ISSUER, "subject": f"{name}-{new_id()}"},
         )
-        session.execute(
+        await session.execute(
             text(
                 "INSERT INTO portled.owner_settings"
                 " (owner_id, display_currency, goal_currency)"
@@ -62,13 +62,13 @@ def add_owner(uow: UnitOfWork, name: str) -> OwnerId:
     return owner
 
 
-def add_wallet_before_0009(
+async def add_wallet_before_0009(
     uow: UnitOfWork, owner: OwnerId, currencies: Sequence[str]
 ) -> None:
     """Write a wallet that holds ``currencies``, as revision 0008 had it."""
     account_id = new_id()
-    with uow.owner_transaction(owner) as session:
-        session.execute(
+    async with uow.owner_transaction(owner) as session:
+        await session.execute(
             text(
                 "INSERT INTO portled.accounts (owner_id, id, kind, label, tracking_mode)"
                 " VALUES (:owner, :id, 'wallet', 'Wallet', 'ledger')"
@@ -76,7 +76,7 @@ def add_wallet_before_0009(
             {"owner": owner, "id": account_id},
         )
         for code in currencies:
-            session.execute(
+            await session.execute(
                 text(
                     "INSERT INTO portled.account_currencies"
                     " (owner_id, account_id, currency_code)"
@@ -86,52 +86,54 @@ def add_wallet_before_0009(
             )
 
 
-def fiat_assets(uow: UnitOfWork, owner: OwnerId) -> list[tuple[str, str | None]]:
+async def fiat_assets(uow: UnitOfWork, owner: OwnerId) -> list[tuple[str, str | None]]:
     """The name and the currency of each of ``owner``'s assets."""
     every_asset = schemas.AssetFilters()
     return sorted(
         (asset.name, asset.fiat_code)
-        for asset in service.list_assets(uow, owner, every_asset)
+        for asset in await service.list_assets(uow, owner, every_asset)
     )
 
 
-def test_each_owner_gets_a_fiat_asset_per_currency_its_accounts_hold(
+async def test_each_owner_gets_a_fiat_asset_per_currency_its_accounts_hold(
     database: WorkerDatabase, uow: UnitOfWork
 ) -> None:
-    alice = add_owner(uow, "alice")
-    add_wallet_before_0009(uow, alice, ["GEL", "USD"])
-    add_wallet_before_0009(uow, alice, ["USD"])
-    boris = add_owner(uow, "boris")
-    add_wallet_before_0009(uow, boris, ["USD"])
-    carol = add_owner(uow, "carol")
-    add_wallet_before_0009(uow, carol, [])
+    alice = await add_owner(uow, "alice")
+    await add_wallet_before_0009(uow, alice, ["GEL", "USD"])
+    await add_wallet_before_0009(uow, alice, ["USD"])
+    boris = await add_owner(uow, "boris")
+    await add_wallet_before_0009(uow, boris, ["USD"])
+    carol = await add_owner(uow, "carol")
+    await add_wallet_before_0009(uow, carol, [])
 
     database.migrate("0009")
 
-    assert fiat_assets(uow, alice) == [("Lari", "GEL"), ("US Dollar", "USD")]
-    assert fiat_assets(uow, boris) == [("US Dollar", "USD")]
-    assert fiat_assets(uow, carol) == []
-    with uow.owner_transaction(alice) as session:
-        lari = ensure_fiat_assets(session, alice, ["GEL"])["GEL"]
-    lari_found = service.list_assets(
+    assert await fiat_assets(uow, alice) == [("Lari", "GEL"), ("US Dollar", "USD")]
+    assert await fiat_assets(uow, boris) == [("US Dollar", "USD")]
+    assert await fiat_assets(uow, carol) == []
+    async with uow.owner_transaction(alice) as session:
+        lari = (await ensure_fiat_assets(session, alice, ["GEL"]))["GEL"]
+    lari_found = await service.list_assets(
         uow, alice, schemas.AssetFilters.model_validate({"identifier": "GEL"})
     )
     assert [asset.id for asset in lari_found] == [lari]
 
 
-def test_the_upgrade_leaves_row_level_security_forced(
+async def test_the_upgrade_leaves_row_level_security_forced(
     database: WorkerDatabase, uow: UnitOfWork
 ) -> None:
-    add_wallet_before_0009(uow, add_owner(uow, "alice"), ["GEL"])
+    await add_wallet_before_0009(uow, await add_owner(uow, "alice"), ["GEL"])
 
     database.migrate("0009")
 
-    with uow.system_transaction() as session:
-        forced = session.execute(
-            text(
-                "SELECT relname, relforcerowsecurity FROM pg_class"
-                " WHERE oid IN ('portled.account_currencies'::regclass,"
-                " 'portled.assets'::regclass)"
+    async with uow.system_transaction() as session:
+        forced = (
+            await session.execute(
+                text(
+                    "SELECT relname, relforcerowsecurity FROM pg_class"
+                    " WHERE oid IN ('portled.account_currencies'::regclass,"
+                    " 'portled.assets'::regclass)"
+                )
             )
         ).all()
     assert sorted(tuple(row) for row in forced) == [

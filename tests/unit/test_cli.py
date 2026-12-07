@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 from importlib.metadata import distribution
+from pathlib import Path
 
 import pytest
 from typer.testing import CliRunner
@@ -52,9 +53,26 @@ def test_a_usage_error_exits_with_status_2(args: list[str]) -> None:
     assert result.exit_code == 2
 
 
-def test_a_failed_command_never_prints_the_database_password() -> None:
+@pytest.mark.parametrize(
+    ("driver", "refusal"),
+    # Each driver reports the refused connection its own way.
+    [("asyncpg", "ConnectionRefusedError"), ("psycopg", "OperationalError")],
+)
+def test_a_failed_command_never_prints_the_database_password(
+    driver: str, refusal: str, tmp_path: Path
+) -> None:
     password = "unguessable-7f3a9c"
+    # Every variable the command reads is given, so none comes from the shell:
+    # neither the service's own nor libpq's, nor a root certificate in the home
+    # directory, which could make the engine refuse before it connects.
+    shell = {
+        name: value
+        for name, value in os.environ.items()
+        if not name.startswith(("PORTLED_", "PG"))
+    }
     unreachable_database = {
+        "HOME": str(tmp_path),
+        "PORTLED_DATABASE__DRIVER": driver,
         "PORTLED_DATABASE__HOST": "127.0.0.1",
         "PORTLED_DATABASE__PORT": "1",
         "PORTLED_DATABASE__USER": "portled_api",
@@ -69,10 +87,10 @@ def test_a_failed_command_never_prints_the_database_password() -> None:
         + ["users", "disable", "alice-subject"],
         capture_output=True,
         text=True,
-        env={**os.environ, **unreachable_database},
+        env={**shell, **unreachable_database},
         check=False,
     )
 
     assert result.returncode == 1
-    assert "OperationalError" in result.stderr
+    assert refusal in result.stderr
     assert password not in result.stdout + result.stderr

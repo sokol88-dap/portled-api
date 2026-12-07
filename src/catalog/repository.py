@@ -30,7 +30,7 @@ from sqlalchemy import (
     update,
 )
 from sqlalchemy.dialects.postgresql import insert as upsert
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.catalog.core.deposit_terms import DepositTerms, ExpectedPayment
 from src.catalog.core.identifiers import SearchForms
@@ -227,11 +227,11 @@ _ASSETS = (
 )
 
 
-def insert_owner_settings(
-    session: Session, owner: OwnerId, settings: OwnerSettings
+async def insert_owner_settings(
+    session: AsyncSession, owner: OwnerId, settings: OwnerSettings
 ) -> None:
     """Insert ``owner``'s settings row. The session must be in ``owner``'s context."""
-    session.execute(
+    await session.execute(
         insert(owner_settings).values(
             owner_id=owner,
             display_currency=settings.display_currency,
@@ -243,16 +243,18 @@ def insert_owner_settings(
     )
 
 
-def find_owner_settings(session: Session, owner: OwnerId) -> OwnerSettings:
+async def find_owner_settings(session: AsyncSession, owner: OwnerId) -> OwnerSettings:
     """``owner``'s settings, which every user has from its first request."""
-    row = session.execute(
-        select(
-            owner_settings.c.display_currency,
-            owner_settings.c.goal_currency,
-            owner_settings.c.spending_currency,
-            owner_settings.c.spending_country,
-            owner_settings.c.allow_cloud_processing,
-        ).where(owner_settings.c.owner_id == owner)
+    row = (
+        await session.execute(
+            select(
+                owner_settings.c.display_currency,
+                owner_settings.c.goal_currency,
+                owner_settings.c.spending_currency,
+                owner_settings.c.spending_country,
+                owner_settings.c.allow_cloud_processing,
+            ).where(owner_settings.c.owner_id == owner)
+        )
     ).one()
     return OwnerSettings(
         display_currency=row.display_currency,
@@ -263,8 +265,8 @@ def find_owner_settings(session: Session, owner: OwnerId) -> OwnerSettings:
     )
 
 
-def update_owner_settings(
-    session: Session, owner: OwnerId, changes: SettingsChanges
+async def update_owner_settings(
+    session: AsyncSession, owner: OwnerId, changes: SettingsChanges
 ) -> OwnerSettings:
     """Apply ``changes``, record when, and return ``owner``'s settings as they are
     now. One statement sets only the settings that change, so two changes of
@@ -286,18 +288,18 @@ def update_owner_settings(
         if value is not None
     }
     if values:
-        session.execute(
+        await session.execute(
             update(owner_settings)
             .where(owner_settings.c.owner_id == owner)
             .values({**values, owner_settings.c.updated_at: func.clock_timestamp()})
         )
-    return find_owner_settings(session, owner)
+    return await find_owner_settings(session, owner)
 
 
-def insert_institution(
-    session: Session, owner: OwnerId, institution: Institution
+async def insert_institution(
+    session: AsyncSession, owner: OwnerId, institution: Institution
 ) -> None:
-    session.execute(
+    await session.execute(
         insert(institutions).values(
             owner_id=owner,
             id=institution.id,
@@ -308,15 +310,17 @@ def insert_institution(
     )
 
 
-def country_exists(session: Session, code: str) -> bool:
+async def country_exists(session: AsyncSession, code: str) -> bool:
     """Whether ``code`` is in the ISO 3166-1 reference list."""
-    return bool(session.scalar(select(exists().where(ref_countries.c.code == code))))
+    return bool(
+        await session.scalar(select(exists().where(ref_countries.c.code == code)))
+    )
 
 
-def known_currencies(session: Session, codes: Collection[str]) -> set[str]:
+async def known_currencies(session: AsyncSession, codes: Collection[str]) -> set[str]:
     """Those of ``codes`` that the ISO 4217 reference list holds."""
     return set(
-        session.scalars(
+        await session.scalars(
             select(ref_currencies.c.code).where(
                 ref_currencies.c.code == any_(_codes(codes))
             )
@@ -330,15 +334,17 @@ def _codes(codes: Collection[str]) -> BindParameter[Sequence[str]]:
     return literal(list(codes), ARRAY(String))
 
 
-def find_institution(session: Session, institution_id: UUID) -> Institution | None:
-    row = session.execute(
-        _INSTITUTIONS.where(institutions.c.id == institution_id)
+async def find_institution(
+    session: AsyncSession, institution_id: UUID
+) -> Institution | None:
+    row = (
+        await session.execute(_INSTITUTIONS.where(institutions.c.id == institution_id))
     ).one_or_none()
     return None if row is None else _institution(row)
 
 
-def list_institutions(
-    session: Session, country: str | None, type_: str | None
+async def list_institutions(
+    session: AsyncSession, country: str | None, type_: str | None
 ) -> list[Institution]:
     """The institutions in ``country`` and of ``type_``, either one ``None`` for
     any, oldest first."""
@@ -347,11 +353,11 @@ def list_institutions(
         query = query.where(institutions.c.country_code == country)
     if type_ is not None:
         query = query.where(institutions.c.type == type_)
-    return [_institution(row) for row in session.execute(query)]
+    return [_institution(row) for row in await session.execute(query)]
 
 
-def update_institution(
-    session: Session, institution_id: UUID, changes: InstitutionChanges
+async def update_institution(
+    session: AsyncSession, institution_id: UUID, changes: InstitutionChanges
 ) -> Institution | None:
     """Apply ``changes`` and return the institution as it is now, or ``None`` if
     the owner has no such institution."""
@@ -365,16 +371,18 @@ def update_institution(
         if value is not None
     }
     if values:
-        session.execute(
+        await session.execute(
             update(institutions)
             .where(institutions.c.id == institution_id)
             .values(values)
         )
-    return find_institution(session, institution_id)
+    return await find_institution(session, institution_id)
 
 
-def insert_account(session: Session, owner: OwnerId, account: Account) -> None:
-    session.execute(
+async def insert_account(
+    session: AsyncSession, owner: OwnerId, account: Account
+) -> None:
+    await session.execute(
         insert(accounts).values(
             owner_id=owner,
             id=account.id,
@@ -388,7 +396,7 @@ def insert_account(session: Session, owner: OwnerId, account: Account) -> None:
         )
     )
     if account.currencies:
-        session.execute(
+        await session.execute(
             insert(account_currencies),
             [
                 {
@@ -402,8 +410,8 @@ def insert_account(session: Session, owner: OwnerId, account: Account) -> None:
         )
 
 
-def find_account(
-    session: Session, account_id: UUID, *, for_update: bool = False
+async def find_account(
+    session: AsyncSession, account_id: UUID, *, for_update: bool = False
 ) -> Account | None:
     """The account, or ``None`` if the owner has no such account. ``for_update``
     locks it until the transaction ends, so a change decided from it can't race
@@ -412,15 +420,15 @@ def find_account(
         # Locked first, then read: each statement sees what was committed when
         # it starts. One statement that read and locked at once would see the
         # terms as they were before it waited for the lock.
-        session.execute(
+        await session.execute(
             select(accounts.c.id).where(accounts.c.id == account_id).with_for_update()
         )
-    found = _accounts(session, _ACCOUNTS.where(accounts.c.id == account_id))
+    found = await _accounts(session, _ACCOUNTS.where(accounts.c.id == account_id))
     return found[0] if found else None
 
 
-def list_accounts(
-    session: Session, institution_id: UUID | None, kind: str | None
+async def list_accounts(
+    session: AsyncSession, institution_id: UUID | None, kind: str | None
 ) -> list[Account]:
     """The accounts at ``institution_id`` and of ``kind``, each one ``None`` for
     any, oldest first."""
@@ -429,13 +437,13 @@ def list_accounts(
         query = query.where(accounts.c.institution_id == institution_id)
     if kind is not None:
         query = query.where(accounts.c.kind == kind)
-    return _accounts(session, query)
+    return await _accounts(session, query)
 
 
-def update_account(session: Session, account: Account) -> None:
+async def update_account(session: AsyncSession, account: Account) -> None:
     """Store the label, closing date and institution of ``account``, the only
     fields that change once it is open."""
-    session.execute(
+    await session.execute(
         update(accounts)
         .where(accounts.c.id == account.id)
         .values(
@@ -446,8 +454,8 @@ def update_account(session: Session, account: Account) -> None:
     )
 
 
-def put_deposit_terms(
-    session: Session, owner: OwnerId, account_id: UUID, terms: DepositTerms
+async def put_deposit_terms(
+    session: AsyncSession, owner: OwnerId, account_id: UUID, terms: DepositTerms
 ) -> None:
     """Make ``terms`` the version of the account's deposit terms that takes
     effect on ``terms.effective_on``, with its expected payments. A version of
@@ -470,23 +478,25 @@ def put_deposit_terms(
         effective_on=terms.effective_on,
         **stated,
     )
-    terms_id = session.scalars(
-        statement.on_conflict_do_update(
-            index_elements=[
-                deposit_terms.c.owner_id,
-                deposit_terms.c.account_id,
-                deposit_terms.c.effective_on,
-            ],
-            set_={name: statement.excluded[name] for name in stated},
-        ).returning(deposit_terms.c.id)
+    terms_id = (
+        await session.scalars(
+            statement.on_conflict_do_update(
+                index_elements=[
+                    deposit_terms.c.owner_id,
+                    deposit_terms.c.account_id,
+                    deposit_terms.c.effective_on,
+                ],
+                set_={name: statement.excluded[name] for name in stated},
+            ).returning(deposit_terms.c.id)
+        )
     ).one()
-    session.execute(
+    await session.execute(
         delete(deposit_expected_payments).where(
             deposit_expected_payments.c.terms_id == terms_id
         )
     )
     if terms.expected_payments:
-        session.execute(
+        await session.execute(
             insert(deposit_expected_payments),
             [
                 {
@@ -503,8 +513,8 @@ def put_deposit_terms(
         )
 
 
-def ensure_fiat_assets(
-    session: Session, owner: OwnerId, currencies: Collection[str]
+async def ensure_fiat_assets(
+    session: AsyncSession, owner: OwnerId, currencies: Collection[str]
 ) -> dict[str, UUID]:
     """The IDs of ``owner``'s fiat assets of ``currencies``, by code, each one
     created with the currency's ISO name if the owner has none yet. A code that
@@ -527,7 +537,7 @@ def ensure_fiat_assets(
         .table_valued(column("id", Uuid), column("code", String))
         .render_derived(name="sent")
     )
-    session.execute(
+    await session.execute(
         upsert(assets)
         .from_select(
             ["owner_id", "id", "asset_class", "name", "fiat_code"],
@@ -546,7 +556,7 @@ def ensure_fiat_assets(
             index_where=assets.c.fiat_code.is_not(None),
         )
     )
-    found = session.execute(
+    found = await session.execute(
         select(assets.c.fiat_code, assets.c.id).where(
             assets.c.fiat_code == any_(_codes(codes))
         )
@@ -554,10 +564,10 @@ def ensure_fiat_assets(
     return {code: asset_id for code, asset_id in found}
 
 
-def insert_asset(session: Session, owner: OwnerId, asset: Asset) -> None:
+async def insert_asset(session: AsyncSession, owner: OwnerId, asset: Asset) -> None:
     """Insert ``asset`` without its identifiers, which ``insert_identifiers``
     adds."""
-    session.execute(
+    await session.execute(
         insert(assets).values(
             owner_id=owner,
             id=asset.id,
@@ -568,7 +578,7 @@ def insert_asset(session: Session, owner: OwnerId, asset: Asset) -> None:
     )
 
 
-def lock_identifiers(session: Session, owner: OwnerId) -> None:
+async def lock_identifiers(session: AsyncSession, owner: OwnerId) -> None:
     """Wait until no other transaction writes ``owner``'s asset identifiers, and
     make every later one wait until this transaction ends.
 
@@ -579,11 +589,11 @@ def lock_identifiers(session: Session, owner: OwnerId) -> None:
     transaction's locks, so every writer takes them in the same order.
     """
     key = func.hashtextextended(f"portled.asset_identifiers {owner}", 0)
-    session.execute(select(func.pg_advisory_xact_lock(key)))
+    await session.execute(select(func.pg_advisory_xact_lock(key)))
 
 
-def insert_identifiers(
-    session: Session,
+async def insert_identifiers(
+    session: AsyncSession,
     owner: OwnerId,
     asset_id: UUID,
     identifiers: Sequence[Identifier],
@@ -611,7 +621,7 @@ def insert_identifiers(
             for identifier in identifiers
         ]
     )
-    holders = session.scalars(
+    holders = await session.scalars(
         statement.on_conflict_do_update(
             index_elements=[
                 asset_identifiers.c.owner_id,
@@ -626,8 +636,8 @@ def insert_identifiers(
     return next((holder for holder in holders if holder != asset_id), None)
 
 
-def find_asset(
-    session: Session, asset_id: UUID, *, for_update: bool = False
+async def find_asset(
+    session: AsyncSession, asset_id: UUID, *, for_update: bool = False
 ) -> Asset | None:
     """The asset, or ``None`` if the owner has no such asset. ``for_update`` locks
     it until the transaction ends, so two changes to it can't interleave."""
@@ -635,15 +645,15 @@ def find_asset(
         # Locked first, then read: each statement sees what was committed when
         # it starts, so the read sees the change of a transaction that held the
         # lock before this one.
-        session.execute(
+        await session.execute(
             select(assets.c.id).where(assets.c.id == asset_id).with_for_update()
         )
-    found = _assets(session, _ASSETS.where(assets.c.id == asset_id))
+    found = await _assets(session, _ASSETS.where(assets.c.id == asset_id))
     return found[0] if found else None
 
 
-def list_assets(
-    session: Session,
+async def list_assets(
+    session: AsyncSession,
     asset_class: str | None,
     name_part: str | None,
     identifier: SearchForms | None,
@@ -659,7 +669,7 @@ def list_assets(
         query = query.where(assets.c.name.icontains(name_part, autoescape=True))
     if identifier is not None:
         query = query.where(_identified_by(identifier))
-    return _assets(session, query)
+    return await _assets(session, query)
 
 
 def _identified_by(identifier: SearchForms) -> ColumnElement[bool]:
@@ -684,21 +694,25 @@ def _identified_by(identifier: SearchForms) -> ColumnElement[bool]:
     return or_(assets.c.id.in_(identified), assets.c.fiat_code == identifier.currency)
 
 
-def rename_asset(session: Session, asset_id: UUID, name: str) -> None:
-    session.execute(update(assets).where(assets.c.id == asset_id).values(name=name))
+async def rename_asset(session: AsyncSession, asset_id: UUID, name: str) -> None:
+    await session.execute(
+        update(assets).where(assets.c.id == asset_id).values(name=name)
+    )
 
 
-def delete_identifiers(session: Session, asset_id: UUID) -> None:
+async def delete_identifiers(session: AsyncSession, asset_id: UUID) -> None:
     """Remove every identifier of ``asset_id``."""
-    session.execute(
+    await session.execute(
         delete(asset_identifiers).where(asset_identifiers.c.asset_id == asset_id)
     )
 
 
-def _assets(session: Session, query: Select[*tuple[Any, ...]]) -> list[Asset]:
+async def _assets(
+    session: AsyncSession, query: Select[*tuple[Any, ...]]
+) -> list[Asset]:
     """The assets that ``query``, ``_ASSETS`` with conditions, selects. Its rows
     are in order of asset, so the rows of one asset are next to each other."""
-    rows = session.execute(query)
+    rows = await session.execute(query)
     return [_asset(list(group)) for _, group in groupby(rows, key=attrgetter("id"))]
 
 
@@ -709,11 +723,13 @@ def _institution(row: Row[*tuple[Any, ...]]) -> Institution:
     )
 
 
-def _accounts(session: Session, query: Select[*tuple[Any, ...]]) -> list[Account]:
+async def _accounts(
+    session: AsyncSession, query: Select[*tuple[Any, ...]]
+) -> list[Account]:
     """The accounts that ``query``, ``_ACCOUNTS`` with conditions, selects. Its
     rows are in order of account, then of version, so the rows of one account,
     and of one of its versions, are next to each other."""
-    rows = session.execute(query)
+    rows = await session.execute(query)
     return [_account(list(group)) for _, group in groupby(rows, key=attrgetter("id"))]
 
 
