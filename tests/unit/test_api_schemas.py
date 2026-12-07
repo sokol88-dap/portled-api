@@ -11,7 +11,7 @@ from hypothesis import given
 from hypothesis import strategies as st
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
-from src.api.schemas import Date, DecimalStr, RequestModel
+from src.api.schemas import Date, DecimalStr, RateStr, RequestModel
 
 
 class Lot(RequestModel):
@@ -25,6 +25,10 @@ class Trade(RequestModel):
 class Position(BaseModel):
     quantity: DecimalStr
     as_of: Date
+
+
+class Terms(RequestModel):
+    rate: RateStr
 
 
 # NUMERIC(38,18): 20 digits before the point and 18 after it.
@@ -165,6 +169,41 @@ def test_a_decimal_string_round_trips_through_json(text: str) -> None:
 
     assert lot.quantity.as_tuple() == Decimal(text).as_tuple()
     assert json.loads(lot.model_dump_json()) == {"quantity": text}
+
+
+def test_a_rate_is_published_as_a_string_within_numeric_12_8() -> None:
+    assert TypeAdapter(RateStr).json_schema() == {
+        "type": "string",
+        "pattern": r"^-?0*[0-9]{1,4}(\.[0-9]{1,8})?$",
+    }
+
+
+@pytest.mark.parametrize("rate", ["9999.99999999", "-0.5", "4.00"])
+def test_a_rate_within_numeric_12_8_is_parsed_exactly(rate: str) -> None:
+    terms = Terms.model_validate({"rate": rate})
+
+    assert terms.rate.as_tuple() == Decimal(rate).as_tuple()
+
+
+@pytest.mark.parametrize(
+    "rate",
+    ["10000", "0.123456789", "4.000000000"],
+    ids=["5 digits before the point", "9 decimal places", "9 places of zeros"],
+)
+def test_a_rate_beyond_numeric_12_8_exceeds_the_scale(rate: str) -> None:
+    """PostgreSQL would refuse the first and round the others."""
+    with pytest.raises(ValidationError) as invalid:
+        Terms.model_validate({"rate": rate})
+
+    assert reasons(invalid) == [("rate", "scale_exceeded")]
+
+
+@pytest.mark.parametrize("rate", ["4", "4.5", '"4e0"'])
+def test_a_rate_is_a_plain_decimal_string(rate: str) -> None:
+    with pytest.raises(ValidationError) as invalid:
+        Terms.model_validate_json(f'{{"rate": {rate}}}')
+
+    assert reasons(invalid) == [("rate", "invalid_decimal")]
 
 
 def test_a_business_date_is_parsed() -> None:

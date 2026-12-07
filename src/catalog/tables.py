@@ -1,8 +1,18 @@
 """The catalog tables (docs/data-model.md#catalog)."""
 
-from sqlalchemy import Column, Date, String, Table, Text, Uuid
+from sqlalchemy import (
+    TIMESTAMP,
+    Boolean,
+    Column,
+    Date,
+    Numeric,
+    String,
+    Table,
+    Text,
+    Uuid,
+)
 
-from src.db.base import Base
+from src.db.base import Base, Quantity
 
 # The shared ISO 3166-1 and ISO 4217 lists, which carry no owner and which the
 # runtime roles only read (docs/data-model.md#conventions).
@@ -24,6 +34,8 @@ owner_settings = Table(
     Column("goal_currency", String(3), nullable=False),
     Column("spending_currency", String(3)),
     Column("spending_country", String(2)),
+    Column("allow_cloud_processing", Boolean, nullable=False),
+    Column("updated_at", TIMESTAMP(timezone=True), nullable=False),
 )
 
 institutions = Table(
@@ -82,4 +94,36 @@ asset_identifiers = Table(
     Column("value_normalized", Text, nullable=False),
     Column("exchange", Text),
     Column("network", Text),
+)
+
+# The versions of a deposit's contract terms, one per date it takes effect.
+deposit_terms = Table(
+    "deposit_terms",
+    Base.metadata,
+    Column("owner_id", Uuid, nullable=False),
+    Column("id", Uuid, primary_key=True),
+    Column("account_id", Uuid, nullable=False),
+    Column("effective_on", Date, nullable=False),
+    Column("maturity_on", Date),
+    Column("rate", Numeric(12, 8), nullable=False),
+    Column("rate_unit", Text, nullable=False),
+    Column("compounding", Text),
+    Column("top_ups", Boolean),
+    Column("renewal", Text),
+    Column("early_withdrawal", Text),
+    Column("notes", Text),
+)
+
+# The payments a version of the terms says the deposit will make. They are terms
+# of the contract, never movements.
+deposit_expected_payments = Table(
+    "deposit_expected_payments",
+    Base.metadata,
+    Column("owner_id", Uuid, nullable=False),
+    Column("id", Uuid, primary_key=True),
+    Column("terms_id", Uuid, nullable=False),
+    Column("due_on", Date, nullable=False),
+    Column("amount", Quantity, nullable=False),
+    Column("currency_code", String(3), nullable=False),
+    Column("kind", Text, nullable=False),
 )

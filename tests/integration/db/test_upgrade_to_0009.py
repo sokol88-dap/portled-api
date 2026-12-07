@@ -12,8 +12,6 @@ from typing import TYPE_CHECKING
 import pytest
 from sqlalchemy import text
 
-from src.auth.identity import AuthenticatedIdentity
-from src.auth.service import user_for
 from src.catalog import schemas, service
 from src.catalog.repository import ensure_fiat_assets
 from src.common.ids import OwnerId, new_id
@@ -24,8 +22,6 @@ if TYPE_CHECKING:
     from conftest import WorkerDatabase
 
 ISSUER = "https://identity.example/realms/portled"
-ROLES = frozenset({"portled-user"})
-CLIENT = "portled-swagger"
 
 
 @pytest.fixture
@@ -44,9 +40,26 @@ def uow(database: WorkerDatabase) -> Iterator[UnitOfWork]:
 
 
 def add_owner(uow: UnitOfWork, name: str) -> OwnerId:
-    return user_for(
-        uow, AuthenticatedIdentity(ISSUER, f"{name}-{new_id()}", ROLES, CLIENT)
-    )
+    """Write a user and its settings, as revision 0008 had them. Provisioning
+    writes the settings of the latest revision, which 0008 doesn't have."""
+    owner = OwnerId(new_id())
+    with uow.owner_transaction(owner) as session:
+        session.execute(
+            text(
+                "INSERT INTO portled.users (id, identity_issuer, identity_subject)"
+                " VALUES (:owner, :issuer, :subject)"
+            ),
+            {"owner": owner, "issuer": ISSUER, "subject": f"{name}-{new_id()}"},
+        )
+        session.execute(
+            text(
+                "INSERT INTO portled.owner_settings"
+                " (owner_id, display_currency, goal_currency)"
+                " VALUES (:owner, 'USD', 'USD')"
+            ),
+            {"owner": owner},
+        )
+    return owner
 
 
 def add_wallet_before_0009(

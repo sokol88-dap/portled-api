@@ -101,7 +101,8 @@ def create_app(
     )
     app.include_router(
         api_v1_router(
-            current_user, [auth_router(current_user), catalog_router(current_user, uow)]
+            current_user,
+            [auth_router(current_user), catalog_router(current_user, uow, clock)],
         )
     )
     publish_security_schemes(app, settings.oidc.issuer)

@@ -151,6 +151,20 @@ def test_a_refused_account_leaves_no_fiat_asset(
     assert fiat_assets(client, alice) == []
 
 
+def test_a_currency_listed_more_times_than_a_statement_takes_parameters_is_held_once(
+    client: TestClient, alice: dict[str, str]
+) -> None:
+    """A statement takes at most 65,535 bind parameters. The codes reach the
+    database as one array however many there are, so a long list can't break
+    the lookup."""
+    body = {**WALLET, "currencies": ["GEL"] * 65_536}
+
+    account = created(client.post(ACCOUNTS, json=body, headers=alice))
+
+    assert account["currencies"] == ["GEL"]
+    assert [asset["fiat_code"] for asset in fiat_assets(client, alice)] == ["GEL"]
+
+
 def test_ensure_fiat_assets_returns_the_same_assets_each_time(
     api_uow: UnitOfWork, make_user: MakeUser
 ) -> None:

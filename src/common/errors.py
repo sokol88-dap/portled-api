@@ -31,6 +31,7 @@ OWNER_OVERRIDE_FORBIDDEN: Final = "owner_override_forbidden"
 INVALID_ISIN: Final = "invalid_isin"
 CLOSED_BEFORE_OPENED: Final = "closed_before_opened"
 INSTITUTION_CHANGE_FORBIDDEN: Final = "institution_change_forbidden"
+NOT_A_TERM_DEPOSIT: Final = "not_a_term_deposit"
 
 
 class NotFound(Exception):

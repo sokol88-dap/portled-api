@@ -256,7 +256,7 @@ field() { python3 -c 'import json, sys; print(json.load(sys.stdin)[sys.argv[1]],
     "$ISSUER/protocol/openid-connect/token" > "$TOKENS/tokens.json"
   ```
 
-  The last call answers `authorization_pending` until the person has signed in. Its `access_token` lasts five minutes; its `refresh_token` gets the next one:
+  The last call answers `authorization_pending` until the person has signed in. Wait at least the `interval` that `device.json` gives, in seconds, between two calls: one sent sooner gets `slow_down`. Its `access_token` lasts five minutes; its `refresh_token` gets the next one:
 
   ```bash
   field tokens.json refresh_token > "$TOKENS/refresh-token"
@@ -336,8 +336,9 @@ The API logs why it refuses a token, as `auth.token_rejected` with a `reason`, n
 1. Back up the database and the originals volume (see below).
 2. Compare your `.env` with the new `.env.example`, and add each variable it gains, keeping your existing passwords. A required variable that is missing stops every Compose command, `migrate` included. Remove variables it no longer lists.
 3. Pull or build the new image.
-4. Run `docker compose run --rm migrate`. Alembic applies only the new revisions, as `portled_migrator`.
-5. Run `docker compose up -d api worker`. Readiness returns `503` until the schema matches the head shipped with the image, so an API on a new image never serves against an old schema.
+4. If one of the new revisions needs the old API stopped, stop it: `docker compose stop api`. Revision 0009 does ([Upgrading to assets](#upgrading-to-assets)). An upgrade across revision 0006 follows [Upgrading to Keycloak](#upgrading-to-keycloak) instead of these steps. An old API left running answers `/health/ready` with `503` once `migrate` moves the database past the head it ships with, until step 6 replaces it.
+5. Run `docker compose run --rm migrate`. Alembic applies only the new revisions, as `portled_migrator`.
+6. Run `docker compose up -d api worker`. It starts the new API, and replaces a running one. Readiness returns `503` until the schema matches the head shipped with the image, so an API on a new image never serves against an old schema.
 
 Production upgrades only go forward. Downgrade scripts exist for development, but they are not a rollback strategy. To roll back, restore the backup.
 
@@ -357,11 +358,7 @@ While the API still runs the old version, have each owner correct such an accoun
 
 Revision 0009 adds assets. It gives each owner the fiat asset of every currency its accounts hold, with the currency's ISO name, as opening such an account now does ([api.md](api.md#assets)).
 
-Stop the API before you run `migrate`. The old API opens accounts without fiat assets, so an account it opened after the migration would hold a currency that no asset stands for:
-```bash
-docker compose stop api
-```
-Then follow [the usual steps](#upgrading-an-existing-database) from step 4. Step 5 starts the new API.
+An upgrade that applies it stops the old API before `migrate` runs, at step 4 of [the usual steps](#upgrading-an-existing-database). The old API opens accounts without fiat assets, so an account it opened after the migration would hold a currency that no asset stands for.
 
 ### Upgrading to Keycloak
 

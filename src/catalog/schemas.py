@@ -9,13 +9,14 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    StrictBool,
     StringConstraints,
     ValidationInfo,
     field_validator,
 )
 from pydantic_core import PydanticCustomError
 
-from src.api.schemas import Date, RequestModel, Text
+from src.api.schemas import Date, DecimalStr, RateStr, RequestModel, Text
 from src.catalog.core import identifiers
 from src.catalog.core.accounts import KINDS_WITHOUT_INSTITUTION
 from src.common import errors
@@ -33,6 +34,12 @@ type AccountStatus = Literal["open", "closed"]
 type AssetClass = Literal["fiat", "security", "crypto"]
 # The classes an owner registers. A fiat asset is created on first use instead.
 type RegisteredClass = Literal["security", "crypto"]
+# Deposit terms (docs/api.md#deposit-terms).
+type RateUnit = Literal["percent_per_year"]
+type Compounding = Literal["none", "daily", "monthly", "quarterly", "annually"]
+type Renewal = Literal["none", "automatic"]
+type EarlyWithdrawal = Literal["allowed", "with_penalty", "not_allowed"]
+type PaymentKind = Literal["interest", "principal"]
 
 # An ISO 3166-1 alpha-2 or ISO 4217 code. A code of the right form that the
 # reference list doesn't hold gets unknown_country or unknown_currency.
@@ -110,28 +117,74 @@ class NewAccount(RequestModel):
         return institution_id
 
 
+class ExpectedPayment(RequestModel):
+    """A payment the contract says the deposit will make. It is a term, and never
+    a movement."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    due_on: Date
+    amount: DecimalStr
+    currency: CurrencyCode
+    kind: PaymentKind
+
+
+class DepositTerms(RequestModel):
+    """A version of a deposit's terms, in effect from ``effective_on`` until the
+    next version. A term left out or ``null`` is one the contract doesn't
+    state."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    effective_on: Date
+    rate: RateStr
+    rate_unit: RateUnit
+    maturity_on: Date | None = None
+    compounding: Compounding | None = None
+    top_ups: StrictBool | None = None
+    renewal: Renewal | None = None
+    early_withdrawal: EarlyWithdrawal | None = None
+    notes: Text | None = None
+    expected_payments: list[ExpectedPayment] = Field(
+        default_factory=list[ExpectedPayment]
+    )
+
+
 class AccountChanges(RequestModel):
     """The fields to change. A field left out keeps its value, and none can be
     cleared. ``closed_on`` closes the account, and ``institution_id`` records a
     pension provider once it is known. A new label renames the account, which
-    keeps its ID."""
+    keeps its ID. ``terms`` adds the version of the deposit terms in effect from
+    its ``effective_on``, or replaces the version of that date."""
 
     label: Text | MISSING = MISSING
     closed_on: Date | MISSING = MISSING
     institution_id: UUID | MISSING = MISSING
+    terms: DepositTerms | MISSING = MISSING
 
 
 class AccountFilters(RequestModel):
     """The query string of the account list. A filter left out matches every
-    account."""
+    account. The maturity range compares the maturity of the terms in effect
+    today, and both of its bounds count."""
 
     institution_id: UUID | None = None
     kind: AccountKind | None = None
     status: AccountStatus | None = None
+    maturity_from: Date | None = None
+    maturity_to: Date | None = None
+
+
+class AccountQuery(RequestModel):
+    """The query string of an account: the day whose deposit terms it shows, by
+    default today."""
+
+    as_of: Date | None = None
 
 
 class Account(BaseModel):
-    """An account. It is ``open`` until it has a closing date."""
+    """An account, with the deposit terms in effect on the day it is shown for.
+    It is ``open`` until it has a closing date."""
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -145,6 +198,7 @@ class Account(BaseModel):
     opened_on: Date | None
     closed_on: Date | None
     status: AccountStatus
+    terms: DepositTerms | None
 
 
 def _isin(value: str) -> str:
@@ -254,3 +308,27 @@ class Asset(BaseModel):
     name: str
     fiat_code: str | None
     identifiers: list[AssetIdentifier]
+
+
+class SettingsChanges(RequestModel):
+    """The settings to change. A setting left out keeps its value, and none can
+    be cleared."""
+
+    display_currency: CurrencyCode | MISSING = MISSING
+    goal_currency: CurrencyCode | MISSING = MISSING
+    spending_currency: CurrencyCode | MISSING = MISSING
+    spending_country: CountryCode | MISSING = MISSING
+    allow_cloud_processing: StrictBool | MISSING = MISSING
+
+
+class Settings(BaseModel):
+    """The owner's currency preferences, spending country and consent to cloud
+    processing."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    display_currency: str
+    goal_currency: str
+    spending_currency: str | None
+    spending_country: str | None
+    allow_cloud_processing: bool

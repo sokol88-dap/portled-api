@@ -3,7 +3,7 @@
 This is the ordered build plan for the Portfolio Ledger service. The behaviour it implements is defined in the [specification](../portfolio-ledger-spec-en.md). The design decisions behind each step are in the other documents in this folder.
 
 - **Spec version:** 1.3, 4 December 2026
-- **Plan status:** in progress. Stage 0 is done. Steps 1.1–1.4 are done, with authentication rebuilt on Keycloak ([ADR-0017](decisions/0017-keycloak-oidc-local-authorization.md)).
+- **Plan status:** in progress. Stage 0 is done. Steps 1.1–1.7 are done, with authentication rebuilt on Keycloak ([ADR-0017](decisions/0017-keycloak-oidc-local-authorization.md)). Step 1.8 is in progress.
 
 ## How to use this plan
 
@@ -793,6 +793,8 @@ Fill in the [handoff checklist](#handoff-checklist).
 The demos are run by hand at the end of a stage. Each one has an automated twin in `tests/acceptance/`. They assume the Compose stack is running on `http://127.0.0.1:8000`.
 
 ### Stage 1 demo
+Its automated twin is `tests/acceptance/test_stage1_identity_catalog.py`.
+
 ```bash
 # 1. Invite alice and boris in Keycloak with the portled-user role
 #    (operations.md#inviting-a-person). Put alice's access token in the file
