@@ -10,15 +10,20 @@ requires-python = ">=3.14,<3.15"
 dependencies = [
     "alembic==1.20.1",
     "fastapi==0.165.0",
-    "psycopg[binary]==3.3.9",
     "pydantic==2.14.4",
     "pydantic-core==2.50.5",
     "pydantic-settings==2.16.3",
     "pyjwt[crypto]==2.15.1",
-    "sqlalchemy==2.1.9",
+    "sqlalchemy[asyncio]==2.1.9",
     "typer==0.29.3",
     "uvicorn==0.55.0",
 ]
+
+[project.optional-dependencies]
+# The database drivers. An install names the one it uses: an image holds only
+# the driver it was built with (docs/operations.md#database-driver).
+asyncpg = ["asyncpg==0.32.0"]
+psycopg = ["psycopg[binary]==3.3.9"]
 
 [project.scripts]
 portfolio-ledger = "src.cli.main:app"
@@ -26,6 +31,8 @@ document-import-worker = "src.worker.main:main"
 
 [dependency-groups]
 dev = [
+    # Its pytest plugin runs the async tests (docs/testing.md#async-tests).
+    "anyio==4.16.0",
     "coverage==7.18.0",
     "cryptography==51.0.0",
     "httpx2==2.17.0",
@@ -38,6 +45,9 @@ dev = [
     "python-multipart==0.0.34",
     "ruff==0.17.6",
     "testcontainers==4.15.0",
+    # Both drivers, so the tests can check each one. This project itself, so
+    # no pin: each extra pins its driver (AGENTS.md, Dependencies).
+    "portfolio-ledger[asyncpg,psycopg]",
 ]
 
 [build-system]
@@ -96,6 +106,9 @@ precision = 1
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# anyio's plugin runs every async test, on the loop of the anyio_backend fixture
+# (docs/testing.md#async-tests).
+anyio_mode = "auto"
 addopts = "-m 'not smoke'"
 strict = true
 markers = [

@@ -35,7 +35,9 @@ State the hypothesis, for example "the owner context is missing because the sess
 | A query returns no rows, or an insert fails the RLS policy | The session came from `owner_transaction`, and the test uses a runtime-role engine, not the superuser. |
 | Rows from another owner appear | A pooled connection reused without the transaction-local `set_config`, or a superuser or `BYPASSRLS` role in use. |
 | A `Decimal` result is off in the last digits | Arithmetic outside `LEDGER_CONTEXT`, a `float` that crept in, or rounding before the response is built. |
-| A concurrency test is flaky | A timing assumption or a `sleep`. Release the threads with a `Barrier` and assert on the end state instead. |
+| A concurrency test is flaky | A timing assumption or a `sleep`. Release the tasks or threads with a `Barrier` and assert on the end state instead. |
+| "attached to a different loop", or "another operation is in progress" | An engine used on two event loops: a pooled connection belongs to the loop that opened it. A test engine must not reach an app under `TestClient` ([testing.md](../../../docs/testing.md#async-tests)). |
+| A coroutine where a value was expected, or "was never awaited" | A call to a repository, service or `make_user` without `await`. |
 | `uv` refuses to run | The installed uv isn't the version in `[tool.uv] required-version`. |
 | Integration tests can't start | Docker isn't running, and no `PORTLED_TEST_DATABASE__*` variable is set. A `test_database` validation error means only some are set: give at least `__HOST` and `__PASSWORD`. |
 

@@ -2,10 +2,11 @@
 local user it maps to (docs/security.md#identity-and-access)."""
 
 import logging
-from collections.abc import Callable, Collection
+from collections.abc import Awaitable, Callable, Collection
 from http import HTTPStatus
 
 from fastapi import Request
+from fastapi.concurrency import run_in_threadpool
 
 from src.api.errors import ApiError
 from src.auth.access_tokens import AccessTokenValidator, InvalidAccessToken
@@ -31,13 +32,16 @@ INSUFFICIENT_SCOPE_CHALLENGE = {"WWW-Authenticate": 'Bearer error="insufficient_
 # The signing keys are asked for again no sooner than this.
 _RETRY_AFTER = {"Retry-After": str(int(MIN_REFRESH_INTERVAL.total_seconds()))}
 
+# The dependency that every route with a caller declares.
+type CurrentUserDependency = Callable[[Request], Awaitable[CurrentUser]]
+
 
 def current_user_dependency(
     validator: AccessTokenValidator,
     uow: UnitOfWork,
     required_role: str,
     user_clients: Collection[str],
-) -> Callable[[Request], CurrentUser]:
+) -> CurrentUserDependency:
     """A dependency that returns the request's ``CurrentUser``, or refuses it.
 
     Each check comes after the one before it passed:
@@ -51,14 +55,16 @@ def current_user_dependency(
     service's identity never becomes a user (docs/security.md#local-users).
     """
 
-    def current_user(request: Request) -> CurrentUser:
-        identity = authenticated_identity(request, validator)
+    async def current_user(request: Request) -> CurrentUser:
+        # Validating a token can wait for the provider's keys over the network,
+        # so it runs in the thread pool, off the event loop.
+        identity = await run_in_threadpool(authenticated_identity, request, validator)
         if identity.client_id not in user_clients:
             raise access_denied("not_a_user_client")
         if required_role not in identity.roles:
             raise access_denied("missing_role")
         try:
-            owner_id = user_for(uow, identity)
+            owner_id = await user_for(uow, identity)
         except AccountDisabled:
             logger.info("auth.access_denied", extra={"reason": ACCOUNT_DISABLED})
             raise ApiError(

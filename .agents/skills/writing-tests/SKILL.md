@@ -37,7 +37,8 @@ A test that passes on its first run proves nothing. Make it fail first. If the c
 - **Repeated cases** use `pytest.mark.parametrize`, with readable `ids`.
 - **Properties over `Decimal` values** use Hypothesis, with at most 18 decimal places.
 - **Isolation** is by owner, not by truncating tables. Create fresh users with `make_user`, which provisions a new identity, or with a token for a new subject. An endpoint that reads or writes private data has a test where Boris's token gets `404` for Alice's record.
-- **Concurrency tests** use real threads, a `threading.Barrier` and 20 repetitions, and assert on the end state. Never `sleep`.
+- **Async.** A test that touches the database is `async def`, and awaits `make_user` and the services. Never share an engine with an app under `TestClient`, which runs on a loop of its own ([testing.md](../../../docs/testing.md#async-tests)).
+- **Concurrency tests** race asyncio tasks released by an `asyncio.Barrier` on the role engines, or threads released by a `threading.Barrier` over HTTP. They repeat 20 times and assert on the end state. Never `sleep`.
 - **Fixtures** are synthetic or anonymised. Never commit real statements. `tests/fixtures/private/` is git-ignored. Institutions have fictional names such as `Bank A` and `Broker B`, never a real bank, broker or exchange.
 - **Markers:** `ocr` for tests that need Tesseract and Docling, `smoke` for tests that need a running stack. pytest runs in strict mode, so an unknown marker fails.
 - **Annotations:** annotate test functions and fixtures, including `-> None`.

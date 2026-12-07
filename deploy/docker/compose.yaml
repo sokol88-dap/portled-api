@@ -10,6 +10,10 @@ x-app: &app
   build:
     context: ../..
     dockerfile: deploy/docker/Dockerfile
+    args:
+      # The one driver the image holds, and every service uses through the
+      # image's own PORTLED_DATABASE__DRIVER (docs/operations.md#database-driver).
+      DATABASE_DRIVER: ${PORTLED_DATABASE__DRIVER:-asyncpg}
   image: portfolio-ledger:local
 
 services:

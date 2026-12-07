@@ -6,7 +6,8 @@ column, so a table that a later migration adds is checked without editing it.
 
 from dataclasses import dataclass
 
-from sqlalchemy import Connection, Engine, text
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 TABLES_WITH_AN_OWNER_ID = text(
     """
@@ -52,23 +53,27 @@ def owner_isolation(owner_column: str) -> Isolation:
     )
 
 
-def isolation_of(connection: Connection, table: str) -> Isolation:
-    row_security, forced = connection.execute(ROW_SECURITY, {"table": table}).one()
-    policies = connection.execute(POLICIES_FOR_RUNTIME_ROLES, {"table": table})
+async def isolation_of(connection: AsyncConnection, table: str) -> Isolation:
+    row_security, forced = (
+        await connection.execute(ROW_SECURITY, {"table": table})
+    ).one()
+    policies = await connection.execute(POLICIES_FOR_RUNTIME_ROLES, {"table": table})
     return Isolation(row_security, forced, [tuple(policy) for policy in policies])
 
 
-def test_every_table_with_an_owner_id_is_isolated(api_engine: Engine) -> None:
-    with api_engine.connect() as connection:
-        tables = list(connection.scalars(TABLES_WITH_AN_OWNER_ID))
-        isolation = {table: isolation_of(connection, table) for table in tables}
+async def test_every_table_with_an_owner_id_is_isolated(
+    api_engine: AsyncEngine,
+) -> None:
+    async with api_engine.connect() as connection:
+        tables = list(await connection.scalars(TABLES_WITH_AN_OWNER_ID))
+        isolation = {table: await isolation_of(connection, table) for table in tables}
 
     assert "portled.owner_settings" in isolation
     assert isolation == dict.fromkeys(isolation, owner_isolation("owner_id"))
 
 
-def test_the_users_policy_compares_id(api_engine: Engine) -> None:
-    with api_engine.connect() as connection:
-        isolation = isolation_of(connection, "portled.users")
+async def test_the_users_policy_compares_id(api_engine: AsyncEngine) -> None:
+    async with api_engine.connect() as connection:
+        isolation = await isolation_of(connection, "portled.users")
 
     assert isolation == owner_isolation("id")

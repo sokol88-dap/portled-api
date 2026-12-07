@@ -40,6 +40,7 @@ ADAPTER_LIBRARIES = [
     "fastapi",
     "starlette",
     "sqlalchemy",
+    "asyncpg",
     "psycopg",
     "alembic",
     "pydantic_ai",
@@ -281,17 +282,24 @@ UNIT_OF_WORK = "src/db/uow.py"
 # Its current_owner_id() reads the owner context. Only the unit of work sets it.
 BASELINE_MIGRATION = "src/migrations/versions/0001_baseline.py"
 OWNER_CONTEXT = "app.owner_id"
-SESSION_FACTORIES = {"sessionmaker", "scoped_session"}
+SESSION_FACTORIES = {
+    "sessionmaker",
+    "scoped_session",
+    "async_sessionmaker",
+    "async_scoped_session",
+}
+SESSION_CLASSES = {"Session", "AsyncSession"}
 
 
 def opens_a_session(node: ast.expr | ast.alias) -> bool:
-    """A session factory, named anywhere, or a ``Session(...)`` call. A ``Session``
-    annotation is allowed, because a repository receives an open session."""
+    """A session factory, named anywhere, or a ``Session(...)`` or
+    ``AsyncSession(...)`` call. An annotation of either is allowed, because a
+    repository receives an open session."""
     match node:
         case ast.alias(name=name) | ast.Name(id=name) | ast.Attribute(attr=name):
             return name in SESSION_FACTORIES
-        case ast.Call(func=ast.Name(id="Session") | ast.Attribute(attr="Session")):
-            return True
+        case ast.Call(func=ast.Name(id=name) | ast.Attribute(attr=name)):
+            return name in SESSION_CLASSES
         case _:
             return False
 
@@ -353,6 +361,21 @@ def test_only_the_unit_of_work_opens_sessions_and_sets_the_owner_context() -> No
             "5: opens a session",
         ),
         (
+            "from sqlalchemy.ext.asyncio import async_sessionmaker\n",
+            "1: opens a session",
+        ),
+        (
+            "from sqlalchemy.ext import asyncio\n\nFACTORY = asyncio.async_scoped_session\n",
+            "3: opens a session",
+        ),
+        (
+            (
+                "from sqlalchemy.ext.asyncio import AsyncSession\n\n\n"
+                "def open_session(engine):\n    return AsyncSession(engine)\n"
+            ),
+            "5: opens a session",
+        ),
+        (
             "from sqlalchemy import func, select\n\nSET_OWNER = select(func.set_config)\n",
             "3: sets the owner context",
         ),
@@ -365,6 +388,9 @@ def test_only_the_unit_of_work_opens_sessions_and_sets_the_owner_context() -> No
         "sessionmaker",
         "scoped-session",
         "session-call",
+        "async-sessionmaker",
+        "async-scoped-session",
+        "async-session-call",
         "set-config",
         "set-statement",
     ],
@@ -395,11 +421,23 @@ def test_a_module_that_opens_a_session_or_sets_the_owner_context_fails(
             ),
         ),
         (
+            "ledger/repository.py",
+            (
+                "from sqlalchemy.ext.asyncio import AsyncSession\n\n\n"
+                "async def find_accounts(session: AsyncSession) -> None:\n    pass\n"
+            ),
+        ),
+        (
             "migrations/versions/0001_baseline.py",
             "READ_OWNER = \"current_setting('app.owner_id', true)\"\n",
         ),
     ],
-    ids=["unit-of-work", "session-annotation", "baseline-reads-the-owner"],
+    ids=[
+        "unit-of-work",
+        "session-annotation",
+        "async-session-annotation",
+        "baseline-reads-the-owner",
+    ],
 )
 def test_allowed_uses_of_sessions_and_the_owner_context_pass(
     package: Path, relative: str, source: str

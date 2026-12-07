@@ -42,9 +42,9 @@ def owner_of(client: TestClient, token: str) -> OwnerId:
     return OwnerId(UUID(response.json()["id"]))
 
 
-def is_provisioned(uow: UnitOfWork, issuer: str, subject: str) -> bool:
-    with uow.system_transaction() as session:
-        return repository.find_user(session, issuer, subject) is not None
+async def is_provisioned(uow: UnitOfWork, issuer: str, subject: str) -> bool:
+    async with uow.system_transaction() as session:
+        return await repository.find_user(session, issuer, subject) is not None
 
 
 @pytest.fixture
@@ -57,17 +57,17 @@ def boris_token(identity_provider: IdentityProvider) -> str:
     return identity_provider.access_token("boris-subject")
 
 
-def test_each_token_reaches_only_its_owners_user_and_rows(
+async def test_each_token_reaches_only_its_owners_user_and_rows(
     client: TestClient, api_uow: UnitOfWork, alices_token: str, boris_token: str
 ) -> None:
     alice, boris = owner_of(client, alices_token), owner_of(client, boris_token)
 
     seen: dict[OwnerId, tuple[list[UUID], list[UUID]]] = {}
     for owner in (alice, boris):
-        with api_uow.owner_transaction(owner) as session:
+        async with api_uow.owner_transaction(owner) as session:
             seen[owner] = (
-                list(session.scalars(select(users.c.id))),
-                list(session.scalars(select(owner_settings.c.owner_id))),
+                list(await session.scalars(select(users.c.id))),
+                list(await session.scalars(select(owner_settings.c.owner_id))),
             )
 
     assert alice != boris
@@ -86,7 +86,7 @@ def test_a_request_without_credentials_gets_401(client: TestClient) -> None:
     assert reason(client.get(ME)) == (401, "not_authenticated")
 
 
-def test_a_tampered_token_gets_401_and_creates_no_user(
+async def test_a_tampered_token_gets_401_and_creates_no_user(
     client: TestClient,
     api_uow: UnitOfWork,
     identity_provider: IdentityProvider,
@@ -98,7 +98,7 @@ def test_a_tampered_token_gets_401_and_creates_no_user(
     response = client.get(ME, headers=with_token(tampered))
 
     assert reason(response) == (401, "invalid_token")
-    assert not is_provisioned(api_uow, identity_provider.issuer, "alice-subject")
+    assert not await is_provisioned(api_uow, identity_provider.issuer, "alice-subject")
 
 
 @pytest.mark.parametrize(
@@ -110,7 +110,7 @@ def test_a_tampered_token_gets_401_and_creates_no_user(
     ],
     ids=["expired", "another-audience", "id-token"],
 )
-def test_a_token_not_valid_for_portled_gets_401_and_creates_no_user(
+async def test_a_token_not_valid_for_portled_gets_401_and_creates_no_user(
     client: TestClient,
     api_uow: UnitOfWork,
     identity_provider: IdentityProvider,
@@ -124,10 +124,10 @@ def test_a_token_not_valid_for_portled_gets_401_and_creates_no_user(
     response = client.get(ME, headers=with_token(token))
 
     assert reason(response) == (401, "invalid_token")
-    assert not is_provisioned(api_uow, identity_provider.issuer, "alice-subject")
+    assert not await is_provisioned(api_uow, identity_provider.issuer, "alice-subject")
 
 
-def test_an_identity_without_the_portled_role_gets_403_and_creates_no_user(
+async def test_an_identity_without_the_portled_role_gets_403_and_creates_no_user(
     client: TestClient, api_uow: UnitOfWork, identity_provider: IdentityProvider
 ) -> None:
     headers = identity_provider.bearer("carol-subject", roles=["admin"])
@@ -135,10 +135,10 @@ def test_an_identity_without_the_portled_role_gets_403_and_creates_no_user(
     response = client.get(ME, headers=headers)
 
     assert reason(response) == (403, "access_denied")
-    assert not is_provisioned(api_uow, identity_provider.issuer, "carol-subject")
+    assert not await is_provisioned(api_uow, identity_provider.issuer, "carol-subject")
 
 
-def test_disabling_alice_ends_her_access_and_leaves_boris_his(
+async def test_disabling_alice_ends_her_access_and_leaves_boris_his(
     client: TestClient,
     api_uow: UnitOfWork,
     identity_provider: IdentityProvider,
@@ -150,7 +150,7 @@ def test_disabling_alice_ends_her_access_and_leaves_boris_his(
     boris = owner_of(client, boris_token)
 
     # The service function behind the administrator's users disable command.
-    disable_user(api_uow, identity_provider.issuer, "alice-subject")
+    await disable_user(api_uow, identity_provider.issuer, "alice-subject")
 
     assert reason(client.get(ME, headers=with_token(alices_token))) == (
         403,

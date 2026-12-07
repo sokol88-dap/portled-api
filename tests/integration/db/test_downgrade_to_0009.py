@@ -17,15 +17,15 @@ TERMS_TABLES = {"deposit_terms", "deposit_expected_payments"}
 NEW_SETTINGS = {"allow_cloud_processing", "updated_at"}
 
 
-def schema_of(database: WorkerDatabase) -> tuple[set[str], set[str]]:
+async def schema_of(database: WorkerDatabase) -> tuple[set[str], set[str]]:
     """The tables of schema ``portled`` and the columns of ``owner_settings``."""
     engine = create_database_engine(database.settings_for("portled_migrator"))
     try:
-        with engine.connect() as connection:
-            tables = connection.scalars(
+        async with engine.connect() as connection:
+            tables = await connection.scalars(
                 text("SELECT tablename FROM pg_tables WHERE schemaname = 'portled'")
             )
-            columns = connection.scalars(
+            columns = await connection.scalars(
                 text(
                     "SELECT column_name FROM information_schema.columns"
                     " WHERE table_schema = 'portled' AND table_name = 'owner_settings'"
@@ -33,27 +33,27 @@ def schema_of(database: WorkerDatabase) -> tuple[set[str], set[str]]:
             )
             return set(tables), set(columns)
     finally:
-        engine.dispose()
+        await engine.dispose()
 
 
-def test_the_downgrade_undoes_the_revision_and_the_upgrade_redoes_it(
+async def test_the_downgrade_undoes_the_revision_and_the_upgrade_redoes_it(
     unmigrated_database: WorkerDatabase,
 ) -> None:
     unmigrated_database.migrate()
-    upgraded = schema_of(unmigrated_database)
+    upgraded = await schema_of(unmigrated_database)
 
     unmigrated_database.downgrade("0009")
-    downgraded = schema_of(unmigrated_database)
+    downgraded = await schema_of(unmigrated_database)
     unmigrated_database.migrate()
 
     assert TERMS_TABLES <= upgraded[0]
     assert NEW_SETTINGS <= upgraded[1]
     assert downgraded[0].isdisjoint(TERMS_TABLES)
     assert downgraded[1].isdisjoint(NEW_SETTINGS)
-    assert schema_of(unmigrated_database) == upgraded
+    assert await schema_of(unmigrated_database) == upgraded
 
 
-def test_an_owner_from_before_keeps_their_settings_with_cloud_processing_off(
+async def test_an_owner_from_before_keeps_their_settings_with_cloud_processing_off(
     unmigrated_database: WorkerDatabase,
 ) -> None:
     unmigrated_database.migrate("0009")
@@ -62,8 +62,8 @@ def test_an_owner_from_before_keeps_their_settings_with_cloud_processing_off(
         uow = UnitOfWork(engine)
         owner = OwnerId(new_id())
         # A user and its settings, as revision 0009 had them.
-        with uow.owner_transaction(owner) as session:
-            session.execute(
+        async with uow.owner_transaction(owner) as session:
+            await session.execute(
                 text(
                     "INSERT INTO portled.users (id, identity_issuer, identity_subject)"
                     " VALUES (:owner, 'https://identity.example/realms/portled',"
@@ -71,7 +71,7 @@ def test_an_owner_from_before_keeps_their_settings_with_cloud_processing_off(
                 ),
                 {"owner": owner},
             )
-            session.execute(
+            await session.execute(
                 text(
                     "INSERT INTO portled.owner_settings"
                     " (owner_id, display_currency, goal_currency)"
@@ -82,14 +82,16 @@ def test_an_owner_from_before_keeps_their_settings_with_cloud_processing_off(
 
         unmigrated_database.migrate()
 
-        with uow.owner_transaction(owner) as session:
-            settings = session.execute(
-                text(
-                    "SELECT display_currency, goal_currency, allow_cloud_processing,"
-                    " updated_at IS NOT NULL FROM portled.owner_settings"
+        async with uow.owner_transaction(owner) as session:
+            settings = (
+                await session.execute(
+                    text(
+                        "SELECT display_currency, goal_currency, allow_cloud_processing,"
+                        " updated_at IS NOT NULL FROM portled.owner_settings"
+                    )
                 )
             ).one()
     finally:
-        engine.dispose()
+        await engine.dispose()
 
     assert tuple(settings) == ("GEL", "USD", False, True)

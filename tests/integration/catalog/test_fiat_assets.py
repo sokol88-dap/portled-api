@@ -2,6 +2,7 @@
 ``ensure_fiat_assets``, however many requests need it at once
 (docs/data-model.md#catalog)."""
 
+import asyncio
 import queue
 import threading
 from collections.abc import Callable
@@ -165,22 +166,23 @@ def test_a_currency_listed_more_times_than_a_statement_takes_parameters_is_held_
     assert [asset["fiat_code"] for asset in fiat_assets(client, alice)] == ["GEL"]
 
 
-def test_ensure_fiat_assets_returns_the_same_assets_each_time(
+async def test_ensure_fiat_assets_returns_the_same_assets_each_time(
     api_uow: UnitOfWork, make_user: MakeUser
 ) -> None:
-    owner = make_user("alice")
+    owner = await make_user("alice")
 
-    with api_uow.owner_transaction(owner) as session:
-        first = ensure_fiat_assets(session, owner, ["GEL", "USD"])
-    with api_uow.owner_transaction(owner) as session:
-        again = ensure_fiat_assets(session, owner, ["USD", "ZZZ", "GEL"])
+    async with api_uow.owner_transaction(owner) as session:
+        first = await ensure_fiat_assets(session, owner, ["GEL", "USD"])
+    async with api_uow.owner_transaction(owner) as session:
+        again = await ensure_fiat_assets(session, owner, ["USD", "ZZZ", "GEL"])
 
     assert sorted(first) == ["GEL", "USD"]
     assert again == first
 
 
 def race(request: Callable[[], None]) -> None:
-    """Run ``request`` in ``RACERS`` threads, which it releases together."""
+    """Run ``request`` in ``RACERS`` threads, which it releases together, as
+    clients of the live server do."""
     threads = [threading.Thread(target=request) for _ in range(RACERS)]
     for thread in threads:
         thread.start()
@@ -188,19 +190,18 @@ def race(request: Callable[[], None]) -> None:
         thread.join()
 
 
-def ensure_at_once(uow: UnitOfWork, owner: OwnerId) -> list[UUID | None]:
+async def ensure_at_once(uow: UnitOfWork, owner: OwnerId) -> list[UUID | None]:
     """The fiat GEL asset that each of ``RACERS`` transactions of ``owner``
-    gets, all at once."""
-    barrier = threading.Barrier(RACERS)
-    assets: list[UUID | None] = []
+    gets, all at once. Each runs in a task of its own, on a connection of its
+    own."""
+    barrier = asyncio.Barrier(RACERS)
 
-    def ensure() -> None:
-        barrier.wait()
-        with uow.owner_transaction(owner) as session:
-            assets.append(ensure_fiat_assets(session, owner, ["GEL"]).get("GEL"))
+    async def ensure() -> UUID | None:
+        await barrier.wait()
+        async with uow.owner_transaction(owner) as session:
+            return (await ensure_fiat_assets(session, owner, ["GEL"])).get("GEL")
 
-    race(ensure)
-    return assets
+    return await asyncio.gather(*(ensure() for _ in range(RACERS)))
 
 
 def open_accounts_at_once(
@@ -228,13 +229,13 @@ def open_accounts_at_once(
     return statuses
 
 
-def test_concurrent_transactions_ensure_one_fiat_asset(
+async def test_concurrent_transactions_ensure_one_fiat_asset(
     api_uow: UnitOfWork, make_user: MakeUser
 ) -> None:
     for attempt in range(RACES):
-        owner = make_user(f"racer-{attempt}")
+        owner = await make_user(f"racer-{attempt}")
 
-        assets = ensure_at_once(api_uow, owner)
+        assets = await ensure_at_once(api_uow, owner)
 
         assert len(assets) == RACERS, f"race {attempt}"
         assert len(set(assets)) == 1, f"race {attempt}"

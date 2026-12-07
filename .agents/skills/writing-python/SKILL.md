@@ -26,7 +26,9 @@ The full standard, with its reasons, is in `docs/engineering-practices.md`. This
   Avoid `Any`. Use `cast` and `# type: ignore[code]` only with a comment that gives the reason.
 - **Numbers** are `Decimal`, computed in `common.decimals.LEDGER_CONTEXT`. Never use `float` or `float(...)`.
 - **Database.**
-  - Get sessions only from `owner_transaction(owner_id)` or `system_transaction()`.
+  - Database code is async: repositories, services and routes are `async def` ([ADR-0018](../../../docs/decisions/0018-async-sqlalchemy-with-asyncpg.md)). Run blocking work, such as a call over the network, with `run_in_threadpool` or `asyncio.to_thread`.
+  - Get sessions only from `async with owner_transaction(owner_id)` or `async with system_transaction()`.
+  - Never import `asyncpg` or `psycopg` outside `src/db`. Read what PostgreSQL refused with `db/errors.py`: `sqlstate(error)` and `violated_constraint(error)`.
   - The owner ID comes from the `CurrentUser` of a validated access token, or from the job record, never from the client.
 - **Identity.** An endpoint gets its caller only from `current_user_dependency`. Business code takes an `owner_id`, never a token or claims. Keycloak keeps every credential: never write password, session or token-issuing code ([ADR-0017](../../../docs/decisions/0017-keycloak-oidc-local-authorization.md)).
   - Use bound parameters only.

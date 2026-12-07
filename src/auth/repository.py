@@ -6,7 +6,7 @@ from datetime import datetime
 from enum import StrEnum
 
 from sqlalchemy import func, insert, text, update
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.auth.tables import users
 from src.common.ids import OwnerId
@@ -49,49 +49,55 @@ _LIST_USERS = text(
 )
 
 
-def find_user(session: Session, issuer: str, subject: str) -> KnownUser | None:
+async def find_user(
+    session: AsyncSession, issuer: str, subject: str
+) -> KnownUser | None:
     """The user whose identity is exactly ``(issuer, subject)``, in any owner
     context."""
-    row = session.execute(
-        _FIND_IDENTITY, {"issuer": issuer, "subject": subject}
+    row = (
+        await session.execute(_FIND_IDENTITY, {"issuer": issuer, "subject": subject})
     ).one_or_none()
     if row is None:
         return None
     return KnownUser(OwnerId(row.user_id), UserStatus(row.status))
 
 
-def insert_user(session: Session, user_id: OwnerId, issuer: str, subject: str) -> None:
+async def insert_user(
+    session: AsyncSession, user_id: OwnerId, issuer: str, subject: str
+) -> None:
     """Insert an active user for the identity. The session must be in the new
     user's own owner context, because the row policy compares ``id``."""
-    session.execute(
+    await session.execute(
         insert(users).values(
             id=user_id, identity_issuer=issuer, identity_subject=subject
         )
     )
 
 
-def disable_user(session: Session) -> None:
+async def disable_user(session: AsyncSession) -> None:
     """Disable the session owner's user. A user already disabled keeps the time it
     was first disabled."""
-    session.execute(
+    await session.execute(
         update(users)
         .where(users.c.status == UserStatus.ACTIVE)
         .values(status=UserStatus.DISABLED, disabled_at=func.now())
     )
 
 
-def set_identity(session: Session, issuer: str, subject: str) -> bool:
+async def set_identity(session: AsyncSession, issuer: str, subject: str) -> bool:
     """Make ``(issuer, subject)`` the identity of the session owner's user, and
     say whether the user exists."""
-    linked = session.execute(
-        update(users)
-        .values(identity_issuer=issuer, identity_subject=subject)
-        .returning(users.c.id)
+    linked = (
+        await session.execute(
+            update(users)
+            .values(identity_issuer=issuer, identity_subject=subject)
+            .returning(users.c.id)
+        )
     ).one_or_none()
     return linked is not None
 
 
-def list_users(session: Session) -> list[UserSummary]:
+async def list_users(session: AsyncSession) -> list[UserSummary]:
     """Every user, oldest first, in any owner context."""
     return [
         UserSummary(
@@ -103,5 +109,5 @@ def list_users(session: Session) -> list[UserSummary]:
             created_at=row.created_at,
             disabled_at=row.disabled_at,
         )
-        for row in session.execute(_LIST_USERS)
+        for row in await session.execute(_LIST_USERS)
     ]

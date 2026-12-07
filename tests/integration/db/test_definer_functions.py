@@ -6,7 +6,8 @@ migration adds fails the test until the expectation names it.
 
 from dataclasses import dataclass
 
-from sqlalchemy import Engine, text
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncEngine
 
 from src.auth import repository
 from src.auth.identity import AuthenticatedIdentity
@@ -50,11 +51,11 @@ def auth_lookup(caller: str) -> Hardening:
     )
 
 
-def test_every_definer_function_is_hardened(api_engine: Engine) -> None:
-    with api_engine.connect() as connection:
+async def test_every_definer_function_is_hardened(api_engine: AsyncEngine) -> None:
+    async with api_engine.connect() as connection:
         functions = {
             signature: Hardening(owner, settings, executors)
-            for signature, owner, settings, executors in connection.execute(
+            for signature, owner, settings, executors in await connection.execute(
                 DEFINER_FUNCTIONS
             )
         }
@@ -65,9 +66,11 @@ def test_every_definer_function_is_hardened(api_engine: Engine) -> None:
     }
 
 
-def test_auth_list_users_returns_identities_and_statuses(api_engine: Engine) -> None:
-    with api_engine.connect() as connection:
-        result = connection.scalar(
+async def test_auth_list_users_returns_identities_and_statuses(
+    api_engine: AsyncEngine,
+) -> None:
+    async with api_engine.connect() as connection:
+        result = await connection.scalar(
             text("SELECT pg_get_function_result('portled.auth_list_users'::regproc)")
         )
 
@@ -78,12 +81,12 @@ def test_auth_list_users_returns_identities_and_statuses(api_engine: Engine) -> 
     )
 
 
-def test_auth_find_identity_matches_only_the_exact_issuer_and_subject(
+async def test_auth_find_identity_matches_only_the_exact_issuer_and_subject(
     api_uow: UnitOfWork,
 ) -> None:
     """It can't be used to list users: no pattern, prefix or case matches."""
     subject = f"Alice-{new_id()}"
-    alice = user_for(
+    alice = await user_for(
         api_uow,
         AuthenticatedIdentity(
             ISSUER, subject, frozenset({"portled-user"}), "portled-swagger"
@@ -98,25 +101,27 @@ def test_auth_find_identity_matches_only_the_exact_issuer_and_subject(
         (ISSUER.upper(), subject),
     ]
 
-    with api_uow.system_transaction() as session:
+    async with api_uow.system_transaction() as session:
         found = [
-            repository.find_user(session, issuer, candidate)
+            await repository.find_user(session, issuer, candidate)
             for issuer, candidate in candidates
         ]
 
     assert [user and user.user_id for user in found] == [alice] + [None] * 5
 
 
-def test_the_lookup_role_can_neither_create_objects_nor_read_whole_tables(
-    api_engine: Engine,
+async def test_the_lookup_role_can_neither_create_objects_nor_read_whole_tables(
+    api_engine: AsyncEngine,
 ) -> None:
-    with api_engine.connect() as connection:
-        privileges = connection.execute(
-            text(
-                "SELECT has_schema_privilege('portled_auth_lookup', 'portled', 'CREATE'),"
-                " has_table_privilege('portled_auth_lookup', 'portled.users', 'SELECT'),"
-                " has_table_privilege("
-                "   'portled_auth_lookup', 'portled.owner_settings', 'SELECT')"
+    async with api_engine.connect() as connection:
+        privileges = (
+            await connection.execute(
+                text(
+                    "SELECT has_schema_privilege('portled_auth_lookup', 'portled', 'CREATE'),"
+                    " has_table_privilege('portled_auth_lookup', 'portled.users', 'SELECT'),"
+                    " has_table_privilege("
+                    "   'portled_auth_lookup', 'portled.owner_settings', 'SELECT')"
+                )
             )
         ).one()
 

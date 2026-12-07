@@ -40,7 +40,7 @@ src/
   common/          PURE: ids (NewTypes, new_id = uuid7), decimals (context, parse, format), dates, errors, clock
   config.py        one settings class per process, made of groups such as DatabaseSettings
   logging.py       JSON formatter + redaction filter
-  db/              engine per role, unit of work (owner_transaction / system_transaction), declarative base
+  db/              engine per role, unit of work (owner_transaction / system_transaction), declarative base, database errors read alike from either driver
   migrations/      Alembic env, versions, helpers (enable_owner_rls, grants)
   auth/            access-token validation, signing keys (discovery + JWKS), the current-user dependency, local users
   catalog/         institutions, accounts, assets, deposit terms, owner settings
@@ -90,7 +90,7 @@ Spec §7 asks for balance and lot calculations that do not depend on FastAPI, SQ
 It checks every import statement, including those inside functions and `if TYPE_CHECKING:` blocks. Because it is an allow-list, it also rejects indirect routes such as importing `src.db`. It rejects these in particular:
 
 ```
-fastapi, starlette, sqlalchemy, psycopg, alembic, pydantic_ai, anthropic, docling, openpyxl, xlrd
+fastapi, starlette, sqlalchemy, asyncpg, psycopg, alembic, pydantic_ai, anthropic, docling, openpyxl, xlrd
 ```
 
 It also rejects float literals and `float(...)` calls ([coding conventions](#coding-conventions)).

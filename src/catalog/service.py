@@ -7,16 +7,15 @@ and a reference to one breaks a composite foreign key: both are ``NotFound``,
 as a record that doesn't exist is (docs/security.md#status-code-semantics).
 """
 
-from collections.abc import Collection, Generator, Iterable, Sequence
-from contextlib import contextmanager
+from collections.abc import AsyncGenerator, Collection, Iterable, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import date
 from uuid import UUID
 
-from psycopg.errors import CheckViolation, ForeignKeyViolation
 from pydantic import MISSING
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.catalog import repository, schemas
 from src.catalog.core.accounts import (
@@ -44,42 +43,50 @@ from src.common.errors import (
     NotFound,
 )
 from src.common.ids import OwnerId, new_id
+from src.db.errors import (
+    CHECK_VIOLATION,
+    FOREIGN_KEY_VIOLATION,
+    sqlstate,
+    violated_constraint,
+)
 from src.db.uow import UnitOfWork
 
 
-def list_institutions(
+async def list_institutions(
     uow: UnitOfWork, owner: OwnerId, filters: schemas.InstitutionFilters
 ) -> list[repository.Institution]:
-    with uow.owner_transaction(owner) as session:
-        if filters.country is not None and not repository.country_exists(
+    async with uow.owner_transaction(owner) as session:
+        if filters.country is not None and not await repository.country_exists(
             session, filters.country
         ):
             raise InvalidField("country", UNKNOWN_COUNTRY)
-        return repository.list_institutions(session, filters.country, filters.type)
+        return await repository.list_institutions(
+            session, filters.country, filters.type
+        )
 
 
-def create_institution(
+async def create_institution(
     uow: UnitOfWork, owner: OwnerId, new: schemas.NewInstitution
 ) -> repository.Institution:
     institution = repository.Institution(
         id=new_id(), name=new.name, type=new.type, country=new.country
     )
-    with _database_refusals(), uow.owner_transaction(owner) as session:
-        repository.insert_institution(session, owner, institution)
+    async with _database_refusals(), uow.owner_transaction(owner) as session:
+        await repository.insert_institution(session, owner, institution)
     return institution
 
 
-def get_institution(
+async def get_institution(
     uow: UnitOfWork, owner: OwnerId, institution_id: UUID
 ) -> repository.Institution:
-    with uow.owner_transaction(owner) as session:
-        institution = repository.find_institution(session, institution_id)
+    async with uow.owner_transaction(owner) as session:
+        institution = await repository.find_institution(session, institution_id)
     if institution is None:
         raise NotFound()
     return institution
 
 
-def change_institution(
+async def change_institution(
     uow: UnitOfWork,
     owner: OwnerId,
     institution_id: UUID,
@@ -87,21 +94,25 @@ def change_institution(
 ) -> repository.Institution:
     # model_dump leaves out the fields the request left out.
     given = repository.InstitutionChanges(**changes.model_dump())
-    with _database_refusals(), uow.owner_transaction(owner) as session:
-        institution = repository.update_institution(session, institution_id, given)
+    async with _database_refusals(), uow.owner_transaction(owner) as session:
+        institution = await repository.update_institution(
+            session, institution_id, given
+        )
     if institution is None:
         raise NotFound()
     return institution
 
 
-def list_accounts(
+async def list_accounts(
     uow: UnitOfWork, owner: OwnerId, filters: schemas.AccountFilters, today: date
 ) -> list[repository.Account]:
     """The accounts that match every filter, each shown for ``today``. The status
     filter compares the status today, and the maturity range the maturity of the
     deposit terms in effect today."""
-    with uow.owner_transaction(owner) as session:
-        found = repository.list_accounts(session, filters.institution_id, filters.kind)
+    async with uow.owner_transaction(owner) as session:
+        found = await repository.list_accounts(
+            session, filters.institution_id, filters.kind
+        )
     shown = [_on(account, today) for account in found]
     return [
         account
@@ -116,7 +127,7 @@ def list_accounts(
     ]
 
 
-def create_account(
+async def create_account(
     uow: UnitOfWork, owner: OwnerId, new: schemas.NewAccount, today: date
 ) -> repository.Account:
     """Open the account, and show it for ``today``. Each of its currencies gets
@@ -132,22 +143,22 @@ def create_account(
         closed_on=None,
         currencies=tuple(sorted(set(new.currencies))),
     )
-    with _database_refusals(), uow.owner_transaction(owner) as session:
-        _ensure_fiat_assets(session, owner, new.currencies)
-        repository.insert_account(session, owner, account)
+    async with _database_refusals(), uow.owner_transaction(owner) as session:
+        await _ensure_fiat_assets(session, owner, new.currencies)
+        await repository.insert_account(session, owner, account)
     return _on(account, today)
 
 
-def get_account(
+async def get_account(
     uow: UnitOfWork, owner: OwnerId, account_id: UUID, on: date
 ) -> repository.Account:
     """The account, with its status and deposit terms on the day ``on``."""
-    with uow.owner_transaction(owner) as session:
-        account = _found(repository.find_account(session, account_id))
+    async with uow.owner_transaction(owner) as session:
+        account = _found(await repository.find_account(session, account_id))
     return _on(account, on)
 
 
-def change_account(
+async def change_account(
     uow: UnitOfWork,
     owner: OwnerId,
     account_id: UUID,
@@ -157,8 +168,10 @@ def change_account(
     """Change the account's label, closing date or pension provider, or add a
     version of the deposit terms of a term deposit. Its ID stays the same, so its
     history stays with it. The account comes back shown for ``today``."""
-    with _database_refusals(), uow.owner_transaction(owner) as session:
-        account = _found(repository.find_account(session, account_id, for_update=True))
+    async with _database_refusals(), uow.owner_transaction(owner) as session:
+        account = _found(
+            await repository.find_account(session, account_id, for_update=True)
+        )
         if changes.terms is not MISSING and not has_deposit_terms(account.kind):
             raise InvalidField("terms", NOT_A_TERM_DEPOSIT)
         # model_dump leaves out the fields the request left out.
@@ -168,21 +181,21 @@ def change_account(
         ):
             raise InvalidField("institution_id", INSTITUTION_CHANGE_FORBIDDEN)
         if changed != account:
-            repository.update_account(session, changed)
+            await repository.update_account(session, changed)
         if changes.terms is not MISSING:
-            _put_deposit_terms(session, owner, account_id, changes.terms)
+            await _put_deposit_terms(session, owner, account_id, changes.terms)
             # Read back, so the terms come back as they are stored and as any
             # later read shows them.
-            changed = _found(repository.find_account(session, account_id))
+            changed = _found(await repository.find_account(session, account_id))
     return _on(changed, today)
 
 
-def get_settings(uow: UnitOfWork, owner: OwnerId) -> OwnerSettings:
-    with uow.owner_transaction(owner) as session:
-        return repository.find_owner_settings(session, owner)
+async def get_settings(uow: UnitOfWork, owner: OwnerId) -> OwnerSettings:
+    async with uow.owner_transaction(owner) as session:
+        return await repository.find_owner_settings(session, owner)
 
 
-def change_settings(
+async def change_settings(
     uow: UnitOfWork, owner: OwnerId, changes: schemas.SettingsChanges
 ) -> OwnerSettings:
     """Change each setting sent, and only those. Each code sent that its
@@ -198,30 +211,30 @@ def change_settings(
         )
         if code is not None
     ]
-    with uow.owner_transaction(owner) as session:
-        refused = _unknown_currencies(session, currencies)
-        if given.spending_country is not None and not repository.country_exists(
+    async with uow.owner_transaction(owner) as session:
+        refused = await _unknown_currencies(session, currencies)
+        if given.spending_country is not None and not await repository.country_exists(
             session, given.spending_country
         ):
             refused.append(("spending_country", UNKNOWN_COUNTRY))
         if refused:
             raise InvalidFields(*refused)
-        return repository.update_owner_settings(session, owner, given)
+        return await repository.update_owner_settings(session, owner, given)
 
 
-def list_assets(
+async def list_assets(
     uow: UnitOfWork, owner: OwnerId, filters: schemas.AssetFilters
 ) -> list[repository.Asset]:
     identifier = (
         None if filters.identifier is None else search_forms(filters.identifier)
     )
-    with uow.owner_transaction(owner) as session:
-        return repository.list_assets(
+    async with uow.owner_transaction(owner) as session:
+        return await repository.list_assets(
             session, filters.asset_class, filters.q, identifier
         )
 
 
-def create_asset(
+async def create_asset(
     uow: UnitOfWork, owner: OwnerId, new: schemas.NewAsset
 ) -> repository.Asset:
     """Register a security or a cryptoasset. Its name is never compared with
@@ -233,29 +246,31 @@ def create_asset(
         fiat_code=None,
         identifiers=_distinct(new.identifiers),
     )
-    with uow.owner_transaction(owner) as session:
-        repository.lock_identifiers(session, owner)
-        repository.insert_asset(session, owner, asset)
-        _register_identifiers(session, owner, asset)
+    async with uow.owner_transaction(owner) as session:
+        await repository.lock_identifiers(session, owner)
+        await repository.insert_asset(session, owner, asset)
+        await _register_identifiers(session, owner, asset)
     return asset
 
 
-def get_asset(uow: UnitOfWork, owner: OwnerId, asset_id: UUID) -> repository.Asset:
-    with uow.owner_transaction(owner) as session:
-        asset = repository.find_asset(session, asset_id)
+async def get_asset(
+    uow: UnitOfWork, owner: OwnerId, asset_id: UUID
+) -> repository.Asset:
+    async with uow.owner_transaction(owner) as session:
+        asset = await repository.find_asset(session, asset_id)
     if asset is None:
         raise NotFound()
     return asset
 
 
-def change_asset(
+async def change_asset(
     uow: UnitOfWork, owner: OwnerId, asset_id: UUID, changes: schemas.AssetChanges
 ) -> repository.Asset:
     """Rename the asset, or replace its identifiers. Its ID stays the same."""
-    with uow.owner_transaction(owner) as session:
+    async with uow.owner_transaction(owner) as session:
         if changes.identifiers is not MISSING:
-            repository.lock_identifiers(session, owner)
-        asset = repository.find_asset(session, asset_id, for_update=True)
+            await repository.lock_identifiers(session, owner)
+        asset = await repository.find_asset(session, asset_id, for_update=True)
         if asset is None:
             raise NotFound()
         changed = replace(
@@ -266,10 +281,10 @@ def change_asset(
             else _distinct(changes.identifiers),
         )
         if changed.name != asset.name:
-            repository.rename_asset(session, asset_id, changed.name)
+            await repository.rename_asset(session, asset_id, changed.name)
         if changed.identifiers != asset.identifiers:
-            repository.delete_identifiers(session, asset_id)
-            _register_identifiers(session, owner, changed)
+            await repository.delete_identifiers(session, asset_id)
+            await _register_identifiers(session, owner, changed)
     return changed
 
 
@@ -289,8 +304,8 @@ def _on(account: repository.Account, day: date) -> repository.Account:
     )
 
 
-def _put_deposit_terms(
-    session: Session, owner: OwnerId, account_id: UUID, sent: schemas.DepositTerms
+async def _put_deposit_terms(
+    session: AsyncSession, owner: OwnerId, account_id: UUID, sent: schemas.DepositTerms
 ) -> None:
     """Store ``sent`` as the version of the account's terms of its date. Its
     expected payments are terms of the contract: they are stored with it, and
@@ -302,7 +317,7 @@ def _put_deposit_terms(
             for payment in sent.expected_payments
         ),
     )
-    refused = _unknown_currencies(
+    refused = await _unknown_currencies(
         session,
         [
             (f"terms.expected_payments.{index}.currency", payment.currency)
@@ -311,15 +326,15 @@ def _put_deposit_terms(
     )
     if refused:
         raise InvalidFields(*refused)
-    repository.put_deposit_terms(session, owner, account_id, terms)
+    await repository.put_deposit_terms(session, owner, account_id, terms)
 
 
-def _unknown_currencies(
-    session: Session, sent: Sequence[tuple[str, str]]
+async def _unknown_currencies(
+    session: AsyncSession, sent: Sequence[tuple[str, str]]
 ) -> list[tuple[str, str]]:
     """The fields of ``sent`` whose currency the ISO 4217 list doesn't hold,
     as ``_refused`` gives them."""
-    known = repository.known_currencies(session, {code for _, code in sent})
+    known = await repository.known_currencies(session, {code for _, code in sent})
     return _refused(sent, known)
 
 
@@ -331,12 +346,12 @@ def _refused(
     return [(path, UNKNOWN_CURRENCY) for path, code in sent if code not in known]
 
 
-def _ensure_fiat_assets(
-    session: Session, owner: OwnerId, currencies: Sequence[str]
+async def _ensure_fiat_assets(
+    session: AsyncSession, owner: OwnerId, currencies: Sequence[str]
 ) -> None:
     """Make sure the owner has the fiat asset of each currency. A code that the
     ISO 4217 list doesn't hold is refused by its place in ``currencies``."""
-    assets = repository.ensure_fiat_assets(session, owner, currencies)
+    assets = await repository.ensure_fiat_assets(session, owner, currencies)
     refused = _refused(
         ((f"currencies.{index}", code) for index, code in enumerate(currencies)),
         assets,
@@ -358,17 +373,19 @@ def _distinct(
     )
 
 
-def _register_identifiers(
-    session: Session, owner: OwnerId, asset: repository.Asset
+async def _register_identifiers(
+    session: AsyncSession, owner: OwnerId, asset: repository.Asset
 ) -> None:
     """Give ``asset`` its identifiers, unless another asset has one of them."""
-    holder = repository.insert_identifiers(session, owner, asset.id, asset.identifiers)
+    holder = await repository.insert_identifiers(
+        session, owner, asset.id, asset.identifiers
+    )
     if holder is not None:
         raise AssetIdentifierExists(holder)
 
 
-@contextmanager
-def _database_refusals() -> Generator[None]:
+@asynccontextmanager
+async def _database_refusals() -> AsyncGenerator[None]:
     """Answer a write that the database refuses, because it names a record or a
     code the owner doesn't have or breaks a rule about stored dates, with the
     caller's error, once the transaction has rolled back."""
@@ -384,10 +401,9 @@ def _database_refusals() -> Generator[None]:
 def _refusal(error: IntegrityError) -> Exception | None:
     """What a broken constraint, named by the naming convention in db/base.py,
     means to the caller."""
-    cause = error.orig
-    if not isinstance(cause, ForeignKeyViolation | CheckViolation):
+    if sqlstate(error) not in {FOREIGN_KEY_VIOLATION, CHECK_VIOLATION}:
         return None
-    match cause.diag.constraint_name:
+    match violated_constraint(error):
         case "fk_accounts_owner_id_institution_id_institutions":
             return NotFound()
         case "fk_institutions_country_code_ref_countries":
