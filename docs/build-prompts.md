@@ -379,7 +379,7 @@ Decision: open decision #8 (business dates are calendar dates as stated in the s
 
 Focus:
 - Every foreign key between owned tables is composite on owner_id. That includes both sides of a transfer, lot allocations and evidence.
-- UPDATE grants are column-level: only operations.current_revision and operations.status, and movements.is_current. Extend test_role_privileges so it compares the whole grant matrix.
+- UPDATE grants are column-level: operations.type, current_revision, status and occurred_on, movements.is_current, and the cost columns of lots. Extend test_role_privileges so it compares the whole grant matrix.
 - Quantities are NUMERIC(38,18).
 - Add the database cases to test_a14_postgres_isolation.py.
 
