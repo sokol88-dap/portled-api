@@ -35,7 +35,7 @@ The `type` in `POST /operations` selects one of twelve variants ([spec: operatio
 | `buy` | `custody_account_id`, `asset_id`, `units`, `cash_account_id`, `trade_amount`, `trade_currency`, `trade_on`, `settle_on` (optional), `fees[]` | `+units` at custody, which **opens a lot**. `−trade_amount` at the cash account. `−fee` for each itemised fee. |
 | `sell` | `custody_account_id`, `asset_id`, `units`, `cash_account_id`, `proceeds`, `currency`, `trade_on`, `lots[]` (optional), `fees[]` | `−units` at custody, with negative lot allocations. `+proceeds` at the cash account. `−fee` legs. |
 | `interest`, `dividend` | `account_id`, `asset_id` of the credit, `net_amount`, `booked_on`, `related_asset_id` (optional), `components {gross, withholding[], fees[]}` | One `+net` leg. Components are stored and linked to the leg. The net amount is posted **once**. |
-| `fee`, `tax_withheld` | `account_id`, `asset_id`, `amount`, `booked_on`, `related_operation_id` (optional) | One `−amount` leg. If `related_operation_id` is given, an `operation_links` row is written and the matching component is marked `booked_by_operation_id`. |
+| `fee`, `tax_withheld` | `account_id`, `asset_id`, `amount`, `booked_on`, `related_operation_id` (optional) | One `−amount` leg. If `related_operation_id` is given, an `operation_links` row is written. Its `component_id` names the related operation's matching component, which stays as it was written. |
 | `restrict` | `account_id`, `asset_id`, `quantity`, `on`, `evidence` | `−q` available and `+q` blocked at the same account. Total units do not change. |
 | `release` | same as `restrict` | `−q` blocked and `+q` available |
 

@@ -19,13 +19,14 @@ from collections.abc import (
 )
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
+from decimal import Decimal
 from functools import cache
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Protocol
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import jwt
 import pytest
@@ -34,15 +35,24 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi.testclient import TestClient
 from jwt.algorithms import RSAAlgorithm
 from pydantic import BaseModel, ConfigDict, SecretStr
-from sqlalchemy import URL, Connection, Engine, create_engine, make_url, text
+from sqlalchemy import (
+    URL,
+    Connection,
+    Engine,
+    create_engine,
+    insert,
+    make_url,
+    text,
+)
 from sqlalchemy.ext.asyncio import AsyncEngine
 from testcontainers.community.postgres import PostgresContainer
 
 from src.api.app import create_app
 from src.auth.identity import AuthenticatedIdentity
 from src.auth.service import user_for
+from src.catalog.tables import accounts, assets
 from src.common.clock import FixedClock
-from src.common.ids import OwnerId
+from src.common.ids import OwnerId, new_id
 from src.config import (
     ApiSettings,
     DatabaseDriver,
@@ -52,6 +62,19 @@ from src.config import (
 )
 from src.db.engine import create_database_engine
 from src.db.uow import UnitOfWork
+from src.ledger.tables import (
+    balance_snapshots,
+    idempotency_keys,
+    lot_allocations,
+    lots,
+    movements,
+    operation_components,
+    operation_links,
+    operation_revisions,
+    operation_sources,
+    operations,
+)
+from src.portfolio.tables import quotes
 
 REPO_ROOT = Path(__file__).parents[1]
 BOOTSTRAP = REPO_ROOT / "deploy" / "postgres" / "bootstrap-roles.sql"
@@ -65,6 +88,7 @@ USER_ROLE = "portled-user"
 TEST_ISSUER = "https://identity.example/realms/portled"
 
 type MakeUser = Callable[[str], Awaitable[OwnerId]]
+type MakeLedger = Callable[[str], Awaitable[Ledger]]
 
 
 class SuperuserSettings(BaseModel):
@@ -307,6 +331,234 @@ def make_user(api_uow: UnitOfWork) -> MakeUser:
             client_id="portled-swagger",
         )
         return await user_for(api_uow, identity)
+
+    return make
+
+
+BOUGHT_ON = date(2024, 6, 3)
+SENT_ON = date(2024, 6, 11)
+
+
+@dataclass(frozen=True, slots=True)
+class Ledger:
+    """The IDs of one owner's ledger rows, chosen before they are written.
+
+    A lot is bought, then moved by a same-day transfer whose fee is booked
+    separately and linked to the transfer's fee component.
+    """
+
+    owner: OwnerId
+    sender: UUID = field(default_factory=new_id)
+    receiver: UUID = field(default_factory=new_id)
+    asset: UUID = field(default_factory=new_id)
+    buy: UUID = field(default_factory=new_id)
+    transfer: UUID = field(default_factory=new_id)
+    fee: UUID = field(default_factory=new_id)
+    revision: UUID = field(default_factory=new_id)
+    sent: UUID = field(default_factory=new_id)
+    received: UUID = field(default_factory=new_id)
+    component: UUID = field(default_factory=new_id)
+    lot: UUID = field(default_factory=new_id)
+    snapshot: UUID = field(default_factory=new_id)
+
+    def transfer_legs(
+        self, sender: UUID, receiver: UUID, leg_ids: tuple[UUID, UUID]
+    ) -> list[dict[str, object]]:
+        """Both legs of a same-day transfer of 4 units, in this ledger's transfer."""
+        leg = {
+            "owner_id": self.owner,
+            "operation_id": self.transfer,
+            "revision_id": self.revision,
+            "holder_kind": "account",
+            "asset_id": self.asset,
+            "bucket": "available",
+            "effective_on": SENT_ON,
+            "is_current": True,
+        }
+        sending, receiving = leg_ids
+        return [
+            {
+                **leg,
+                "id": sending,
+                "leg_no": 1,
+                "account_id": sender,
+                "quantity": Decimal(-4),
+                "role": "transfer_out",
+            },
+            {
+                **leg,
+                "id": receiving,
+                "leg_no": 2,
+                "account_id": receiver,
+                "quantity": Decimal(4),
+                "role": "transfer_in",
+            },
+        ]
+
+    def lot_allocation(
+        self, movement: UUID, lot: UUID, quantity: Decimal
+    ) -> dict[str, object]:
+        return {
+            "owner_id": self.owner,
+            "id": new_id(),
+            "movement_id": movement,
+            "lot_id": lot,
+            "asset_id": self.asset,
+            "quantity": quantity,
+            "basis": "explicit",
+        }
+
+    async def write(self, uow: UnitOfWork) -> None:
+        """Rows in every ledger table, written as the API role."""
+        owner = {"owner_id": self.owner}
+        async with uow.owner_transaction(self.owner) as session:
+            await session.execute(
+                insert(accounts),
+                [
+                    {
+                        **owner,
+                        "id": account,
+                        "kind": "wallet",
+                        "label": label,
+                        "tracking_mode": "ledger",
+                    }
+                    for account, label in (
+                        (self.sender, "Wallet A"),
+                        (self.receiver, "Wallet B"),
+                    )
+                ],
+            )
+            await session.execute(
+                insert(assets).values(
+                    **owner, id=self.asset, asset_class="crypto", name="Coin C"
+                )
+            )
+            kinds = ((self.buy, "buy"), (self.transfer, "transfer"), (self.fee, "fee"))
+            await session.execute(
+                insert(operations),
+                [
+                    {
+                        **owner,
+                        "id": operation,
+                        "type": kind,
+                        "current_revision": 1,
+                        "status": "active",
+                        "occurred_on": BOUGHT_ON if kind == "buy" else SENT_ON,
+                    }
+                    for operation, kind in kinds
+                ],
+            )
+            await session.execute(
+                insert(operation_revisions),
+                [
+                    {
+                        **owner,
+                        "id": self.revision if operation == self.transfer else new_id(),
+                        "operation_id": operation,
+                        "revision": 1,
+                        "kind": "original",
+                        "type": kind,
+                        "payload": {},
+                    }
+                    for operation, kind in kinds
+                ],
+            )
+            await session.execute(
+                insert(movements),
+                self.transfer_legs(
+                    self.sender, self.receiver, (self.sent, self.received)
+                ),
+            )
+            await session.execute(
+                insert(operation_components).values(
+                    **owner,
+                    id=self.component,
+                    revision_id=self.revision,
+                    component="fee",
+                    amount=Decimal("0.1"),
+                    asset_id=self.asset,
+                )
+            )
+            await session.execute(
+                insert(operation_links).values(
+                    **owner,
+                    id=new_id(),
+                    operation_id=self.fee,
+                    related_operation_id=self.transfer,
+                    component_id=self.component,
+                    relation="fee",
+                )
+            )
+            await session.execute(
+                insert(operation_sources).values(
+                    **owner,
+                    id=new_id(),
+                    operation_id=self.transfer,
+                    account_id=self.sender,
+                    source_system="statement",
+                    external_id="TX-1",
+                )
+            )
+            await session.execute(
+                insert(lots).values(
+                    **owner,
+                    id=self.lot,
+                    asset_id=self.asset,
+                    origin_operation_id=self.buy,
+                    acquired_on=BOUGHT_ON,
+                    original_quantity=Decimal(10),
+                    cost_status="unknown",
+                )
+            )
+            await session.execute(
+                insert(lot_allocations),
+                [
+                    self.lot_allocation(self.sent, self.lot, Decimal(-4)),
+                    self.lot_allocation(self.received, self.lot, Decimal(4)),
+                ],
+            )
+            await session.execute(
+                insert(balance_snapshots).values(
+                    **owner,
+                    id=self.snapshot,
+                    account_id=self.receiver,
+                    asset_id=self.asset,
+                    observed_on=SENT_ON,
+                    quantity=Decimal(4),
+                    purpose="statement",
+                )
+            )
+            await session.execute(
+                insert(quotes).values(
+                    **owner,
+                    id=new_id(),
+                    asset_id=self.asset,
+                    quote_currency="USD",
+                    quoted_on=SENT_ON,
+                    price=Decimal("101.5"),
+                    source="manual",
+                )
+            )
+            await session.execute(
+                insert(idempotency_keys).values(
+                    **owner,
+                    id=new_id(),
+                    method="POST",
+                    resource="POST /operations",
+                    key="transfer-1",
+                    fingerprint=bytes(32),
+                )
+            )
+
+
+@pytest.fixture
+def make_ledger(api_uow: UnitOfWork, make_user: MakeUser) -> MakeLedger:
+    """``await make_ledger("alice")`` provisions alice and writes her ledger."""
+
+    async def make(name: str) -> Ledger:
+        ledger = Ledger(await make_user(name))
+        await ledger.write(api_uow)
+        return ledger
 
     return make
 

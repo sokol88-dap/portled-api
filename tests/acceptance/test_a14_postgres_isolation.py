@@ -1,23 +1,38 @@
 """A14 (spec §8): isolation in PostgreSQL under the runtime roles.
 
-Not covered yet: foreign-account movements (step 2.1) and worker jobs (step 3.2).
+Not covered yet: worker jobs (step 3.2).
 """
 
+from decimal import Decimal
 from typing import TYPE_CHECKING
 from uuid import UUID
 
 import pytest
-from sqlalchemy import insert, select, update
-from sqlalchemy.exc import ProgrammingError
+from sqlalchemy import Table, insert, select, update
+from sqlalchemy.exc import IntegrityError, ProgrammingError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from src.auth.tables import users
 from src.catalog.tables import owner_settings
 from src.common.ids import new_id
+from src.db.errors import violated_constraint
 from src.db.uow import UnitOfWork
+from src.ledger.tables import (
+    balance_snapshots,
+    idempotency_keys,
+    lot_allocations,
+    lots,
+    movements,
+    operation_components,
+    operation_links,
+    operation_revisions,
+    operation_sources,
+    operations,
+)
+from src.portfolio.tables import quotes
 
 if TYPE_CHECKING:
-    from conftest import MakeUser
+    from conftest import Ledger, MakeLedger, MakeUser
 
 RLS_VIOLATION = "violates row-level security policy"
 
@@ -118,3 +133,106 @@ async def test_a_pooled_connection_serves_alice_boris_and_no_owner_without_leaki
             seen.append(await visible_owners(session))
 
     assert seen == [([alice], [alice]), ([boris], [boris]), ([], [])]
+
+
+@pytest.fixture
+async def ledgers(make_ledger: MakeLedger) -> tuple[Ledger, Ledger]:
+    return await make_ledger("alice"), await make_ledger("boris")
+
+
+LEDGER_TABLES = [
+    operations,
+    operation_revisions,
+    movements,
+    operation_components,
+    operation_links,
+    operation_sources,
+    lots,
+    lot_allocations,
+    balance_snapshots,
+    quotes,
+    idempotency_keys,
+]
+
+
+@pytest.mark.parametrize(
+    "table", [pytest.param(table, id=table.name) for table in LEDGER_TABLES]
+)
+async def test_each_ledger_table_shows_only_the_owners_rows(
+    api_uow: UnitOfWork, ledgers: tuple[Ledger, Ledger], table: Table
+) -> None:
+    alice, boris = ledgers
+    seen: list[set[UUID]] = []
+
+    for transaction in (
+        api_uow.owner_transaction(alice.owner),
+        api_uow.owner_transaction(boris.owner),
+        api_uow.system_transaction(),
+    ):
+        async with transaction as session:
+            seen.append(set(await session.scalars(select(table.c.owner_id))))
+
+    assert seen == [{alice.owner}, {boris.owner}, set()]
+
+
+@pytest.mark.parametrize("foreign_leg", ["sending", "receiving"])
+async def test_a_transfer_leg_on_another_owners_account_is_rejected_by_the_composite_foreign_key(
+    api_uow: UnitOfWork, ledgers: tuple[Ledger, Ledger], foreign_leg: str
+) -> None:
+    alice, boris = ledgers
+    sender = boris.sender if foreign_leg == "sending" else alice.sender
+    receiver = boris.receiver if foreign_leg == "receiving" else alice.receiver
+
+    with pytest.raises(IntegrityError) as refused:
+        async with api_uow.owner_transaction(alice.owner) as session:
+            await session.execute(
+                insert(movements),
+                alice.transfer_legs(sender, receiver, (new_id(), new_id())),
+            )
+
+    assert (
+        violated_constraint(refused.value)
+        == "fk_movements_owner_id_account_id_accounts"
+    )
+
+
+async def test_a_movement_written_for_another_owner_is_rejected_by_with_check(
+    api_uow: UnitOfWork, ledgers: tuple[Ledger, Ledger]
+) -> None:
+    """Every reference is one of Boris's rows, so only the row policy can refuse it."""
+    alice, boris = ledgers
+
+    with pytest.raises(ProgrammingError, match=RLS_VIOLATION):
+        async with api_uow.owner_transaction(alice.owner) as session:
+            await session.execute(
+                insert(movements),
+                boris.transfer_legs(boris.sender, boris.receiver, (new_id(), new_id())),
+            )
+
+
+async def test_a_lot_allocation_cannot_reach_another_owners_lot_or_movement(
+    api_uow: UnitOfWork, ledgers: tuple[Ledger, Ledger]
+) -> None:
+    """Boris may write this allocation, so only Alice's ownership can refuse it.
+
+    Every asset has one owner, so an allocation mixing the two owners' rows
+    would also be refused for its asset. This one names only Boris's.
+    """
+    alice, boris = ledgers
+    allocation = boris.lot_allocation(boris.received, boris.lot, Decimal(1))
+
+    async with api_uow.owner_transaction(boris.owner) as session:
+        await session.execute(insert(lot_allocations).values(allocation))
+    with pytest.raises(IntegrityError) as refused:
+        async with api_uow.owner_transaction(alice.owner) as session:
+            await session.execute(
+                insert(lot_allocations).values(
+                    {**allocation, "id": new_id(), "owner_id": alice.owner}
+                )
+            )
+
+    # Both keys refuse it; PostgreSQL reports whichever it checks first.
+    assert violated_constraint(refused.value) in {
+        "fk_lot_allocations_owner_id_movement_id_asset_id_movements",
+        "fk_lot_allocations_owner_id_lot_id_asset_id_lots",
+    }

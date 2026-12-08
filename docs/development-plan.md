@@ -450,6 +450,7 @@ See [accounting.md](accounting.md#concurrency-and-locking).
 - `POST` and `GET /balance-snapshots`.
 - A correction uses `supersedes_id` and `reason`.
 - `adopt_as_opening` lets an earlier opening replace the current one ([ADR-0005](decisions/0005-derived-balances.md)).
+- At most one active `opening` per (account, asset). A partial unique index can't enforce it, because a row's activeness depends on the rows that supersede it ([data-model.md](data-model.md#ledger)).
 - A checkpoint reports `calculated`, `stated` and `difference`.
 - Snapshot tracking mode.
 - Every balance carries a `history_status`.
@@ -665,6 +666,7 @@ See [import-pipeline.md](import-pipeline.md#extraction).
   - operations go through `posting_handler`
   - snapshots and terms are written
   - evidence links and `operation_sources` are written
+  - `source_kind` and `import_job_id` are added to `operation_revisions` and `balance_snapshots`, so a revision or snapshot records the import it came from
   - the import is set to `committed` with its `commit_result`
 - A second commit gets `409 import_already_committed`, even with a new key.
 - `GET /operations/{id}` returns each piece of evidence with its file locator and excerpt.

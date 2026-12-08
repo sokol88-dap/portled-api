@@ -1,12 +1,16 @@
-"""Roles, ownership and table grants."""
+"""Roles, ownership and the grant matrix."""
 
 from typing import TYPE_CHECKING
 
-from sqlalchemy import text
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
+from src.catalog.tables import accounts
+from src.db.uow import UnitOfWork
+from src.ledger.tables import lots, operations
+
 if TYPE_CHECKING:
-    from conftest import WorkerDatabase
+    from conftest import MakeLedger, WorkerDatabase
 
 SIGNED_IN_ROLE = text(
     "SELECT rolname, rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user"
@@ -41,30 +45,64 @@ async def test_the_migrator_owns_schema_portled(api_engine: AsyncEngine) -> None
     assert owner == "portled_migrator"
 
 
-# role_table_grants shows only enabled roles' grants, so each role uses its engine.
-TABLE_GRANTS = text(
+# Effective privileges, so a grant through PUBLIC or an inherited role counts too.
+# A column is listed only for a privilege its table doesn't give as a whole.
+PRIVILEGES = text(
     """
-    SELECT table_schema || '.' || table_name,
-           string_agg(privilege_type, ', ' ORDER BY privilege_type)
-      FROM information_schema.role_table_grants
-     WHERE grantee = current_user
-     GROUP BY table_schema, table_name
+    WITH relations AS (
+        SELECT pg_class.oid, relkind, format('%I.%I', nspname, relname) AS name
+          FROM pg_class JOIN pg_namespace ON pg_namespace.oid = relnamespace
+         WHERE nspname IN ('portled', 'public')
+           AND relkind IN ('r', 'p', 'v', 'm', 'f', 'S')
+    )
+    SELECT name, string_agg(privilege, ', ' ORDER BY privilege)
+      FROM (SELECT nspname::text, privilege
+              FROM pg_namespace, unnest(ARRAY['USAGE', 'CREATE']) AS privilege
+             WHERE nspname IN ('portled', 'public')
+               AND has_schema_privilege(oid, privilege)
+            UNION ALL
+            SELECT name, privilege
+              FROM relations,
+                   unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE',
+                                'REFERENCES', 'TRIGGER', 'MAINTAIN']) AS privilege
+             WHERE relkind <> 'S' AND has_table_privilege(oid, privilege)
+            UNION ALL
+            SELECT name, privilege
+              FROM relations, unnest(ARRAY['USAGE', 'SELECT', 'UPDATE']) AS privilege
+             WHERE relkind = 'S' AND has_sequence_privilege(oid, privilege)
+            UNION ALL
+            SELECT format('%s.%I', name, attname), privilege
+              FROM relations
+              JOIN pg_attribute
+                ON attrelid = relations.oid AND attnum > 0 AND NOT attisdropped,
+                   unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'REFERENCES']) AS privilege
+             WHERE relkind <> 'S'
+               AND has_column_privilege(relations.oid, attnum, privilege)
+               AND NOT has_table_privilege(relations.oid, privilege)
+            UNION ALL
+            SELECT format('%I.%I(%s)', nspname, proname, oidvectortypes(proargtypes)),
+                   'EXECUTE'
+              FROM pg_proc JOIN pg_namespace ON pg_namespace.oid = pronamespace
+             WHERE nspname IN ('portled', 'public')
+               AND has_function_privilege(pg_proc.oid, 'EXECUTE')
+           ) AS effective (name, privilege)
+     GROUP BY name
     """
 )
 
 
-async def table_grants(engine: AsyncEngine) -> dict[str, str]:
+async def privileges(engine: AsyncEngine) -> dict[str, str]:
+    """Schemas, tables, columns, sequences and functions, each by its own name."""
     async with engine.connect() as connection:
-        return {
-            table: privileges
-            for table, privileges in await connection.execute(TABLE_GRANTS)
-        }
+        return {name: granted for name, granted in await connection.execute(PRIVILEGES)}
 
 
-async def test_the_api_has_exactly_the_documented_table_grants(
+async def test_the_api_has_exactly_the_documented_privileges(
     api_engine: AsyncEngine,
 ) -> None:
-    assert await table_grants(api_engine) == {
+    assert await privileges(api_engine) == {
+        "portled": "USAGE",
+        "public": "USAGE",
         "portled.ref_countries": "SELECT",
         "portled.ref_currencies": "SELECT",
         "portled.users": "INSERT, SELECT, UPDATE",
@@ -76,14 +114,38 @@ async def test_the_api_has_exactly_the_documented_table_grants(
         "portled.asset_identifiers": "DELETE, INSERT, SELECT, UPDATE",
         "portled.deposit_terms": "INSERT, SELECT, UPDATE",
         "portled.deposit_expected_payments": "DELETE, INSERT, SELECT",
+        "portled.operations": "INSERT, SELECT",
+        "portled.operations.type": "UPDATE",
+        "portled.operations.current_revision": "UPDATE",
+        "portled.operations.status": "UPDATE",
+        "portled.operations.occurred_on": "UPDATE",
+        "portled.operation_revisions": "INSERT, SELECT",
+        "portled.movements": "INSERT, SELECT",
+        "portled.movements.is_current": "UPDATE",
+        "portled.operation_components": "INSERT, SELECT",
+        "portled.operation_links": "INSERT, SELECT",
+        "portled.operation_sources": "INSERT, SELECT",
+        "portled.lots": "INSERT, SELECT",
+        "portled.lots.cost_amount": "UPDATE",
+        "portled.lots.cost_currency": "UPDATE",
+        "portled.lots.fee_amount": "UPDATE",
+        "portled.lots.cost_status": "UPDATE",
+        "portled.lot_allocations": "INSERT, SELECT",
+        "portled.balance_snapshots": "INSERT, SELECT",
+        "portled.quotes": "INSERT, SELECT",
+        "portled.idempotency_keys": "INSERT, SELECT, UPDATE",
         "public.alembic_version": "SELECT",
+        "portled.current_owner_id()": "EXECUTE",
+        "portled.auth_find_identity(text, text)": "EXECUTE",
     }
 
 
-async def test_the_worker_has_exactly_the_documented_table_grants(
+async def test_the_worker_has_exactly_the_documented_privileges(
     worker_engine: AsyncEngine,
 ) -> None:
-    assert await table_grants(worker_engine) == {
+    assert await privileges(worker_engine) == {
+        "portled": "USAGE",
+        "public": "USAGE",
         "portled.ref_countries": "SELECT",
         "portled.ref_currencies": "SELECT",
         "portled.institutions": "SELECT",
@@ -93,7 +155,41 @@ async def test_the_worker_has_exactly_the_documented_table_grants(
         "portled.asset_identifiers": "SELECT",
         "portled.deposit_terms": "SELECT",
         "portled.deposit_expected_payments": "SELECT",
+        "portled.operations": "SELECT",
+        "portled.operation_revisions": "SELECT",
+        "portled.movements": "SELECT",
+        "portled.operation_components": "SELECT",
+        "portled.operation_links": "SELECT",
+        "portled.operation_sources": "SELECT",
+        "portled.lots": "SELECT",
+        "portled.lot_allocations": "SELECT",
+        "portled.balance_snapshots": "SELECT",
+        "portled.quotes": "SELECT",
+        "portled.current_owner_id()": "EXECUTE",
     }
+
+
+async def test_the_api_can_lock_ledger_rows_in_the_lock_order(
+    api_uow: UnitOfWork, make_ledger: MakeLedger
+) -> None:
+    """``FOR NO KEY UPDATE`` needs UPDATE on at least one column of the table."""
+    alice = await make_ledger("alice")
+
+    async with api_uow.owner_transaction(alice.owner) as session:
+        locked = [
+            await session.scalar(
+                select(table.c.id)
+                .where(table.c.id == row)
+                .with_for_update(key_share=True)
+            )
+            for table, row in (
+                (operations, alice.transfer),
+                (accounts, alice.sender),
+                (lots, alice.lot),
+            )
+        ]
+
+    assert locked == [alice.transfer, alice.sender, alice.lot]
 
 
 async def test_keycloak_and_portled_cannot_reach_each_others_database(
