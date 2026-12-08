@@ -45,9 +45,7 @@ def test_console_scripts_load() -> None:
     ids=["missing-subject", "unknown-option", "invalid-user-id", "removed-command"],
 )
 def test_a_usage_error_exits_with_status_2(args: list[str]) -> None:
-    """Scripts tell a mistyped command from a refused one by the status
-    (docs/operations.md#managing-users). Users are created in the identity
-    provider, so ``users create`` is no command."""
+    """Scripts tell a mistyped command from a refused one by the status."""
     result = CliRunner().invoke(app, args)
 
     assert result.exit_code == 2
@@ -55,16 +53,12 @@ def test_a_usage_error_exits_with_status_2(args: list[str]) -> None:
 
 @pytest.mark.parametrize(
     ("driver", "refusal"),
-    # Each driver reports the refused connection its own way.
     [("asyncpg", "ConnectionRefusedError"), ("psycopg", "OperationalError")],
 )
 def test_a_failed_command_never_prints_the_database_password(
     driver: str, refusal: str, tmp_path: Path
 ) -> None:
     password = "unguessable-7f3a9c"
-    # Every variable the command reads is given, so none comes from the shell:
-    # neither the service's own nor libpq's, nor a root certificate in the home
-    # directory, which could make the engine refuse before it connects.
     shell = {
         name: value
         for name, value in os.environ.items()
@@ -80,8 +74,6 @@ def test_a_failed_command_never_prints_the_database_password(
         "PORTLED_OIDC__ISSUER": "https://identity.example/realms/portled",
     }
 
-    # A real process, so that an uncaught error goes through Typer's own
-    # exception printing, as it does for an administrator.
     result = subprocess.run(
         [sys.executable, "-c", "from src.cli.main import app; app()"]
         + ["users", "disable", "alice-subject"],

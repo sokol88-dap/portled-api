@@ -1,4 +1,4 @@
-"""Roles, ownership and table grants (docs/data-model.md#roles-bootstrap-and-grants)."""
+"""Roles, ownership and table grants."""
 
 from typing import TYPE_CHECKING
 
@@ -8,16 +8,13 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 if TYPE_CHECKING:
     from conftest import WorkerDatabase
 
-# The role an engine signs in as, read through that engine. Any role can read
-# pg_roles, so the runtime roles can see their own attributes.
 SIGNED_IN_ROLE = text(
     "SELECT rolname, rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user"
 )
 
 
 async def signed_in_role(engine: AsyncEngine) -> tuple[object, ...]:
-    """The row as the database returned it. The test asserts the exact values,
-    including that each flag is ``False`` and not ``NULL``."""
+    """Exact values, so a flag must be ``False``, not ``NULL``."""
     async with engine.connect() as connection:
         return tuple((await connection.execute(SIGNED_IN_ROLE)).one())
 
@@ -44,8 +41,7 @@ async def test_the_migrator_owns_schema_portled(api_engine: AsyncEngine) -> None
     assert owner == "portled_migrator"
 
 
-# The grants of the role an engine signs in as. role_table_grants shows only the
-# grants of enabled roles, so each runtime role is checked through its own engine.
+# role_table_grants shows only enabled roles' grants, so each role uses its engine.
 TABLE_GRANTS = text(
     """
     SELECT table_schema || '.' || table_name,
@@ -103,8 +99,6 @@ async def test_the_worker_has_exactly_the_documented_table_grants(
 async def test_keycloak_and_portled_cannot_reach_each_others_database(
     api_engine: AsyncEngine, worker_database: WorkerDatabase
 ) -> None:
-    """One server, two independent databases, each with roles of its own
-    (docs/operations.md#identity-provider)."""
     portled_roles = ["portled_migrator", "portled_api", "portled_worker"]
     async with api_engine.connect() as connection:
         reach = {

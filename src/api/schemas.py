@@ -1,5 +1,4 @@
-"""The building blocks of every feature's wire models: the base request model,
-decimal strings and business dates (docs/api.md#conventions)."""
+"""Shared wire types: the request base model, decimal strings and dates."""
 
 import re
 from collections.abc import Callable
@@ -36,16 +35,12 @@ _RATE_MESSAGE: Final = (
     " most 4 digits before the point and 8 after it."
 )
 _DATE_MESSAGE: Final = "Send a date as YYYY-MM-DD."
-# YYYY-MM-DD only. date.fromisoformat() alone would also take 20261130 and
-# 2026-W48-1.
+# date.fromisoformat() alone would also take 20261130 and 2026-W48-1.
 _ISO_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 
 
 class RequestModel(BaseModel):
-    """The base of every request body, JSON or form, and of every query string. An
-    unknown field is refused, which also refuses an ``owner_id``: the error
-    envelope reports that one as an owner override
-    (docs/security.md#owner-override)."""
+    """Refuse unknown fields, ``owner_id`` among them."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -53,12 +48,9 @@ class RequestModel(BaseModel):
 def _decimal_within(
     storable: re.Pattern[str], message: LiteralString
 ) -> Callable[[object], Decimal]:
-    """The validator of a decimal string that ``storable`` holds."""
 
     def decimal(value: object) -> Decimal:
-        """A decimal string, or a ``Decimal`` the service computed, held to the
-        same rules. A JSON number is refused: it arrives as an int or a float,
-        and a float may already have lost digits."""
+        """Refuse a JSON number: a float may already have lost digits."""
         if isinstance(value, Decimal):
             value = format_decimal(value)
         if not isinstance(value, str):
@@ -71,14 +63,12 @@ def _decimal_within(
     return decimal
 
 
-# Money, a quantity or a price: a Decimal in Python, a decimal string on the wire.
 DecimalStr = Annotated[
     Decimal,
     PlainValidator(_decimal_within(STORABLE_DECIMAL_STRING, _DECIMAL_MESSAGE)),
     PlainSerializer(format_decimal, return_type=str, when_used="json"),
     WithJsonSchema({"type": "string", "pattern": STORABLE_DECIMAL_STRING.pattern}),
 ]
-# A rate, such as an interest rate in percent a year, which NUMERIC(12,8) holds.
 RateStr = Annotated[
     Decimal,
     PlainValidator(_decimal_within(STORABLE_RATE_STRING, _RATE_MESSAGE)),
@@ -88,7 +78,6 @@ RateStr = Annotated[
 
 
 def _business_date(value: object) -> date:
-    """A ``YYYY-MM-DD`` string, or a ``date`` the service built."""
     if isinstance(value, date):
         return value
     if not isinstance(value, str) or not _ISO_DATE.fullmatch(value):
@@ -96,16 +85,12 @@ def _business_date(value: object) -> date:
     try:
         return date.fromisoformat(value)
     except ValueError:
-        # A day the calendar doesn't have, such as 2026-02-30.
         raise PydanticCustomError(INVALID_DATE, _DATE_MESSAGE) from None
 
 
-# A business date: the calendar date the source states, written YYYY-MM-DD.
 Date = Annotated[date, BeforeValidator(_business_date)]
 
-# Text that PostgreSQL can store: its text type can't hold the NUL character.
-# Whichever the driver, a value with one would fail only once the query is sent.
+# PostgreSQL text can't hold NUL; refuse it here, not when the query is sent.
 _STORABLE_TEXT: Final = r"^[^\x00]*$"
 
-# A name, a label or a search: text of at least one character.
 Text = Annotated[str, StringConstraints(min_length=1, pattern=_STORABLE_TEXT)]

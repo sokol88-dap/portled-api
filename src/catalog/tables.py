@@ -14,8 +14,6 @@ from sqlalchemy import (
 
 from src.db.base import Base, Quantity
 
-# The shared ISO 3166-1 and ISO 4217 lists, which carry no owner and which the
-# runtime roles only read (docs/data-model.md#conventions).
 ref_countries = Table(
     "ref_countries", Base.metadata, Column("code", String(2), primary_key=True)
 )
@@ -62,7 +60,6 @@ accounts = Table(
     Column("closed_on", Date),
 )
 
-# The currencies an account holds, one row each.
 account_currencies = Table(
     "account_currencies",
     Base.metadata,
@@ -82,8 +79,6 @@ assets = Table(
     Column("fiat_code", String(3)),
 )
 
-# The identifiers an asset is known by, in canonical form
-# (catalog/core/identifiers.py).
 asset_identifiers = Table(
     "asset_identifiers",
     Base.metadata,
@@ -96,7 +91,6 @@ asset_identifiers = Table(
     Column("network", Text),
 )
 
-# The versions of a deposit's contract terms, one per date it takes effect.
 deposit_terms = Table(
     "deposit_terms",
     Base.metadata,
@@ -114,8 +108,6 @@ deposit_terms = Table(
     Column("notes", Text),
 )
 
-# The payments a version of the terms says the deposit will make. They are terms
-# of the contract, never movements.
 deposit_expected_payments = Table(
     "deposit_expected_payments",
     Base.metadata,

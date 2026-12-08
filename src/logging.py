@@ -1,8 +1,4 @@
-"""JSON log lines that never carry secrets or document content.
-
-The rules are in docs/security.md#logging-and-secrets, and the field names in
-docs/operations.md#observability.
-"""
+"""JSON log lines that never carry secrets or document content."""
 
 import json
 import logging
@@ -15,8 +11,7 @@ from typing import cast
 
 REDACTED = "[redacted]"
 
-# Matched whole and without regard to case. A substring match would also hide
-# harmless fields such as the model's ``usage.input_tokens``.
+# Whole, case-insensitive keys: substrings would hide fields like input_tokens.
 SENSITIVE_KEYS = frozenset(
     {
         "authorization",
@@ -35,11 +30,8 @@ SENSITIVE_KEYS = frozenset(
     }
 )
 
-# The ID of the request being served. The request-ID middleware (step 0.5) sets
-# it, so every line logged while serving a request carries it.
 REQUEST_ID: ContextVar[str | None] = ContextVar("request_id", default=None)
 
-# What every record has. Anything else on a record came in through ``extra=``.
 _STANDARD_RECORD_ATTRIBUTES = frozenset(vars(logging.makeLogRecord({}))) | {
     "message",
     "asctime",
@@ -48,11 +40,7 @@ _STANDARD_RECORD_ATTRIBUTES = frozenset(vars(logging.makeLogRecord({}))) | {
 
 @dataclass(frozen=True, slots=True, repr=False)
 class DocumentContent:
-    """Text from an owner's document, marked so that a log never shows it.
-
-    The marker holds wherever the value ends up: as a field, nested in one, or
-    formatted into the message.
-    """
+    """Owner document text, redacted wherever it ends up in a log line."""
 
     text: str
 
@@ -61,14 +49,9 @@ class DocumentContent:
 
 
 def redact(value: object) -> object:
-    """Replace sensitive fields and document content with ``[redacted]``.
-
-    Walks nested mappings, lists and tuples. Other values are returned unchanged.
-    """
     if isinstance(value, DocumentContent):
         return REDACTED
-    # isinstance can't check type arguments, so it leaves the element types
-    # unknown. The casts say what redaction needs: any object, examined at runtime.
+    # isinstance leaves the element types unknown; redaction needs only objects.
     if isinstance(value, Mapping):
         fields = cast(Mapping[object, object], value)
         return {
@@ -86,8 +69,6 @@ def _is_sensitive(key: object) -> bool:
 
 
 class JsonFormatter(logging.Formatter):
-    """Write a record as one JSON line, after redaction."""
-
     def format(self, record: logging.LogRecord) -> str:
         fields: dict[str, object] = {
             "ts": datetime.fromtimestamp(record.created, UTC).isoformat(
@@ -99,7 +80,6 @@ class JsonFormatter(logging.Formatter):
         if (request_id := REQUEST_ID.get()) is not None:
             fields["request_id"] = request_id
         fields.update(_extra_fields(record))
-        # UUIDs, Decimals and dates are written as their string form.
         return json.dumps(redact(fields), default=str)
 
 
@@ -112,11 +92,7 @@ def _extra_fields(record: logging.LogRecord) -> dict[str, object]:
 
 
 def log_as_json() -> None:
-    """Send the process's log lines to stdout as JSON, from INFO up.
-
-    It configures the root logger only if nothing has yet, as under uvicorn,
-    whose own loggers don't reach it, and Alembic. A test run's capture stays.
-    """
+    """Log JSON to stdout from INFO up, unless the root logger is already set up."""
     handler = logging.StreamHandler(sys.stdout)
     handler.setFormatter(JsonFormatter())
     logging.basicConfig(level=logging.INFO, handlers=[handler])

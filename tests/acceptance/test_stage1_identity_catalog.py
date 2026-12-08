@@ -1,10 +1,4 @@
-"""The outcome of Stage 1, and the automated twin of its demo
-(docs/development-plan.md#stage-1-demo).
-
-Two people sign in separately. Each one creates and closes accounts, changes
-preferences and versions deposit terms, in a portfolio of their own. The tests'
-clock says it is 1 December 2026.
-"""
+"""Stage 1's outcome, and the automated twin of its demo. Today is 1 December 2026."""
 
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -22,8 +16,6 @@ INSTITUTIONS = f"{API}/institutions"
 ACCOUNTS = f"{API}/accounts"
 SETTINGS = f"{API}/settings"
 BANK_A = {"name": "Bank A", "type": "bank", "country": "GE"}
-# A01's deposit: 2,000 GEL at 4% for a year, whose contract quotes 80 GEL of
-# interest at maturity.
 ALICES_TERMS: dict[str, object] = {
     "effective_on": "2026-10-02",
     "maturity_on": "2027-10-02",
@@ -68,9 +60,6 @@ def ok(response: httpx2.Response) -> dict[str, object]:
 
 @dataclass(frozen=True)
 class Portfolio:
-    """What one person made in the demo: their user, bank, a current account
-    they closed, and a deposit with terms."""
-
     headers: dict[str, str]
     user_id: object
     bank: dict[str, object]
@@ -85,9 +74,6 @@ def build_portfolio(
     terms: dict[str, object],
     display_currency: str,
 ) -> Portfolio:
-    """Run the demo for one person: sign in, add Bank A, open and close a
-    current account, open a deposit, give it terms and set the display
-    currency."""
     user_id = ok(client.get(ME, headers=headers))["id"]
     bank = created(client.post(INSTITUTIONS, json=BANK_A, headers=headers))
     at_bank = {"tracking_mode": "ledger", "institution_id": bank["id"]}

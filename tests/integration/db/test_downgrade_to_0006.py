@@ -1,5 +1,4 @@
-"""Revision 0007, the catalog's institutions and accounts, has a working downgrade
-(docs/data-model.md#migration-conventions)."""
+"""Revision 0007 has a working downgrade."""
 
 from typing import TYPE_CHECKING
 

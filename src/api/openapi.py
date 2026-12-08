@@ -1,8 +1,4 @@
-"""The security and the errors of the OpenAPI document (docs/api.md#openapi).
-
-Each route states its security requirement with these values, and names the
-errors it answers with, which all share the error envelope.
-"""
+"""The security schemes and error responses of the OpenAPI document."""
 
 from http import HTTPStatus
 
@@ -10,12 +6,8 @@ from fastapi import FastAPI
 
 from src.api.errors import ErrorEnvelope
 
-# A route's openapi_extra. Each object in a requirement list is one way to
-# authenticate: signing in through the identity provider, or a Bearer token
-# obtained some other way. Both send the same access token.
 ACCESS_TOKEN: dict[str, object] = {"security": [{"oidc": []}, {"bearerToken": []}]}
 
-# What each error status means. The reasons are listed in docs/api.md#reason-codes.
 _ERROR_DESCRIPTIONS = {
     HTTPStatus.UNAUTHORIZED: (
         "The access token is missing or invalid: not_authenticated or invalid_token."
@@ -45,8 +37,6 @@ _ERROR_ENVELOPE_REF = {"$ref": f"#/components/schemas/{ErrorEnvelope.__name__}"}
 
 
 def error_responses(*statuses: HTTPStatus) -> dict[int | str, dict[str, object]]:
-    """A route's ``responses``: the errors it answers with, besides the 422 that
-    FastAPI lists for any route that takes parameters."""
     return {
         status.value: {
             "model": ErrorEnvelope,
@@ -57,9 +47,7 @@ def error_responses(*statuses: HTTPStatus) -> dict[int | str, dict[str, object]]
 
 
 def publish_security_schemes(app: FastAPI, issuer: str) -> None:
-    """Add the schemes to ``app``'s OpenAPI document, which FastAPI builds once
-    and keeps. ``oidc`` points at the discovery document of ``issuer``, from which
-    Swagger UI learns where to sign in."""
+    """Edit the cached schema: FastAPI builds ``app.openapi()`` once and keeps it."""
     components = app.openapi().setdefault("components", {})
     components["securitySchemes"] = {
         "oidc": {
@@ -71,12 +59,7 @@ def publish_security_schemes(app: FastAPI, issuer: str) -> None:
 
 
 def publish_validation_errors_as_envelopes(app: FastAPI) -> None:
-    """Point every 422 at the error envelope.
-
-    FastAPI documents its 422 with a schema of its own, but every validation
-    error is answered with the envelope (``errors.invalid_request``), so its
-    schema is removed.
-    """
+    """Point every 422 at the error envelope, which answers every validation error."""
     schema = app.openapi()
     unprocessable = str(HTTPStatus.UNPROCESSABLE_CONTENT.value)
     for path in schema["paths"].values():

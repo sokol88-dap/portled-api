@@ -17,12 +17,9 @@ down_revision: str | Sequence[str] | None = None
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
-# Package data, so migrating never needs the network. These files belong to this
-# revision: a newer ISO list arrives in a new revision, never as an edit here.
+# Package data, so migrating needs no network. A newer ISO list is a new revision.
 REFERENCE_DATA = files("src") / "migrations" / "data"
 
-# docs/data-model.md#roles-bootstrap-and-grants: stop unless the bootstrap has
-# created both runtime roles, and neither can bypass row-level security.
 ASSERT_RUNTIME_ROLES_ARE_UNPRIVILEGED = """
 DO $$
 DECLARE
@@ -48,7 +45,6 @@ END
 $$
 """
 
-# Exactly as docs/data-model.md#row-level-security shows it.
 CREATE_CURRENT_OWNER_ID = """
 CREATE FUNCTION portled.current_owner_id() RETURNS uuid
   LANGUAGE sql STABLE PARALLEL SAFE
@@ -62,7 +58,7 @@ def read_reference_data(file_name: str) -> list[dict[str, str]]:
 
 
 def iso_currencies() -> list[dict[str, str | int | None]]:
-    """ISO 4217 codes. Minor units are NULL where the list says N.A., as for gold."""
+    """Minor units are NULL where the list says N.A., as for gold."""
     return [
         {
             "code": row["code"],
@@ -99,7 +95,6 @@ def upgrade() -> None:
         " TO portled_api, portled_worker"
     )
 
-    # The readiness check compares this table with the head shipped in the package.
     op.execute("GRANT SELECT ON alembic_version TO portled_api")
 
 

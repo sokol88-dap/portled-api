@@ -1,5 +1,4 @@
-"""An owner's accounts over HTTP: create, close, rename, list with filters, and
-isolation between owners (docs/api.md#catalog-and-settings)."""
+"""An owner's accounts over HTTP."""
 
 from typing import TYPE_CHECKING
 
@@ -41,7 +40,6 @@ def boris(identity_provider: IdentityProvider) -> dict[str, str]:
 
 @pytest.fixture
 def bank_a(client: TestClient, alice: dict[str, str]) -> str:
-    """The ID of Alice's Bank A."""
     body = {"name": "Bank A", "type": "bank", "country": "GE"}
     response = client.post(INSTITUTIONS, json=body, headers=alice)
     assert response.status_code == 201, response.text
@@ -185,8 +183,6 @@ def test_a_known_pension_provider_is_sent_again_without_a_change(
 def test_no_other_account_changes_institution(
     client: TestClient, alice: dict[str, str], bank_a: str, kind: str, at_bank_a: bool
 ) -> None:
-    """Only a pension account's provider is recorded later, once it is known.
-    Another account stays where it was opened (docs/api.md#catalog-and-settings)."""
     body = {"kind": kind, "label": "Account", "tracking_mode": "ledger"}
     if at_bank_a:
         body["institution_id"] = bank_a
@@ -265,7 +261,7 @@ def test_an_account_is_shown_with_its_status_on_the_day_asked_for(
 def test_an_account_that_closes_later_is_open_until_then(
     client: TestClient, alice: dict[str, str]
 ) -> None:
-    """The tests' day is 1 December 2026. The status filter compares today."""
+    """The tests' day is 1 December 2026."""
     account = created(client.post(ACCOUNTS, json=WALLET, headers=alice))
 
     closing = client.patch(

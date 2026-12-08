@@ -1,9 +1,4 @@
-"""A pooled connection carries no owner context from one transaction to the next
-(docs/data-model.md#owner-context-per-transaction).
-
-Every test runs on ``single_connection_engine``, so its transactions share one
-server session, as consecutive requests can in production.
-"""
+"""A pooled connection carries no owner context from one transaction to the next."""
 
 from typing import TYPE_CHECKING
 from uuid import UUID
@@ -26,8 +21,6 @@ CURRENT_OWNER = select(func.portled.current_owner_id())
 
 
 async def visible_owners(session: AsyncSession) -> tuple[list[UUID], list[UUID]]:
-    """The owners of every ``users`` and ``owner_settings`` row the session sees,
-    read without a ``WHERE`` clause."""
     return (
         list(await session.scalars(select(users.c.id))),
         list(await session.scalars(select(owner_settings.c.owner_id))),
@@ -35,7 +28,6 @@ async def visible_owners(session: AsyncSession) -> tuple[list[UUID], list[UUID]]
 
 
 async def run_a_transaction_as(uow: UnitOfWork, owner: OwnerId) -> None:
-    """Leave ``owner``'s context behind on the connection, if anything could."""
     async with uow.owner_transaction(owner) as session:
         assert await session.scalar(CURRENT_OWNER) == owner
 

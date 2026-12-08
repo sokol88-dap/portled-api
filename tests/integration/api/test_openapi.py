@@ -1,5 +1,4 @@
-"""The OpenAPI document: the security schemes, and the security each endpoint
-declares (docs/api.md#openapi)."""
+"""The OpenAPI document's security schemes and per-operation security."""
 
 from typing import TYPE_CHECKING, Any
 
@@ -10,15 +9,9 @@ from src.config import ApiSettings
 if TYPE_CHECKING:
     from conftest import IdentityProvider, OpenClient
 
-# Each object is one way to authenticate: signing in through the provider, or a
-# Bearer token obtained some other way. Both send the same access token.
 ACCESS_TOKEN: list[dict[str, list[str]]] = [{"oidc": []}, {"bearerToken": []}]
 
 
-# The error statuses each operation documents. Every /api/v1 operation can answer
-# 422, because the owner guard refuses an owner_id in the query string. 404 means
-# a record, or one a command refers to, is missing or another owner's. 409 means
-# an asset identifier sent is already another asset's.
 AUTHENTICATED = ["401", "403", "422", "503"]
 ABOUT_A_RECORD = ["401", "403", "404", "422", "503"]
 ERROR_STATUSES = {
@@ -41,8 +34,6 @@ ERROR_STATUSES = {
 
 
 def api_operations(client: TestClient) -> dict[str, dict[str, Any]]:
-    """Each operation under ``/api/v1`` by method and path, such as
-    ``GET /api/v1/auth/me``."""
     schema = client.get("/openapi.json").json()
     return {
         f"{method.upper()} {path}": operation
@@ -114,8 +105,6 @@ def test_at_the_root_the_document_names_no_server(client: TestClient) -> None:
 def test_under_a_path_prefix_requests_from_the_documentation_go_under_it(
     open_client: OpenClient, api_settings: ApiSettings
 ) -> None:
-    """Try it out sends each request, with its token, to the server the document
-    names. Without one, it would send them to the root of the host."""
     settings = api_settings.model_copy(
         update={"public_url": "https://ledger.example/ledger"}
     )

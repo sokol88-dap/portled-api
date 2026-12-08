@@ -1,5 +1,4 @@
-"""JSON log lines: redaction (docs/security.md#logging-and-secrets) and the field
-names in docs/operations.md#observability."""
+"""JSON log lines: redaction and field names."""
 
 import io
 import json
@@ -21,7 +20,6 @@ STATEMENT_LINE = "31.10.2026 | Interest credited | 20.00 | GEL"
 def write_log(
     event: str, *args: object, extra: Mapping[str, object] | None = None
 ) -> str:
-    """Log one INFO record through the JSON formatter and return the line written."""
     stream = io.StringIO()
     handler = logging.StreamHandler(stream)
     handler.setFormatter(JsonFormatter())
@@ -173,8 +171,7 @@ def test_request_id_of_the_current_request_is_written() -> None:
 
 
 def test_a_process_logs_its_events_to_stdout_as_redacted_json() -> None:
-    """As uvicorn runs the API: a new process, whose root logger nothing has
-    configured yet (docs/operations.md#observability)."""
+    """In a new process whose root logger nothing has configured, as under uvicorn."""
     script = (
         "import logging; from src.logging import log_as_json; log_as_json();"
         " logging.getLogger('src.auth.dependencies').info('auth.token_rejected',"

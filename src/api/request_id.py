@@ -1,5 +1,4 @@
-"""The request ID, which every log line written while serving a request carries
-(docs/operations.md#observability)."""
+"""Tag every log line written while serving a request with its request ID."""
 
 from starlette.types import ASGIApp, Receive, Scope, Send
 
@@ -8,7 +7,6 @@ from src.logging import REQUEST_ID
 
 
 def assign_request_id(app: ASGIApp) -> ASGIApp:
-    """Wrap ``app`` so that ``REQUEST_ID`` holds a new ID while it serves a request."""
 
     async def with_request_id(scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":

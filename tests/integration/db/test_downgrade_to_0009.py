@@ -1,6 +1,4 @@
-"""Revision 0010, the deposit terms and the rest of the owner settings, has a
-working downgrade, and an upgrade keeps each owner's settings
-(docs/data-model.md#migration-conventions)."""
+"""Revision 0010 downgrades, and its upgrade keeps each owner's settings."""
 
 from typing import TYPE_CHECKING
 
@@ -18,7 +16,6 @@ NEW_SETTINGS = {"allow_cloud_processing", "updated_at"}
 
 
 async def schema_of(database: WorkerDatabase) -> tuple[set[str], set[str]]:
-    """The tables of schema ``portled`` and the columns of ``owner_settings``."""
     engine = create_database_engine(database.settings_for("portled_migrator"))
     try:
         async with engine.connect() as connection:
@@ -61,7 +58,6 @@ async def test_an_owner_from_before_keeps_their_settings_with_cloud_processing_o
     try:
         uow = UnitOfWork(engine)
         owner = OwnerId(new_id())
-        # A user and its settings, as revision 0009 had them.
         async with uow.owner_transaction(owner) as session:
             await session.execute(
                 text(

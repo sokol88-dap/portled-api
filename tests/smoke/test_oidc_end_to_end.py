@@ -1,20 +1,8 @@
-"""Sign-in through Keycloak, end to end, against the running Compose stack
-(docs/testing.md#end-to-end-tests-with-keycloak).
+"""Sign-in through Keycloak, end to end, against a throwaway Compose stack.
 
-A failing ``assert`` prints the arguments of every call inside it, and CI keeps
-the log. So a call that takes a token or a code runs before the ``assert``, and
-the ``assert`` compares only its plain result.
-
-People sign in at Keycloak's own login page with the authorization code flow and
-PKCE, as the API documentation does, and call the API with the access token they
-get. A service signs in with client credentials. Nothing is mocked: the realm is
-the one deploy/keycloak/import/portled-realm.json defines.
-
-The test makes its own people and clients through Keycloak's admin API, signed
-in as the bootstrap administrator, and deletes them afterwards. The Portled users
-they provisioned stay, so run it on a throwaway Compose project, with the
-commands in docs/testing.md#end-to-end-tests-with-keycloak: they start it only
-once that project is up and ready, and remove the project's volumes after it.
+A failing ``assert`` prints every call inside it, and CI keeps the log, so calls
+that take a token or a code run before the ``assert``. Users provisioned here
+stay: run it as docs/testing.md#end-to-end-tests-with-keycloak says.
 """
 
 import base64
@@ -38,7 +26,6 @@ ME = "/api/v1/auth/me"
 REALM = "portled"
 SWAGGER_CLIENT = "portled-swagger"
 USER_ROLE = "portled-user"
-# The sign-in form of Keycloak's login theme.
 LOGIN_FORM = re.compile(r'<form[^>]*id="kc-form-login"[^>]*action="([^"]+)"')
 
 
@@ -60,7 +47,6 @@ class Stack:
 
     @property
     def redirect_uri(self) -> str:
-        """The documentation client's one redirect URI."""
         return f"{self.api_url}/docs/oauth2-redirect"
 
 
@@ -79,8 +65,7 @@ class Tokens:
 
 
 class KeycloakAdmin:
-    """Keycloak's admin REST API, as the bootstrap administrator. Test set-up
-    only: the application never calls it."""
+    """Test set-up only: the application never calls the admin API."""
 
     def __init__(self, stack: Stack, password: str) -> None:
         token = httpx2.post(
@@ -132,9 +117,7 @@ class KeycloakAdmin:
         ).raise_for_status()
 
     def add_service(self, roles: tuple[str, ...] = ()) -> tuple[str, str]:
-        """A confidential client with a service account, as a machine that calls
-        the API would have, with ``roles`` granted to the account. Returns its ID
-        and secret."""
+        """A service-account client with ``roles``. Return its ID and secret."""
         client_id = f"service-{secrets.token_hex(4)}"
         response = self._http.post(
             "/clients",
@@ -145,8 +128,6 @@ class KeycloakAdmin:
                 "standardFlowEnabled": False,
                 "directAccessGrantsEnabled": False,
                 "attributes": {"access.token.header.type.rfc9068": "true"},
-                # The same mappers as the realm's clients, so its tokens look
-                # like a person's in every way the API reads but the client.
                 "protocolMappers": [
                     {
                         "name": "portled-api audience",
@@ -222,13 +203,10 @@ def _b64url(data: bytes) -> str:
 
 @dataclass(frozen=True)
 class LoginPage:
-    """Keycloak's sign-in form, as the documentation opens it."""
-
     action: str
     verifier: str = field(repr=False)
     state: str
-    # Keycloak's session cookies, which are Secure. A browser sends them to
-    # http://localhost, a secure context, but httpx sends them only over HTTPS.
+    # Secure cookies, which httpx sends only over HTTPS, unlike a browser on localhost.
     cookies: str = field(repr=False)
 
     def submit(
@@ -242,7 +220,6 @@ class LoginPage:
 
 
 def login_page(stack: Stack, browser: httpx2.Client) -> LoginPage:
-    """Open Keycloak's sign-in page with a new PKCE verifier and state."""
     verifier = secrets.token_urlsafe(48)
     state = secrets.token_urlsafe(16)
     page = browser.get(
@@ -255,8 +232,6 @@ def login_page(stack: Stack, browser: httpx2.Client) -> LoginPage:
             "state": state,
             "code_challenge": _b64url(hashlib.sha256(verifier.encode()).digest()),
             "code_challenge_method": "S256",
-            # As /docs asks: the code comes back in the fragment, which never
-            # reaches a server.
             "response_mode": "fragment",
         },
     )
@@ -275,7 +250,6 @@ def login_page(stack: Stack, browser: httpx2.Client) -> LoginPage:
 
 
 def sign_in(stack: Stack, person: Person) -> Tokens:
-    """The authorization code flow with PKCE, through Keycloak's own form."""
     with httpx2.Client(follow_redirects=False) as browser:
         page = login_page(stack, browser)
         answer = page.submit(browser, person.username, person.password)
@@ -322,8 +296,7 @@ def me(stack: Stack, token: str) -> httpx2.Response:
 
 
 def unverified_claims(token: str) -> dict[str, object]:
-    """The token's payload, read without checking it: only to see what Keycloak
-    put in it."""
+    """Read without checking: only to see what Keycloak put in it."""
     payload = token.split(".")[1]
     claims: dict[str, object] = json.loads(
         base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4))
@@ -375,7 +348,6 @@ def test_a_wrong_password_gets_no_authorization_code(
 
         answer = page.submit(browser, person.username, "not-the-password")
 
-    # Keycloak shows its form again instead of redirecting with a code.
     assert answer.status_code == 200
     assert "location" not in answer.headers
 
@@ -433,9 +405,6 @@ def test_a_person_without_the_portled_role_gets_403(
 def test_a_service_account_never_becomes_a_user(
     stack: Stack, admin: KeycloakAdmin, roles: tuple[str, ...]
 ) -> None:
-    """Client credentials give a valid access token for the API, but no person.
-    The API refuses it and provisions no user, even when the service account
-    holds the portled-user role."""
     client_id, secret = admin.add_service(roles)
     token = httpx2.post(
         f"{stack.issuer}/protocol/openid-connect/token",
@@ -445,8 +414,7 @@ def test_a_service_account_never_becomes_a_user(
     assert token.status_code == 200, token.text
     access_token = token.json()["access_token"]
     claims = unverified_claims(access_token)
-    # The token names the service's own client. With the role granted, it also
-    # carries portled-user, so only the client check can refuse it.
+    # With the role granted, only the client check can refuse it.
     assert claims["azp"] == client_id
     token_roles = claims.get("roles", [])
     assert isinstance(token_roles, list)
@@ -476,9 +444,7 @@ def test_a_refresh_token_is_rotated_and_works_only_once(
 def test_disabling_a_person_in_keycloak_stops_new_tokens_but_not_the_current_one(
     stack: Stack, admin: KeycloakAdmin
 ) -> None:
-    """Tokens are checked locally, so an access token that was issued keeps
-    working until it expires, five minutes at most. `users disable` ends access
-    at once (docs/security.md#revocation)."""
+    """Tokens are checked locally, so an issued one works until it expires."""
     person = admin.add_person("dora")
     tokens = sign_in(stack, person)
 
@@ -492,8 +458,7 @@ def test_disabling_a_person_in_keycloak_stops_new_tokens_but_not_the_current_one
 
 
 def test_the_documentation_can_sign_in_from_its_own_origin(stack: Stack) -> None:
-    """Swagger UI reads the discovery document and calls the token endpoint
-    from the browser, so Keycloak must allow the API's origin."""
+    """Swagger UI calls Keycloak from the browser, which must allow its origin."""
     page = httpx2.get(f"{stack.api_url}/docs")
     discovery = httpx2.get(
         f"{stack.issuer}/.well-known/openid-configuration",

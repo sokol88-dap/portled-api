@@ -1,10 +1,4 @@
-"""The signing keys' cache: discovery, rotation, bounded refreshes and outages
-(docs/security.md#signing-keys).
-
-The provider's documents are handed over without a network, and time moves with
-the ``FixedClock``. tests/integration/auth/test_jwks_over_http.py checks the
-same rules over HTTP.
-"""
+"""The signing keys' cache: discovery, rotation, bounded refreshes and outages."""
 
 import dataclasses
 from datetime import timedelta
@@ -40,12 +34,9 @@ def discovery_url(provider: IdentityProvider) -> str:
 
 
 def keys_of(provider: IdentityProvider, clock: FixedClock) -> SigningKeys:
-    """The keys of ``provider``, fetched as the API fetches them. Each request
-    is recorded in ``provider.requests``."""
 
     def fetch(url: str, _timeout: float) -> object:
         provider.requests.append(url)
-        # A slow provider takes its time on the test's clock.
         clock.advance(timedelta(seconds=provider.delay))
         documents = {
             discovery_url(provider): provider.discovery,
@@ -135,7 +126,6 @@ def test_unknown_key_ids_never_make_the_keys_be_fetched_more_than_once_per_inter
             keys.key(f"forged-key-id-{attempt}")
         clock.advance(timedelta(seconds=1))
 
-    # 50 seconds: the first fetch, then at most one per interval.
     assert fetches(provider) == 1 + 50 // int(MIN_REFRESH_INTERVAL.total_seconds())
 
 
@@ -175,7 +165,6 @@ def test_during_an_outage_the_provider_is_asked_at_most_once_per_interval(
         keys.key(key_id)
         clock.advance(timedelta(seconds=1))
 
-    # 40 seconds of requests: the first fetch, then attempts at 5:00 and 5:30.
     assert fetches(provider) == 1 + 1 + 1
 
 
@@ -271,8 +260,6 @@ def test_a_document_that_is_not_a_jwks_is_refused(jwks: object) -> None:
 def test_a_jwks_left_without_usable_keys_retires_the_cached_ones(
     keys: SigningKeys, provider: IdentityProvider, clock: FixedClock
 ) -> None:
-    """The provider answered, so its answer stands: the keys it dropped stop
-    working, rather than being kept as if it were down."""
     key_id = provider.signing_key.key_id
     keys.key(key_id)
     provider.published.clear()
@@ -305,8 +292,6 @@ def test_a_cold_start_on_an_empty_jwks_knows_no_key(
 def test_a_key_is_kept_only_if_its_operations_allow_verifying(
     provider: IdentityProvider, key_ops: object, kept: bool
 ) -> None:
-    """RFC 7517 section 4.3: key_ops says what the key may be used for, even
-    when use and alg are absent."""
     jwk = {
         name: value
         for name, value in provider.signing_key.public_jwk().items()
@@ -321,8 +306,6 @@ def test_a_key_is_kept_only_if_its_operations_allow_verifying(
 def test_a_failed_attempt_waits_from_when_it_ended(
     provider: IdentityProvider, clock: FixedClock
 ) -> None:
-    """An attempt that took a long timeout must not let the requests queued
-    behind it ask again at once: they use the cached keys."""
     keys = keys_of(provider, clock)
     key_id = provider.signing_key.key_id
     keys.key(key_id)
@@ -334,7 +317,6 @@ def test_a_failed_attempt_waits_from_when_it_ended(
     second = keys.key(key_id)
 
     assert first.key_id == second.key_id == key_id
-    # The first fetch, then the one slow attempt: the second request waits.
     assert fetches(provider) == 2
 
 
@@ -380,9 +362,7 @@ def test_a_malformed_key_never_costs_the_keys_beside_it(
             {**good, "kid": "listed-alg", "alg": ["RS256"]},
             {**good, "kid": "listed-kty", "kty": ["RSA"]},
             {**good, "kid": "numeric-modulus", "n": 12345},
-            # A symmetric key without its secret: PyJWK raises KeyError for it.
             {"kty": "oct", "kid": "octet-without-k"},
-            # Of an algorithm that isn't allowed: left out before it is parsed.
             {"kty": "oct", "kid": "hs256-without-k", "alg": "HS256"},
             good,
         ]

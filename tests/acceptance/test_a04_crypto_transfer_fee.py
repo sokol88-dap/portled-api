@@ -1,10 +1,6 @@
-"""A04, a crypto transfer with a fee, then a rename (spec §8).
+"""A04 (spec §8): a crypto transfer with a fee, then a rename.
 
-Wallet A holds 1 ETH. It sends 0.400 ETH to wallet B and pays a 0.005 ETH network
-fee. Then B is renamed, and keeps its ID and its history.
-
-Covered so far: the rename (step 1.6). Not covered yet: the transfer, the fee and
-the balances of A and B (step 2.4).
+Covers the rename. The transfer, the fee and the balances come with step 2.4.
 """
 
 from typing import TYPE_CHECKING
@@ -31,7 +27,6 @@ def alice(identity_provider: IdentityProvider) -> dict[str, str]:
 
 
 def wallet(label: str) -> dict[str, str]:
-    """A self-custody wallet, which has no institution."""
     return {"kind": "wallet", "label": label, "tracking_mode": "ledger"}
 
 

@@ -10,7 +10,6 @@ from src.auth.dependencies import CurrentUserDependency
 from src.auth.identity import CurrentUser
 from src.auth.schemas import Me
 
-# Who is signed in depends on the token, so no cache may keep the answer.
 _NOT_CACHED = {"Cache-Control": "no-store"}
 
 

@@ -1,9 +1,4 @@
-"""A deposit's contract terms, versioned by the date each version takes effect
-(docs/api.md#catalog-and-settings). The tests' clock says it is 1 December 2026.
-
-Decimals come back with the precision they are stored with: NUMERIC(12,8) for a
-rate and NUMERIC(38,18) for an amount (docs/api.md#conventions).
-"""
+"""A deposit's versioned contract terms. The tests' clock says 1 December 2026."""
 
 import re
 from collections.abc import Generator
@@ -43,7 +38,6 @@ OPENING_TERMS: dict[str, object] = {
         }
     ],
 }
-# The same terms as they are stored and returned.
 STORED_OPENING_TERMS: dict[str, object] = {
     **OPENING_TERMS,
     "rate": "4.00000000",
@@ -108,7 +102,6 @@ def alice(identity_provider: IdentityProvider) -> dict[str, str]:
 
 @pytest.fixture
 def deposit(client: TestClient, alice: dict[str, str]) -> dict[str, object]:
-    """Alice's term deposit at Bank A, in GEL, without terms."""
     bank_a = {"name": "Bank A", "type": "bank", "country": "GE"}
     bank_a_id = created(client.post(INSTITUTIONS, json=bank_a, headers=alice))["id"]
     body = {
@@ -164,7 +157,6 @@ def test_a_later_version_takes_effect_on_its_date(
 
     renewed = ok(put_terms(client, alice, deposit["id"], RENEWED_TERMS))
 
-    # Today, 1 December 2026, the opening terms are still in effect.
     assert renewed["terms"] == STORED_OPENING_TERMS
     assert terms_on(client, alice, deposit["id"], "2027-10-01") == STORED_OPENING_TERMS
     assert terms_on(client, alice, deposit["id"], "2027-10-02") == STORED_RENEWED_TERMS
@@ -235,14 +227,11 @@ def test_an_expected_payment_in_an_unknown_currency_is_refused(
     assert terms_on(client, alice, deposit["id"], "2026-10-02") is None
 
 
-# The statements a write sends begin with the table they write.
 _WRITE = re.compile(r"(?:INSERT INTO|UPDATE|DELETE FROM) (\S+)")
 
 
 @contextmanager
 def tables_written(engine: AsyncEngine) -> Generator[set[str]]:
-    """The tables that statements sent on ``engine`` insert into, update or
-    delete from, while the block runs."""
     written: set[str] = set()
 
     def record(
@@ -257,7 +246,6 @@ def tables_written(engine: AsyncEngine) -> Generator[set[str]]:
         if match is not None:
             written.add(match.group(1))
 
-    # An async engine's events are those of the sync engine it wraps.
     event.listen(engine.sync_engine, "before_cursor_execute", record)
     try:
         yield written
@@ -268,8 +256,6 @@ def tables_written(engine: AsyncEngine) -> Generator[set[str]]:
 async def test_terms_and_their_expected_payments_write_only_the_terms_tables(
     api_engine: AsyncEngine, api_uow: UnitOfWork, make_user: MakeUser
 ) -> None:
-    """An expected payment, such as A01's 80 GEL of interest, is stored with the
-    terms only, and never posts anything (spec §8, A01)."""
     owner = await make_user("alice")
     bank_a = await service.create_institution(
         api_uow,
@@ -429,8 +415,6 @@ def test_an_invalid_date_to_read_the_account_on_is_refused(
 def test_only_a_term_deposit_takes_terms(
     client: TestClient, alice: dict[str, str], deposit: dict[str, object], kind: str
 ) -> None:
-    """Deposit terms belong to a deposit (spec §3). Terms on any other account
-    would make it mature, and a version is never removed."""
     body = {"kind": kind, "label": "Account", "tracking_mode": "ledger"}
     if kind not in ("wallet", "pension"):
         body["institution_id"] = str(deposit["institution_id"])
@@ -503,8 +487,7 @@ def test_the_list_filters_by_the_maturity_of_the_terms_in_effect_today(
     query: dict[str, str],
     expected: list[str],
 ) -> None:
-    """Today is 1 December 2026. "Future" has terms only from 2027, so none are
-    in effect yet, and the wallet has none at all."""
+    """No terms of "Future" are in effect yet, and the wallet has none."""
     at_bank_a = {
         "kind": "term_deposit",
         "tracking_mode": "ledger",

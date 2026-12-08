@@ -1,4 +1,4 @@
-"""Each xdist worker has its own database (docs/testing.md#database-fixtures)."""
+"""Each xdist worker has its own database."""
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine

@@ -1,11 +1,4 @@
-"""Upgrading a database that already has users to revision 0006, where Keycloak's
-identities replace logins, passwords, sessions and personal tokens
-(docs/operations.md#upgrading-to-keycloak).
-
-Before 0006 a user had a login and a password hash, and could hold sessions and
-tokens. Every user keeps its ID, status and data, and an administrator links
-each one to an identity.
-"""
+"""Upgrading a database that already has users to revision 0006 (Keycloak)."""
 
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
@@ -35,7 +28,6 @@ CREDENTIAL_TABLES = ("sessions", "api_tokens", "login_throttle")
 
 @pytest.fixture
 def database(unmigrated_database: WorkerDatabase) -> WorkerDatabase:
-    """A database for one test, at revision 0005."""
     unmigrated_database.migrate("0005")
     return unmigrated_database
 
@@ -48,7 +40,6 @@ async def engine_for(database: WorkerDatabase, role: str) -> AsyncIterator[Async
 
 @pytest.fixture
 async def uow(database: WorkerDatabase) -> AsyncIterator[UnitOfWork]:
-    """Transactions as ``portled_api`` on that database."""
     async for engine in engine_for(database, "portled_api"):
         yield UnitOfWork(engine)
 
@@ -60,8 +51,6 @@ async def migrator_uow(database: WorkerDatabase) -> AsyncIterator[UnitOfWork]:
 
 
 async def add_user_before_0006(uow: UnitOfWork, login: str, status: str) -> OwnerId:
-    """Write a user as revision 0005 had one, with its settings, a session and a
-    personal token."""
     owner = OwnerId(new_id())
     async with uow.owner_transaction(owner) as session:
         await session.execute(
@@ -190,7 +179,6 @@ async def test_the_downgrade_returns_to_0005_and_keeps_every_user(
                 )
             ).one()
         logins[owner] = (row.login_normalized, row.password_hash[:10])
-    # A hash revision 0005 reads as a wrong password, not as a broken one.
     assert logins == {
         alice: ("alice", "$argon2id$"),
         newcomer: (f"user-{newcomer.hex}", "$argon2id$"),

@@ -1,5 +1,4 @@
-"""``GET /health/ready``: 200 once the schema is the head of the packaged
-migrations, 503 before that (docs/api.md#reason-codes)."""
+"""``GET /health/ready``: 200 at the packaged migration head, 503 before."""
 
 import socket
 from typing import TYPE_CHECKING
@@ -20,7 +19,6 @@ STARTING = (503, {"status": "starting"})
 
 
 def api_client(settings: ApiSettings, database: DatabaseSettings) -> TestClient:
-    """The app with ``settings``, on ``database`` instead."""
     return TestClient(create_app(settings.model_copy(update={"database": database})))
 
 
@@ -45,7 +43,6 @@ def test_ready_is_503_before_migrations_and_200_after(
 async def test_ready_is_503_when_the_schema_is_newer_than_the_package(
     api_settings: ApiSettings, unmigrated_database: WorkerDatabase
 ) -> None:
-    # As when an older image serves a database that a newer image migrated.
     unmigrated_database.migrate()
     migrator = create_database_engine(
         unmigrated_database.settings_for("portled_migrator")
@@ -66,7 +63,6 @@ async def test_ready_is_503_when_the_schema_is_newer_than_the_package(
 def test_ready_is_503_when_the_database_cannot_be_reached(
     api_settings: ApiSettings,
 ) -> None:
-    # A socket that is bound but not listening refuses every connection.
     with socket.socket() as closed_port:
         closed_port.bind(("127.0.0.1", 0))
         host, port = closed_port.getsockname()

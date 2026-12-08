@@ -1,5 +1,4 @@
-"""The FastAPI app factory, which uvicorn calls with ``--factory``
-(docs/architecture.md#runtime-processes)."""
+"""The FastAPI app factory, called by uvicorn with ``--factory``."""
 
 from collections.abc import AsyncGenerator, Callable, Iterable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
@@ -38,16 +37,13 @@ from src.db.uow import UnitOfWork
 from src.logging import log_as_json
 
 TITLE = "Portfolio Ledger"
-# FastAPI's default, where /docs loads the schema from.
 OPENAPI_URL = "/openapi.json"
 
 
 def create_app(
     settings: ApiSettings | None = None, clock: Clock | None = None
 ) -> FastAPI:
-    """Build the API. Uvicorn passes no arguments, so the settings come from the
-    environment, the time from the system clock, and the API's own events, such
-    as a refused token, go to stdout as JSON."""
+    """Without arguments, as uvicorn calls it, read the environment and log JSON."""
     if settings is None:
         log_as_json()
         settings = ApiSettings()
@@ -64,18 +60,12 @@ def create_app(
     app = FastAPI(
         title=TITLE,
         version=__version__,
-        # Behind a proxy that serves the API under a prefix, Try it out in /docs
-        # sends each request, and its token, under that prefix too. Without
-        # servers, OpenAPI's default is the root of the host.
+        # Behind a prefixing proxy, Try it out must send requests under the prefix.
         servers=[{"url": settings.public_path}] if settings.public_path else None,
-        # /docs and its OAuth2 redirect page are served below, each with a
-        # content policy of its own. ReDoc would need a looser policy.
         docs_url=None,
         redoc_url=None,
         swagger_ui_oauth2_redirect_url=None,
-        # A path with an extra trailing slash gets 404, not a redirect. Behind a
-        # proxy that ends TLS, the redirect would name http://, and a client
-        # that follows it would send its access token unencrypted.
+        # Behind a TLS-ending proxy a redirect would name http:// and leak the token.
         redirect_slashes=False,
         lifespan=disposing(engine),
         middleware=middleware(settings),
@@ -112,16 +102,8 @@ def create_app(
 def api_v1_router(
     current_user: CurrentUserDependency, features: Iterable[APIRouter]
 ) -> APIRouter:
-    """The ``/api/v1`` routes of ``features``.
-
-    Each route authenticates its caller, then refuses an ``owner_id`` in the
-    query string, and only then are the query string and the body validated. So a
-    request without a token gets ``401`` even if it names an owner. FastAPI reads
-    and decodes a body before any dependency, though: a body that isn't valid
-    JSON gets ``422`` without a token too (docs/security.md#owner-override).
-    FastAPI calls ``current_user`` once per request, and the route that declares
-    it gets the same user.
-    """
+    """Authenticate, then refuse ``owner_id``, then validate, so an unauthenticated
+    request gets 401 even if it names an owner (docs/security.md#owner-override)."""
     router = APIRouter(
         dependencies=[Depends(current_user), Depends(reject_owner_override)],
         responses=error_responses(HTTPStatus.UNPROCESSABLE_CONTENT),
@@ -146,9 +128,7 @@ def access_token_validator(oidc: OidcSettings, clock: Clock) -> AccessTokenValid
 
 
 def middleware(settings: ApiSettings) -> list[Middleware]:
-    """The first runs first. The request ID comes first, so the line that logs an
-    unhandled exception carries it, and the security headers next, so the 500
-    that answers it carries them too."""
+    """Outermost first, so the unhandled-error 500 gets a request ID and headers."""
     stack = [
         Middleware(assign_request_id),
         Middleware(security_headers, over_https=not settings.local_http_mode),
@@ -162,7 +142,6 @@ def middleware(settings: ApiSettings) -> list[Middleware]:
 def disposing(
     engine: AsyncEngine,
 ) -> Callable[[FastAPI], AbstractAsyncContextManager[None]]:
-    """A lifespan that closes ``engine``'s connections when the app shuts down."""
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncGenerator[None]:

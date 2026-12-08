@@ -1,5 +1,4 @@
-"""Every error uses one envelope (docs/api.md#errors): invalid requests, unknown
-routes, wrong methods and unhandled exceptions."""
+"""Every error uses one envelope."""
 
 import io
 import json
@@ -16,7 +15,6 @@ from src.api.app import create_app
 from src.config import ApiSettings
 from src.logging import JsonFormatter
 
-# Stands for text from an owner's document, which no log may show.
 STATEMENT_LINE = "31.10.2026 | Interest credited | 20.00 | GEL"
 
 
@@ -34,7 +32,6 @@ class Order(BaseModel):
 
 @pytest.fixture
 def client(api_settings: ApiSettings) -> Iterator[TestClient]:
-    """The app, plus probe routes: one validates a body, one fails."""
     app = create_app(api_settings)
 
     @app.post("/probe/orders")
@@ -45,16 +42,13 @@ def client(api_settings: ApiSettings) -> Iterator[TestClient]:
     def fail(order: Order) -> None:
         raise RuntimeError(f"cannot book {order.lots[0].quantity}")
 
-    # TestClient re-raises any exception that escapes the app, so a test that
-    # gets a 500 response proves the app answered the exception itself.
+    # TestClient re-raises escaped exceptions, so a 500 proves the app answered.
     with TestClient(app) as client:
         yield client
 
 
 @contextmanager
 def json_log_lines() -> Generator[io.StringIO]:
-    """The lines the service's loggers write, formatted as they are logged, while
-    the request is still being served."""
     lines = io.StringIO()
     handler = logging.StreamHandler(lines)
     handler.setFormatter(JsonFormatter())
@@ -144,5 +138,4 @@ def test_unhandled_exception_is_logged_without_the_request_body(
         "reason": "internal_server_error",
         "exception": "RuntimeError",
     }
-    # caplog.text holds every message and any traceback, which would quote it.
     assert STATEMENT_LINE not in caplog.text

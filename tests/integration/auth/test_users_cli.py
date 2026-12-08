@@ -1,9 +1,4 @@
-"""``portfolio-ledger users``: disable and link run as ``portled_api``, list as
-``portled_migrator``, against real PostgreSQL (docs/operations.md#managing-users).
-
-People and their credentials live in the identity provider. These commands act
-on the local users that identities sign in as.
-"""
+"""``portfolio-ledger users`` against real PostgreSQL."""
 
 import asyncio
 from datetime import datetime
@@ -28,8 +23,6 @@ ROLES = frozenset({"portled-user"})
 
 
 def cli_env(worker_database: WorkerDatabase, role: str) -> dict[str, str]:
-    """The variables the CLI reads in a container that signs in as ``role``,
-    aimed at this worker's database and the provider at ``ISSUER``."""
     database = worker_database.settings_for(role)
     return {
         "PORTLED_DATABASE__DRIVER": database.driver,
@@ -44,19 +37,16 @@ def cli_env(worker_database: WorkerDatabase, role: str) -> dict[str, str]:
 
 @pytest.fixture
 def api_env(worker_database: WorkerDatabase) -> dict[str, str]:
-    """As in the ``api`` container."""
     return cli_env(worker_database, "portled_api")
 
 
 @pytest.fixture
 def migrator_env(worker_database: WorkerDatabase) -> dict[str, str]:
-    """As in the ``migrate`` container."""
     return cli_env(worker_database, "portled_migrator")
 
 
 async def run(env: dict[str, str], *args: str) -> Result:
-    """Run the command in a thread of its own, where it starts its own event loop
-    as it does for an administrator."""
+    """In its own thread, where it starts its own event loop."""
     return await asyncio.to_thread(CliRunner().invoke, app, ["users", *args], env=env)
 
 
@@ -154,8 +144,6 @@ async def test_disable_of_an_unknown_identity_fails(api_env: dict[str, str]) -> 
 async def test_link_makes_another_identity_sign_in_as_an_existing_user(
     api_env: dict[str, str], api_uow: UnitOfWork
 ) -> None:
-    """As when an identity was deleted from the provider and made again, and
-    its owner's data must stay theirs (docs/operations.md#linking-an-identity)."""
     old_subject, new = new_subject(), new_subject()
     owner = await user_for(api_uow, identity(old_subject))
 
@@ -164,7 +152,6 @@ async def test_link_makes_another_identity_sign_in_as_an_existing_user(
     assert result.exit_code == 0, result.output
     assert result.output == f"Linked user {owner} to {new}.\n"
     assert await user_for(api_uow, identity(new)) == owner
-    # The old identity no longer reaches the data: it would get a user of its own.
     assert await user_for(api_uow, identity(old_subject)) != owner
 
 
@@ -196,7 +183,6 @@ async def test_link_of_an_unknown_user_fails(api_env: dict[str, str]) -> None:
 async def test_link_to_a_subject_no_token_could_carry_fails_and_keeps_the_identity(
     api_env: dict[str, str], api_uow: UnitOfWork, subject: str
 ) -> None:
-    """As when a shell variable holding the subject is empty."""
     kept = new_subject()
     owner = await user_for(api_uow, identity(kept))
 

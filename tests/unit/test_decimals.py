@@ -1,6 +1,4 @@
-"""Decimal strings, the wire format of money, quantities, prices and rates
-(docs/api.md#conventions): what is accepted, why the rest is refused, and how a
-value is written back."""
+"""Decimal strings: what is accepted, why the rest is refused, how it's written."""
 
 from decimal import Decimal
 
@@ -15,11 +13,8 @@ from src.common.decimals import (
     parse_decimal,
 )
 
-# NUMERIC(38,18): 20 digits before the point and 18 after it.
 LARGEST = "99999999999999999999.999999999999999999"
 
-# Decimal strings as the API writes them: no leading zeros, no plus sign and no
-# exponent, with up to 20 digits before the point and 18 after it.
 decimal_strings = st.tuples(
     st.sampled_from(["", "-"]),
     st.from_regex(r"0|[1-9][0-9]{0,19}", fullmatch=True),

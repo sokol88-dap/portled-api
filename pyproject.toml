@@ -5,7 +5,6 @@ description = "Portfolio Ledger service: a FastAPI API, a document-import worker
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
-# One supported minor version everywhere (ADR-0001).
 requires-python = ">=3.14,<3.15"
 dependencies = [
     "alembic==1.20.1",
@@ -20,8 +19,6 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# The database drivers. An install names the one it uses: an image holds only
-# the driver it was built with (docs/operations.md#database-driver).
 asyncpg = ["asyncpg==0.32.0"]
 psycopg = ["psycopg[binary]==3.3.9"]
 
@@ -31,7 +28,7 @@ document-import-worker = "src.worker.main:main"
 
 [dependency-groups]
 dev = [
-    # Its pytest plugin runs the async tests (docs/testing.md#async-tests).
+    # Its pytest plugin runs the async tests.
     "anyio==4.16.0",
     "coverage==7.18.0",
     "cryptography==51.0.0",
@@ -45,8 +42,7 @@ dev = [
     "python-multipart==0.0.34",
     "ruff==0.17.6",
     "testcontainers==4.15.0",
-    # Both drivers, so the tests can check each one. This project itself, so
-    # no pin: each extra pins its driver (AGENTS.md, Dependencies).
+    # This project with both drivers. Unpinned: each extra pins its driver.
     "portfolio-ledger[asyncpg,psycopg]",
 ]
 
@@ -55,11 +51,10 @@ requires = ["uv_build==0.13.10"]
 build-backend = "uv_build"
 
 [tool.uv]
-# Recorded in docs/operations.md#pinned-tool-versions.
 required-version = "==0.13.10"
 
 [tool.uv.build-backend]
-# The modules sit directly in src/, which is the import package (ADR-0014).
+# src/ itself is the import package (ADR-0014).
 module-root = ""
 module-name = "src"
 
@@ -71,43 +66,33 @@ src = [".", "tests"]
 extend-select = ["I", "B", "UP"]
 
 [tool.ruff.format]
-# Python blocks in the docs are compact design sketches, not code to format.
 exclude = ["*.md"]
 
 [tool.mypy]
 python_version = "3.14"
 strict = true
-# tests lets a test name a fixture's type from its conftest, such as
-# WorkerDatabase, even when mypy checks that one file, as an editor does.
+# A test can name a fixture's type from conftest, even when checked alone.
 mypy_path = "tests"
 
 [tool.pyright]
-# Pylance reads this table too, so the editor and `uv run --locked pyright`
-# report the same problems (docs/engineering-practices.md#type-annotations-pep-484-and-later).
 include = ["src", "tests"]
 typeCheckingMode = "strict"
 pythonVersion = "3.14"
 venvPath = "."
 venv = ".venv"
-# As mypy_path: a test can name a fixture's type from tests/conftest.py.
 extraPaths = ["tests"]
 
 [tool.coverage.run]
-# The application, not the tests. Branches count as well as lines.
 source = ["src"]
 branch = true
-# The test database is migrated by `alembic upgrade` in a child process, and
-# some CLI tests run one too, so child Python processes are measured as well.
+# Migrations and some CLI tests run in child processes.
 patch = ["subprocess"]
 
 [tool.coverage.report]
-# The total in CI's job summary, such as 91.4.
 precision = 1
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-# anyio's plugin runs every async test, on the loop of the anyio_backend fixture
-# (docs/testing.md#async-tests).
 anyio_mode = "auto"
 addopts = "-m 'not smoke'"
 strict = true

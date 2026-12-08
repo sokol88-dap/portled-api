@@ -1,12 +1,7 @@
-"""Two changes of one account at once (docs/api.md#deposit-terms).
+"""Two changes of one account at once, interleaved exactly rather than raced.
 
-A change locks the account, then reads it. One that waits for another's lock
-therefore reads what that one committed, and answers with it. The tests' day is
-1 December 2026.
-
-The interleaving is placed exactly, not raced (docs/testing.md#concurrency-tests):
-the first change stops right after it writes its terms, while it holds the
-account's lock, until the second one waits for that lock. Then it commits.
+The first change pauses after writing its terms, holding the account's lock,
+until the second waits for that lock. The tests' day is 1 December 2026.
 """
 
 import asyncio
@@ -41,13 +36,10 @@ TERMS = schemas.AccountChanges.model_validate(
     }
 )
 RENAME = schemas.AccountChanges.model_validate({"label": "Deposit 41"})
-# A transaction of this test's database that waits for a lock. Each statement
-# runs in a transaction of its own, so each one reads the activity afresh.
 WAITING_FOR_A_LOCK = text(
     "SELECT count(*) FROM pg_stat_activity"
     " WHERE datname = current_database() AND wait_event_type = 'Lock'"
 )
-# Seconds to wait for the second change to queue for the lock.
 QUEUE_LIMIT = 10
 
 
@@ -70,12 +62,8 @@ async def open_deposit(uow: UnitOfWork, owner: OwnerId) -> Account:
 def after_the_terms_are_written(
     engine: AsyncEngine, action: Callable[[], Awaitable[None]]
 ) -> Generator[None]:
-    """Run ``action`` once, as soon as a statement on ``engine`` has written a
-    version of deposit terms, before the transaction that sent it goes on.
-
-    An event handler is synchronous. ``await_`` holds the transaction where it
-    is until ``action`` is done, and the event loop runs other tasks meanwhile.
-    """
+    """Run ``action`` once after a statement writes deposit terms. ``await_`` holds
+    the transaction meanwhile."""
     ran = False
 
     def run_once(
@@ -91,7 +79,6 @@ def after_the_terms_are_written(
             ran = True
             await_(action())
 
-    # An async engine's events are those of the sync engine it wraps.
     event.listen(engine.sync_engine, "after_cursor_execute", run_once)
     try:
         yield
@@ -100,8 +87,6 @@ def after_the_terms_are_written(
 
 
 async def until_a_transaction_waits_for_a_lock(engine: AsyncEngine) -> None:
-    """Return once a transaction of this database waits for a lock. Each check
-    asks PostgreSQL again, without sleeping in between."""
     deadline = time.monotonic() + QUEUE_LIMIT
     async with engine.connect() as connection:
         live = await connection.execution_options(isolation_level="AUTOCOMMIT")

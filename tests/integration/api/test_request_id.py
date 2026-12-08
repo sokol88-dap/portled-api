@@ -1,5 +1,4 @@
-"""Each request gets its own ID, which every log line written while serving it
-carries (docs/operations.md#observability)."""
+"""Each request gets its own ID, which its log lines carry."""
 
 from collections.abc import Iterator
 from uuid import UUID
@@ -14,7 +13,6 @@ from src.logging import REQUEST_ID
 
 @pytest.fixture
 def client(api_settings: ApiSettings) -> Iterator[TestClient]:
-    """The app, plus a probe route that returns the request ID it sees."""
     app = create_app(api_settings)
 
     @app.get("/probe/request-id")

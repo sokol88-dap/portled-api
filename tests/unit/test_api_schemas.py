@@ -1,5 +1,4 @@
-"""The building blocks of request and response models (docs/api.md#conventions):
-the base request model, decimal strings and business dates."""
+"""The building blocks of request and response models."""
 
 import json
 import re
@@ -31,12 +30,9 @@ class Terms(RequestModel):
     rate: RateStr
 
 
-# NUMERIC(38,18): 20 digits before the point and 18 after it.
 LARGEST = "99999999999999999999.999999999999999999"
-# What OpenAPI publishes, and a client may check before it sends a decimal.
 PUBLISHED_PATTERN: str = TypeAdapter(DecimalStr).json_schema()["pattern"]
 
-# Decimal strings as the API writes them (see tests/unit/test_decimals.py).
 decimal_strings = st.tuples(
     st.sampled_from(["", "-"]),
     st.from_regex(r"0|[1-9][0-9]{0,19}", fullmatch=True),
@@ -48,8 +44,6 @@ def digits(count: int) -> st.SearchStrategy[str]:
     return st.text("0123456789", min_size=count, max_size=count)
 
 
-# Plain decimal strings of every length up to a few digits past each limit,
-# leading zeros included.
 plain_decimal_strings = st.tuples(
     st.sampled_from(["", "-"]),
     st.integers(1, 24).flatmap(digits),
@@ -58,7 +52,6 @@ plain_decimal_strings = st.tuples(
 
 
 def reasons(invalid: pytest.ExceptionInfo[ValidationError]) -> list[tuple[str, ...]]:
-    """Each error's location and type, the reason the API reports."""
     return [
         (*map(str, error["loc"]), error["type"]) for error in invalid.value.errors()
     ]

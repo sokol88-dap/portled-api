@@ -1,5 +1,4 @@
-"""``enable_owner_rls`` refuses a table it can't isolate, before it runs any DDL
-(docs/data-model.md#migration-conventions)."""
+"""``enable_owner_rls`` refuses a table it can't isolate, before any DDL."""
 
 import re
 

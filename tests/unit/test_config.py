@@ -1,5 +1,4 @@
-"""Settings: one class per process, made of groups, reading the variables in
-docs/operations.md#environment-variables."""
+"""Settings: one class per process, made of groups."""
 
 from collections.abc import Mapping
 
@@ -34,8 +33,6 @@ OIDC_VARIABLES = [
     "PORTLED_OIDC__HTTP_TIMEOUT_SECONDS",
     "PORTLED_OIDC__SWAGGER_CLIENT_ID",
 ]
-# The variables each process reads, as docs/operations.md#environment-variables
-# lists them.
 DOCUMENTED_VARIABLES: dict[type[ProcessSettings], list[str]] = {
     MigrationSettings: DATABASE_VARIABLES,
     CliSettings: [*DATABASE_VARIABLES, *OIDC_VARIABLES],
@@ -53,16 +50,12 @@ PROCESSES_WITH_A_DATABASE: list[type[ProcessWithADatabase]] = [
     CliSettings,
     ApiSettings,
 ]
-# Settings that must be positive: zero would turn the key cache or the timeout
-# into nonsense.
 POSITIVE_VARIABLES = [
     "PORTLED_OIDC__JWKS_CACHE_SECONDS",
     "PORTLED_OIDC__HTTP_TIMEOUT_SECONDS",
 ]
 NOT_A_REAL_SECRET = "not-a-real-secret"
 ISSUER = "https://auth.portled.example/realms/portled"
-# What Compose gives a process: the user and the password of its role, and the
-# identity provider's issuer, which the migrator ignores.
 ROLE = {
     "PORTLED_DATABASE__USER": "portled_api",
     "PORTLED_DATABASE__PASSWORD": NOT_A_REAL_SECRET,
@@ -72,7 +65,6 @@ ROLE = {
 
 @pytest.fixture(autouse=True)
 def empty_environment(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Keep the developer's own environment out of these tests."""
     for variables in DOCUMENTED_VARIABLES.values():
         for variable in variables:
             monkeypatch.delenv(variable, raising=False)
@@ -86,7 +78,6 @@ def set_environment(
 
 
 def variables_read_by(settings_class: type[ProcessSettings]) -> list[str]:
-    """The environment variables a settings class reads, with its groups expanded."""
     variables: list[str] = []
     for name, field in settings_class.model_fields.items():
         group = field.annotation
@@ -200,9 +191,7 @@ def test_a_group_variable_leaves_the_rest_of_its_group_at_the_defaults(
 
 @pytest.mark.parametrize("settings_class", DOCUMENTED_VARIABLES)
 def test_related_settings_form_a_group(settings_class: type[ProcessSettings]) -> None:
-    """Settings of one concern share a group, not a prefix of flat names
-    (docs/decisions/0016-settings-groups.md). Two flat fields that start with
-    the same word are such a family."""
+    """Two flat fields that start with the same word should be a group (ADR-0016)."""
     flat_fields = [
         name
         for name, field in settings_class.model_fields.items()
@@ -255,8 +244,6 @@ def test_empty_password_counts_as_not_given(
 def test_settings_error_never_shows_the_password(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Without its user, the group is invalid. Pydantic would quote the values
-    # it was given, the password among them.
     monkeypatch.setenv("PORTLED_DATABASE__PASSWORD", NOT_A_REAL_SECRET)
 
     with pytest.raises(ValidationError) as error:
@@ -344,7 +331,6 @@ def test_a_process_without_an_issuer_stops_at_start(
     set_environment(monkeypatch, ROLE)
     monkeypatch.delenv("PORTLED_OIDC__ISSUER")
 
-    # Without its one required field, the whole group is missing.
     with pytest.raises(ValidationError, match="oidc"):
         settings_class()
 
@@ -396,8 +382,7 @@ def test_discovery_defaults_to_the_issuers_own_document(
 def test_discovery_can_be_read_from_a_private_address(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Inside Compose the API reaches the provider by its service name, while
-    tokens and browsers name the public issuer (docs/operations.md#identity-provider)."""
+    """In Compose, the API reaches the provider by its service name."""
     url = "http://keycloak:8080/realms/portled/.well-known/openid-configuration"
     set_environment(monkeypatch, {**ROLE, "PORTLED_OIDC__DISCOVERY_URL": url})
 
@@ -430,7 +415,6 @@ def test_the_allowed_algorithms_are_read_as_a_json_list(
 def test_only_asymmetric_algorithms_are_allowed(
     monkeypatch: pytest.MonkeyPatch, algorithms: str
 ) -> None:
-    """A symmetric algorithm would need a secret shared with the provider."""
     set_environment(monkeypatch, {**ROLE, "PORTLED_OIDC__ALGORITHMS": algorithms})
 
     with pytest.raises(ValidationError, match="oidc.algorithms"):
@@ -443,7 +427,6 @@ def test_a_cache_lifetime_or_timeout_that_is_not_positive_stops_the_api_at_start
     monkeypatch: pytest.MonkeyPatch, variable: str, value: str
 ) -> None:
     set_environment(monkeypatch, {**ROLE, variable: value})
-    # Pydantic names a field of a group as group.field.
     field_path = variable.removeprefix("PORTLED_").lower().replace("__", ".")
 
     with pytest.raises(ValidationError, match=field_path):
@@ -505,8 +488,7 @@ def test_the_user_clients_are_read_as_a_json_list(
 def test_a_public_url_with_a_trailing_slash_stops_the_api_at_start(
     monkeypatch: pytest.MonkeyPatch, public_url: str
 ) -> None:
-    """The realm registers <it>/docs/oauth2-redirect, and Keycloak matches the
-    callback exactly, so a slash would leave the documentation unable to sign in."""
+    """Keycloak matches the docs callback exactly, so a slash would break sign-in."""
     set_environment(monkeypatch, {**ROLE, "PORTLED_PUBLIC_URL": public_url})
 
     with pytest.raises(ValidationError, match="public_url"):
@@ -541,9 +523,7 @@ def test_a_public_url_with_a_trailing_slash_stops_the_api_at_start(
 def test_a_public_url_whose_path_is_not_a_plain_prefix_stops_the_api_at_start(
     monkeypatch: pytest.MonkeyPatch, public_url: str
 ) -> None:
-    """The path goes, as it is, into the OpenAPI document's server, which /docs
-    sends each request and its token to. ``//elsewhere.example/ledger`` there
-    would name another host."""
+    """``//elsewhere.example/ledger`` in the OpenAPI server would name another host."""
     set_environment(monkeypatch, {**ROLE, "PORTLED_PUBLIC_URL": public_url})
 
     with pytest.raises(ValidationError, match="public_url"):

@@ -1,8 +1,4 @@
-"""Validating an access token locally (docs/security.md#access-tokens).
-
-The keys come from the stand-in provider's documents, handed over without a
-network. tests/integration/auth/test_jwks_over_http.py fetches them over HTTP.
-"""
+"""Validating an access token locally, with documents handed over without HTTP."""
 
 import base64
 import dataclasses
@@ -31,8 +27,6 @@ CACHE_LIFETIME = timedelta(minutes=5)
 
 
 def documents_of(provider: IdentityProvider) -> FetchJson:
-    """The provider's discovery document and JWKS, by URL, as a fetch would get
-    them. Each URL asked for is recorded in ``provider.requests``."""
 
     def fetch(url: str, _timeout: float) -> object:
         provider.requests.append(url)
@@ -75,7 +69,6 @@ def validator(provider: IdentityProvider, clock: FixedClock) -> AccessTokenValid
 
 
 def rejection(validator: AccessTokenValidator, token: str) -> str:
-    """Why ``validator`` rejects ``token``."""
     with pytest.raises(InvalidAccessToken) as rejected:
         validator.validate(token)
     return rejected.value.reason
@@ -83,9 +76,6 @@ def rejection(validator: AccessTokenValidator, token: str) -> str:
 
 def now() -> int:
     return int(time.time())
-
-
-# Valid tokens
 
 
 def test_a_valid_token_gives_its_issuer_subject_and_roles(
@@ -165,9 +155,6 @@ def test_a_token_just_past_its_expiry_passes_within_the_clock_skew(
     assert validator.validate(token).issuer == provider.issuer
 
 
-# Signatures, keys and algorithms
-
-
 def test_a_token_signed_by_another_key_under_a_published_key_id_is_rejected(
     validator: AccessTokenValidator,
     provider: IdentityProvider,
@@ -215,8 +202,7 @@ def test_a_token_without_a_key_id_is_rejected(
 def test_hmac_signed_with_the_public_key_is_rejected(
     validator: AccessTokenValidator, provider: IdentityProvider
 ) -> None:
-    """The algorithm-confusion attack: HS256 with the published RSA key as the
-    shared secret."""
+    """Algorithm confusion: HS256 keyed with the published RSA key."""
     public_key = provider.signing_key.private_key.public_key().public_bytes(
         Encoding.PEM, PublicFormat.SubjectPublicKeyInfo
     )
@@ -255,8 +241,7 @@ def test_an_algorithm_that_is_not_allowed_is_rejected(
 def test_an_allowed_algorithm_that_the_key_is_not_for_is_rejected(
     provider: IdentityProvider, clock: FixedClock
 ) -> None:
-    """The key's own algorithm decides, not the token's header: an RS256 key
-    never verifies an RS384 signature, even when both are allowed."""
+    """The key's own algorithm decides, not the token's header."""
     validator = validator_for(provider, clock, ["RS256", "RS384"])
     token = jwt.encode(
         _claims(provider.access_token()),
@@ -274,8 +259,6 @@ def test_an_allowed_algorithm_that_the_key_is_not_for_is_rejected(
 def test_an_algorithm_that_is_not_a_string_is_rejected_not_a_crash(
     validator: AccessTokenValidator, provider: IdentityProvider, algorithm: object
 ) -> None:
-    """An unhashable value must not reach the allow-list as a TypeError: the
-    client gets 401, never 500."""
     header = {"typ": "at+jwt", "alg": algorithm, "kid": provider.signing_key.key_id}
     token = f"{_encode(header)}.{_encode(_claims(provider.access_token()))}.c2ln"
 
@@ -286,15 +269,9 @@ def test_an_algorithm_that_is_not_a_string_is_rejected_not_a_crash(
 def test_an_unknown_critical_header_is_rejected(
     validator: AccessTokenValidator, provider: IdentityProvider
 ) -> None:
-    """RFC 7515 section 4.1.11: a token whose header marks an extension the API
-    doesn't know as critical is refused."""
     token = provider.access_token(headers={"crit": ["x-unknown"], "x-unknown": 1})
 
-    # PyJWT refuses it while reading the header, before any key is chosen.
     assert rejection(validator, token) == "malformed"
-
-
-# Claims
 
 
 def test_an_expired_token_is_rejected(
@@ -382,9 +359,6 @@ def test_roles_that_are_not_a_list_of_names_are_rejected(
     assert rejection(validator, token) == "invalid_roles"
 
 
-# Token types
-
-
 @pytest.mark.parametrize(
     "token_type",
     [None, "JWT", "ID", "Bearer", "dpop+jwt"],
@@ -401,7 +375,6 @@ def test_a_jwt_that_is_not_an_access_token_is_rejected(
 def test_an_id_token_is_rejected(
     validator: AccessTokenValidator, provider: IdentityProvider
 ) -> None:
-    """An ID token as the realm issues one: for the client, not the API."""
     id_token = provider.access_token(
         headers={"typ": "JWT"},
         claims={"aud": "portled-swagger", "typ": "ID", "nonce": "n-0S6_WzA2Mj"},

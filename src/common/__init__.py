@@ -1,2 +1,1 @@
-"""Pure building blocks that every feature shares
-(docs/architecture.md#source-layout)."""
+"""Pure building blocks every feature shares."""

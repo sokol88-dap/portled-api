@@ -1,10 +1,7 @@
-"""A15, build and startup: the Compose stack, built from the real image
-(docs/testing.md#acceptance-matrix).
+"""A15: the Compose stack, built from the real image. Start it, then run::
 
-Start the stack, then point the test at it::
-
-    docker compose up --build -d
-    PORTLED_SMOKE_BASE_URL=http://127.0.0.1:8000 uv run --locked pytest -m smoke tests/smoke
+docker compose up --build -d
+PORTLED_SMOKE_BASE_URL=http://127.0.0.1:8000 uv run --locked pytest -m smoke tests/smoke
 """
 
 import os
@@ -17,7 +14,6 @@ pytestmark = pytest.mark.smoke
 
 @pytest.fixture
 def base_url() -> str:
-    """The running stack under test (docs/testing.md#markers)."""
     url = os.environ.get("PORTLED_SMOKE_BASE_URL")
     if not url:
         pytest.fail("PORTLED_SMOKE_BASE_URL must point at a running stack")

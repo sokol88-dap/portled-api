@@ -1,9 +1,4 @@
-"""Who a request comes from: the Bearer access token, checked locally, then the
-role and the local user (docs/security.md#identity-and-access).
-
-``GET /api/v1/auth/me`` is the protected resource. Every financial endpoint uses
-the same dependency.
-"""
+"""Who a request comes from: the access token, then the role and the local user."""
 
 from typing import TYPE_CHECKING
 from uuid import UUID
@@ -24,7 +19,6 @@ INVALID_TOKEN = (401, "invalid_token", 'Bearer error="invalid_token"')
 
 
 def refusal(response: httpx2.Response) -> tuple[int, str, str | None]:
-    """The status, the reason and the ``WWW-Authenticate`` challenge."""
     return (
         response.status_code,
         response.json()["error"]["reason"],
@@ -49,7 +43,6 @@ def test_a_valid_token_reaches_the_identitys_user(
     assert response.status_code == 200
     me = response.json()
     assert (me["issuer"], me["subject"]) == (identity_provider.issuer, "alice-subject")
-    # Who is signed in depends on the token, so no cache may keep the answer.
     assert response.headers["cache-control"] == "no-store"
 
 
@@ -141,8 +134,6 @@ async def test_an_identity_without_the_portled_role_gets_403_and_provisions_no_o
     api_uow: UnitOfWork,
     roles: list[str],
 ) -> None:
-    """A valid token alone never opens Portled, and no administrator role stands
-    in for the one Portled requires."""
     response = client.get(
         ME, headers=identity_provider.bearer("roleless-subject", roles=roles)
     )
@@ -168,8 +159,6 @@ async def test_a_service_never_becomes_a_user_even_with_the_portled_role(
     api_uow: UnitOfWork,
     client_claims: dict[str, object],
 ) -> None:
-    """Machine-to-machine tokens come from a client that doesn't act for a
-    person, so they never reach or provision a user, whatever their roles."""
     token = identity_provider.access_token("service-subject", claims=client_claims)
 
     response = client.get(ME, headers=with_token(token))
@@ -230,7 +219,6 @@ async def test_a_disabled_users_refusal_is_logged_with_its_reason(
     api_uow: UnitOfWork,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """So an operator can see that ``users disable`` took effect."""
     token = identity_provider.access_token("boris-subject")
     owner = OwnerId(UUID(client.get(ME, headers=with_token(token)).json()["id"]))
     async with api_uow.owner_transaction(owner) as session:
@@ -265,7 +253,6 @@ def test_each_refusal_is_logged_with_its_reason_and_never_the_token(
     identity_provider: IdentityProvider,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """The reasons operators troubleshoot with (docs/operations.md#troubleshooting-sign-in)."""
     expired = identity_provider.access_token(claims={"exp": 1_700_000_000})
     service = identity_provider.access_token(claims={"azp": "nightly-export"})
     roleless = identity_provider.access_token(roles=[])

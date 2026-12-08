@@ -1,5 +1,4 @@
-"""The identity of a request: its Bearer access token, validated locally, and the
-local user it maps to (docs/security.md#identity-and-access)."""
+"""The request's caller: its Bearer access token and the local user it maps to."""
 
 import logging
 from collections.abc import Awaitable, Callable, Collection
@@ -24,15 +23,11 @@ from src.db.uow import UnitOfWork
 
 logger = logging.getLogger(__name__)
 
-# A 401 names the scheme that could succeed (RFC 6750 section 3).
 BEARER_CHALLENGE = {"WWW-Authenticate": "Bearer"}
 INVALID_TOKEN_CHALLENGE = {"WWW-Authenticate": 'Bearer error="invalid_token"'}
-# RFC 6750 section 3.1: the token is valid, but grants too little.
 INSUFFICIENT_SCOPE_CHALLENGE = {"WWW-Authenticate": 'Bearer error="insufficient_scope"'}
-# The signing keys are asked for again no sooner than this.
 _RETRY_AFTER = {"Retry-After": str(int(MIN_REFRESH_INTERVAL.total_seconds()))}
 
-# The dependency that every route with a caller declares.
 type CurrentUserDependency = Callable[[Request], Awaitable[CurrentUser]]
 
 
@@ -42,22 +37,14 @@ def current_user_dependency(
     required_role: str,
     user_clients: Collection[str],
 ) -> CurrentUserDependency:
-    """A dependency that returns the request's ``CurrentUser``, or refuses it.
+    """Refuse with 401, 503 or 403, in that order, or return the ``CurrentUser``.
 
-    Each check comes after the one before it passed:
-    - ``401``: no Bearer token, or one that isn't a valid access token for this API
-    - ``503``: no trusted signing key can decide
-    - ``403``: the token wasn't issued to one of ``user_clients``, so it doesn't
-      act for a person; or the identity lacks ``required_role``; or its local
-      user is disabled
-
-    No user is provisioned before the first two ``403`` checks pass, so a
-    service's identity never becomes a user (docs/security.md#local-users).
+    A user is provisioned only after the client and role checks, so a service's
+    identity never becomes one.
     """
 
     async def current_user(request: Request) -> CurrentUser:
-        # Validating a token can wait for the provider's keys over the network,
-        # so it runs in the thread pool, off the event loop.
+        # Validation may fetch the provider's keys over the network.
         identity = await run_in_threadpool(authenticated_identity, request, validator)
         if identity.client_id not in user_clients:
             raise access_denied("not_a_user_client")
@@ -76,8 +63,6 @@ def current_user_dependency(
 
 
 def access_denied(reason: str) -> ApiError:
-    """403 ``access_denied`` for a valid token that may not use Portled. The
-    client learns no more; ``reason`` goes to the log."""
     logger.info("auth.access_denied", extra={"reason": reason})
     return ApiError(
         HTTPStatus.FORBIDDEN,
@@ -90,11 +75,7 @@ def access_denied(reason: str) -> ApiError:
 def authenticated_identity(
     request: Request, validator: AccessTokenValidator
 ) -> AuthenticatedIdentity:
-    """The identity of ``Authorization: Bearer <access token>``.
-
-    The header is read from the request, not declared as a parameter: OpenAPI
-    describes it through the security schemes.
-    """
+    """Read the header directly: OpenAPI describes it by the security schemes."""
     authorization = request.headers.get("authorization")
     if authorization is None:
         raise ApiError(

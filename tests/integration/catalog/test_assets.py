@@ -1,6 +1,4 @@
-"""An owner's assets over HTTP: one asset per real security, found by its
-identifiers, and kept apart from every other owner's
-(docs/api.md#catalog-and-settings)."""
+"""An owner's assets over HTTP: one asset per security, found by identifier."""
 
 import secrets
 import threading
@@ -16,7 +14,6 @@ if TYPE_CHECKING:
     from conftest import IdentityProvider
 
 ASSETS = "/api/v1/assets"
-# Synthetic ISINs with valid check digits.
 ISIN = "XS0000000017"
 OTHER_ISIN = "XS0000000025"
 SHARE = {
@@ -37,7 +34,6 @@ TOKEN = {
 
 
 def tickers(count: int) -> list[dict[str, str]]:
-    """``count`` distinct tickers on one exchange."""
     return [
         {"scheme": "ticker", "value": f"T{number}", "exchange": "EXCHANGE E"}
         for number in range(count)
@@ -56,7 +52,6 @@ def invalid_fields(response: httpx2.Response) -> tuple[int, list[dict[str, str]]
 
 
 def conflict(response: httpx2.Response) -> tuple[int, str, object]:
-    """The status, the reason and the asset that already has the identifier."""
     error = response.json()["error"]
     return response.status_code, error["reason"], error.get("asset_id")
 
@@ -79,8 +74,6 @@ def alices_share(client: TestClient, alice: dict[str, str]) -> dict[str, object]
 def test_alice_gets_one_asset_for_the_same_isin_at_two_brokers(
     client: TestClient, alice: dict[str, str]
 ) -> None:
-    """Broker B's statement writes the ISIN in upper case, Broker C's in lower
-    case. Both lead to the one asset."""
     at_broker_b = {
         "class": "security",
         "name": "Share S",
@@ -362,8 +355,6 @@ def test_the_list_searches_by_class_name_and_identifier(
 def test_a_search_compares_a_case_sensitive_address_in_its_own_case(
     client: TestClient, alice: dict[str, str]
 ) -> None:
-    """A base58 address keeps its case, so ``Abcd`` and ``ABCD`` are two tokens,
-    though a ticker search for either would find ``ABCD``."""
     tokens = {
         address: created(
             client.post(
@@ -389,8 +380,7 @@ def test_a_search_compares_a_case_sensitive_address_in_its_own_case(
 def test_identifiers_as_long_as_allowed_are_registered(
     client: TestClient, alice: dict[str, str]
 ) -> None:
-    """Every part of an identifier at its longest, in characters of four bytes
-    that don't compress, still fits the unique index."""
+    """Four-byte characters at every part's limit still fit the unique index."""
     longest = [
         "".join(chr(0x10000 + secrets.randbelow(0x10000)) for _ in range(128))
         for _ in range(2)
@@ -411,8 +401,7 @@ def test_identifiers_as_long_as_allowed_are_registered(
 def test_a_ticker_as_long_as_allowed_once_in_upper_case_is_registered(
     client: TestClient, alice: dict[str, str]
 ) -> None:
-    """Upper case makes each sharp s two letters, so 64 of them are the longest
-    such ticker."""
+    """Upper case makes each sharp s two letters."""
     ticker = {"scheme": "ticker", "value": "\u00df" * 64, "exchange": "E"}
     body = {"class": "security", "name": "Share L", "identifiers": [ticker]}
 
@@ -707,8 +696,6 @@ def test_an_asset_that_does_not_exist_gets_404(
 def register_at_once(
     live_server: str, headers: dict[str, str]
 ) -> list[tuple[int, str | None]]:
-    """The status and the asset ID of ``RACERS`` registrations of ``SHARE``, sent
-    at once. A 409 names the asset that has the identifier."""
     barrier = threading.Barrier(RACERS)
     answers: list[tuple[int, str | None]] = []
 
@@ -734,7 +721,6 @@ def test_concurrent_registrations_of_one_identifier_make_one_asset(
 ) -> None:
     for attempt in range(RACES):
         headers = identity_provider.bearer(f"racer-{attempt}")
-        # The user exists before the race, which is about the asset alone.
         httpx2.get(f"{live_server}/api/v1/auth/me", headers=headers)
 
         answers = register_at_once(live_server, headers)

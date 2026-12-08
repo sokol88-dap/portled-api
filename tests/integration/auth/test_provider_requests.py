@@ -1,11 +1,4 @@
-"""One request to the identity provider: only a ``200`` whose ``Content-Length``
-bytes all arrived counts, and the whole request, host lookup included, ends at
-its deadline, on one shared worker (docs/security.md#signing-keys).
-
-Each test serves exact bytes from a socket on loopback, so it can send what a
-real server would only send by mistake: a body cut short, a body without a
-frame, or bytes so slow that no single read times out.
-"""
+"""One request to the provider, served exact bytes from a socket on loopback."""
 
 import json
 import socket
@@ -20,15 +13,12 @@ from src.auth.signing_keys import ProviderRequestFailed, fetch_json
 
 DOCUMENT = json.dumps({"issuer": "https://identity.example/realms/a"}).encode()
 TIMEOUT = 1
-# How much later than the deadline the request may end: thread scheduling only.
 SLACK = 1
 
 
 @contextmanager
 def raw_server(response: bytes, drip: float = 0) -> Generator[str]:
-    """Serve ``response`` to one connection, after reading its first bytes, then
-    close it. ``drip`` sends it one byte at a time, that many seconds apart.
-    Yields the server's address, ``127.0.0.1:<port>``."""
+    """Serve ``response`` once, ``drip`` seconds per byte. Yield ``host:port``."""
     listener = socket.create_server(("127.0.0.1", 0))
     port = listener.getsockname()[1]
 
@@ -70,7 +60,6 @@ def chunked(body: bytes) -> bytes:
 
 
 def failure(url: str) -> tuple[str, float]:
-    """Why fetching ``url`` fails, and how long it took."""
     started = time.monotonic()
     with pytest.raises(ProviderRequestFailed) as failed:
         fetch_json(url, TIMEOUT)
@@ -88,8 +77,7 @@ def test_a_whole_body_with_its_length_is_read() -> None:
     "body",
     [
         chunked(DOCUMENT[:10]) + chunked(DOCUMENT[10:]) + b"0\r\n\r\n",
-        # A padded size line, 0000001a, cut after its zeros: http.client would
-        # read it as the last chunk, and take the body for whole.
+        # A padded size line cut after its zeros, which reads as the last chunk.
         chunked(DOCUMENT) + b"0000",
         # The last chunk without the empty line that ends its trailer.
         chunked(DOCUMENT) + b"0\r\n",
@@ -97,8 +85,6 @@ def test_a_whole_body_with_its_length_is_read() -> None:
     ids=["whole", "cut-in-a-size-line", "cut-in-the-trailer"],
 )
 def test_a_chunked_body_is_refused_whole_or_cut(body: bytes) -> None:
-    """Its end can't be told from a cut with certainty, so only a declared
-    length is trusted."""
     response = http_response("200 OK\r\nTransfer-Encoding: chunked", body)
 
     with raw_server(response) as address:
@@ -106,8 +92,6 @@ def test_a_chunked_body_is_refused_whole_or_cut(body: bytes) -> None:
 
 
 def test_a_body_shorter_than_its_length_fails_even_if_it_parses() -> None:
-    """The connection closes early. What arrived is valid JSON, but not the
-    whole document."""
     response = http_response(
         f"200 OK\r\nContent-Length: {len(DOCUMENT) + 50}", DOCUMENT
     )
@@ -117,7 +101,6 @@ def test_a_body_shorter_than_its_length_fails_even_if_it_parses() -> None:
 
 
 def test_a_body_without_a_length_or_chunks_fails() -> None:
-    """It ends where the connection does, so a cut can't be told from its end."""
     response = http_response("200 OK\r\nConnection: close", DOCUMENT)
 
     with raw_server(response) as address:
@@ -148,7 +131,6 @@ def test_any_other_status_than_200_fails(head: str) -> None:
 
 
 def test_headers_sent_byte_by_byte_end_at_the_deadline() -> None:
-    """Every byte comes well within a socket's timeout; the headers never end."""
     response = http_response("200 OK\r\n" + "X-Padding: " + "a" * 200, DOCUMENT)
 
     with raw_server(response, drip=0.05) as address:
@@ -159,9 +141,7 @@ def test_headers_sent_byte_by_byte_end_at_the_deadline() -> None:
 
 
 def test_a_request_given_up_on_frees_the_worker_at_once() -> None:
-    """An HTTP/1.0 answer says it will close the connection, and http.client then
-    lets go of the socket. Giving up must still cut the body that is on its
-    way, or it would hold the shared worker until its last byte."""
+    """http.client lets go of an HTTP/1.0 socket, so giving up must still cut it."""
     slow = b"HTTP/1.0 200 OK\r\nContent-Length: 400\r\n\r\n" + b" " * 400
     fast = http_response(f"200 OK\r\nContent-Length: {len(DOCUMENT)}", DOCUMENT)
 
@@ -174,11 +154,7 @@ def test_a_request_given_up_on_frees_the_worker_at_once() -> None:
 
 
 def test_a_tls_handshake_sent_byte_by_byte_ends_by_the_deadline() -> None:
-    """A ServerHello announcing almost 16 KiB, sent a byte at a time. CPython
-    gives a handshake one deadline of its own, so the request fails with it or
-    with the caller's, whichever comes first, but never later."""
-    # A handshake record of 16 KiB, holding a ServerHello of 16 KiB less its
-    # 4-byte header, then its first bytes.
+    """CPython's handshake deadline or the caller's ends it, whichever is first."""
     handshake_record = b"\x16\x03\x03\x40\x00" + b"\x02\x00\x3f\xfc" + b"\x03" * 200
 
     with raw_server(handshake_record, drip=0.05) as address:
@@ -190,9 +166,7 @@ def test_a_tls_handshake_sent_byte_by_byte_ends_by_the_deadline() -> None:
 
 @contextmanager
 def stuck_host_lookup(monkeypatch: pytest.MonkeyPatch) -> Generator[None]:
-    """Every host lookup hangs until the block ends, as a resolver that doesn't
-    answer would. Then it lets the stuck one go on, so the shared worker is free
-    for the next test."""
+    """Hang every host lookup until the block ends, then let the stuck one go."""
     real_lookup = socket.getaddrinfo
     released = threading.Event()
 
@@ -219,8 +193,6 @@ def request_threads() -> list[threading.Thread]:
 def test_a_stuck_host_lookup_ends_at_the_deadline(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """No socket timeout covers looking a host up, so only the caller's deadline
-    can end it."""
     with stuck_host_lookup(monkeypatch):
         reason, took = failure("http://identity.example/doc")
 
@@ -231,9 +203,6 @@ def test_a_stuck_host_lookup_ends_at_the_deadline(
 def test_a_stuck_request_never_adds_a_thread_and_the_next_runs_once_it_ends(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A lookup can't be interrupted, so a request the caller gave up on may run
-    on. Requests share one worker, so it never piles up threads: the next one
-    waits behind it and is cancelled at its own deadline."""
     response = http_response(f"200 OK\r\nContent-Length: {len(DOCUMENT)}", DOCUMENT)
 
     with raw_server(response) as address:
@@ -241,7 +210,6 @@ def test_a_stuck_request_never_adds_a_thread_and_the_next_runs_once_it_ends(
             first = failure("http://identity.example/doc")[0]
             behind_it = failure(f"http://{address}/doc")[0]
             threads_while_stuck = len(request_threads())
-        # The stuck lookup has been let go, and the worker is free again.
         after = fetch_json(f"http://{address}/doc", TIMEOUT * 5)
 
     assert (first, behind_it) == ("timeout", "timeout")

@@ -1,6 +1,4 @@
-"""Assets and their identifiers, each isolated by owner
-(docs/data-model.md#catalog). Each owner gets the fiat asset of every currency
-its accounts already hold (docs/operations.md#upgrading-to-assets).
+"""Assets and their identifiers, and fiat assets of existing account currencies.
 
 Revision ID: 0009
 Revises: 0008
@@ -23,8 +21,6 @@ depends_on: str | Sequence[str] | None = None
 
 
 def upgrade() -> None:
-    # A fiat asset is the owner's asset of one ISO 4217 currency. Securities and
-    # cryptoassets are named by their owner and found by their identifiers.
     assets = op.create_table(
         "assets",
         owner_column(),
@@ -43,8 +39,7 @@ def upgrade() -> None:
         ),
         schema="portled",
     )
-    # One fiat asset per currency for each owner. Two requests that create the
-    # same one at once meet here, and one of them finds the other's.
+    # Concurrent creators of one fiat asset meet here, and one finds the other's.
     op.create_index(
         "ix_assets_owner_id_fiat_code",
         "assets",
@@ -57,11 +52,7 @@ def upgrade() -> None:
     enable_owner_rls(assets)
     grant_runtime(assets, api=["SELECT", "INSERT", "UPDATE"], worker=["SELECT"])
 
-    # A ticker is qualified by its exchange and a token contract by its network.
-    # An ISIN stands alone. Values are stored in canonical form
-    # (catalog/core/identifiers.py), so the unique constraint compares them as
-    # the API does. NULLS NOT DISTINCT makes an ISIN, whose exchange and network
-    # are NULL, unique too.
+    # NULLS NOT DISTINCT makes an ISIN, with NULL exchange and network, unique too.
     asset_identifiers = op.create_table(
         "asset_identifiers",
         owner_column(),
@@ -98,9 +89,7 @@ def upgrade() -> None:
         schema="portled",
     )
     enable_owner_rls(asset_identifiers)
-    # A change replaces an asset's identifiers, so the API deletes the old ones.
-    # UPDATE serves only the no-op update that reports a conflict
-    # (catalog/repository.py::insert_identifiers).
+    # UPDATE only for the no-op update that reports a conflict.
     grant_runtime(
         asset_identifiers,
         api=["SELECT", "INSERT", "UPDATE", "DELETE"],
@@ -109,15 +98,10 @@ def upgrade() -> None:
 
 
 def add_fiat_assets_of_existing_accounts() -> None:
-    """Revision 0007 let an account hold currencies before there were assets. Each
-    owner gets the fiat asset of each currency its accounts hold, as opening such
-    an account now gives it, with the currency's ISO name.
+    """Each owner gets the fiat asset of each currency its accounts hold.
 
-    It runs before ``assets`` has its row policy. A forced row policy hides every
-    row of ``account_currencies`` from a transaction without an owner, the
-    migrator's too. Unforced, it lets the table's owner through. The ALTER locks
-    the table until the transaction ends, so no one else sees it unforced, and an
-    error undoes it with the rest of the transaction.
+    Runs before ``assets`` has its row policy, with ``account_currencies``
+    unforced inside the transaction, as revision 0003 did.
     """
     op.execute("ALTER TABLE portled.account_currencies NO FORCE ROW LEVEL SECURITY")
     op.execute(

@@ -1,5 +1,4 @@
-"""Revisions 0008, the account rules, and 0009, the assets, have working
-downgrades (docs/data-model.md#migration-conventions)."""
+"""Revisions 0008 and 0009 have working downgrades."""
 
 from typing import TYPE_CHECKING
 
@@ -15,8 +14,6 @@ ACCOUNT_RULES = {"ck_accounts_institution", "ck_accounts_closed_on"}
 
 
 async def schema_of(database: WorkerDatabase) -> tuple[set[str], set[str], set[str]]:
-    """The tables of schema ``portled``, the columns of ``account_currencies`` and
-    the CHECK constraints of ``accounts``."""
     engine = create_database_engine(database.settings_for("portled_migrator"))
     try:
         async with engine.connect() as connection:

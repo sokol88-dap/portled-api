@@ -22,7 +22,6 @@ CONTENT_SECURITY_POLICY = (
 
 
 def directives(policy: str) -> dict[str, list[str]]:
-    """Each directive of a Content-Security-Policy, with its sources."""
     return {
         name: sources
         for name, *sources in (directive.split() for directive in policy.split(";"))
@@ -45,9 +44,6 @@ def test_every_response_carries_the_security_headers(
 def test_the_api_documentation_has_a_policy_of_its_own(
     client: TestClient, identity_provider: IdentityProvider
 ) -> None:
-    # Swagger UI loads from a CDN, starts with an inline script and calls the
-    # identity provider. The policy lets in exactly those, and keeps every
-    # other restriction.
     response = client.get("/docs")
     provider = identity_provider.issuer.rsplit("/", 1)[0]
     policy = directives(response.headers["content-security-policy"])
@@ -82,7 +78,6 @@ def test_the_oauth2_redirect_page_runs_only_its_own_script(client: TestClient) -
 
 
 def test_swagger_ui_is_the_only_documentation_page(client: TestClient) -> None:
-    # ReDoc would need a looser policy.
     assert client.get("/redoc").status_code == 404
 
 
@@ -103,8 +98,7 @@ def test_local_http_mode_sends_no_strict_transport_security(
 
 
 def test_cross_origin_requests_get_no_cors_headers(client: TestClient) -> None:
-    """Browser clients sign in through a backend of their own
-    (docs/security.md#browser-clients), so the API grants no origin."""
+    """Browser clients sign in through their own backend, so no origin is granted."""
     response = client.get(
         "/health/ready", headers={"Origin": "https://elsewhere.example"}
     )

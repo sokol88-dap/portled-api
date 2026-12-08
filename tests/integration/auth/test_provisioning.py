@@ -1,5 +1,4 @@
-"""The local user of an identity: made on its first request, once, and never
-merged with another identity's (docs/security.md#local-users)."""
+"""The local user of an identity: made on its first request, once, never merged."""
 
 import asyncio
 import threading
@@ -30,8 +29,6 @@ ME = "/api/v1/auth/me"
 ISSUER = "https://identity.example/realms/portled"
 ROLES = frozenset({"portled-user"})
 CLIENT = "portled-swagger"
-# Races repeat, to make an ordering they would otherwise miss more likely
-# (docs/testing.md#concurrency-tests).
 RACES = 20
 RACERS = 4
 
@@ -101,8 +98,6 @@ async def test_the_same_subject_at_another_issuer_is_another_identity(
 def test_an_email_address_never_links_two_identities(
     client: TestClient, identity_provider: IdentityProvider
 ) -> None:
-    """Two identities with one address are two people as far as Portled knows.
-    Linking is an administrator's decision (docs/operations.md#linking-an-identity)."""
     claims = {"email": "alice@example.test", "email_verified": True}
     owners = {
         client.get(
@@ -119,8 +114,6 @@ def test_an_email_address_never_links_two_identities(
 
 
 def race(first_request: Callable[[], None]) -> None:
-    """Run ``first_request`` in ``RACERS`` threads, which it releases together, as
-    clients of the live server do."""
     threads = [threading.Thread(target=first_request) for _ in range(RACERS)]
     for thread in threads:
         thread.start()
@@ -131,8 +124,6 @@ def race(first_request: Callable[[], None]) -> None:
 async def provision_at_once(
     uow: UnitOfWork, identity: AuthenticatedIdentity
 ) -> list[OwnerId]:
-    """The users that ``RACERS`` first requests of ``identity`` get, all at once.
-    Each runs in a task of its own, on a connection of its own."""
     barrier = asyncio.Barrier(RACERS)
 
     async def first_request() -> OwnerId:
@@ -175,8 +166,6 @@ def test_concurrent_first_requests_over_http_get_one_user(
 async def test_the_database_refuses_a_second_user_for_one_identity(
     api_uow: UnitOfWork,
 ) -> None:
-    """The unique index sees every owner's rows, including those the row policy
-    hides from the transaction that inserts."""
     identity = AuthenticatedIdentity(ISSUER, f"taken-{new_id()}", ROLES, CLIENT)
     await user_for(api_uow, identity)
     second = OwnerId(new_id())

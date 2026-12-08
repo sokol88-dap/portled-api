@@ -1,10 +1,4 @@
-"""Upgrading a database whose accounts hold currencies to revision 0009, which
-adds assets (docs/operations.md#upgrading-to-assets).
-
-Before 0009 an account held its currencies without any fiat asset. The upgrade
-gives each owner the fiat asset of every currency its accounts hold, as opening
-such an account now does.
-"""
+"""Upgrading to revision 0009 gives each owner its accounts' fiat assets."""
 
 from collections.abc import AsyncIterator, Sequence
 from typing import TYPE_CHECKING
@@ -26,22 +20,19 @@ ISSUER = "https://identity.example/realms/portled"
 
 @pytest.fixture
 def database(unmigrated_database: WorkerDatabase) -> WorkerDatabase:
-    """A database for one test, at revision 0008."""
     unmigrated_database.migrate("0008")
     return unmigrated_database
 
 
 @pytest.fixture
 async def uow(database: WorkerDatabase) -> AsyncIterator[UnitOfWork]:
-    """Transactions as ``portled_api`` on that database."""
     engine = create_database_engine(database.settings_for("portled_api"))
     yield UnitOfWork(engine)
     await engine.dispose()
 
 
 async def add_owner(uow: UnitOfWork, name: str) -> OwnerId:
-    """Write a user and its settings, as revision 0008 had them. Provisioning
-    writes the settings of the latest revision, which 0008 doesn't have."""
+    """Provisioning would write settings columns that 0008 lacks."""
     owner = OwnerId(new_id())
     async with uow.owner_transaction(owner) as session:
         await session.execute(
@@ -65,7 +56,6 @@ async def add_owner(uow: UnitOfWork, name: str) -> OwnerId:
 async def add_wallet_before_0009(
     uow: UnitOfWork, owner: OwnerId, currencies: Sequence[str]
 ) -> None:
-    """Write a wallet that holds ``currencies``, as revision 0008 had it."""
     account_id = new_id()
     async with uow.owner_transaction(owner) as session:
         await session.execute(
@@ -87,7 +77,6 @@ async def add_wallet_before_0009(
 
 
 async def fiat_assets(uow: UnitOfWork, owner: OwnerId) -> list[tuple[str, str | None]]:
-    """The name and the currency of each of ``owner``'s assets."""
     every_asset = schemas.AssetFilters()
     return sorted(
         (asset.name, asset.fiat_code)

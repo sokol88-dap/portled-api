@@ -1,5 +1,4 @@
-"""An owner's settings: currency preferences, the spending country and the consent
-to cloud processing (docs/api.md#catalog-and-settings)."""
+"""An owner's settings."""
 
 from datetime import datetime
 from typing import TYPE_CHECKING
@@ -19,8 +18,6 @@ if TYPE_CHECKING:
     from conftest import IdentityProvider, MakeUser
 
 SETTINGS = "/api/v1/settings"
-# What a new owner gets. Cloud processing stays off until the owner turns it on
-# (docs/security.md#llm-data-handling-and-prompt-injection).
 DEFAULTS = {
     "display_currency": "USD",
     "goal_currency": "USD",
@@ -188,8 +185,6 @@ async def test_a_change_records_when_it_was_made(
 async def test_the_last_change_has_the_latest_time(
     api_uow: UnitOfWork, make_user: MakeUser
 ) -> None:
-    """A transaction that starts first can change the settings last. Its change is
-    still the latest, and its time is later than the one before it."""
     owner = await make_user("alice")
     async with api_uow.owner_transaction(owner) as started_first:
         async with api_uow.owner_transaction(owner) as started_second:

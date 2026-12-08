@@ -11,28 +11,16 @@ from sqlalchemy.pool import ConnectionPoolEntry
 
 from src.config import DatabaseSettings
 
-# libpq reads this value of PGSSLROOTCERT as the system's trusted CA roots. It
-# then verifies the server's certificate and name, and refuses any weaker mode.
 LIBPQ_SYSTEM_ROOTS = "system"
 
-# The root certificate that libpq checks the server against when PGSSLROOTCERT
-# names none, if the file exists.
 LIBPQ_DEFAULT_ROOT_CERTIFICATE = "~/.postgresql/root.crt"
 
-# The PGSSLMODE values at which asyncpg checks the server's certificate against a
-# root certificate. Below them it reads none, where libpq checks the CA whenever
-# it has one.
+# Below these PGSSLMODEs asyncpg ignores root certificates; libpq doesn't.
 ASYNCPG_VERIFYING_MODES = frozenset({"require", "verify-ca", "verify-full"})
 
-# The PGSSLMODE value at which neither driver uses TLS.
 NO_TLS = "disable"
 
-# libpq variables that asyncpg never applies, with the values at which libpq
-# enforces something on the connection: channel binding, GSSAPI encryption, the
-# ways the server may ask for the password, the revoked certificates, or the
-# settings of a service file, TLS among them. asyncpg reads a service file only
-# from a connection string, which SQLAlchemy never gives it. None means any
-# value.
+# libpq settings asyncpg ignores, with the values libpq enforces (None: any value).
 LIBPQ_DEMANDS_ASYNCPG_IGNORES: dict[str, frozenset[str] | None] = {
     "PGCHANNELBINDING": frozenset({"require"}),
     "PGGSSENCMODE": frozenset({"require"}),
@@ -41,21 +29,15 @@ LIBPQ_DEMANDS_ASYNCPG_IGNORES: dict[str, frozenset[str] | None] = {
     "PGSSLCRLDIR": None,
 }
 
-# PostgreSQL counts a date in days from this one.
 POSTGRES_EPOCH = date(2000, 1, 1).toordinal()
 
 
 def create_database_engine(
     database: DatabaseSettings, *, pool_size: int | None = None
 ) -> AsyncEngine:
-    """Build the engine for the role that ``database`` signs in as, through the
-    driver it names (docs/decisions/0018-async-sqlalchemy-with-asyncpg.md).
+    """Build the engine for ``database``'s role and driver (ADR-0018).
 
-    ``URL.create`` quotes every part, so a password may hold any character.
-    Bound parameters are hidden from SQLAlchemy's error messages, because they
-    can hold secrets or document text (docs/security.md#logging-and-secrets).
-    ``pool_size``, if given, holds the pool to exactly that many connections;
-    otherwise it is SQLAlchemy's default.
+    Bound parameters are hidden from errors: they can hold secrets or document text.
     """
     if database.driver == "asyncpg":
         _refuse_what_asyncpg_would_weaken()
@@ -77,14 +59,10 @@ def create_database_engine(
 
 
 def _refuse_what_asyncpg_would_weaken() -> None:
-    """Stop where asyncpg would protect the connection less than libpq does with
-    the same variables (docs/operations.md#tls-to-the-database).
+    """Refuse settings asyncpg would honour less strictly than libpq does.
 
-    Both drivers read libpq's ``PGSSLMODE`` and ``PGSSLROOTCERT``, but asyncpg
-    differs. It reads ``PGSSLROOTCERT=system`` as a file name. Without
-    ``PGSSLMODE``, or below ``require``, it reads no root certificate and accepts
-    any certificate, where libpq checks the server against ``PGSSLROOTCERT`` or
-    its default file. And it never reads some of libpq's other variables.
+    asyncpg reads ``PGSSLROOTCERT=system`` as a file name, and below ``require``
+    accepts any certificate where libpq checks against its root certificate.
     """
     _refuse_demands_asyncpg_ignores()
     mode = os.environ.get("PGSSLMODE")
@@ -108,9 +86,7 @@ def _refuse_what_asyncpg_would_weaken() -> None:
 
 
 def _refuse_demands_asyncpg_ignores() -> None:
-    """Stop where libpq would enforce something that asyncpg never reads."""
-    # libpq takes a PGREQUIRESSL that starts with 1 as sslmode=require, unless
-    # PGSSLMODE is set.
+    # libpq reads PGREQUIRESSL=1 as sslmode=require unless PGSSLMODE is set.
     if not os.environ.get("PGSSLMODE") and os.environ.get(
         "PGREQUIRESSL", ""
     ).startswith("1"):
@@ -129,7 +105,6 @@ def _refuse_demands_asyncpg_ignores() -> None:
 
 
 def _default_root_certificate() -> str | None:
-    """libpq's default root certificate, if the file exists."""
     path = os.path.expanduser(LIBPQ_DEFAULT_ROOT_CERTIFICATE)
     return path if os.path.isfile(path) else None
 
@@ -137,12 +112,8 @@ def _default_root_certificate() -> str | None:
 def _store_dates_as_days(
     dbapi_connection: DBAPIConnection, _record: ConnectionPoolEntry
 ) -> None:
-    """Make asyncpg send and read every date as the day it is.
-
-    Its own codec turns the first and last days Python has, 0001-01-01 and
-    9999-12-31, into PostgreSQL's -infinity and infinity: psycopg can't read
-    those, and SQL compares and computes with them unlike dates.
-    """
+    """Send dates as day counts: asyncpg's codec turns 0001-01-01 and 9999-12-31
+    into -infinity and infinity, which psycopg can't read."""
     cast(AdaptedConnection, dbapi_connection).run_async(
         lambda connection: connection.set_type_codec(
             "date",

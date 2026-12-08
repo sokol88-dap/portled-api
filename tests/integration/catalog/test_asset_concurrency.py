@@ -1,6 +1,4 @@
-"""An owner's assets under concurrent transactions: a read sees a change whole or
-not at all, and two changes that swap identifiers both get 409
-(docs/api.md#assets)."""
+"""An owner's assets under concurrent transactions."""
 
 import asyncio
 from collections.abc import Awaitable, Callable, Generator
@@ -23,7 +21,6 @@ from src.db.uow import UnitOfWork
 if TYPE_CHECKING:
     from conftest import MakeUser
 
-# Synthetic ISINs with valid check digits.
 ISIN = "XS0000000017"
 OTHER_ISIN = "XS0000000025"
 RACES = 20
@@ -45,8 +42,6 @@ async def register(uow: UnitOfWork, owner: OwnerId, name: str, isin: str) -> Ass
 async def give_isin(
     uow: UnitOfWork, owner: OwnerId, asset_id: UUID, isin: str, name: str | None = None
 ) -> Asset:
-    """Replace the asset's identifiers with ``isin``, and rename it if ``name`` is
-    given."""
     changes = schemas.AssetChanges.model_validate(
         {
             "identifiers": [{"scheme": "isin", "value": isin}],
@@ -60,13 +55,7 @@ async def give_isin(
 def after_the_first_asset_query(
     engine: AsyncEngine, action: Callable[[], Awaitable[object]]
 ) -> Generator[None]:
-    """Run ``action`` once, in a transaction of its own, as soon as the first
-    statement on ``engine`` that reads ``portled.assets`` has run, before the
-    transaction that sent it goes on.
-
-    An event handler is synchronous. ``await_`` holds the transaction where it
-    is until ``action`` is done.
-    """
+    """Run ``action`` in its own transaction right after the first assets query."""
     ran = False
 
     def run_once(
@@ -82,7 +71,6 @@ def after_the_first_asset_query(
             ran = True
             await_(action())
 
-    # An async engine's events are those of the sync engine it wraps.
     event.listen(engine.sync_engine, "after_cursor_execute", run_once)
     try:
         yield
@@ -115,7 +103,6 @@ async def test_a_read_sees_a_change_made_while_it_runs_whole_or_not_at_all(
         seen = await read(api_uow, owner, before)
 
     assert seen == [before]
-    # The change did run while the read was under way, and committed.
     assert await service.get_asset(api_uow, owner, before.id) == replace(
         before,
         name="Share S, renamed",
@@ -126,10 +113,7 @@ async def test_a_read_sees_a_change_made_while_it_runs_whole_or_not_at_all(
 async def swap_at_once(
     uow: UnitOfWork, owner: OwnerId, first: Asset, second: Asset
 ) -> dict[UUID, UUID]:
-    """Give ``first`` the ISIN of ``second`` and ``second`` the ISIN of ``first``,
-    in two transactions at once, each in a task of its own. Returns, by asset, the
-    asset that each one's ``409`` names. A change that ends any other way is
-    missing."""
+    """Swap two assets' ISINs at once. Return the asset each 409 names."""
     barrier = asyncio.Barrier(2)
     holders: dict[UUID, UUID] = {}
 

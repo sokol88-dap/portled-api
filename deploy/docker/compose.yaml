@@ -1,8 +1,5 @@
-# The local stack (docs/operations.md#compose). Run docker compose from the
-# repository root: the .env there, a copy of .env.example, points Compose at this
-# file with COMPOSE_FILE and holds the secrets. No service reads .env as a whole:
-# each one gets only the variables listed here. Relative paths start from this
-# file's folder.
+# Run docker compose from the repository root, whose .env (a copy of .env.example)
+# names this file and holds the secrets. Relative paths start from this folder.
 
 name: portled
 
@@ -11,8 +8,6 @@ x-app: &app
     context: ../..
     dockerfile: deploy/docker/Dockerfile
     args:
-      # The one driver the image holds, and every service uses through the
-      # image's own PORTLED_DATABASE__DRIVER (docs/operations.md#database-driver).
       DATABASE_DRIVER: ${PORTLED_DATABASE__DRIVER:-asyncpg}
   image: portfolio-ledger:local
 
@@ -21,32 +16,22 @@ services:
     image: postgres:18.7-trixie@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
     environment:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?see .env.example}
-      # Read by the initdb scripts, which run only on a new volume.
       PORTLED_DB_PASSWORD: ${PORTLED_DB_PASSWORD:?see .env.example}
       KEYCLOAK_DB_PASSWORD: ${KEYCLOAK_DB_PASSWORD:?see .env.example}
     volumes:
-      # PostgreSQL 18 keeps its data in a versioned directory below this path.
-      # A volume at /var/lib/postgresql/data would not hold it.
       - pgdata:/var/lib/postgresql
       - ../postgres/initdb:/docker-entrypoint-initdb.d:ro
       - ../postgres/bootstrap-roles.sql:/opt/portled/bootstrap-roles.sql:ro
       - ../postgres/bootstrap-keycloak.sql:/opt/portled/bootstrap-keycloak.sql:ro
     healthcheck:
-      # Over TCP, because the server listens only on its socket while the initdb
-      # scripts run. So the check passes once the roles and databases exist.
       test: ["CMD", "pg_isready", "--host=127.0.0.1", "--username=postgres", "--dbname=portled"]
       interval: 2s
       timeout: 5s
       retries: 30
     restart: unless-stopped
 
-  # The identity provider: an independent service with its own database and
-  # role in the same server (docs/operations.md#identity-provider). It runs in
-  # production mode: `start`, never `start-dev`.
   keycloak:
     image: quay.io/keycloak/keycloak:26.8.2@sha256:7e66a96e4739239070aeaf72e4c5decf0f7f682cfc725b9f7ea2b336eaba38b3
-    # Imports deploy/keycloak/import/portled-realm.json when the realm doesn't
-    # exist yet. An existing realm is left as it is.
     command: ["start", "--import-realm"]
     environment:
       KC_DB: postgres
@@ -54,33 +39,19 @@ services:
       KC_DB_URL_DATABASE: keycloak
       KC_DB_USERNAME: keycloak
       KC_DB_PASSWORD: ${KEYCLOAK_DB_PASSWORD:?see .env.example}
-      # The one address browsers, the issuer of every token and the API's
-      # PORTLED_OIDC__ISSUER all use.
       KC_HOSTNAME: ${KEYCLOAK_PUBLIC_URL:-http://localhost:8080}
-      # Requests from inside Compose, such as the API's discovery, get the
-      # backchannel endpoints at the address they used: keycloak:8080.
       KC_HOSTNAME_BACKCHANNEL_DYNAMIC: "true"
-      # Plain HTTP, published on loopback only. In production a TLS proxy sits
-      # in front (docs/operations.md#keycloak-in-production).
       KC_HTTP_ENABLED: "true"
       KC_HEALTH_ENABLED: "true"
-      # One node. A cluster needs the distributed cache.
       KC_CACHE: local
-      # A temporary administrator, made on the first start only. Make a
-      # permanent one, then delete it (docs/operations.md#first-administrator).
       KC_BOOTSTRAP_ADMIN_USERNAME: admin
       KC_BOOTSTRAP_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:?see .env.example}
-      # Read by the realm import, for the documentation client's redirect URI.
       PORTLED_PUBLIC_URL: ${PORTLED_PUBLIC_URL:-http://127.0.0.1:8000}
     volumes:
       - ../keycloak/import:/opt/keycloak/data/import:ro
     ports:
       - "127.0.0.1:8080:8080"
     healthcheck:
-      # The image has no curl. The management interface, on 9000, is never
-      # published. Only the status line counts: a 503 for an overall DOWN can
-      # still list single checks that are UP. $$ keeps Compose from expanding
-      # the shell's variable.
       test:
         - CMD
         - bash
@@ -110,14 +81,8 @@ services:
     environment:
       PORTLED_DATABASE__USER: portled_api
       PORTLED_DATABASE__PASSWORD: ${PORTLED_DB_PASSWORD:?see .env.example}
-      # The issuer every access token names. The API reads the provider's
-      # discovery document at the service name instead, inside Compose's network
-      # (docs/operations.md#identity-provider). It never waits for Keycloak to
-      # start: the keys are fetched on the first request that needs them.
       PORTLED_OIDC__ISSUER: ${KEYCLOAK_PUBLIC_URL:-http://localhost:8080}/realms/portled
       PORTLED_OIDC__DISCOVERY_URL: http://keycloak:8080/realms/portled/.well-known/openid-configuration
-      # Optional. An empty value leaves the API's default
-      # (docs/operations.md#environment-variables).
       PORTLED_PUBLIC_URL: ${PORTLED_PUBLIC_URL:-}
       PORTLED_OIDC__AUDIENCE: ${PORTLED_OIDC__AUDIENCE:-}
       PORTLED_OIDC__ALGORITHMS: ${PORTLED_OIDC__ALGORITHMS:-}
@@ -137,8 +102,6 @@ services:
 
   worker:
     <<: *app
-    # A placeholder until step 3.2 adds the worker loop. Under an init process,
-    # sleep stops at once on SIGTERM.
     command: ["sleep", "infinity"]
     init: true
     volumes:

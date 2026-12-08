@@ -1,6 +1,4 @@
-"""``/api/v1/institutions``, ``/api/v1/accounts``, ``/api/v1/assets`` and
-``/api/v1/settings``: the caller's catalog and settings
-(docs/api.md#catalog-and-settings)."""
+"""The caller's catalog and settings (docs/api.md#catalog-and-settings)."""
 
 from datetime import date
 from http import HTTPStatus
@@ -36,15 +34,12 @@ from src.db.uow import UnitOfWork
 _AUTHENTICATED = error_responses(
     HTTPStatus.UNAUTHORIZED, HTTPStatus.FORBIDDEN, HTTPStatus.SERVICE_UNAVAILABLE
 )
-# A route about one record, or whose command refers to one, also answers 404.
 _ABOUT_A_RECORD = error_responses(
     HTTPStatus.UNAUTHORIZED,
     HTTPStatus.FORBIDDEN,
     HTTPStatus.NOT_FOUND,
     HTTPStatus.SERVICE_UNAVAILABLE,
 )
-# A command that sends asset identifiers also answers 409, when another asset
-# has one of them.
 _SENDING_IDENTIFIERS = error_responses(
     HTTPStatus.UNAUTHORIZED,
     HTTPStatus.FORBIDDEN,
@@ -67,7 +62,6 @@ def catalog_router(
     caller = Depends(current_user)
 
     def today() -> date:
-        """The business date it is now, in UTC (docs/api.md#conventions)."""
         return clock.now().date()
 
     @router.get("/institutions", openapi_extra=ACCESS_TOKEN, responses=_AUTHENTICATED)
