@@ -1,5 +1,4 @@
-"""Identities from the OpenID Connect provider replace logins, passwords, sessions
-and personal tokens (docs/decisions/0017-keycloak-oidc-local-authorization.md).
+"""Provider identities replace logins, passwords, sessions and tokens (ADR-0017).
 
 Revision ID: 0006
 Revises: 0005
@@ -18,10 +17,7 @@ down_revision: str | Sequence[str] | None = "0005"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
-# An access token names its identity by (iss, sub). The API looks the user up
-# before any owner context exists, so this runs as portled_auth_lookup
-# (docs/data-model.md#security-definer-functions). The arguments are qualified
-# with the function's name, as in revision 0003.
+# Runs as portled_auth_lookup: the API finds the user before any owner context.
 CREATE_AUTH_FIND_IDENTITY = """
 CREATE FUNCTION portled.auth_find_identity(issuer text, subject text)
   RETURNS TABLE (user_id uuid, status text)
@@ -35,8 +31,6 @@ CREATE FUNCTION portled.auth_find_identity(issuer text, subject text)
   $$
 """
 
-# Everything an administrator needs to see: a user from before this revision
-# shows its old login until someone links it to an identity.
 CREATE_AUTH_LIST_USERS = """
 CREATE FUNCTION portled.auth_list_users()
   RETURNS TABLE (
@@ -53,7 +47,6 @@ CREATE FUNCTION portled.auth_list_users()
   $$
 """
 
-# Each function, and the one role that may call it.
 USER_LOOKUPS = {
     "portled.auth_find_identity(text, text)": (
         CREATE_AUTH_FIND_IDENTITY,
@@ -61,13 +54,10 @@ USER_LOOKUPS = {
     ),
     "portled.auth_list_users()": (CREATE_AUTH_LIST_USERS, "portled_migrator"),
 }
-# Only the columns the functions read.
 LOOKUP_COLUMNS = (
     "id, identity_issuer, identity_subject, legacy_login, status, created_at,"
     " disabled_at"
 )
-# The functions of revisions 0003 to 0005, which checked passwords, sessions
-# and personal tokens.
 CREDENTIAL_LOOKUPS = (
     "portled.auth_resolve_token(bytea, timestamptz)",
     "portled.auth_resolve_session(bytea, timestamptz, interval)",
@@ -83,9 +73,7 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    """Back to revision 0005, for development. The identity provider's identities
-    are dropped. Every user keeps its ID and its data, and needs a password that
-    no one has yet: an administrator of revision 0005 would set one."""
+    """For development only: identities are dropped, and users need new passwords."""
     for signature in USER_LOOKUPS:
         op.execute(f"DROP FUNCTION {signature}")
     op.execute("REVOKE SELECT ON portled.users FROM portled_auth_lookup")
@@ -100,20 +88,14 @@ def downgrade() -> None:
 
 
 def drop_credentials() -> None:
-    """Keycloak keeps credentials and sessions now, so the tables and functions
-    of revisions 0003 to 0005 go. Each user keeps its ID, status and data."""
     for signature in CREDENTIAL_LOOKUPS:
         op.execute(f"DROP FUNCTION {signature}")
-    # Dropping a table drops its policies, and portled_auth_lookup's column
-    # privileges on it.
     for table in ("api_tokens", "sessions", "login_throttle"):
         op.drop_table(table, schema="portled")
-    # Revoking the table privilege revokes the column privileges with it.
     op.execute("REVOKE SELECT ON portled.users FROM portled_auth_lookup")
     op.drop_column("users", "password_hash", schema="portled")
     op.drop_column("users", "login", schema="portled")
-    # The normalised login stays, only so an administrator can tell which
-    # identity to link to which old user (docs/operations.md#linking-an-identity).
+    # Kept only so an administrator can tell which identity to link to whom.
     op.alter_column(
         "users",
         "login_normalized",
@@ -128,12 +110,9 @@ def drop_credentials() -> None:
 
 
 def add_identities() -> None:
-    """The identity each user signs in as (docs/data-model.md#users). A user from
-    before this revision has none until an administrator links one."""
     op.add_column("users", sa.Column("identity_issuer", sa.Text), schema="portled")
     op.add_column("users", sa.Column("identity_subject", sa.Text), schema="portled")
-    # Unique across every owner: the index sees rows the row policy hides, so two
-    # first requests of one identity can't make two users.
+    # Unique across owners, so two first requests of one identity make one user.
     op.create_unique_constraint(
         None, "users", ["identity_issuer", "identity_subject"], schema="portled"
     )
@@ -146,22 +125,15 @@ def add_identities() -> None:
 
 
 def create_user_lookups() -> None:
-    """The definer functions, hardened as revision 0003 hardened its own: a fixed
-    search_path, EXECUTE for one calling role only, and an owner role that can
-    read only the columns they return. The ``auth_lookup`` policy on users, from
-    revision 0003, stays."""
+    """Hardened as revision 0003's lookups. Its ``auth_lookup`` policy stays."""
     op.execute(
         f"GRANT SELECT ({LOOKUP_COLUMNS}) ON portled.users TO portled_auth_lookup"
     )
-    # Giving a function to a role needs that role to have CREATE on the schema.
-    # It has it only inside this transaction, so it can never create anything.
     op.execute("GRANT CREATE ON SCHEMA portled TO portled_auth_lookup")
     for signature, (create, _) in USER_LOOKUPS.items():
         op.execute(create)
         op.execute(f"ALTER FUNCTION {signature} OWNER TO portled_auth_lookup")
     op.execute("REVOKE CREATE ON SCHEMA portled FROM portled_auth_lookup")
-    # The new owner grants EXECUTE. A grant the migrator gave itself before the
-    # hand-over would pass to the new owner along with the function.
     op.execute("SET LOCAL ROLE portled_auth_lookup")
     for signature, (_, caller) in USER_LOOKUPS.items():
         op.execute(f"REVOKE EXECUTE ON FUNCTION {signature} FROM PUBLIC")
@@ -170,13 +142,9 @@ def create_user_lookups() -> None:
 
 
 def restore_logins() -> None:
-    """Revision 0005's login columns. A user made after this revision gets the
-    login ``user-<its ID>``, and every user revision 0003's hash that no password
-    matches.
+    """Revision 0005's login columns. Newer users get the login ``user-<ID>``.
 
-    A forced row policy hides every row from a transaction without an owner,
-    the migrator's too, so the table is unforced while it is filled in, as
-    revision 0003 did.
+    The table is unforced while it is filled in, as revision 0003 did.
     """
     op.execute(
         "ALTER TABLE portled.users"
@@ -204,8 +172,7 @@ def restore_logins() -> None:
 
 
 def recreate_credentials() -> None:
-    """The tables and functions of revisions 0003 to 0005, made by those
-    revisions' own code, so the two can't drift apart."""
+    """Made by those revisions' own code, so the two can't drift apart."""
     user_provisioning = _revision("0003_user_provisioning")
     sessions = _revision("0004_sessions_and_login_throttle")
     api_tokens = _revision("0005_api_tokens")
@@ -220,6 +187,5 @@ def recreate_credentials() -> None:
 
 
 def _revision(name: str) -> ModuleType:
-    """An earlier revision's module. Its name starts with a digit, so it can only
-    be imported by name."""
+    """``import`` can't name a module that starts with a digit."""
     return importlib.import_module(f"src.migrations.versions.{name}")

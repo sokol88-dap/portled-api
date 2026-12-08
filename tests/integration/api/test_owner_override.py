@@ -1,6 +1,4 @@
-"""The owner comes from the access token, never from the request: an ``owner_id``
-in the query string, a JSON body or a form is refused with ``422``
-(docs/security.md#owner-override)."""
+"""An ``owner_id`` in the query string, a JSON body or a form gets ``422``."""
 
 from collections.abc import Iterator
 from typing import TYPE_CHECKING, Annotated
@@ -26,7 +24,6 @@ ME = "/api/v1/auth/me"
 ORDERS = "/api/v1/probe/orders"
 UPLOADS = "/api/v1/probe/uploads"
 OWNER_OVERRIDE = {"path": "owner_id", "reason": "owner_override_forbidden"}
-# A synthetic statement, as an upload would carry one.
 STATEMENT = b"date,amount\n2026-11-30,20.00\n"
 
 
@@ -45,13 +42,9 @@ class Upload(RequestModel):
 
 @pytest.fixture
 def probe_client(api_settings: ApiSettings, clock: FixedClock) -> Iterator[TestClient]:
-    """The app, plus a feature of two probe routes that ``api_v1_router`` sets up
-    as it does every ``/api/v1`` route: one takes a JSON body, and one a form.
-    Their caller is authenticated as ``create_app`` authenticates it."""
+    """The app plus two probe routes set up as every ``/api/v1`` route is."""
     app = create_app(api_settings, clock)
     oidc = api_settings.oidc
-    # An engine of the probes' own: its connections belong to the event loop
-    # that the client runs the app on, so it is disposed there too.
     engine = create_database_engine(api_settings.database)
     current_user = current_user_dependency(
         access_token_validator(oidc, clock),
@@ -114,8 +107,6 @@ def test_without_a_token_a_body_is_not_checked_before_the_401(
 def test_the_guard_reads_no_body_that_the_route_does_not_take(
     client: TestClient, identity_provider: IdentityProvider
 ) -> None:
-    """Nothing reads such a body, so nothing in it can name an owner. Reading it
-    would only spool its files to disk."""
     response = client.request(
         "GET",
         ME,
@@ -301,8 +292,7 @@ def test_owner_ids_in_the_query_string_and_the_body_are_all_listed(
 def test_a_key_with_a_dot_is_not_taken_for_a_listed_path(
     probe_client: TestClient, identity_provider: IdentityProvider
 ) -> None:
-    """The key ``lots.0`` holds a second ``owner_id``, whose path reads the same
-    as the one in the first lot. Both are listed, after the other fields."""
+    """The key ``lots.0`` reads like the path of the first lot's ``owner_id``."""
     response = probe_client.post(
         ORDERS,
         json={

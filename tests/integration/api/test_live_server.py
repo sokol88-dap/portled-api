@@ -1,5 +1,4 @@
-"""The ``live_server`` fixture serves the app over real HTTP
-(docs/testing.md#database-fixtures)."""
+"""The ``live_server`` fixture serves the app over real HTTP."""
 
 import httpx2
 

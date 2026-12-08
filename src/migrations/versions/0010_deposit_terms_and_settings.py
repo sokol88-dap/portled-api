@@ -1,5 +1,4 @@
-"""Deposit terms and their expected payments, each isolated by owner, and the
-owner's consent to cloud processing (docs/data-model.md#catalog).
+"""Deposit terms and expected payments, and consent to cloud processing.
 
 Revision ID: 0010
 Revises: 0009
@@ -22,10 +21,7 @@ depends_on: str | Sequence[str] | None = None
 
 
 def upgrade() -> None:
-    # The defaults stay. They give each existing owner its settings, and an API of
-    # the previous version, which writes neither column, can still provision a
-    # user until it is replaced. No owner has agreed to cloud processing until
-    # they turn it on.
+    # The defaults stay, so an API of the previous version can still provision users.
     op.add_column(
         "owner_settings",
         sa.Column(
@@ -47,8 +43,6 @@ def upgrade() -> None:
         schema="portled",
     )
 
-    # One version per date it takes effect. The unique constraint starts with the
-    # owner and the account, so it also finds an account's versions.
     deposit_terms = op.create_table(
         "deposit_terms",
         owner_column(),
@@ -82,8 +76,6 @@ def upgrade() -> None:
         schema="portled",
     )
     enable_owner_rls(deposit_terms)
-    # Terms sent again for a date replace that version in place
-    # (catalog/repository.py::put_deposit_terms).
     grant_runtime(deposit_terms, api=["SELECT", "INSERT", "UPDATE"], worker=["SELECT"])
 
     deposit_expected_payments = op.create_table(
@@ -115,8 +107,7 @@ def upgrade() -> None:
         schema="portled",
     )
     enable_owner_rls(deposit_expected_payments)
-    # A replaced version's payments are deleted and the new ones inserted. A
-    # payment is never updated.
+    # A replaced version's payments are deleted and reinserted, never updated.
     grant_runtime(
         deposit_expected_payments,
         api=["SELECT", "INSERT", "DELETE"],

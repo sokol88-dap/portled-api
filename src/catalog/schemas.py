@@ -27,32 +27,21 @@ type InstitutionType = Literal[
 type AccountKind = Literal[
     "bank", "term_deposit", "wallet", "exchange", "brokerage", "pension"
 ]
-# Ledger accounts are balanced from their movements, snapshot accounts, such as
-# pension savings, from their statements (docs/accounting.md#balances).
 type TrackingMode = Literal["ledger", "snapshot"]
 type AccountStatus = Literal["open", "closed"]
 type AssetClass = Literal["fiat", "security", "crypto"]
-# The classes an owner registers. A fiat asset is created on first use instead.
 type RegisteredClass = Literal["security", "crypto"]
-# Deposit terms (docs/api.md#deposit-terms).
 type RateUnit = Literal["percent_per_year"]
 type Compounding = Literal["none", "daily", "monthly", "quarterly", "annually"]
 type Renewal = Literal["none", "automatic"]
 type EarlyWithdrawal = Literal["allowed", "with_penalty", "not_allowed"]
 type PaymentKind = Literal["interest", "principal"]
 
-# An ISO 3166-1 alpha-2 or ISO 4217 code. A code of the right form that the
-# reference list doesn't hold gets unknown_country or unknown_currency.
 CountryCode = Annotated[str, StringConstraints(pattern=r"^[A-Z]{2}$")]
 CurrencyCode = Annotated[str, StringConstraints(pattern=r"^[A-Z]{3}$")]
-# An identifier, or a part of one, without the whitespace around it.
 IdentifierText = Annotated[Text, StringConstraints(strip_whitespace=True)]
-# The parts of an identifier together form a key of the unique index, which holds
-# at most 2,704 bytes. Each part is limited in the canonical form that is stored,
-# since a change of case can lengthen it: 128 characters are at most 512 bytes.
+# The unique index holds keys of at most 2,704 bytes; 128 characters are <= 512.
 _STORED_LENGTH = StringConstraints(max_length=128)
-# An asset is known by a few identifiers. The limit also keeps the insert of all
-# of them well within PostgreSQL's limit on parameters.
 IDENTIFIERS_PER_ASSET = 100
 
 
@@ -107,8 +96,7 @@ class NewAccount(RequestModel):
     def _named_where_the_kind_needs_one(
         cls, institution_id: UUID | None, info: ValidationInfo
     ) -> UUID | None:
-        # kind is validated first. It is missing from data only if it was
-        # invalid, and its own error says so.
+        # kind is validated first. If it's missing, its own error was reported.
         kind = info.data.get("kind")
         if institution_id is None and kind not in (None, *KINDS_WITHOUT_INSTITUTION):
             raise PydanticCustomError(
@@ -211,8 +199,6 @@ def _isin(value: str) -> str:
         ) from None
 
 
-# The parts of identifiers, each in the canonical form it is compared in. An
-# ISIN's form fixes its length.
 Isin = Annotated[IdentifierText, AfterValidator(_isin)]
 Symbol = Annotated[
     IdentifierText, AfterValidator(identifiers.canonical_symbol), _STORED_LENGTH

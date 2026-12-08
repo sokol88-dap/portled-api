@@ -1,11 +1,4 @@
-"""A13, the access lifecycle (spec §8), with access tokens from the identity
-provider.
-
-Alice and Boris sign in at the provider, which the stand-in replaces here, and
-call the API with their access tokens. tests/smoke/test_oidc_end_to_end.py runs
-the same lifecycle against Keycloak. ``GET /api/v1/auth/me`` is the protected
-resource until step 2.11 adds ``GET /positions``.
-"""
+"""A13 (spec §8): the access lifecycle, with access tokens from the identity provider."""
 
 from typing import TYPE_CHECKING
 from uuid import UUID
@@ -145,11 +138,9 @@ async def test_disabling_alice_ends_her_access_and_leaves_boris_his(
     alices_token: str,
     boris_token: str,
 ) -> None:
-    # Their first requests make both users.
     owner_of(client, alices_token)
     boris = owner_of(client, boris_token)
 
-    # The service function behind the administrator's users disable command.
     await disable_user(api_uow, identity_provider.issuer, "alice-subject")
 
     assert reason(client.get(ME, headers=with_token(alices_token))) == (

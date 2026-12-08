@@ -1,9 +1,6 @@
-"""A14: isolation in PostgreSQL, under the runtime roles (spec §8).
+"""A14 (spec §8): isolation in PostgreSQL under the runtime roles.
 
-Covered: a ``SELECT`` with no ``WHERE`` clause, writes for another owner, an
-empty owner context, and one pooled connection reused for Alice, Boris and no
-owner. Not covered yet: a movement that references a foreign account (step 2.1)
-and consecutive jobs for two owners on the worker role (step 3.2).
+Not covered yet: foreign-account movements (step 2.1) and worker jobs (step 3.2).
 """
 
 from typing import TYPE_CHECKING
@@ -26,7 +23,6 @@ RLS_VIOLATION = "violates row-level security policy"
 
 
 async def visible_owners(session: AsyncSession) -> tuple[list[UUID], list[UUID]]:
-    """The owners of every private row the session sees, read with no ``WHERE``."""
     return (
         list(await session.scalars(select(users.c.id))),
         list(await session.scalars(select(owner_settings.c.owner_id))),

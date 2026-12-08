@@ -1,10 +1,4 @@
-"""Alembic environment: runs the migrations as ``portled_migrator``.
-
-The engine is async, as every engine of this service is
-(docs/decisions/0018-async-sqlalchemy-with-asyncpg.md). The migrations
-themselves are plain synchronous Alembic code: ``run_sync`` runs them on the
-async connection.
-"""
+"""Alembic environment: runs the migrations as ``portled_migrator``."""
 
 import asyncio
 
@@ -32,6 +26,5 @@ async def run_migrations() -> None:
         await engine.dispose()
 
 
-# Alembic's progress lines, in the service's log format.
 log_as_json()
 asyncio.run(run_migrations())

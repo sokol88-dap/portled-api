@@ -7,13 +7,7 @@ from src.db.base import SCHEMA
 
 
 def enable_owner_rls(table: sa.Table, *, owner_column: str = "owner_id") -> None:
-    """Enable and force row-level security on ``table``, with the
-    ``owner_isolation`` policy.
-
-    The policy compares ``owner_column`` with ``portled.current_owner_id()`` for
-    the rows a statement reads and for the rows it writes. Only ``users`` passes
-    ``owner_column="id"``. ``table`` is the one ``op.create_table`` returns.
-    """
+    """Force the ``owner_isolation`` policy on every read and write of ``table``."""
     _check_isolatable(table, owner_column)
     # DDL takes no bound parameters, so identifiers are quoted by the dialect.
     preparer = op.get_context().dialect.identifier_preparer
@@ -29,8 +23,6 @@ def enable_owner_rls(table: sa.Table, *, owner_column: str = "owner_id") -> None
 
 
 def _check_isolatable(table: sa.Table, owner_column: str) -> None:
-    """Refuse a table the policy would leave open, or that sits outside the
-    schema the runtime roles use."""
     if table.schema != SCHEMA:
         raise ValueError(f"{table.name} is not in schema {SCHEMA}")
     column = table.columns.get(owner_column)

@@ -1,8 +1,4 @@
-"""Upgrading a database that already has users to revision 0003
-(docs/operations.md#upgrading-an-existing-database).
-
-Before 0003 a user had only an ID and a login, and no password to sign in with.
-"""
+"""Upgrading a database that already has users to revision 0003."""
 
 import subprocess
 from collections.abc import AsyncIterator
@@ -22,21 +18,18 @@ if TYPE_CHECKING:
 
 @pytest.fixture
 def database(unmigrated_database: WorkerDatabase) -> WorkerDatabase:
-    """A database for one test, at revision 0002."""
     unmigrated_database.migrate("0002")
     return unmigrated_database
 
 
 @pytest.fixture
 async def uow(database: WorkerDatabase) -> AsyncIterator[UnitOfWork]:
-    """Transactions as ``portled_api`` on that database."""
     engine = create_database_engine(database.settings_for("portled_api"))
     yield UnitOfWork(engine)
     await engine.dispose()
 
 
 async def add_user_before_0003(uow: UnitOfWork, login: str) -> OwnerId:
-    """Write a user as revision 0002 had it. It needed no settings row."""
     owner = OwnerId(new_id())
     async with uow.owner_transaction(owner) as session:
         await session.execute(
@@ -47,7 +40,6 @@ async def add_user_before_0003(uow: UnitOfWork, login: str) -> OwnerId:
 
 
 async def add_settings_before_0003(uow: UnitOfWork, owner: OwnerId) -> None:
-    """Write ``owner``'s settings row as revision 0002 had it."""
     async with uow.owner_transaction(owner) as session:
         await session.execute(
             text("INSERT INTO portled.owner_settings (owner_id) VALUES (:id)"),
@@ -72,8 +64,6 @@ async def test_users_from_before_0003_are_kept_disabled(
                 )
             )
         ).one()
-    # The login loses its surrounding whitespace, as users create stores it,
-    # so a tab or a line break can't split the lines of users list.
     assert (user.id, user.login, user.login_normalized, user.status) == (
         alice,
         "Alice",
@@ -81,7 +71,6 @@ async def test_users_from_before_0003_are_kept_disabled(
         "disabled",
     )
     assert user.disabled_at is not None
-    # The hash of a secret nobody kept, so no password signs in as the user.
     assert user.password_hash.startswith("$argon2id$")
 
 

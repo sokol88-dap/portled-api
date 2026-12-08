@@ -1,5 +1,4 @@
-"""Opaque cursors over a list ordered by a sort value with an ID tie-breaker
-(docs/api.md#pagination)."""
+"""Opaque cursors over a list ordered by a sort value, then ID."""
 
 import base64
 import re
@@ -16,11 +15,9 @@ from src.api.errors import ApiError, FieldError
 from src.api.pagination import CursorPagination
 from src.common.ids import new_id
 
-# Operations, for example, are ordered by (occurred_on, id).
 type OperationKey = tuple[date, UUID]
 OPERATIONS = CursorPagination(TypeAdapter[OperationKey](tuple[date, UUID]))
 
-# The base64url alphabet, without padding.
 URL_SAFE = re.compile(r"[A-Za-z0-9_-]+")
 
 
@@ -42,7 +39,6 @@ def base64url(data: bytes) -> str:
     return base64.urlsafe_b64encode(data).decode("ascii")
 
 
-# A cursor as the API writes it, and its sort key's JSON, which the cursor encodes.
 KEY_JSON = b'["2026-11-30","00000000-0000-0000-0000-00000000000a"]'
 ISSUED = OPERATIONS.encode((date(2026, 11, 30), UUID(int=10)))
 

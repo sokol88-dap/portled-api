@@ -1,6 +1,4 @@
-"""Asset identifiers in canonical form (docs/data-model.md#catalog): the form two
-identifiers are compared in, so one security has one asset however each broker
-writes its identifiers."""
+"""Asset identifiers in canonical form."""
 
 import pytest
 

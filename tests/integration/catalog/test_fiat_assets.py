@@ -1,6 +1,4 @@
-"""Fiat assets: each owner gets one per currency, created on first use by
-``ensure_fiat_assets``, however many requests need it at once
-(docs/data-model.md#catalog)."""
+"""Fiat assets: one per owner and currency, created on first use."""
 
 import asyncio
 import queue
@@ -155,9 +153,6 @@ def test_a_refused_account_leaves_no_fiat_asset(
 def test_a_currency_listed_more_times_than_a_statement_takes_parameters_is_held_once(
     client: TestClient, alice: dict[str, str]
 ) -> None:
-    """A statement takes at most 65,535 bind parameters. The codes reach the
-    database as one array however many there are, so a long list can't break
-    the lookup."""
     body = {**WALLET, "currencies": ["GEL"] * 65_536}
 
     account = created(client.post(ACCOUNTS, json=body, headers=alice))
@@ -181,8 +176,6 @@ async def test_ensure_fiat_assets_returns_the_same_assets_each_time(
 
 
 def race(request: Callable[[], None]) -> None:
-    """Run ``request`` in ``RACERS`` threads, which it releases together, as
-    clients of the live server do."""
     threads = [threading.Thread(target=request) for _ in range(RACERS)]
     for thread in threads:
         thread.start()
@@ -191,9 +184,6 @@ def race(request: Callable[[], None]) -> None:
 
 
 async def ensure_at_once(uow: UnitOfWork, owner: OwnerId) -> list[UUID | None]:
-    """The fiat GEL asset that each of ``RACERS`` transactions of ``owner``
-    gets, all at once. Each runs in a task of its own, on a connection of its
-    own."""
     barrier = asyncio.Barrier(RACERS)
 
     async def ensure() -> UUID | None:
@@ -207,8 +197,7 @@ async def ensure_at_once(uow: UnitOfWork, owner: OwnerId) -> list[UUID | None]:
 def open_accounts_at_once(
     live_server: str, headers: dict[str, str], currencies: list[str]
 ) -> list[int]:
-    """The statuses of ``RACERS`` requests, sent at once, that each open an
-    account of ``currencies``. Every other request lists them in reverse."""
+    """Every other request lists the currencies in reverse."""
     barrier = threading.Barrier(RACERS)
     orders: queue.SimpleQueue[list[str]] = queue.SimpleQueue()
     for racer in range(RACERS):
@@ -247,7 +236,6 @@ def test_concurrent_requests_for_one_currency_make_one_fiat_asset(
 ) -> None:
     for attempt in range(RACES):
         headers = identity_provider.bearer(f"racer-{attempt}")
-        # The user exists before the race, which is about the fiat asset alone.
         httpx2.get(f"{live_server}/api/v1/auth/me", headers=headers)
 
         statuses = open_accounts_at_once(live_server, headers, ["GEL"])

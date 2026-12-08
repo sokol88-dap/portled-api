@@ -1,5 +1,4 @@
-"""Local HTTP mode serves only loopback host names
-(docs/security.md#local-http-mode)."""
+"""Local HTTP mode serves only loopback host names."""
 
 import re
 from http import HTTPStatus
@@ -12,8 +11,6 @@ from src.api.errors import envelope
 from src.common.errors import INVALID_HOST
 from src.config import LOOPBACK_HOSTS
 
-# A whole Host header: a loopback name, IPv6 in brackets, and an optional port.
-# Nothing else is allowed, such as userinfo, a path or a port that isn't a number.
 _LOOPBACK_HOST_HEADER = re.compile(
     "(?:{})(?::[0-9]{{1,5}})?".format(
         "|".join(
@@ -26,12 +23,7 @@ _LOOPBACK_HOST_HEADER = re.compile(
 
 
 def loopback_hosts_only(app: ASGIApp) -> ASGIApp:
-    """Wrap ``app`` so that a request whose ``Host`` isn't a loopback name gets
-    ``400 invalid_host``.
-
-    Behind Docker's NAT the client's address can't be checked, so the guard
-    relies on the Host header, and Compose publishes the port only on 127.0.0.1.
-    """
+    """Refuse a non-loopback Host: behind Docker's NAT the client can't be checked."""
 
     async def with_loopback_hosts_only(
         scope: Scope, receive: Receive, send: Send
@@ -49,5 +41,4 @@ def loopback_hosts_only(app: ASGIApp) -> ASGIApp:
 
 
 def is_loopback(host: str | None) -> bool:
-    """Whether a ``Host`` header, with or without its port, names a loopback host."""
     return host is not None and _LOOPBACK_HOST_HEADER.fullmatch(host) is not None

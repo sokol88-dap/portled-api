@@ -20,15 +20,13 @@ depends_on: str | Sequence[str] | None = None
 
 
 def upgrade() -> None:
-    # No server default for id: a user is created in its own owner context, so
-    # the id has to be known before the row is written.
+    # No id default: the id must be known to insert in the user's own owner context.
     users = op.create_table(
         "users",
         sa.Column("id", sa.Uuid, primary_key=True),
         sa.Column("login", sa.Text, nullable=False),
         schema="portled",
     )
-    # A user's own row is the one whose id is the owner.
     enable_owner_rls(users, owner_column="id")
     grant_runtime(users, api=["SELECT", "INSERT", "UPDATE"], worker=[])
 

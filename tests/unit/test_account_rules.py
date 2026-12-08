@@ -1,6 +1,4 @@
-"""Which institution an account can be given after it is opened, which accounts
-have deposit terms, and an account's status on a day
-(docs/api.md#catalog-and-settings)."""
+"""Account rules: institution changes, deposit terms and status."""
 
 from datetime import date
 from uuid import UUID

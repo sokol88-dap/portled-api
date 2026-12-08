@@ -19,8 +19,6 @@ from src.db.base import Base, Quantity
 
 @pytest.fixture
 def private_tables() -> Iterator[tuple[Table, Table]]:
-    """Two private tables shaped like docs/data-model.md, removed afterwards. Their
-    names are their own, so they never clash with the application's tables."""
     accounts = Table(
         "example_accounts",
         Base.metadata,

@@ -1,25 +1,4 @@
-"""The purity rule (docs/architecture.md#layering-and-the-purity-rule).
-
-The pure modules are ``src.common.*`` and ``src.*.core.*``.
-They hold the domain rules that spec §7 wants free of FastAPI, SQLAlchemy, file
-storage and model calls. The checker parses each one and reports:
-
-- an import of anything other than the stdlib, ``common`` or a ``core`` package.
-  ``pydantic`` is allowed too, but only in ``imports.core``;
-- a float literal;
-- a call to ``float(...)``.
-
-It is an allow-list, not a deny-list, so it also catches indirect routes such as
-``from src.db import engine``, which would pull in SQLAlchemy.
-
-A second checker keeps the owner context in one place: only ``src/db/uow.py``
-opens sessions or sets ``app.owner_id``
-(docs/data-model.md#owner-context-per-transaction).
-
-A third keeps pre-authentication lookups in the authentication module: only
-``src/auth/repository.py`` calls the ``portled.auth_*`` definer functions
-(docs/data-model.md#security-definer-functions).
-"""
+"""The purity rule, and the only modules that set owner context or call auth_*."""
 
 import ast
 import re
@@ -35,7 +14,6 @@ import src
 PACKAGE = "src"
 PACKAGE_ROOT = Path(src.__file__).parent
 
-# Named in docs/architecture.md. The allow-list rejects them; the tests prove it.
 ADAPTER_LIBRARIES = [
     "fastapi",
     "starlette",
@@ -59,7 +37,6 @@ def module_name(package_root: Path, path: Path) -> str:
 
 
 def is_pure(name: str) -> bool:
-    """Whether ``name`` is in ``src.common`` or a ``<feature>.core``."""
     parts = name.split(".")
     return parts[0] == PACKAGE and (parts[1:2] == ["common"] or parts[2:3] == ["core"])
 
@@ -74,12 +51,7 @@ def is_allowed_import(importer: str, imported: str) -> bool:
 
 
 def imported_names(tree: ast.Module, package: str) -> Iterator[tuple[int, str]]:
-    """Yield ``(line, dotted name)`` for every import, wherever it appears.
-
-    ``from X import Y`` yields ``X.Y``, so ``from src import common``
-    is judged by what it actually brings in. Relative imports are resolved
-    against ``package``.
-    """
+    """``from X import Y`` yields ``X.Y``, judged by what it brings in."""
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
@@ -135,14 +107,8 @@ def check_package(package_root: Path) -> list[str]:
     ]
 
 
-# The real package
-
-
 def test_the_package_follows_the_purity_rule() -> None:
     assert check_package(PACKAGE_ROOT) == []
-
-
-# The checker, run on modules written to tmp_path
 
 
 @pytest.fixture
@@ -275,11 +241,7 @@ def test_modules_outside_the_pure_layer_are_not_checked(package: Path) -> None:
     assert check_package(package) == []
 
 
-# The unit of work
-
-
 UNIT_OF_WORK = "src/db/uow.py"
-# Its current_owner_id() reads the owner context. Only the unit of work sets it.
 BASELINE_MIGRATION = "src/migrations/versions/0001_baseline.py"
 OWNER_CONTEXT = "app.owner_id"
 SESSION_FACTORIES = {
@@ -292,9 +254,7 @@ SESSION_CLASSES = {"Session", "AsyncSession"}
 
 
 def opens_a_session(node: ast.expr | ast.alias) -> bool:
-    """A session factory, named anywhere, or a ``Session(...)`` or
-    ``AsyncSession(...)`` call. An annotation of either is allowed, because a
-    repository receives an open session."""
+    """An annotation is allowed: a repository receives an open session."""
     match node:
         case ast.alias(name=name) | ast.Name(id=name) | ast.Attribute(attr=name):
             return name in SESSION_FACTORIES
@@ -305,8 +265,6 @@ def opens_a_session(node: ast.expr | ast.alias) -> bool:
 
 
 def sets_the_owner_context(node: ast.expr | ast.alias) -> bool:
-    """``set_config`` through SQLAlchemy, or SQL that names it or the setting. That
-    covers ``SET``, ``SET SESSION``, ``SET LOCAL`` and a ``-c`` connect option."""
     match node:
         case ast.Name(id="set_config") | ast.Attribute(attr="set_config"):
             return True
@@ -322,7 +280,6 @@ def unit_of_work_problems(package_root: Path, path: Path) -> list[str]:
         return []
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
     problems: list[str] = []
-    # Every node either rule looks for is an expression or an imported name.
     for node in ast.walk(tree):
         if not isinstance(node, ast.expr | ast.alias):
             continue
@@ -446,19 +403,12 @@ def test_allowed_uses_of_sessions_and_the_owner_context_pass(
     assert check_unit_of_work(package) == []
 
 
-# The auth definer functions
-
-
-# Only the authentication module looks users up before an owner context exists
-# (docs/data-model.md#security-definer-functions). The migrations create them.
 AUTH_REPOSITORY = "src/auth/repository.py"
 MIGRATION_VERSIONS = "src/migrations/versions/"
-# The runtime roles have no search_path for schema portled, so every call names it.
 AUTH_FUNCTION_IN_SQL = re.compile(r"\bportled\.auth_\w+")
 
 
 def names_an_auth_function(node: ast.expr) -> bool:
-    """SQL text that names one, or ``func.portled.auth_...``."""
     match node:
         case ast.Constant(value=str(value)):
             return AUTH_FUNCTION_IN_SQL.search(value) is not None

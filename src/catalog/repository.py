@@ -1,5 +1,4 @@
-"""Queries on the catalog tables. Each one runs in the session owner's context,
-whose row policy hides every other owner's rows."""
+"""Queries on the catalog tables, in the session owner's context."""
 
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass
@@ -52,9 +51,6 @@ from src.common.ids import OwnerId, new_id
 
 @dataclass(frozen=True, slots=True)
 class Institution:
-    """An institution of the owner's catalog. ``country`` is an ISO 3166-1
-    alpha-2 code."""
-
     id: UUID
     name: str
     type: str
@@ -63,7 +59,7 @@ class Institution:
 
 @dataclass(frozen=True, slots=True)
 class InstitutionChanges:
-    """The fields to set. ``None`` keeps a field as it is."""
+    """``None`` keeps a field as it is."""
 
     name: str | None = None
     type: str | None = None
@@ -72,14 +68,7 @@ class InstitutionChanges:
 
 @dataclass(frozen=True, slots=True)
 class Account:
-    """An account of the owner's catalog. ``currencies`` are ISO 4217 codes, in
-    alphabetical order. ``terms_versions`` are every version of its deposit
-    terms, oldest first.
-
-    ``status`` and ``terms`` are the account's status and the deposit terms in
-    effect on the day it is shown for. The service sets them for that day, and
-    they are ``None`` until it does.
-    """
+    """``status`` and ``terms`` are ``None`` until the service sets them for a day."""
 
     id: UUID
     institution_id: UUID | None
@@ -97,7 +86,7 @@ class Account:
 
 @dataclass(frozen=True, slots=True)
 class SettingsChanges:
-    """The settings to set. ``None`` keeps a setting as it is."""
+    """``None`` keeps a setting as it is."""
 
     display_currency: str | None = None
     goal_currency: str | None = None
@@ -108,12 +97,8 @@ class SettingsChanges:
 
 @dataclass(frozen=True, slots=True, order=True)
 class Identifier:
-    """An identifier of an asset, in canonical form. A ticker has its
-    ``exchange``, a contract its ``network``, and an ISIN neither.
-
-    Identifiers sort by scheme, then value. Two of one scheme have the same
-    fields set, so ``None`` is never compared with text.
-    """
+    """Sorts by scheme, then value. One scheme always sets the same fields, so
+    ``None`` is never compared with text."""
 
     scheme: str
     value: str
@@ -123,10 +108,6 @@ class Identifier:
 
 @dataclass(frozen=True, slots=True)
 class Asset:
-    """An asset of the owner's catalog. ``fiat_code`` is the ISO 4217 code of a
-    fiat asset, and ``None`` for any other. ``identifiers`` are in order of
-    scheme and value."""
-
     id: UUID
     asset_class: str
     name: str
@@ -141,17 +122,12 @@ _INSTITUTIONS = select(
     institutions.c.country_code,
 )
 
-# NULL for an account with no currencies.
 _CURRENCIES = (
     select(func.array_agg(account_currencies.c.currency_code))
     .where(account_currencies.c.account_id == accounts.c.id)
     .scalar_subquery()
 )
-# Each account once per expected payment of each version of its terms, with
-# NULLs where it has no version or a version has no payment, oldest account
-# first and each one's versions oldest first. One statement reads an account and
-# its terms from one snapshot, so a change committed meanwhile is seen whole or
-# not at all.
+# One row per expected payment of each terms version, all from one snapshot.
 _ACCOUNTS = (
     select(
         accounts.c.id,
@@ -200,9 +176,6 @@ _ACCOUNTS = (
         deposit_expected_payments.c.id,
     )
 )
-# Each asset once per identifier, or once with NULLs if it has none, oldest asset
-# first. One statement reads an asset and its identifiers from one snapshot, so a
-# change committed meanwhile is seen whole or not at all.
 _ASSETS = (
     select(
         assets.c.id,
@@ -230,7 +203,7 @@ _ASSETS = (
 async def insert_owner_settings(
     session: AsyncSession, owner: OwnerId, settings: OwnerSettings
 ) -> None:
-    """Insert ``owner``'s settings row. The session must be in ``owner``'s context."""
+    """Run in ``owner``'s own context."""
     await session.execute(
         insert(owner_settings).values(
             owner_id=owner,
@@ -244,7 +217,6 @@ async def insert_owner_settings(
 
 
 async def find_owner_settings(session: AsyncSession, owner: OwnerId) -> OwnerSettings:
-    """``owner``'s settings, which every user has from its first request."""
     row = (
         await session.execute(
             select(
@@ -268,13 +240,10 @@ async def find_owner_settings(session: AsyncSession, owner: OwnerId) -> OwnerSet
 async def update_owner_settings(
     session: AsyncSession, owner: OwnerId, changes: SettingsChanges
 ) -> OwnerSettings:
-    """Apply ``changes``, record when, and return ``owner``'s settings as they are
-    now. One statement sets only the settings that change, so two changes of
-    different settings at once both last.
+    """Set only changed columns, so concurrent changes of different settings last.
 
-    The time is the clock's when the row is written, not the start of the
-    transaction, as ``now()`` would give: a transaction that starts first can
-    write last, and its change is then the latest.
+    ``clock_timestamp()``, not ``now()``: a transaction that starts first can
+    write last.
     """
     values = {
         column: value
@@ -311,14 +280,12 @@ async def insert_institution(
 
 
 async def country_exists(session: AsyncSession, code: str) -> bool:
-    """Whether ``code`` is in the ISO 3166-1 reference list."""
     return bool(
         await session.scalar(select(exists().where(ref_countries.c.code == code)))
     )
 
 
 async def known_currencies(session: AsyncSession, codes: Collection[str]) -> set[str]:
-    """Those of ``codes`` that the ISO 4217 reference list holds."""
     return set(
         await session.scalars(
             select(ref_currencies.c.code).where(
@@ -329,8 +296,7 @@ async def known_currencies(session: AsyncSession, codes: Collection[str]) -> set
 
 
 def _codes(codes: Collection[str]) -> BindParameter[Sequence[str]]:
-    """``codes`` as one array parameter. A statement takes at most 65,535
-    parameters, and an IN list would take one per code."""
+    """One array parameter: an IN list takes one per code, of at most 65,535."""
     return literal(list(codes), ARRAY(String))
 
 
@@ -346,8 +312,6 @@ async def find_institution(
 async def list_institutions(
     session: AsyncSession, country: str | None, type_: str | None
 ) -> list[Institution]:
-    """The institutions in ``country`` and of ``type_``, either one ``None`` for
-    any, oldest first."""
     query = _INSTITUTIONS.order_by(institutions.c.id)
     if country is not None:
         query = query.where(institutions.c.country_code == country)
@@ -359,8 +323,6 @@ async def list_institutions(
 async def update_institution(
     session: AsyncSession, institution_id: UUID, changes: InstitutionChanges
 ) -> Institution | None:
-    """Apply ``changes`` and return the institution as it is now, or ``None`` if
-    the owner has no such institution."""
     values = {
         column: value
         for column, value in (
@@ -413,13 +375,8 @@ async def insert_account(
 async def find_account(
     session: AsyncSession, account_id: UUID, *, for_update: bool = False
 ) -> Account | None:
-    """The account, or ``None`` if the owner has no such account. ``for_update``
-    locks it until the transaction ends, so a change decided from it can't race
-    another."""
     if for_update:
-        # Locked first, then read: each statement sees what was committed when
-        # it starts. One statement that read and locked at once would see the
-        # terms as they were before it waited for the lock.
+        # Lock, then read: one locking read would see the terms from before its wait.
         await session.execute(
             select(accounts.c.id).where(accounts.c.id == account_id).with_for_update()
         )
@@ -430,8 +387,6 @@ async def find_account(
 async def list_accounts(
     session: AsyncSession, institution_id: UUID | None, kind: str | None
 ) -> list[Account]:
-    """The accounts at ``institution_id`` and of ``kind``, each one ``None`` for
-    any, oldest first."""
     query = _ACCOUNTS
     if institution_id is not None:
         query = query.where(accounts.c.institution_id == institution_id)
@@ -441,8 +396,7 @@ async def list_accounts(
 
 
 async def update_account(session: AsyncSession, account: Account) -> None:
-    """Store the label, closing date and institution of ``account``, the only
-    fields that change once it is open."""
+    """Only the label, closing date and institution change once an account is open."""
     await session.execute(
         update(accounts)
         .where(accounts.c.id == account.id)
@@ -457,10 +411,7 @@ async def update_account(session: AsyncSession, account: Account) -> None:
 async def put_deposit_terms(
     session: AsyncSession, owner: OwnerId, account_id: UUID, terms: DepositTerms
 ) -> None:
-    """Make ``terms`` the version of the account's deposit terms that takes
-    effect on ``terms.effective_on``, with its expected payments. A version of
-    that date is replaced in place, with its payments, so sending the same terms
-    again changes nothing."""
+    """Replace the version of that date and its payments. Resending is a no-op."""
     stated = {
         "maturity_on": terms.maturity_on,
         "rate": terms.rate,
@@ -516,22 +467,14 @@ async def put_deposit_terms(
 async def ensure_fiat_assets(
     session: AsyncSession, owner: OwnerId, currencies: Collection[str]
 ) -> dict[str, UUID]:
-    """The IDs of ``owner``'s fiat assets of ``currencies``, by code, each one
-    created with the currency's ISO name if the owner has none yet. A code that
-    the ISO 4217 reference list doesn't hold is left out. The session must be in
-    ``owner``'s context.
+    """Create any missing fiat assets of known ``currencies``; return IDs by code.
 
-    Two transactions that create the same one at once meet at the unique index on
-    ``(owner_id, fiat_code)``: the second waits for the first and inserts nothing
-    once it commits, and the select that follows finds the first one's asset. The
-    insert takes the codes in order, so two that create the same two never wait
-    for each other the other way round.
+    Concurrent creators meet at the unique ``(owner_id, fiat_code)`` index, and
+    codes go in sorted order, so they never deadlock.
     """
     if not currencies:
         return {}
     codes = sorted(set(currencies))
-    # Each code once, with an ID for its asset, as two arrays: two parameters
-    # however many codes there are.
     sent = (
         func.unnest(literal([new_id() for _ in codes], ARRAY(Uuid)), _codes(codes))
         .table_valued(column("id", Uuid), column("code", String))
@@ -565,8 +508,6 @@ async def ensure_fiat_assets(
 
 
 async def insert_asset(session: AsyncSession, owner: OwnerId, asset: Asset) -> None:
-    """Insert ``asset`` without its identifiers, which ``insert_identifiers``
-    adds."""
     await session.execute(
         insert(assets).values(
             owner_id=owner,
@@ -579,14 +520,10 @@ async def insert_asset(session: AsyncSession, owner: OwnerId, asset: Asset) -> N
 
 
 async def lock_identifiers(session: AsyncSession, owner: OwnerId) -> None:
-    """Wait until no other transaction writes ``owner``'s asset identifiers, and
-    make every later one wait until this transaction ends.
+    """Serialize writes of ``owner``'s identifiers until the transaction ends.
 
-    The writes of one owner's identifiers then run one at a time. Two at once
-    could each wait for a row the other holds, when one frees an identifier and
-    takes another's while the other does the reverse, and PostgreSQL would end
-    one of them as a deadlock. Take the lock before any other of the
-    transaction's locks, so every writer takes them in the same order.
+    Two writers swapping identifiers would otherwise deadlock. Take this lock
+    before any other, so every writer locks in the same order.
     """
     key = func.hashtextextended(f"portled.asset_identifiers {owner}", 0)
     await session.execute(select(func.pg_advisory_xact_lock(key)))
@@ -598,12 +535,10 @@ async def insert_identifiers(
     asset_id: UUID,
     identifiers: Sequence[Identifier],
 ) -> UUID | None:
-    """Give ``asset_id`` these distinct ``identifiers``. Returns ``None``, or the
-    ID of another asset that has one of them already, in which case the caller
-    must roll the transaction back. The caller holds ``lock_identifiers``.
+    """Return another asset already holding one of ``identifiers``, if any.
 
-    A conflicting row is updated to the value it has, which changes nothing but
-    returns its asset in the same statement that found it.
+    The caller holds ``lock_identifiers`` and rolls back on a conflict. A
+    conflicting row is "updated" to itself, so the same statement returns its asset.
     """
     if not identifiers:
         return None
@@ -639,12 +574,8 @@ async def insert_identifiers(
 async def find_asset(
     session: AsyncSession, asset_id: UUID, *, for_update: bool = False
 ) -> Asset | None:
-    """The asset, or ``None`` if the owner has no such asset. ``for_update`` locks
-    it until the transaction ends, so two changes to it can't interleave."""
     if for_update:
-        # Locked first, then read: each statement sees what was committed when
-        # it starts, so the read sees the change of a transaction that held the
-        # lock before this one.
+        # Lock, then read, so the read sees the previous lock holder's change.
         await session.execute(
             select(assets.c.id).where(assets.c.id == asset_id).with_for_update()
         )
@@ -658,10 +589,6 @@ async def list_assets(
     name_part: str | None,
     identifier: SearchForms | None,
 ) -> list[Asset]:
-    """The assets of ``asset_class``, whose name contains ``name_part`` in any
-    case, and that have ``identifier`` as an identifier or a currency code, each
-    one ``None`` for any, oldest first. Each kind of identifier is compared in its
-    own form."""
     query = _ASSETS
     if asset_class is not None:
         query = query.where(assets.c.asset_class == asset_class)
@@ -673,8 +600,6 @@ async def list_assets(
 
 
 def _identified_by(identifier: SearchForms) -> ColumnElement[bool]:
-    """The condition that an asset has ``identifier``, in the form of the scheme
-    of one of its identifiers, or as its currency code."""
     forms = {"ticker": identifier.ticker, "contract": identifier.contract_address}
     if identifier.isin is not None:
         forms["isin"] = identifier.isin
@@ -701,7 +626,6 @@ async def rename_asset(session: AsyncSession, asset_id: UUID, name: str) -> None
 
 
 async def delete_identifiers(session: AsyncSession, asset_id: UUID) -> None:
-    """Remove every identifier of ``asset_id``."""
     await session.execute(
         delete(asset_identifiers).where(asset_identifiers.c.asset_id == asset_id)
     )
@@ -710,8 +634,7 @@ async def delete_identifiers(session: AsyncSession, asset_id: UUID) -> None:
 async def _assets(
     session: AsyncSession, query: Select[*tuple[Any, ...]]
 ) -> list[Asset]:
-    """The assets that ``query``, ``_ASSETS`` with conditions, selects. Its rows
-    are in order of asset, so the rows of one asset are next to each other."""
+    """``query`` keeps ``_ASSETS``'s order, so each asset's rows are adjacent."""
     rows = await session.execute(query)
     return [_asset(list(group)) for _, group in groupby(rows, key=attrgetter("id"))]
 
@@ -726,15 +649,12 @@ def _institution(row: Row[*tuple[Any, ...]]) -> Institution:
 async def _accounts(
     session: AsyncSession, query: Select[*tuple[Any, ...]]
 ) -> list[Account]:
-    """The accounts that ``query``, ``_ACCOUNTS`` with conditions, selects. Its
-    rows are in order of account, then of version, so the rows of one account,
-    and of one of its versions, are next to each other."""
+    """``query`` keeps ``_ACCOUNTS``'s order, so each account's rows are adjacent."""
     rows = await session.execute(query)
     return [_account(list(group)) for _, group in groupby(rows, key=attrgetter("id"))]
 
 
 def _account(rows: Sequence[Row[*tuple[Any, ...]]]) -> Account:
-    """An account from its rows of ``_ACCOUNTS``."""
     first = rows[0]
     versions = groupby(rows, key=attrgetter("terms_id"))
     return Account(
@@ -756,9 +676,6 @@ def _account(rows: Sequence[Row[*tuple[Any, ...]]]) -> Account:
 
 
 def _deposit_terms(rows: Sequence[Row[*tuple[Any, ...]]]) -> DepositTerms:
-    """A version of deposit terms from its rows of ``_ACCOUNTS``: one per
-    expected payment, or one without a payment. A payment always has a due
-    date."""
     first = rows[0]
     return DepositTerms(
         effective_on=first.effective_on,
@@ -784,8 +701,6 @@ def _deposit_terms(rows: Sequence[Row[*tuple[Any, ...]]]) -> DepositTerms:
 
 
 def _asset(rows: Sequence[Row[*tuple[Any, ...]]]) -> Asset:
-    """An asset from its rows of ``_ASSETS``: one per identifier, or one without
-    an identifier."""
     first = rows[0]
     return Asset(
         id=first.id,

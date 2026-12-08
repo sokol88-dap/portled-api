@@ -1,5 +1,4 @@
-"""Queries on the users table. Only this module calls the ``portled.auth_*``
-definer functions (docs/data-model.md#security-definer-functions)."""
+"""Queries on the users table; the only caller of the ``auth_*`` definer functions."""
 
 from dataclasses import dataclass
 from datetime import datetime
@@ -19,16 +18,13 @@ class UserStatus(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class KnownUser:
-    """The local user of an identity, as a request needs it."""
-
     user_id: OwnerId
     status: UserStatus
 
 
 @dataclass(frozen=True, slots=True)
 class UserSummary:
-    """A user as ``users list`` shows it. A user from before revision 0006 that
-    no one has linked yet has no identity, only its old login."""
+    """A user from before revision 0006 not linked yet has only a legacy login."""
 
     user_id: OwnerId
     identity_issuer: str | None
@@ -39,7 +35,7 @@ class UserSummary:
     disabled_at: datetime | None
 
 
-# Called by schema-qualified name: the runtime roles have no search_path.
+# Schema-qualified: the runtime roles have no search_path.
 _FIND_IDENTITY = text(
     "SELECT user_id, status FROM portled.auth_find_identity(:issuer, :subject)"
 )
@@ -52,8 +48,6 @@ _LIST_USERS = text(
 async def find_user(
     session: AsyncSession, issuer: str, subject: str
 ) -> KnownUser | None:
-    """The user whose identity is exactly ``(issuer, subject)``, in any owner
-    context."""
     row = (
         await session.execute(_FIND_IDENTITY, {"issuer": issuer, "subject": subject})
     ).one_or_none()
@@ -65,8 +59,7 @@ async def find_user(
 async def insert_user(
     session: AsyncSession, user_id: OwnerId, issuer: str, subject: str
 ) -> None:
-    """Insert an active user for the identity. The session must be in the new
-    user's own owner context, because the row policy compares ``id``."""
+    """Run in the new user's own owner context: the row policy compares ``id``."""
     await session.execute(
         insert(users).values(
             id=user_id, identity_issuer=issuer, identity_subject=subject
@@ -75,8 +68,6 @@ async def insert_user(
 
 
 async def disable_user(session: AsyncSession) -> None:
-    """Disable the session owner's user. A user already disabled keeps the time it
-    was first disabled."""
     await session.execute(
         update(users)
         .where(users.c.status == UserStatus.ACTIVE)
@@ -85,8 +76,7 @@ async def disable_user(session: AsyncSession) -> None:
 
 
 async def set_identity(session: AsyncSession, issuer: str, subject: str) -> bool:
-    """Make ``(issuer, subject)`` the identity of the session owner's user, and
-    say whether the user exists."""
+    """Return whether the session owner's user exists."""
     linked = (
         await session.execute(
             update(users)
@@ -98,7 +88,6 @@ async def set_identity(session: AsyncSession, issuer: str, subject: str) -> bool
 
 
 async def list_users(session: AsyncSession) -> list[UserSummary]:
-    """Every user, oldest first, in any owner context."""
     return [
         UserSummary(
             user_id=OwnerId(row.user_id),

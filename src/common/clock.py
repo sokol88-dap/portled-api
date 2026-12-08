@@ -1,5 +1,4 @@
-"""The clock, which tests replace to move time without waiting
-(docs/architecture.md#extension-points)."""
+"""The clock, which tests replace to move time without waiting."""
 
 from datetime import UTC, datetime, timedelta
 from typing import Protocol
@@ -17,8 +16,6 @@ class SystemClock:
 
 
 class FixedClock:
-    """A clock that tells the same time until ``advance`` moves it."""
-
     def __init__(self, at: datetime) -> None:
         if at.tzinfo is None:
             raise ValueError("a FixedClock needs a time with a time zone")

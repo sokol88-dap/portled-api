@@ -1,11 +1,4 @@
-"""The provider's signing keys, fetched over real HTTP through discovery
-(docs/security.md#signing-keys).
-
-The stand-in provider serves its documents from a local HTTP server, so these
-tests see what the API asks for, and can rotate keys, slow the provider down or
-take it offline. tests/smoke/test_oidc_end_to_end.py does the same against
-Keycloak.
-"""
+"""The provider's signing keys, fetched over real HTTP through discovery."""
 
 import json
 import time
@@ -68,7 +61,6 @@ def test_after_a_rotation_tokens_of_the_new_and_the_old_key_both_pass(
 
     new_key = identity_provider.rotate()
 
-    # New material, not only a new ID: the old public key can't verify it.
     assert new_key.public_jwk()["n"] != old_key.public_jwk()["n"]
     assert status(client, identity_provider.access_token()) == 200
     assert status(client, old_token) == 200
@@ -101,7 +93,6 @@ def test_tokens_with_unknown_keys_cannot_make_the_api_flood_the_provider(
     }
 
     assert statuses == {401}
-    # Only the first fetch: the clock never moved on to the next interval.
     assert identity_provider.requests == [DISCOVERY, JWKS]
 
 
@@ -176,8 +167,6 @@ def test_discovery_may_be_read_at_another_address_than_the_issuer(
     api_settings: ApiSettings,
     identity_provider: IdentityProvider,
 ) -> None:
-    """As in Compose, where the API reads the document at the provider's service
-    name, while tokens name the public issuer (docs/operations.md#identity-provider)."""
     other_address = identity_provider.issuer.replace("127.0.0.1", "localhost")
     settings = with_oidc(api_settings, discovery_url=f"{other_address}{DISCOVERY}")
 
@@ -189,8 +178,6 @@ def test_a_redirect_is_never_followed(
     api_settings: ApiSettings,
     identity_provider: IdentityProvider,
 ) -> None:
-    """The keys come only from the configured or discovered URLs, never from
-    wherever a response points."""
     discovery = f"{identity_provider.issuer}{DISCOVERY}"
     identity_provider.raw_responses["moved"] = (302, {"Location": discovery}, b"")
     settings = with_oidc(
@@ -248,8 +235,6 @@ def test_a_response_cut_short_counts_as_an_outage(
     api_settings: ApiSettings,
     identity_provider: IdentityProvider,
 ) -> None:
-    """The connection closes before the promised length: IncompleteRead, an
-    HTTP error rather than an OSError."""
     identity_provider.raw_responses["cut"] = (
         200,
         {"Content-Length": "4096"},
@@ -265,8 +250,6 @@ def test_a_provider_that_sends_slowly_is_cut_off_at_the_timeout(
     api_settings: ApiSettings,
     identity_provider: IdentityProvider,
 ) -> None:
-    """Each byte arrives well within the timeout, but the whole document never
-    would: the timeout bounds the whole request."""
     body = json.dumps(identity_provider.discovery()).encode()
     identity_provider.raw_responses["slow"] = (200, {}, body)
     identity_provider.drip = 0.05
@@ -282,6 +265,5 @@ def test_a_provider_that_sends_slowly_is_cut_off_at_the_timeout(
     took = time.monotonic() - started
 
     assert answer == 503
-    # The body alone would take len(body) * 0.05 s, over 10 s.
     assert len(body) * identity_provider.drip > 10
     assert took < 3

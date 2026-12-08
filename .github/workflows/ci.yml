@@ -1,6 +1,4 @@
-# Runs every check in spec §7 on every push and pull request, then signs in
-# through Keycloak against the built stack (docs/operations.md#ci-workflow). Actions are pinned by commit SHA, and
-# images by tag and digest (docs/operations.md#pinned-tool-versions).
+# Actions are pinned by commit SHA, images by digest (docs/operations.md#pinned-tool-versions).
 
 name: CI
 
@@ -13,11 +11,9 @@ permissions:
 
 jobs:
   checks:
-    # Its PostgreSQL 18 client runs the role bootstrap against the service.
     runs-on: ubuntu-26.04
     services:
       postgres:
-        # The same image as the Compose db service.
         image: postgres:18.7-trixie@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
         env:
           POSTGRES_PASSWORD: postgres
@@ -29,9 +25,6 @@ jobs:
           --health-timeout 5s
           --health-retries 30
     env:
-      # A throwaway server: the tests create the portled roles on it
-      # (docs/testing.md#database-fixtures).
-      # The port, database and user are the postgres image's defaults.
       PORTLED_TEST_DATABASE__HOST: localhost
       PORTLED_TEST_DATABASE__PASSWORD: postgres
     steps:
@@ -44,8 +37,6 @@ jobs:
       - run: uv lock --check
       - run: uv sync --locked --group dev
       - name: Audit the runtime dependencies
-        # Known vulnerabilities in what an image installs, from uv.lock, with
-        # either driver (docs/operations.md#vulnerability-scanning).
         run: |
           uv export --locked --no-dev --all-extras --no-emit-project \
             --format requirements-txt > "$RUNNER_TEMP/requirements.txt"
@@ -56,10 +47,8 @@ jobs:
       - run: uv run --locked mypy src
       - run: uv run --locked mypy tests
       - run: uv run --locked pyright
-      # Measures coverage as it runs (docs/testing.md#coverage).
       - run: uv run --locked pytest -n auto --cov --cov-report=term-missing:skip-covered
       - name: Show test coverage in the job summary
-        # The run's page shows the total, and the modules it doesn't fully cover.
         run: |
           {
             echo "### Test coverage: $(uv run --locked coverage report --format=total)%"
@@ -92,11 +81,7 @@ jobs:
       - name: Build the image
         run: docker build --file deploy/docker/Dockerfile --tag portfolio-ledger:local .
       - name: Each image holds only the driver it was built with, and starts on it
-        # (docs/operations.md#database-driver)
         run: |
-          # The CLI loads, and the app is built with the image's own settings, so
-          # its engine loads the driver. An engine connects only when first used,
-          # so no database is needed.
           start="import src.cli.main; from src.api.app import create_app;"
           start+=" from src.config import ApiSettings; settings = ApiSettings();"
           start+=" print(settings.database.driver); create_app(settings)"
@@ -119,8 +104,6 @@ jobs:
             --build-arg DATABASE_DRIVER=psycopg --tag portfolio-ledger:psycopg .
           check portfolio-ledger:psycopg psycopg asyncpg
       - name: Fill in .env with random secrets
-        # Every change-me placeholder, so a secret that .env.example gains
-        # later needs no change here.
         run: |
           cp .env.example .env
           sed -n 's/=change-me$//p' .env.example | while read -r name; do
@@ -143,8 +126,6 @@ jobs:
           version: "0.13.10"
       - run: uv sync --locked --group dev
       - name: Smoke and end-to-end tests against the stack
-        # Signs in through Keycloak's own login page, with the authorization
-        # code flow and PKCE (docs/testing.md#end-to-end-tests-with-keycloak).
         env:
           PORTLED_SMOKE_BASE_URL: http://127.0.0.1:8000
           PORTLED_SMOKE_KEYCLOAK_URL: http://localhost:8080
@@ -154,16 +135,11 @@ jobs:
           PORTLED_SMOKE_KEYCLOAK_ADMIN_PASSWORD="$admin_password" \
             uv run --locked pytest -m smoke tests/smoke
       - name: Scan the images for vulnerabilities
-        # A fixable critical vulnerability in an image this repository builds,
-        # with either driver, or in Keycloak, fails the job. The fixable high and critical ones of
-        # every image the stack runs go to the job summary
-        # (docs/operations.md#vulnerability-scanning).
         run: |
           trivy=(docker run --rm --volume /var/run/docker.sock:/var/run/docker.sock
             --volume "$RUNNER_TEMP/trivy:/root/.cache"
             aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
             image --quiet --scanners vuln --ignore-unfixed)
-          # The stack's images, and the psycopg build of this repository's.
           for image in $( (docker compose config --images
                            echo portfolio-ledger:psycopg) | sort -u); do
             {

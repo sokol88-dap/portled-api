@@ -1,5 +1,4 @@
-"""An owner's institutions over HTTP: create, fetch, list with filters and change
-(docs/api.md#catalog-and-settings)."""
+"""An owner's institutions over HTTP."""
 
 from typing import TYPE_CHECKING
 
@@ -28,7 +27,6 @@ def alice(identity_provider: IdentityProvider) -> dict[str, str]:
 
 @pytest.fixture
 def bank_a(client: TestClient, alice: dict[str, str]) -> str:
-    """The ID of Alice's Bank A."""
     response = client.post(INSTITUTIONS, json=BANK_A, headers=alice)
     assert response.status_code == 201, response.text
     institution_id: str = response.json()["id"]

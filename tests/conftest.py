@@ -1,12 +1,4 @@
-"""Real PostgreSQL 18 under the runtime roles (docs/testing.md#database-fixtures).
-
-The server is the one ``PORTLED_TEST_DATABASE__*`` names, or a ``postgres:18``
-container that testcontainers starts. The superuser only sets up
-and tears down: it runs the production bootstrap, then creates and drops this
-xdist worker's databases. Tests get the runtime-role engines.
-
-Tables are never truncated. Tests keep apart by creating fresh users.
-"""
+"""Shared fixtures: real PostgreSQL under the runtime roles, and a stand-in provider."""
 
 import json
 import os
@@ -65,31 +57,19 @@ REPO_ROOT = Path(__file__).parents[1]
 BOOTSTRAP = REPO_ROOT / "deploy" / "postgres" / "bootstrap-roles.sql"
 KEYCLOAK_BOOTSTRAP = REPO_ROOT / "deploy" / "postgres" / "bootstrap-keycloak.sql"
 ALEMBIC_INI = REPO_ROOT / "alembic.ini"
-# The same image as the Compose db service (docs/operations.md#pinned-tool-versions).
 SERVER_IMAGE = "postgres:18.7-trixie@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328"
 
-# Where the FixedClock of every test starts. Any moment would do: the signing
-# keys' cache is measured only against the clock.
 START = datetime(2026, 12, 1, 9, 0, tzinfo=UTC)
-# The API's defaults (docs/operations.md#environment-variables).
 AUDIENCE = "portled-api"
 USER_ROLE = "portled-user"
-# The issuer of the users that make_user creates without a provider to sign in at.
 TEST_ISSUER = "https://identity.example/realms/portled"
 
 type MakeUser = Callable[[str], Awaitable[OwnerId]]
 
 
 class SuperuserSettings(BaseModel):
-    """A throwaway PostgreSQL server, reached as its superuser. The run creates the
-    ``portled_*`` roles there and resets their passwords.
+    """The host and password have no default, so a partial setup stops the run."""
 
-    The defaults are those of the ``postgres`` image. The host and the password
-    have none, so a partial setup stops the run instead of reaching some server.
-    """
-
-    # A validation error would otherwise quote the values it was given,
-    # the password among them.
     model_config = ConfigDict(hide_input_in_errors=True)
 
     host: str
@@ -100,30 +80,20 @@ class SuperuserSettings(BaseModel):
 
 
 class PytestSettings(ProcessSettings):
-    """The variables of the test run (docs/testing.md#database-fixtures).
-
-    ``PORTLED_TEST_DATABASE__HOST`` and the rest follow the ``PORTLED_DATABASE__*``
-    pattern under their own prefix, so the app's own settings can never point
-    this run at the app's database.
-    """
+    """Its own prefix, so the app's settings never point tests at the app's database."""
 
     test_database: SuperuserSettings | None = None
 
 
 @dataclass(frozen=True)
 class Server:
-    """A PostgreSQL server, reached as its superuser."""
-
     superuser_url: URL
-    psql: tuple[str, ...]  # starts psql, signed in as the superuser
+    psql: tuple[str, ...]
 
 
 @dataclass(frozen=True)
 class WorkerDatabase:
-    """One of this xdist worker's databases, and the password every portled role has.
-
-    It holds no superuser credentials, so no test can sign in as the superuser.
-    """
+    """Holds no superuser credentials, so no test can sign in as the superuser."""
 
     host: str
     port: int
@@ -131,7 +101,6 @@ class WorkerDatabase:
     role_password: str
 
     def settings_for(self, role: str) -> DatabaseSettings:
-        """The settings a process of ``role`` is given for this database."""
         return DatabaseSettings(
             host=self.host,
             port=self.port,
@@ -143,13 +112,10 @@ class WorkerDatabase:
     def migrate(
         self, revision: str = "head", driver: DatabaseDriver = "asyncpg"
     ) -> None:
-        """``alembic upgrade <revision>`` as ``portled_migrator``, through
-        ``driver``, in its own process as the Compose ``migrate`` service runs it.
-        That also keeps Alembic's logging setup out of pytest."""
+        """Run in its own process, as Compose's ``migrate`` service does."""
         self._alembic("upgrade", revision, driver)
 
     def downgrade(self, revision: str, driver: DatabaseDriver = "asyncpg") -> None:
-        """``alembic downgrade <revision>``, as ``migrate`` runs it."""
         self._alembic("downgrade", revision, driver)
 
     def _alembic(self, command: str, revision: str, driver: DatabaseDriver) -> None:
@@ -177,22 +143,13 @@ class WorkerDatabase:
 
 @dataclass(frozen=True)
 class DatabaseServer:
-    """Creates and drops this xdist worker's databases.
-
-    It keeps the superuser engine to itself. Tests get the databases it creates,
-    which they reach only as a portled role.
-    """
-
     _superuser: Engine
     role_password: str
 
     @contextmanager
     def database(self, name: str) -> Generator[WorkerDatabase]:
-        """``name``, created for the ``with`` block and dropped after it."""
         create_database(self._superuser, name)
         server = self._superuser.url
-        # Every engine a test makes connects by these parts, so the server's
-        # address has a host and a port, never only a socket path.
         assert server.host is not None and server.port is not None
         try:
             yield WorkerDatabase(server.host, server.port, name, self.role_password)
@@ -202,9 +159,7 @@ class DatabaseServer:
 
 @contextmanager
 def postgres_server() -> Generator[Server]:
-    """The server ``PORTLED_TEST_DATABASE__*`` names, or a new container."""
     if server := PytestSettings().test_database:
-        # URL.create quotes every part, so the password may hold any character.
         superuser_url = URL.create(
             "postgresql+psycopg",
             username=server.user,
@@ -218,9 +173,7 @@ def postgres_server() -> Generator[Server]:
         yield Server(superuser_url, ("psql", psql_target))
         return
     with PostgresContainer(SERVER_IMAGE, driver="psycopg") as container:
-        # psql runs inside the container, so the host needs nothing but Docker.
         container_id = container.get_wrapped_container().id
-        # Docker gives a container its ID when it starts, so it is never None here.
         assert container_id is not None
         psql = ("docker", "exec", "--interactive", container_id, "psql")
         yield Server(
@@ -230,17 +183,12 @@ def postgres_server() -> Generator[Server]:
 
 
 def autocommit(engine: Engine) -> Connection:
-    """A connection for CREATE and DROP DATABASE, which refuse a transaction."""
+    """CREATE and DROP DATABASE refuse a transaction."""
     return engine.connect().execution_options(isolation_level="AUTOCOMMIT")
 
 
 def bootstrap_roles(server: Server, superuser: Engine, role_password: str) -> None:
-    """Run deploy/postgres/bootstrap-roles.sql and bootstrap-keycloak.sql, as
-    Compose's db service does on a new volume.
-
-    xdist workers that share a server take turns: two runs at once could both
-    find a role missing and both try to create it.
-    """
+    """Run the production bootstraps. Workers sharing a server take turns."""
     with superuser.begin() as connection:
         connection.execute(
             text("SELECT pg_advisory_xact_lock(hashtext('portled bootstrap'))")
@@ -262,11 +210,8 @@ def bootstrap_roles(server: Server, superuser: Engine, role_password: str) -> No
 
 
 def create_database(superuser: Engine, name: str) -> None:
-    """Create ``name`` as the bootstrap creates ``portled``: owned by the
-    migrator, and open only to the runtime roles."""
     with autocommit(superuser) as connection:
         database = connection.dialect.identifier_preparer.quote(name)
-        # A run that crashed can leave it behind on a shared server.
         connection.execute(text(f"DROP DATABASE IF EXISTS {database} WITH (FORCE)"))
         connection.execute(text(f"CREATE DATABASE {database} OWNER portled_migrator"))
         connection.execute(text(f"REVOKE ALL ON DATABASE {database} FROM PUBLIC"))
@@ -283,11 +228,9 @@ def drop_database(superuser: Engine, name: str) -> None:
 
 @pytest.fixture(scope="session")
 def database_server(testrun_uid: str) -> Iterator[DatabaseServer]:
-    """The test server, with the production bootstrap run on it."""
     with postgres_server() as server:
         superuser = create_engine(server.superuser_url, hide_parameters=True)
-        # Workers on one server share the run's ID as the role password, so a
-        # worker that reruns the bootstrap leaves the others' passwords valid.
+        # One password per run, so a rerun bootstrap leaves other workers' valid.
         bootstrap_roles(server, superuser, role_password=testrun_uid)
 
         yield DatabaseServer(superuser, role_password=testrun_uid)
@@ -299,7 +242,6 @@ def database_server(testrun_uid: str) -> Iterator[DatabaseServer]:
 def worker_database(
     database_server: DatabaseServer, worker_id: str
 ) -> Iterator[WorkerDatabase]:
-    """``portled_test_<worker>``, migrated to head as ``portled_migrator``."""
     with database_server.database(f"portled_test_{worker_id}") as database:
         database.migrate()
         yield database
@@ -309,24 +251,19 @@ def worker_database(
 def unmigrated_database(
     database_server: DatabaseServer, worker_id: str
 ) -> Iterator[WorkerDatabase]:
-    """A database for one test, as the bootstrap leaves ``portled`` before the
-    first ``alembic upgrade head``: no schema and no ``alembic_version``."""
+    """As the bootstrap leaves ``portled``: no schema and no ``alembic_version``."""
     with database_server.database(f"portled_test_{worker_id}_unmigrated") as database:
         yield database
 
 
 @pytest.fixture(scope="session")
 def anyio_backend() -> str:
-    """Every async test and fixture runs on one asyncio event loop for the whole
-    session, so a session's engine can keep its pooled connections, which belong
-    to the loop that opened them (docs/testing.md#async-tests)."""
+    """One loop for the session, so session engines keep their pooled connections."""
     return "asyncio"
 
 
 @pytest.fixture(scope="session")
 async def api_engine(worker_database: WorkerDatabase) -> AsyncIterator[AsyncEngine]:
-    """Signs in as ``portled_api``, as the API and the CLI do, through the default
-    driver."""
     engine = create_database_engine(worker_database.settings_for("portled_api"))
     yield engine
     await engine.dispose()
@@ -336,7 +273,6 @@ async def api_engine(worker_database: WorkerDatabase) -> AsyncIterator[AsyncEngi
 async def worker_engine(
     worker_database: WorkerDatabase,
 ) -> AsyncIterator[AsyncEngine]:
-    """Signs in as ``portled_worker``, as the import worker does."""
     engine = create_database_engine(worker_database.settings_for("portled_worker"))
     yield engine
     await engine.dispose()
@@ -344,7 +280,6 @@ async def worker_engine(
 
 @pytest.fixture(scope="session")
 def api_uow(api_engine: AsyncEngine) -> UnitOfWork:
-    """Transactions as ``portled_api``, opened as the API and the CLI open them."""
     return UnitOfWork(api_engine)
 
 
@@ -352,9 +287,7 @@ def api_uow(api_engine: AsyncEngine) -> UnitOfWork:
 async def single_connection_engine(
     worker_database: WorkerDatabase,
 ) -> AsyncIterator[AsyncEngine]:
-    """Signs in as ``portled_api`` with a pool of one connection, so consecutive
-    transactions run on the same server session. It is built as every engine
-    is, so it reads and writes as the API's does."""
+    """One pooled connection, so consecutive transactions share a server session."""
     engine = create_database_engine(
         worker_database.settings_for("portled_api"), pool_size=1
     )
@@ -364,12 +297,7 @@ async def single_connection_engine(
 
 @pytest.fixture
 def make_user(api_uow: UnitOfWork) -> MakeUser:
-    """Create a user for a new identity of ``TEST_ISSUER``: ``make_user("alice")``
-    provisions the identity ``alice-<random>`` and returns its user's ID. Await it.
-
-    It goes through ``user_for``, which provisions a user on an identity's first
-    request, so every test user is made as the API makes one.
-    """
+    """``await make_user("alice")`` provisions ``alice-<random>`` as the API would."""
 
     async def make(name: str) -> OwnerId:
         identity = AuthenticatedIdentity(
@@ -385,15 +313,12 @@ def make_user(api_uow: UnitOfWork) -> MakeUser:
 
 @cache
 def rsa_private_key(index: int) -> rsa.RSAPrivateKey:
-    """The ``index``-th of a few RSA keys, each made once per test process: making
-    one takes a while."""
+    """Cached per process: making an RSA key takes a while."""
     return rsa.generate_private_key(public_exponent=65537, key_size=2048)
 
 
 @dataclass(frozen=True, slots=True)
 class SigningKey:
-    """A key the stand-in provider signs with, and the JWK it publishes for it."""
-
     key_id: str
     private_key: rsa.RSAPrivateKey
 
@@ -405,38 +330,25 @@ class SigningKey:
 
 
 def new_signing_key(index: int = 0) -> SigningKey:
-    """A key with a new ID. Keys made with the same ``index`` share their RSA key."""
     return SigningKey(secrets.token_hex(8), rsa_private_key(index))
 
 
-# The RSA key of unpublished_key. A provider numbers its own keys from 0 up.
 UNPUBLISHED_KEY_INDEX = -1
 
 
 @dataclass
 class IdentityProvider:
-    """A stand-in OpenID Connect provider (docs/testing.md#identity-provider).
-
-    It signs access tokens as the realm's clients get them from Keycloak, and
-    publishes its discovery document and JWKS over real HTTP. A test can rotate
-    its keys, take it offline and count the requests it serves.
-    """
+    """A stand-in OpenID Connect provider serving discovery and JWKS over real HTTP."""
 
     issuer: str
     signing_key: SigningKey = field(default_factory=new_signing_key)
     published: list[SigningKey] = field(default_factory=list[SigningKey])
     available: bool = True
-    # Seconds each response waits, to outlast the API's timeout.
     delay: float = 0
-    # Seconds between the bytes of a raw response's body, which then arrives so
-    # slowly that no single read times out.
+    # Seconds between body bytes, so no single read times out.
     drip: float = 0
-    # Fields that replace those of the discovery document, as a misconfigured
-    # provider would publish them.
     discovery_changes: dict[str, object] = field(default_factory=dict[str, object])
-    # Responses served as they are, by path below the issuer: the status, the
-    # headers and the body. A Content-Length among the headers replaces the
-    # body's own, to cut a response short.
+    # Raw responses by path. A Content-Length header can cut the body short.
     raw_responses: dict[str, tuple[int, dict[str, str], bytes]] = field(
         default_factory=dict[str, tuple[int, dict[str, str], bytes]]
     )
@@ -463,8 +375,6 @@ class IdentityProvider:
         return {"keys": [key.public_jwk() for key in self.published]}
 
     def rotate(self) -> SigningKey:
-        """Sign with a new key, of new RSA material, from now on, and publish it
-        beside the old ones."""
         self.signing_key = new_signing_key(index=len(self.published))
         self.published.append(self.signing_key)
         return self.signing_key
@@ -472,7 +382,6 @@ class IdentityProvider:
     def bearer(
         self, subject: str | None = None, *, roles: Collection[str] = (USER_ROLE,)
     ) -> dict[str, str]:
-        """The ``Authorization`` header of a new access token for ``subject``."""
         return authorization(self.access_token(subject, roles=roles))
 
     def access_token(
@@ -485,13 +394,7 @@ class IdentityProvider:
         claims: Mapping[str, object] | None = None,
         omit: Collection[str] = (),
     ) -> str:
-        """An access token as the realm issues one: RS256, ``typ`` ``at+jwt``, for
-        the ``portled-api`` audience, valid for five minutes from now.
-
-        ``headers`` and ``claims`` add to or replace its fields, and ``omit``
-        leaves claims out. ``key`` signs it instead of the current key, under
-        that key's ID.
-        """
+        """An RS256 ``at+jwt`` token for ``portled-api``, valid for five minutes."""
         key = key or self.signing_key
         now = int(time.time())
         payload: dict[str, object] = {
@@ -521,8 +424,6 @@ def authorization(token: str) -> dict[str, str]:
 
 
 class OidcServer:
-    """Serves each registered provider at ``http://127.0.0.1:<port>/<realm>``."""
-
     def __init__(self) -> None:
         self.providers: dict[str, IdentityProvider] = {}
         server = self
@@ -599,20 +500,16 @@ def oidc_server() -> Iterator[OidcServer]:
 
 @pytest.fixture
 def unpublished_key() -> SigningKey:
-    """A key that no provider publishes, as an attacker would sign with."""
     return new_signing_key(index=UNPUBLISHED_KEY_INDEX)
 
 
 @pytest.fixture
 def offline_identity_provider() -> IdentityProvider:
-    """A provider that signs tokens but serves nothing, for unit tests, which
-    hand its documents to the code under test themselves."""
     return IdentityProvider(issuer=TEST_ISSUER)
 
 
 @pytest.fixture
 def identity_provider(oidc_server: OidcServer) -> Iterator[IdentityProvider]:
-    """A provider of the test's own, at an issuer no other test uses."""
     realm = f"realm-{secrets.token_hex(4)}"
     provider = IdentityProvider(issuer=f"{oidc_server.base_url}/{realm}")
     oidc_server.providers[realm] = provider
@@ -624,14 +521,7 @@ def identity_provider(oidc_server: OidcServer) -> Iterator[IdentityProvider]:
 def api_settings(
     worker_database: WorkerDatabase, identity_provider: IdentityProvider
 ) -> ApiSettings:
-    """The API's settings: it signs in as ``portled_api`` to this worker's database,
-    trusts the test's identity provider, and is served over HTTPS at a name that
-    isn't loopback.
-
-    Every setting the app reads is given here, at its default where the tests
-    expect one. A ``PORTLED_*`` variable in the developer's shell would otherwise
-    change what the tests check.
-    """
+    """Give every setting the app reads, so the shell's ``PORTLED_*`` can't leak in."""
     return ApiSettings(
         database=worker_database.settings_for("portled_api"),
         oidc=OidcSettings(issuer=identity_provider.issuer),
@@ -641,27 +531,20 @@ def api_settings(
 
 @pytest.fixture
 def local_api_settings(api_settings: ApiSettings) -> ApiSettings:
-    """The same API in local HTTP mode (docs/security.md#local-http-mode)."""
     return api_settings.model_copy(update={"public_url": "http://127.0.0.1:8000"})
 
 
 @pytest.fixture
 def clock() -> FixedClock:
-    """The time the app is given. A test moves it with ``advance``, never sleeps."""
     return FixedClock(START)
 
 
 class OpenClient(Protocol):
-    def __call__(self, settings: ApiSettings | None = None) -> TestClient:
-        """A new client of the app with ``settings``, by default ``api_settings``."""
-        ...
+    def __call__(self, settings: ApiSettings | None = None) -> TestClient: ...
 
 
 @pytest.fixture
 def open_client(api_settings: ApiSettings, clock: FixedClock) -> Iterator[OpenClient]:
-    """Opens clients of the app, which runs on ``clock``. Each one calls the app at
-    its public URL, and doesn't follow redirects. Each app has a key cache of its
-    own."""
     with ExitStack() as clients:
 
         def open_(settings: ApiSettings | None = None) -> TestClient:
@@ -678,22 +561,17 @@ def open_client(api_settings: ApiSettings, clock: FixedClock) -> Iterator[OpenCl
 
 @pytest.fixture
 def client(open_client: OpenClient) -> TestClient:
-    """A client of the app served over HTTPS."""
     return open_client()
 
 
 @pytest.fixture
 def live_server(api_settings: ApiSettings) -> Iterator[str]:
-    """The base URL of the app, served by uvicorn in a background thread.
+    """Uvicorn in a thread, for the parallel connections TestClient can't make.
 
-    Concurrency tests need real parallel connections, which TestClient doesn't
-    give. The socket listens on a free port before the thread starts, so a request
-    sent at once waits in the backlog until uvicorn accepts it: nothing has to
-    poll for startup.
+    The socket listens before the thread starts, so nothing polls for startup.
     """
     with socket.create_server(("127.0.0.1", 0)) as listener:
         host, port = listener.getsockname()
-        # log_config=None leaves pytest's logging setup alone.
         config = uvicorn.Config(create_app(api_settings), log_config=None)
         server = uvicorn.Server(config)
         thread = threading.Thread(target=server.run, kwargs={"sockets": [listener]})

@@ -1,12 +1,7 @@
-"""A12, isolation through the API and the worker (spec §8).
+"""A12 (spec §8): isolation through the API and the worker.
 
-Alice and Boris each keep a catalog of their own. Boris can't read, change or
-refer to Alice's records, and gets the ``404`` that a record that doesn't exist
-gets. Each list holds only its caller's records, and an owner named in a request
-is refused.
-
-Covered so far: institutions, accounts with their deposit terms, and assets. Not covered yet: the ledger
-(step 2.11), files (step 3.1) and imports (steps 3.7 and 3.9).
+Covers the catalog. The ledger (step 2.11), files (3.1) and imports (3.7, 3.9)
+are not covered yet.
 """
 
 from typing import TYPE_CHECKING
@@ -27,7 +22,6 @@ BANK_A = {"name": "Bank A", "type": "bank", "country": "GE"}
 DEPOSIT = {"kind": "term_deposit", "label": "Deposit", "tracking_mode": "ledger"}
 PENSION = {"kind": "pension", "label": "Pension", "tracking_mode": "snapshot"}
 TERMS = {"effective_on": "2026-10-02", "rate": "4.00", "rate_unit": "percent_per_year"}
-# A synthetic ISIN with a valid check digit.
 SHARE = {
     "class": "security",
     "name": "Share S",
@@ -160,7 +154,6 @@ def test_each_list_holds_only_its_callers_records(
     boriss_bank = created(client.post(INSTITUTIONS, json=BANK_A, headers=boris))
     boriss_pension = created(client.post(ACCOUNTS, json=PENSION, headers=boris))
     boriss_share = created(client.post(ASSETS, json=SHARE, headers=boris))
-    # Alice's deposit holds GEL, so she has its fiat asset. Boris has none.
     alices_lari = client.get(ASSETS, params={"class": "fiat"}, headers=alice).json()
 
     lists = {
@@ -185,8 +178,7 @@ def test_an_identifier_of_alices_never_conflicts_with_boriss(
     boris: dict[str, str],
     alices_share: dict[str, object],
 ) -> None:
-    """Identifiers are unique per owner. A 409 would also give Boris the ID of
-    Alice's asset."""
+    """A 409 would also leak the ID of Alice's asset to Boris."""
     boriss_share = created(client.post(ASSETS, json=SHARE, headers=boris))
 
     found = client.get(

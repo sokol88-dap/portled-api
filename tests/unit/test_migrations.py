@@ -12,7 +12,6 @@ PACKAGED_MIGRATIONS = files("src") / "migrations"
 
 
 def read_packaged_csv(name: str) -> dict[str, dict[str, str]]:
-    """Rows keyed by ``code``, after checking that no code repeats."""
     with (PACKAGED_MIGRATIONS / "data" / name).open(encoding="utf-8") as lines:
         rows = list(csv.DictReader(lines))
     by_code = {row["code"]: row for row in rows}

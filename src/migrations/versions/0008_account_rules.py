@@ -1,6 +1,4 @@
-"""Account rules that revision 0007 left out: an account at an institution names
-it, an account closes no earlier than it opened, and each currency of an account
-is a private row with an ID of its own (docs/data-model.md#catalog).
+"""Account rules revision 0007 left out, and an ID per account currency.
 
 Revision ID: 0008
 Revises: 0007
@@ -19,22 +17,16 @@ depends_on: str | Sequence[str] | None = None
 
 
 def upgrade() -> None:
-    # Only a self-custody wallet, or a pension account whose provider is unknown,
-    # has no institution.
     op.create_check_constraint(
         "institution",
         "accounts",
         "institution_id IS NOT NULL OR kind IN ('wallet', 'pension')",
         schema="portled",
     )
-    # NULL, for a date that isn't known, satisfies it.
     op.create_check_constraint(
         "closed_on", "accounts", "closed_on >= opened_on", schema="portled"
     )
 
-    # Every private table has its own id and UNIQUE (owner_id, id)
-    # (docs/data-model.md#conventions). Each existing row gets an id from the
-    # default.
     op.drop_constraint("pk_account_currencies", "account_currencies", schema="portled")
     op.add_column(
         "account_currencies",

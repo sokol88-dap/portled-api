@@ -1,10 +1,4 @@
-"""Both database drivers behave alike: asyncpg, the default, and psycopg
-(docs/decisions/0018-async-sqlalchemy-with-asyncpg.md).
-
-The rest of the suite runs on asyncpg. These tests run, on each driver, what
-depends on it: the owner context of a transaction, the database's refusals as the
-services read them, the dates each one writes, and the migrations.
-"""
+"""Both database drivers, asyncpg and psycopg, behave alike."""
 
 import socket
 from collections.abc import AsyncGenerator, AsyncIterator
@@ -49,7 +43,6 @@ def driver(request: pytest.FixtureRequest) -> DatabaseDriver:
 async def unit_of_work(
     driver: DatabaseDriver, worker_database: WorkerDatabase
 ) -> AsyncGenerator[UnitOfWork]:
-    """Transactions as ``portled_api``, through ``driver``."""
     engine = create_database_engine(
         on(driver, worker_database.settings_for("portled_api"))
     )
@@ -87,7 +80,6 @@ async def test_each_transaction_sees_only_its_owners_rows(
 async def test_an_institution_the_owner_lacks_is_not_found(
     uow: UnitOfWork, make_user: MakeUser
 ) -> None:
-    # A foreign key violation, read by its constraint's name.
     new = schemas.NewAccount.model_validate(
         {
             "kind": "brokerage",
@@ -104,7 +96,6 @@ async def test_an_institution_the_owner_lacks_is_not_found(
 async def test_closing_before_opening_is_refused(
     uow: UnitOfWork, make_user: MakeUser
 ) -> None:
-    # A check violation, read by its constraint's name.
     owner = await make_user("alice")
     new = schemas.NewAccount.model_validate(
         {
@@ -126,7 +117,6 @@ async def test_closing_before_opening_is_refused(
 async def test_an_identity_of_another_user_is_refused(
     uow: UnitOfWork, make_user: MakeUser
 ) -> None:
-    # A unique violation, read by its constraint's name.
     alice, boris = await make_user("alice"), await make_user("boris")
     shared = f"shared-{uuid4()}"
     await link_identity(uow, alice, OTHER_ISSUER, shared)
@@ -146,9 +136,6 @@ async def test_a_date_reads_the_same_whichever_driver_wrote_it(
     worker_database: WorkerDatabase,
     make_user: MakeUser,
 ) -> None:
-    """The first and last days a business date may be are calendar dates too.
-    asyncpg's own codec would store them as -infinity and infinity, which
-    psycopg refuses to read."""
     owner = await make_user("alice")
     new = schemas.NewAccount.model_validate(
         {
@@ -168,7 +155,6 @@ async def test_a_date_reads_the_same_whichever_driver_wrote_it(
 
 
 async def test_listing_users_as_the_api_is_refused(uow: UnitOfWork) -> None:
-    # Insufficient privilege, read by its SQLSTATE.
     with pytest.raises(ListingNotAllowed):
         await list_users(uow)
 
@@ -176,7 +162,6 @@ async def test_listing_users_as_the_api_is_refused(uow: UnitOfWork) -> None:
 async def test_a_server_that_refuses_the_connection_has_no_schema_yet(
     driver: DatabaseDriver,
 ) -> None:
-    # Each driver reports a refused connection its own way.
     with socket.socket() as closed_port:
         closed_port.bind(("127.0.0.1", 0))
         host, port = closed_port.getsockname()

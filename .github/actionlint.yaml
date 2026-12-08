@@ -1,6 +1,4 @@
-# actionlint 1.7.12 predates the GitHub-hosted ubuntu-26.04 runner, so it
-# would report the label as unknown. Listing it here is actionlint's way to
-# accept a label it doesn't know (docs/operations.md#ci-workflow).
+# actionlint 1.7.12 doesn't know the GitHub-hosted ubuntu-26.04 runner label yet.
 self-hosted-runner:
   labels:
     - ubuntu-26.04

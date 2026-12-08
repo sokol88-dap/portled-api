@@ -1,5 +1,4 @@
-"""``GET /health/ready``: whether the database schema is the one this package
-ships (docs/data-model.md#migration-conventions)."""
+"""Readiness: the database schema is at this package's migration head."""
 
 from importlib.resources import files
 
@@ -12,13 +11,10 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 PACKAGED_MIGRATIONS = files("src") / "migrations"
 
-# Alembic keeps its table in schema public (docs/data-model.md#migration-conventions).
 SCHEMA_VERSIONS = text("SELECT version_num FROM public.alembic_version")
 
 
 def readiness_router(engine: AsyncEngine) -> APIRouter:
-    """The readiness route, which compares ``engine``'s database with the head of
-    the packaged migrations."""
     packaged_head = ScriptDirectory(str(PACKAGED_MIGRATIONS)).get_current_head()
     router = APIRouter()
 
@@ -32,13 +28,9 @@ def readiness_router(engine: AsyncEngine) -> APIRouter:
 
 
 async def schema_versions(engine: AsyncEngine) -> list[str]:
-    """The revisions the database is at. Empty while it can't be reached, or before
-    the first migration creates ``alembic_version``."""
     try:
         async with engine.connect() as connection:
             return list(await connection.scalars(SCHEMA_VERSIONS))
-    # Both are expected while the stack starts, and both mean "not ready yet".
-    # A server that refuses the connection is an OSError on asyncpg, and a
-    # DBAPIError on psycopg.
+    # Expected while the stack starts: asyncpg raises OSError, psycopg DBAPIError.
     except DBAPIError, OSError:
         return []

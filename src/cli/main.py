@@ -21,9 +21,7 @@ from src.config import CliSettings, DatabaseSettings, MigrationSettings
 from src.db.engine import create_database_engine
 from src.db.uow import UnitOfWork
 
-# A traceback never shows local variables: the settings hold the database
-# password (docs/security.md#logging-and-secrets). It is Typer's default, kept
-# explicit.
+# Never show locals: the settings hold the database password.
 app = typer.Typer(no_args_is_help=True, pretty_exceptions_show_locals=False)
 users_app = typer.Typer(
     no_args_is_help=True,
@@ -65,7 +63,6 @@ def _fail(message: str) -> NoReturn:
 
 @asynccontextmanager
 async def _unit_of_work(database: DatabaseSettings) -> AsyncGenerator[UnitOfWork]:
-    """Transactions as the role that ``database`` signs in as."""
     engine = create_database_engine(database)
     try:
         yield UnitOfWork(engine)

@@ -1,23 +1,12 @@
--- Roles and database for Portfolio Ledger (docs/data-model.md#roles-bootstrap-and-grants).
---
--- Run it as a superuser, without --single-transaction, because CREATE DATABASE
--- cannot run inside a transaction block. Each role's password comes in as a psql
--- variable:
---
+-- Portled's roles and database. Run as a superuser, outside a transaction; safe to rerun:
 --   psql "$ADMIN_URL" -v migrator_password=... -v api_password=... \
 --        -v worker_password=... -f deploy/postgres/bootstrap-roles.sql
---
--- It is safe to run again. It creates only what is missing, then sets the
--- passwords. Attributes are given once, when a role is created; the baseline
--- migration refuses to run if a runtime role has SUPERUSER or BYPASSRLS.
 
 \set ON_ERROR_STOP on
--- Print no statements, so psql -a or -e cannot copy a password into a log.
+-- Echo nothing, so psql -a or -e can't log a password.
 \set ECHO none
 
--- Stop before changing anything if a password is missing or empty. A missing
--- variable leaves :'name' in the query, which fails to parse. One variable per
--- line, so that error quotes no other password.
+-- One variable per line, so a missing one's error quotes no other password.
 SELECT :'migrator_password' <> ''
    AND :'api_password' <> ''
    AND :'worker_password' <> '' AS passwords_given
@@ -44,8 +33,7 @@ ALTER ROLE portled_migrator PASSWORD :'migrator_password';
 ALTER ROLE portled_api PASSWORD :'api_password';
 ALTER ROLE portled_worker PASSWORD :'worker_password';
 
--- The migrator can hand a definer function to its owner role (ALTER FUNCTION ...
--- OWNER TO) without inheriting that role's privileges.
+-- Lets the migrator hand definer functions to these roles without their privileges.
 GRANT portled_auth_lookup, portled_job_dispatch TO portled_migrator
   WITH INHERIT FALSE, SET TRUE;
 

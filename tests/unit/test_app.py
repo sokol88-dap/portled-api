@@ -1,5 +1,4 @@
-"""The app factory, as uvicorn calls it: with no arguments, so its settings come
-from the environment."""
+"""The app factory, as uvicorn calls it, with settings from the environment."""
 
 import pytest
 from pydantic import ValidationError

@@ -1,8 +1,4 @@
-"""Every private table is isolated by owner (docs/data-model.md#row-level-security).
-
-The test finds private tables in the catalog, as every table with an ``owner_id``
-column, so a table that a later migration adds is checked without editing it.
-"""
+"""Every table with an ``owner_id`` column is isolated by owner."""
 
 from dataclasses import dataclass
 
@@ -22,8 +18,7 @@ ROW_SECURITY = text(
     " WHERE oid = CAST(:table AS regclass)"
 )
 
-# Permissive policies are combined with OR, so any one of them that reaches the
-# runtime roles decides what they can see. PUBLIC is spelled "public" here.
+# Permissive policies combine with OR, so any one reaching the runtime roles counts.
 POLICIES_FOR_RUNTIME_ROLES = text(
     """
     SELECT policyname, cmd, roles::text[], qual, with_check
@@ -44,7 +39,6 @@ class Isolation:
 
 
 def owner_isolation(owner_column: str) -> Isolation:
-    """What ``enable_owner_rls`` gives a table whose owner is in ``owner_column``."""
     rule = f"({owner_column} = portled.current_owner_id())"
     return Isolation(
         row_security=True,

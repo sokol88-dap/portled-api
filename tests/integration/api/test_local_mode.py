@@ -1,5 +1,4 @@
-"""Local HTTP mode serves only loopback host names
-(docs/security.md#local-http-mode)."""
+"""Local HTTP mode serves only loopback host names."""
 
 from typing import TYPE_CHECKING
 

@@ -1,5 +1,4 @@
-"""Local users: the user of an identity, provisioned on first use, and the
-administrator's commands (docs/security.md#local-users)."""
+"""Local users: provisioning on first use and the administrator's commands."""
 
 import logging
 from uuid import UUID
@@ -22,7 +21,6 @@ from src.db.uow import UnitOfWork
 
 logger = logging.getLogger(__name__)
 
-# Named by the naming convention in db/base.py.
 _IDENTITY_TAKEN = "uq_users_identity_issuer_identity_subject"
 
 
@@ -65,12 +63,7 @@ class ListingNotAllowed(UserAdministrationError):
 
 
 async def user_for(uow: UnitOfWork, identity: AuthenticatedIdentity) -> OwnerId:
-    """The local user of ``identity``, made with the default owner settings the
-    first time the identity uses Portled (docs/security.md#local-users).
-
-    The caller has already checked that the identity may use Portled. Raise
-    ``AccountDisabled`` if its user is disabled.
-    """
+    """The identity's user, provisioned on first use. Access is already checked."""
     async with uow.system_transaction() as session:
         found = await repository.find_user(session, identity.issuer, identity.subject)
     if found is None:
@@ -81,12 +74,10 @@ async def user_for(uow: UnitOfWork, identity: AuthenticatedIdentity) -> OwnerId:
 
 
 async def _provision(uow: UnitOfWork, identity: AuthenticatedIdentity) -> KnownUser:
-    """Create the user and its settings in one transaction, in the new user's own
-    owner context.
+    """Create the user and its settings in the new user's own owner context.
 
-    Two first requests of one identity can race. The unique index on the
-    identity sees every row, including those the row policy hides, so the
-    second insert fails and that request uses the first one's user.
+    Two first requests can race: the unique identity index sees rows the policy
+    hides, so the loser's insert fails and it takes the winner's user.
     """
     user_id = OwnerId(new_id())
     try:
@@ -112,8 +103,6 @@ async def _provision(uow: UnitOfWork, identity: AuthenticatedIdentity) -> KnownU
 
 
 async def disable_user(uow: UnitOfWork, issuer: str, subject: str) -> None:
-    """Disable the user of the identity ``(issuer, subject)``, which ends its
-    access at its next request. Disabling a disabled user changes nothing."""
     async with uow.system_transaction() as session:
         found = await repository.find_user(session, issuer, subject)
     if found is None:
@@ -125,14 +114,6 @@ async def disable_user(uow: UnitOfWork, issuer: str, subject: str) -> None:
 async def link_identity(
     uow: UnitOfWork, user_id: UUID, issuer: str, subject: str
 ) -> None:
-    """Make ``(issuer, subject)`` the identity of the existing user ``user_id``,
-    whose data it then reaches (docs/operations.md#linking-an-identity).
-
-    That is how a user from before revision 0006 gets an identity, and how a user
-    whose identity was deleted from the provider gets a new one. A subject that
-    no token could carry, such as an empty one, is refused before anything
-    changes, so the user keeps the identity it has.
-    """
     if not is_valid_subject(subject):
         raise InvalidSubject(subject)
     try:
@@ -146,11 +127,7 @@ async def link_identity(
 
 
 async def list_users(uow: UnitOfWork) -> list[UserSummary]:
-    """Every user, oldest first.
-
-    Only ``portled_migrator`` may list users: the API never needs to
-    (docs/decisions/0015-user-administration-lookups.md).
-    """
+    """Only ``portled_migrator`` may list users (ADR-0015)."""
     try:
         async with uow.system_transaction() as session:
             return await repository.list_users(session)

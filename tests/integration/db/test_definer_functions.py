@@ -1,8 +1,4 @@
-"""SECURITY DEFINER functions (docs/data-model.md#security-definer-functions).
-
-The hardening test finds the functions in the catalog, so one that a later
-migration adds fails the test until the expectation names it.
-"""
+"""SECURITY DEFINER functions, found in the catalog so new ones fail until named."""
 
 from dataclasses import dataclass
 
@@ -17,9 +13,7 @@ from src.db.uow import UnitOfWork
 
 ISSUER = "https://identity.example/realms/portled"
 
-# Each function by its full signature, so an overload is a function of its own.
-# EXECUTE as the ACL grants it. A NULL ACL means the defaults, which include
-# PUBLIC, so it is expanded rather than read as "no grants". Grantee 0 is PUBLIC.
+# A NULL ACL means the defaults, which include PUBLIC (grantee 0).
 DEFINER_FUNCTIONS = text(
     """
     SELECT oid::regprocedure::text,
@@ -43,7 +37,6 @@ class Hardening:
 
 
 def auth_lookup(caller: str) -> Hardening:
-    """What data-model.md requires of an ``auth_*`` function that ``caller`` calls."""
     return Hardening(
         owner="portled_auth_lookup",
         settings=["search_path=pg_catalog, portled"],

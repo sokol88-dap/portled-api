@@ -18,11 +18,7 @@ down_revision: str | Sequence[str] | None = "0003"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
-# A cookie is resolved before any owner context exists, so this runs as
-# portled_auth_lookup (docs/data-model.md#security-definer-functions). The caller
-# passes the time and the idle timeout: the time comes from the app's clock, and
-# the timeout is the app's setting. The arguments are qualified with the
-# function's name, as in revision 0003.
+# Runs as portled_auth_lookup: a cookie is resolved before any owner context.
 CREATE_AUTH_RESOLVE_SESSION = """
 CREATE FUNCTION portled.auth_resolve_session(
     digest bytea, checked_at timestamptz, idle_timeout interval
@@ -45,8 +41,6 @@ CREATE FUNCTION portled.auth_resolve_session(
   $$
 """
 RESOLVE_SESSION = "portled.auth_resolve_session(bytea, timestamptz, interval)"
-# Only the columns the function reads. It reads users.login, which revision 0003
-# granted.
 LOOKUP_COLUMNS = "id, owner_id, secret_digest, expires_at, last_seen_at, revoked_at"
 
 
@@ -60,13 +54,11 @@ def downgrade() -> None:
     op.execute(f"DROP FUNCTION {RESOLVE_SESSION}")
     op.execute("DROP POLICY auth_lookup ON portled.sessions")
     op.drop_table("login_throttle", schema="portled")
-    # Dropping the table drops portled_auth_lookup's column privileges with it.
     op.drop_table("sessions", schema="portled")
 
 
 def create_sessions() -> None:
-    """One row per browser session (docs/data-model.md#authentication). The
-    times come from the app's clock, so none has a server default."""
+    """Times come from the app's clock, so none has a server default."""
     sessions = op.create_table(
         "sessions",
         sa.Column(
@@ -87,21 +79,17 @@ def create_sessions() -> None:
 
 
 def create_login_throttle() -> None:
-    """Failed sign-ins per login and per client address, in fixed windows
-    (docs/decisions/0008-db-backed-login-throttle.md). It holds no owner data,
-    so it has no row policy."""
+    """It holds no owner data, so it has no row policy (ADR-0008)."""
     login_throttle = op.create_table(
         "login_throttle",
         sa.Column("scope", sa.Text, primary_key=True),
-        # An HMAC of the normalised login or of the address, never the key itself.
+        # An HMAC of the normalised login or address, never the key itself.
         sa.Column("key_digest", sa.LargeBinary, primary_key=True),
         sa.Column("window_started_at", sa.TIMESTAMP(timezone=True), nullable=False),
         sa.Column("failures", sa.Integer, nullable=False),
         sa.CheckConstraint("scope IN ('login', 'ip')", name="scope"),
         schema="portled",
     )
-    # Finds the rows whose window has ended, oldest first, for the bounded
-    # cleanup that runs with each sign-in attempt.
     op.create_index(
         "ix_login_throttle_window_started_at",
         "login_throttle",
@@ -114,9 +102,7 @@ def create_login_throttle() -> None:
 
 
 def create_session_lookup() -> None:
-    """``auth_resolve_session``, hardened as revision 0003 hardened the user
-    lookups: a fixed search_path, EXECUTE for ``portled_api`` only, and an owner
-    role that reads only the columns it needs."""
+    """Hardened as revision 0003's user lookups are."""
     op.execute(
         f"GRANT SELECT ({LOOKUP_COLUMNS}) ON portled.sessions TO portled_auth_lookup"
     )
@@ -124,14 +110,10 @@ def create_session_lookup() -> None:
         "CREATE POLICY auth_lookup ON portled.sessions FOR SELECT"
         " TO portled_auth_lookup USING (true)"
     )
-    # Giving a function to a role needs that role to have CREATE on the schema.
-    # It has it only inside this transaction, so it can never create anything.
     op.execute("GRANT CREATE ON SCHEMA portled TO portled_auth_lookup")
     op.execute(CREATE_AUTH_RESOLVE_SESSION)
     op.execute(f"ALTER FUNCTION {RESOLVE_SESSION} OWNER TO portled_auth_lookup")
     op.execute("REVOKE CREATE ON SCHEMA portled FROM portled_auth_lookup")
-    # The new owner grants EXECUTE. A grant the migrator gave itself before the
-    # hand-over would pass to the new owner along with the function.
     op.execute("SET LOCAL ROLE portled_auth_lookup")
     op.execute(f"REVOKE EXECUTE ON FUNCTION {RESOLVE_SESSION} FROM PUBLIC")
     op.execute(f"GRANT EXECUTE ON FUNCTION {RESOLVE_SESSION} TO portled_api")

@@ -1,5 +1,4 @@
-"""Which version of a deposit's terms is in effect on a date, and when the terms
-mature (docs/data-model.md#catalog)."""
+"""Which version of a deposit's terms is in effect, and when the terms mature."""
 
 from datetime import date
 from decimal import Decimal

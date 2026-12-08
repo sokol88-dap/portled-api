@@ -1,5 +1,4 @@
-"""Institutions, accounts and their currencies, each isolated by owner
-(docs/data-model.md#catalog).
+"""Institutions, accounts and their currencies, each isolated by owner.
 
 Revision ID: 0007
 Revises: 0006
@@ -20,15 +19,12 @@ down_revision: str | Sequence[str] | None = "0006"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
-# The worker reads the catalog to match statements to accounts and assets
-# (docs/data-model.md#roles-bootstrap-and-grants).
 API_PRIVILEGES: Sequence[Privilege] = ("SELECT", "INSERT", "UPDATE")
 WORKER_PRIVILEGES: Sequence[Privilege] = ("SELECT",)
 
 
 def upgrade() -> None:
-    # UNIQUE (owner_id, id) is what the composite foreign keys refer to, so a row
-    # can refer only to a row of its own owner (docs/data-model.md#conventions).
+    # UNIQUE (owner_id, id) keeps composite foreign keys within one owner.
     institutions = op.create_table(
         "institutions",
         owner_column(),
@@ -51,8 +47,6 @@ def upgrade() -> None:
     enable_owner_rls(institutions)
     grant_runtime(institutions, api=API_PRIVILEGES, worker=WORKER_PRIVILEGES)
 
-    # institution_id is NULL for a self-custody wallet, or for a pension account
-    # whose provider is unknown. The foreign key then checks nothing.
     accounts = op.create_table(
         "accounts",
         owner_column(),

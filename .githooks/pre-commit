@@ -1,8 +1,6 @@
 #!/bin/sh
-# Runs the checks from AGENTS.md that need no Docker, so a commit that CI would
-# reject stops here. Turn it on once per clone:
-#   git config core.hooksPath .githooks
-# It checks the working tree, so unstaged changes count too.
+# The Docker-free checks from AGENTS.md, on the working tree.
+# Enable once per clone: git config core.hooksPath .githooks
 
 set -eu
 

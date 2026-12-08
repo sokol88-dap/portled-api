@@ -1,6 +1,4 @@
-"""Decimal strings, dates and paginated lists over HTTP: each invalid value is a
-``422`` with its own field-level reason, never a ``500`` (docs/api.md#conventions,
-docs/api.md#pagination)."""
+"""Decimal strings, dates and paginated lists over HTTP."""
 
 from collections.abc import Iterator
 from datetime import date
@@ -18,7 +16,6 @@ from src.config import ApiSettings
 
 type ItemKey = tuple[date, UUID]
 ITEMS = CursorPagination(TypeAdapter[ItemKey](tuple[date, UUID]))
-# Three items of one day, so only the ID orders them.
 DAY = date(2026, 11, 30)
 ITEM_IDS = [UUID(int=number) for number in (1, 2, 3)]
 
@@ -30,8 +27,6 @@ class Quote(RequestModel):
 
 @pytest.fixture
 def probe_client(api_settings: ApiSettings) -> Iterator[TestClient]:
-    """The app, plus probe routes: one takes a quote, and one lists three items a
-    page at a time, as a repository would list rows after a cursor."""
     app = create_app(api_settings)
 
     @app.post("/probe/quotes")

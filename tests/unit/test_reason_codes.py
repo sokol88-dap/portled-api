@@ -1,5 +1,4 @@
-"""The reason codes live in one place, ``src/common/errors.py``, and each one is
-documented in docs/api.md#reason-codes."""
+"""Reason codes live in ``src/common/errors.py`` and are all documented."""
 
 import ast
 import re
@@ -14,15 +13,11 @@ API_DOC = PACKAGE_ROOT.parent / "docs" / "api.md"
 
 
 def documented_reasons() -> set[str]:
-    """The codes in the table of docs/api.md#reason-codes: each response's
-    ``reason``, and the field-level reasons that ``validation_error`` wraps."""
     section = API_DOC.read_text(encoding="utf-8").split("### Reason codes\n")[1]
     table = section.split("\n#")[0]
     reasons: set[str] = set()
     for row in table.splitlines():
         cells = [cell.strip() for cell in row.strip().strip("|").split("|")]
-        # A row of codes starts with its status. The header and a row with no
-        # code, such as the 503 of /health/ready, don't count.
         if len(cells) != 3 or not cells[0].isdigit() or not cells[1].startswith("`"):
             continue
         reason = cells[1].strip("`")
