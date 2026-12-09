@@ -98,7 +98,7 @@ Every leg has a `role`, which says what it does in its operation:
 - **Attributable cost** of a portion is `cost_amount × portion / original_quantity`. It is computed at precision 50 and rounded only for display. A partial transfer keeps the lineage of both portions: both still point to the same original lot and the same purchase.
 - **Attribution order** when a transfer or sale needs lots:
   1. `lots[]` given explicitly in the command: basis `explicit`. Each portion is positive and names a different lot. Together they may leave part of the units unattributed, but never name more units than move.
-  2. Exactly one candidate lot with enough units at the source holder: basis `single_candidate`.
+  2. Exactly one candidate lot with enough units at the source holder: basis `single_candidate`. A candidate is a lot with a positive portion there. With two candidates, several allocations are possible, so even one large enough to cover the units is not chosen. The one candidate must also hold every unit at the source: units outside every lot, such as an opening's, could be the ones that move.
   3. Anything else: the movement is still posted, with `lot_status = unresolved`. `GET /lots` reports the unattributed quantity along with a reason. A later correction that supplies `lots[]` resolves it.
 
   The service never guesses the order (there is no FIFO), because the choice matters for future tax calculations.
@@ -125,6 +125,8 @@ Every account has a tracking mode: `ledger` or `snapshot`.
    1. The **active `opening` snapshot**, if there is one. There can be at most one.
    2. Otherwise, if `opened_on` is known, an implicit zero at the end of `opened_on − 1 day`.
    3. Otherwise there is no anchor. Balances start from zero over all movements and carry `history_status: "unanchored"`, which signals incomplete history.
+
+   The anchor is the whole holding. Each bucket starts from its part of it (`bucket_anchor`). An opening doesn't say how much of the holding was blocked, but the ledger's restrictions up to its date do: those units stay blocked, and the rest is available. History before the opening can be incomplete, so the restrictions never block more than the opening holds, or less than nothing.
 2. **Compute the balance at `as_of`** (`balance_as_of`). It is the anchor quantity plus the sum of current movements with `anchor_date < effective_on ≤ as_of`, computed separately for each bucket. `as_of` includes the whole business day.
 3. **Before the anchor date**, the balance is `quantity: null` with `history_status: "before_first_anchor"`.
 4. **Movements on or before the anchor date** are kept and appear in history, but they do not change the balance. The anchor already includes them. They count again if an earlier anchor is adopted.
@@ -138,6 +140,7 @@ Each active `statement` snapshot is a reconciliation checkpoint (`reconcile_chec
 ```
 
 - `difference = stated − calculated`.
+- A statement's `quantity` is the whole holding, so it is reconciled against the balance of every bucket together.
 - When the statement gives a bucket breakdown, each bucket is reconciled separately.
 - A discrepancy is reported, not enforced.
 - A stated blocked balance **does not** create a `restrict` operation, because the statement does not say when the units became blocked.
@@ -148,14 +151,14 @@ A statement says "opening balance at the start of period S". The import maps thi
 
 When older history is added, the owner can adopt an earlier opening. They do this with `POST /balance-snapshots`, passing `purpose: "opening"` and `adopt_as_opening: true` with a date earlier than the current opening. In one transaction, the service:
 1. inserts the new opening, and
-2. inserts a `statement` snapshot that repeats the old opening's quantity and date, with `supersedes_id` pointing at the old opening and `reason: "demoted_by_backfill"`.
+2. inserts a `statement` snapshot that repeats the old opening in full (its quantity, date, bucket breakdown and document date), with `supersedes_id` pointing at the old opening and `reason: "demoted_by_backfill"`.
 
-After this the old opening is a checkpoint and the new one is the anchor. If `adopt_as_opening` is not set, a second opening is rejected with `409 opening_exists`.
+After this the old opening is a checkpoint and the new one is the anchor. If `adopt_as_opening` is not set, a second opening is rejected with `409 opening_exists`. An opening dated on or after the current one is not adopted: `observed_on` gets `not_before_opening`. A corrected opening supersedes the old one instead.
 
 ### Snapshot mode
 
 Pension savings use snapshot mode (`snapshot_mode_balance`):
-- The balance is the latest active observation with `observed_on ≤ as_of`. It carries `observed_on`, `document_date` and its source.
+- The balance is the latest active observation with `observed_on ≤ as_of`. It carries `observed_on`, `document_date` and its source. When two active observations share that day, the one recorded later counts. Rows recorded in one transaction share `recorded_at`, and then the greater ID counts, so the result never depends on the order they are read in.
 - Before the first observation, the balance is `quantity: null`, with reason `unknown_quantity`.
 - No operation is ever created from the difference between two statements ([spec](../portfolio-ledger-spec-en.md#4-accounting-rules)).
 - Operations can still be posted to a snapshot-mode account for record keeping, but they do not affect its balance.
@@ -168,7 +171,7 @@ Pension savings use snapshot mode (`snapshot_mode_balance`):
 2. Plan the new movements from the replacement. The type may change. A `void` plans none.
 3. Lock the accounts and lots that the old and new revisions touch, in [lock order](#concurrency-and-locking).
 4. Set `is_current = false` on the old revision's movements. Insert the new revision and its movements.
-5. Find the earliest changed date, the minimum of the old and new effective dates (`earliest_changed_date`). Re-run the [invariants](#invariants) from that date onwards.
+5. Find the earliest changed date, the minimum of the old and new effective dates (`earliest_changed_date`). Re-run the [invariants](#invariants) from that date onwards. When neither revision has a movement, as in voiding a voided operation, no balance changes and nothing is checked again.
 6. Respond with:
    - the new revision
    - the revision history
@@ -186,7 +189,9 @@ The invariants are checked after the writes, inside the same transaction, from t
 | The end-of-day portion of every (lot, holder) is ≥ 0 | `409 lot_not_available` |
 | A correction or void must not remove units that later lot allocations depend on | `409 lot_allocation_conflict`, listing the dependent operation IDs |
 
-Only end-of-day values are checked, so the order of movements within a day never matters.
+Only end-of-day values are checked, so the order of movements within a day never matters. Days before the earliest affected date are not checked again, because the change leaves them as they were. A posting never moves an anchor, so the anchor's own day isn't checked with it. An opening below zero is reported as it is recorded or adopted (`anchor_shortfall`).
+
+A lot conflict names the operations that draw on the portion (a negative allocation) on a day it ends below zero, each once. A day the portion stays below zero with no draw adds no conflict: the conflict began on an earlier day, one that had a draw. `lot_allocation_conflict` lists them as the dependent operations. A transit holder's portion is identified by its transfer.
 
 ## Concurrency and locking
 
@@ -365,9 +370,9 @@ The ledger holds exactly one FX conversion, one internal transfer and 20 GEL of 
 | Module | Function | Used by |
 |---|---|---|
 | `ledger/core/posting.py` | `plan_cash_in`, `plan_cash_out`, `plan_transfer`, `plan_fx`, `plan_buy`, `plan_sell`, `plan_interest`, `plan_dividend`, `plan_fee`, `plan_tax_withheld`, `plan_restrict`, `plan_release` | `posting_handler.post_operation` |
-| `ledger/core/balances.py` | `select_anchor`, `balance_as_of`, `reconcile_checkpoint`, `snapshot_mode_balance`, `adopt_earlier_opening` | positions, snapshots, import checks |
+| `ledger/core/balances.py` | `select_anchor`, `bucket_anchor`, `balance_as_of`, `end_of_day_balances`, `reconcile_checkpoint`, `snapshot_mode_balance`, `adopt_earlier_opening` | positions, snapshots, import checks, invariants |
 | `ledger/core/lots.py` | `attribute_lots`, `attributable_cost`, `lot_portions_as_of` | posting, `GET /lots` |
-| `ledger/core/invariants.py` | `first_negative_end_of_day`, `lot_conflicts` | posting, corrections |
+| `ledger/core/invariants.py` | `first_negative_end_of_day`, `anchor_shortfall`, `lot_conflicts` | posting, snapshots, corrections |
 | `ledger/core/corrections.py` | `earliest_changed_date` | corrections |
 | `portfolio/core/availability.py` | `availability_breakdown` | `GET /positions`, summary |
 | `portfolio/core/valuation.py` | `value_positions`, `select_quote`, `fx_factor` | `GET /portfolio/summary` |
