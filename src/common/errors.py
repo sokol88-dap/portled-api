@@ -31,6 +31,7 @@ SETTLED_BEFORE_TRADED: Final = "settled_before_traded"
 NOT_POSITIVE: Final = "not_positive"
 DUPLICATE_LOT: Final = "duplicate_lot"
 LOTS_EXCEED_QUANTITY: Final = "lots_exceed_quantity"
+NOT_BEFORE_OPENING: Final = "not_before_opening"
 
 
 class NotFound(Exception):
