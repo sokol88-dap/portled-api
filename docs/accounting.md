@@ -30,19 +30,53 @@ The `type` in `POST /operations` selects one of twelve variants ([spec: operatio
 |---|---|---|
 | `cash_in` | `account_id`, `asset_id` or `currency`, `quantity`, `booked_on` | `+q` at the account |
 | `cash_out` | same as `cash_in` | `−q` at the account |
-| `transfer` | `from_account_id`, `to_account_id`, `asset_id`, `quantity`, `sent_on`, `received_on` (optional), `lots[]` (optional), `fees[]` (optional) | **Same day** (`received_on == sent_on`): `−q` at `from` and `+q` at `to`.<br/>**Different day, or receipt unknown:** on `sent_on`, `−q` at `from` and `+q` at transit (bucket `in_transit`). On `received_on`, `−q` at transit and `+q` at `to`. Until the transfer is received, the last two legs do not exist.<br/>**Fees:** each fee is a `−fee` leg at its own account in its own asset, booked on `sent_on`. The fee asset may be a third asset. |
-| `fx` | `debit {account_id, asset_id, amount, booked_on}`, `credit {account_id, asset_id, amount, booked_on}`, `fees[]` | `−amount` debit leg and `+amount` credit leg. Each leg keeps its own account, currency, amount and date. This holds for a multicurrency account too. Reference quotes are not used. |
-| `buy` | `custody_account_id`, `asset_id`, `units`, `cash_account_id`, `trade_amount`, `trade_currency`, `trade_on`, `settle_on` (optional), `fees[]` | `+units` at custody, which **opens a lot**. `−trade_amount` at the cash account. `−fee` for each itemised fee. |
-| `sell` | `custody_account_id`, `asset_id`, `units`, `cash_account_id`, `proceeds`, `currency`, `trade_on`, `lots[]` (optional), `fees[]` | `−units` at custody, with negative lot allocations. `+proceeds` at the cash account. `−fee` legs. |
+| `transfer` | `from_account_id`, `to_account_id`, `asset_id`, `quantity`, `sent_on`, `received_on` (optional), `lots[]` (optional), `fees[]` (optional) | **Same day** (`received_on == sent_on`): `−q` at `from` and `+q` at `to`.<br/>**Different day, or receipt unknown:** on `sent_on`, `−q` at `from` and `+q` at transit (bucket `in_transit`). On `received_on`, `−q` at transit and `+q` at `to`. Until the transfer is received, the last two legs do not exist.<br/>**Fees:** each fee is a `−fee` leg at its own account in its own asset, booked on `sent_on` by default. The fee asset may be a third asset. |
+| `fx` | `debit {account_id, asset_id, amount, booked_on}`, `credit {account_id, asset_id, amount, booked_on}`, `fees[]` | `−amount` debit leg and `+amount` credit leg. Each leg keeps its own account, currency, amount and date. This holds for a multicurrency account too. Reference quotes are not used. Fees are booked on the debit's `booked_on` by default. |
+| `buy` | `custody_account_id`, `asset_id`, `units`, `cash_account_id`, `trade_amount`, `trade_currency`, `trade_on`, `settle_on` (optional), `fees[]` | `+units` at custody on `trade_on`, which **opens a lot**. `−trade_amount` at the cash account, and by default `−fee` for each itemised fee, on `settle_on`, or on `trade_on` when there is none. |
+| `sell` | `custody_account_id`, `asset_id`, `units`, `cash_account_id`, `proceeds`, `currency`, `trade_on`, `settle_on` (optional), `lots[]` (optional), `fees[]` | `−units` at custody on `trade_on`, with negative lot allocations. `+proceeds` at the cash account, and by default `−fee` legs, on `settle_on`, or on `trade_on` when there is none. |
 | `interest`, `dividend` | `account_id`, `asset_id` of the credit, `net_amount`, `booked_on`, `related_asset_id` (optional), `components {gross, withholding[], fees[]}` | One `+net` leg. Components are stored and linked to the leg. The net amount is posted **once**. |
 | `fee`, `tax_withheld` | `account_id`, `asset_id`, `amount`, `booked_on`, `related_operation_id` (optional) | One `−amount` leg. If `related_operation_id` is given, an `operation_links` row is written. Its `component_id` names the related operation's matching component, which stays as it was written. |
 | `restrict` | `account_id`, `asset_id`, `quantity`, `on`, `evidence` | `−q` available and `+q` blocked at the same account. Total units do not change. |
 | `release` | same as `restrict` | `−q` blocked and `+q` available |
 
+**Posting plans.** A plan function takes one command and returns a `PostingPlan`, without touching the database:
+- **Commands** are frozen dataclasses in `ledger/core/commands.py`, one per type. They carry resolved IDs: the service turns a `currency` into the owner's fiat asset first. A `buy`'s `trade_currency` is a `FiatAsset`, the asset's ID and its `fiat_code` taken from one catalog row: the payment leg uses the ID, and the lot's `cost_currency` uses the code.
+- **`movements`** are the legs in order. A leg's `leg_no` is its position plus one. A leg's quantity is signed by the plan, with `copy_negate`, which is exact.
+- **What a leg carries.** Its lot allocations (`lots`). A `buy`'s new lot travels inside its allocation, because it has no ID until the handler stores it, and its cost is known (`cost_status = known`). The credit leg of an `interest` or `dividend` carries the disclosed `components` it nets, and the handler links each one to that leg (`booked_movement_id`).
+- `plan_operation(command)` finds the function in `PLANS`, a dict keyed by command class.
+- A plan refuses these commands with `InvalidFields`, so manual entry and import commit share the checks. It names every field at fault at once:
+
+  | Refused | Field | Reason |
+  |---|---|---|
+  | A `transfer` received before it was sent | `received_on` | `received_before_sent` |
+  | A `buy` or `sell` settled before its trade date | `settle_on` | `settled_before_traded` |
+  | A `buy` whose fees in the trade currency add up to more digits than `NUMERIC(38,18)` holds, so the lot's `fee_amount` can't be stored | `fees` | `scale_exceeded` |
+  | An amount that a leg posts, when it is zero or negative: a `quantity`, `units`, `trade_amount`, `proceeds`, `net_amount` or `amount`, an FX leg's `amount`, a fee's `quantity`, or a lot portion's `quantity`. The plan gives each leg its sign. | that field, such as `quantity`, `debit.amount`, `fees.N.quantity` or `lots.N.quantity` | `not_positive` |
+  | A lot named twice in `lots[]` | `lots.N.lot_id`, for each repeat | `duplicate_lot` |
+  | `lots[]` that name more units than the `transfer` or `sell` moves. This is checked only when the quantity and every portion are positive, so a negative quantity is never blamed on `lots`. | `lots` | `lots_exceed_quantity` |
+
+  Disclosed components aren't legs, so a plan doesn't check them.
+
+**Itemised fees.** Each entry of `fees[]` has `account_id`, `asset_id`, `quantity` and an optional `booked_on`, the date its statement books it. A fee without one is booked on its row's default date above. The spec preserves each leg's own booking date, fees included ([spec §3](../portfolio-ledger-spec-en.md#3-data-model)).
+
 Every leg records three dates:
 - the `document_date` of the source, on the revision
 - its own `effective_on`
 - the revision's `recorded_at` (`timestamptz`)
+
+### Leg roles
+
+Every leg has a `role`, which says what it does in its operation:
+
+| `type` | Roles, in leg order |
+|---|---|
+| `cash_in`, `cash_out`, `interest`, `dividend`, `tax_withheld` | the type itself |
+| `transfer` | `transfer_out`, then `transfer_in` on the same day. Through transit: `transfer_out`, `transit_in`, `transit_out`, `transfer_in`. |
+| `fx` | `fx_debit`, `fx_credit` |
+| `buy` | `purchase` (the units), `payment` (the cash) |
+| `sell` | `sale` (the units), `proceeds` (the cash) |
+| `restrict`, `release` | the type itself, on both legs |
+| `fee`, and each itemised fee of a `transfer`, `fx`, `buy` or `sell` | `fee`, after the other legs |
 
 ## Transfers and transit
 
@@ -56,14 +90,14 @@ Every leg records three dates:
   - `acquired_on`
   - `original_quantity`
   - `cost_amount` and `cost_currency`, equal to the actual trade amount
-  - `fee_amount`, kept separately
+  - `fee_amount`, kept separately: the sum of the itemised fees when all of them are in the trade currency, and `0` when there are none. When a fee is in another asset, the sum has no single currency, so `fee_amount` is unknown (`NULL`).
   - `cost_status = known`
 
   An opening balance of a security creates no lot, so the cost status of those units is `unknown`.
 - **Lots are never split** ([ADR-0007](decisions/0007-unsplit-lots-with-allocations.md)). Every security movement carries lot allocations, which move portions of the **same lot** between holders. For any lot L, holder H and date D, the portion of L at H on D is the sum of the allocation quantities on L across current movements at H with `effective_on ≤ D`.
 - **Attributable cost** of a portion is `cost_amount × portion / original_quantity`. It is computed at precision 50 and rounded only for display. A partial transfer keeps the lineage of both portions: both still point to the same original lot and the same purchase.
 - **Attribution order** when a transfer or sale needs lots:
-  1. `lots[]` given explicitly in the command: basis `explicit`.
+  1. `lots[]` given explicitly in the command: basis `explicit`. Each portion is positive and names a different lot. Together they may leave part of the units unattributed, but never name more units than move.
   2. Exactly one candidate lot with enough units at the source holder: basis `single_candidate`.
   3. Anything else: the movement is still posted, with `lot_status = unresolved`. `GET /lots` reports the unattributed quantity along with a reason. A later correction that supplies `lots[]` resolves it.
 

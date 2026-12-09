@@ -345,7 +345,7 @@ See [data-model.md](data-model.md#ledger).
 
 **Build.**
 - `ledger/core/commands.py` defines frozen dataclasses for all 12 types: `cash_in`, `cash_out`, `transfer`, `fx`, `buy`, `sell`, `interest`, `dividend`, `fee`, `tax_withheld`, `restrict` and `release`.
-- `ledger/core/posting.py` has functions `plan_<type>(command) -> PostingPlan`. A plan holds the movements, any new lots, the lot allocations and the components.
+- `ledger/core/posting.py` has functions `plan_<type>(command) -> PostingPlan`. A plan holds the movements in leg order. Each leg carries its lot allocations, a buy's new lot and an income credit's components ([accounting.md](accounting.md#operation-variants)).
 
 See [accounting.md](accounting.md#operation-variants).
 
