@@ -189,7 +189,7 @@ Readers are chosen by format, through a small registry. They are plain functions
   - Arithmetic runs in `common.decimals.LEDGER_CONTEXT` (precision 50, `ROUND_HALF_EVEN`).
   - Rounding for display happens only when the response is built.
   - Python `float` is not allowed in core modules. The architecture test rejects float literals and `float(...)` calls in `core/`.
-- **Operation variants are explicit.** There is one frozen dataclass and one plan function per type. Complex rules are split into named steps.
+- **Operation variants are explicit.** There is one frozen dataclass and one plan function per type. `posting.PLANS` maps each command class to its function, in place of a `match` on the type. Complex rules are split into named steps.
 - **Abstractions must earn their place.** One is added only when it removes duplication that already exists, or makes a needed substitution possible.
 
 ## Configuration overview

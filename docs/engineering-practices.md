@@ -90,7 +90,7 @@ mypy runs with `strict = true` on `src`, the check the [spec](../portfolio-ledge
 - Annotations are evaluated lazily (PEP 649), so `from __future__ import annotations` isn't needed.
 - Generate IDs with `uuid.uuid7()` through `common.ids.new_id` ([ADR-0003](decisions/0003-uuidv7-ids.md)).
 - Write type aliases with the `type` statement (PEP 695).
-- Use `match` for dispatching on a closed set of variants.
+- Use `match` for dispatching on a closed set of variants. Posting plans are the exception: `ledger/core/posting.py::PLANS` maps each command class to its plan function, and a unit test checks that every command type has one.
 - Use `pathlib` for paths and f-strings for formatting, except in log calls and SQL.
 
 ### Data, numbers and side effects

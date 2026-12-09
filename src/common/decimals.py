@@ -1,10 +1,13 @@
 """Decimal strings, the wire format of money, quantities, prices and rates."""
 
 import re
-from decimal import Decimal
-from typing import LiteralString
+from decimal import ROUND_HALF_EVEN, Context, Decimal
+from typing import Final, LiteralString
 
 from src.common.errors import INVALID_DECIMAL, SCALE_EXCEEDED
+
+# The default context keeps 28 digits, and would round a NUMERIC(38,18) value.
+LEDGER_CONTEXT: Final = Context(prec=50, rounding=ROUND_HALF_EVEN)
 
 # Decimal() alone would also take exponents, NaN, "+", "_" and non-ASCII digits.
 DECIMAL_STRING = re.compile(r"-?[0-9]+(\.[0-9]+)?")
@@ -36,6 +39,11 @@ def parse_decimal(
     if not storable.fullmatch(text):
         raise InvalidDecimal(SCALE_EXCEEDED)
     return Decimal(text)
+
+
+def is_storable(value: Decimal) -> bool:
+    """Whether a quantity column, ``NUMERIC(38,18)``, holds ``value`` unrounded."""
+    return STORABLE_DECIMAL_STRING.fullmatch(format_decimal(value)) is not None
 
 
 def format_decimal(value: Decimal) -> str:

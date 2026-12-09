@@ -26,6 +26,11 @@ INVALID_ISIN: Final = "invalid_isin"
 CLOSED_BEFORE_OPENED: Final = "closed_before_opened"
 INSTITUTION_CHANGE_FORBIDDEN: Final = "institution_change_forbidden"
 NOT_A_TERM_DEPOSIT: Final = "not_a_term_deposit"
+RECEIVED_BEFORE_SENT: Final = "received_before_sent"
+SETTLED_BEFORE_TRADED: Final = "settled_before_traded"
+NOT_POSITIVE: Final = "not_positive"
+DUPLICATE_LOT: Final = "duplicate_lot"
+LOTS_EXCEED_QUANTITY: Final = "lots_exceed_quantity"
 
 
 class NotFound(Exception):
@@ -33,7 +38,7 @@ class NotFound(Exception):
 
 
 class InvalidFields(Exception):
-    """Fields refused by what the database holds, each ``(dotted path, reason)``."""
+    """Fields refused by stored data or a ledger rule: ``(dotted path, reason)`` each."""
 
     def __init__(self, *fields: tuple[str, str]) -> None:
         super().__init__(*(reason for _, reason in fields))

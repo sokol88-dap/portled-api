@@ -75,6 +75,7 @@ Update this table when a stage's *Done when* checks pass in CI.
 | **Bucket** | The stored availability class of a quantity: `available`, `blocked` or `in_transit`. Contractual and pension restrictions are derived, not stored. |
 | **Operation / revision** | An operation is one real-world event with a stable ID. A revision is an immutable version of its facts. Corrections add revisions. |
 | **Movement** | One signed leg of a revision on a (holder, asset, bucket) cell, with its own booking date. |
+| **Posting plan** | What one command posts, worked out without the database: its legs in order, each with its lot allocations, and an income credit's leg with its components. |
 | **Component** | A disclosed part of an amount that is not posted separately, such as gross income, withholding or a fee inside an income credit. |
 | **Anchor (opening)** | An end-of-day `opening` balance snapshot. In ledger mode, balances start from it and add only the movements dated strictly after it. |
 | **Checkpoint (statement)** | A `statement` balance snapshot that is compared with the calculated balance. The difference is `stated − calculated`. |
