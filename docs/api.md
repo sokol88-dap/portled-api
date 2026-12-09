@@ -85,7 +85,7 @@ Every error uses the same envelope. FastAPI's default `422` body is replaced wit
 | 409 | `import_already_committed` | The import was already committed. This applies even with a new idempotency key. |
 | 409 | `candidate_already_linked` | Two items try to link the same target. |
 | 413 | `file_too_large` | The upload is larger than `PORTLED_MAX_UPLOAD_BYTES`. |
-| 422 | `validation_error` | Wraps field-level reasons: `missing`, `extra_forbidden`, `invalid_decimal`, `scale_exceeded`, `invalid_date`, `invalid_timestamp`, `invalid_cursor`, `unknown_currency`, `unknown_country`, `invalid_isin`, `closed_before_opened`, `institution_change_forbidden`, `not_a_term_deposit`, `received_before_sent`, `settled_before_traded`, `not_positive`, `duplicate_lot`, `lots_exceed_quantity`, `not_before_opening`, `owner_override_forbidden`, `account_closed`, `empty_file`, `invalid_variant`. |
+| 422 | `validation_error` | Wraps field-level reasons: `missing`, `extra_forbidden`, `invalid_decimal`, `scale_exceeded`, `invalid_date`, `invalid_timestamp`, `invalid_cursor`, `unknown_currency`, `unknown_country`, `invalid_isin`, `closed_before_opened`, `institution_change_forbidden`, `not_a_term_deposit`, `received_before_sent`, `settled_before_traded`, `not_positive`, `duplicate_lot`, `lots_exceed_quantity`, `not_before_opening`, `owner_override_forbidden`, `account_closed`, `empty_file`, `invalid_variant`, `ambiguous_asset`, `account_not_opened`, `legs_before_opening`. |
 | 500 | `internal_server_error` | An exception that nothing handled. |
 | 503 | `identity_provider_unavailable` | No trusted signing key can decide the access token, because the identity provider can't be reached. The response includes `Retry-After` ([security.md](security.md#signing-keys)). |
 | 503 | — | `/health/ready` while startup is incomplete. The body is `{"status":"starting"}`. |
@@ -117,7 +117,7 @@ Signing in, signing out, and issuing, refreshing and revoking tokens happen at t
 | `GET /accounts` | B | Filters: `institution_id`, `kind`, `status` (`open` \| `closed`), `maturity_from`, `maturity_to`. `status` compares each account's status today. The maturity range compares the `maturity_on` of the [deposit terms](#deposit-terms) in effect today, and both bounds count. An account without such terms, or whose terms state no maturity, matches no range. |
 | `POST /accounts` | B | Body `{kind, label, tracking_mode, institution_id?, currencies?, custody_country?, opened_on?, allow_negative?}`. `institution_id` can be omitted only for a wallet, or for a pension account whose provider is unknown. Any other kind without one gets `422` with `missing`. Each currency gets the owner's [fiat asset](#assets), if the owner has none yet. |
 | `GET /accounts/{id}` | B | Optional `as_of`, by default today. Returns the details, and the status and the [deposit terms](#deposit-terms) in effect on that date. |
-| `PATCH /accounts/{id}` | B | Accepts `label`, `closed_on`, `institution_id` (to record a pension provider once it is known), and, for a term deposit only, `terms`: a version of the [deposit terms](#deposit-terms) with its `effective_on`. Returns the account as it is today. |
+| `PATCH /accounts/{id}` | B | Accepts `label`, `opened_on`, `closed_on`, `institution_id` (to record a pension provider once it is known), and, for a term deposit only, `terms`: a version of the [deposit terms](#deposit-terms) with its `effective_on`. Returns the account as it is today. |
 | `GET /assets` | B | Filters: `class` (`fiat` \| `security` \| `crypto`), `q` (part of the name, in any case), `identifier` (an identifier's value of any scheme, each compared in its scheme's canonical form, or a fiat asset's currency code). |
 | `POST /assets` | B | Body `{class, name, identifiers?}`, where `class` is `security` or `crypto`. Returns `201 {id, …}`. If another asset has one of the identifiers, the response is `409 asset_identifier_exists` with that asset's ID. |
 | `GET /assets/{id}` | B | |
@@ -130,6 +130,7 @@ Signing in, signing out, and issuing, refreshing and revoking tokens happen at t
 - **Codes.** `country`, `custody_country` and each currency are upper-case ISO codes, in a body and in the `country` filter. A code of the right form that the reference list doesn't hold gets `422 unknown_country` or `unknown_currency`. An unknown currency is named by its place in the list, such as `currencies.1`.
 - **Changes.** A `PATCH` sets only the fields it sends. `null` is refused (`422`): no field can be cleared, and a closed account isn't reopened. Renaming an account keeps its ID.
   - `closed_on` before the account's `opened_on` gets `422 closed_before_opened`.
+  - `opened_on` corrects the day the account opened. A day after its `closed_on` gets `422 closed_before_opened`, and a day after the account's earliest current leg gets `422 legs_before_opening`, both at `opened_on`. An earlier day is always accepted, so older history can then be posted ([accounting.md](accounting.md#opening-day)).
   - `institution_id` records a pension account's provider when the account has none. Any other change of institution gets `422 institution_change_forbidden`. Sending the institution the account already has changes nothing.
 - **Other owners.** Another owner's institution, account or asset gets `404`, as a missing one does. So does a command that refers to one, such as an account at Alice's institution created by Boris: the composite foreign key refuses it ([data-model.md](data-model.md#conventions)).
 
@@ -191,6 +192,28 @@ One security or cryptoasset has one asset in an owner's catalog, whichever broke
 | `GET /portfolio/summary` | B | Requires `as_of`. Optional `currency` and `group_by` (`account_kind` \| `institution` \| `country` \| `currency`). |
 | `GET /quotes` | B | Filters: `asset_id`, `quote_currency`, `from_date`, `to_date`. |
 | `POST /quotes` | B | Body `{asset_id, quote_currency, quoted_on, price, source}`. |
+
+- **Operations.** An operation is `{id, type, status, revision, occurred_on, movements}`.
+  - `status` is `active` or `voided`. `occurred_on` is the date of its earliest leg.
+  - Each leg is `{leg_no, holder, asset_id, bucket, quantity, effective_on, role, components}`, in leg order ([leg roles](accounting.md#leg-roles)).
+  - A holder is `{"kind": "account", "account_id"}`, or `{"kind": "transit", "operation_id"}` for units in transit, where `operation_id` is the transfer's own.
+  - `components` lists the parts an `interest` or `dividend` leg nets, each `{kind, asset_id, amount, account_id}`. Every other leg has none.
+  - `POST /operations` returns the operation as `GET /operations/{id}` reads it, quantities at their stored precision included.
+- **Type.** An unknown `type` gets `422 invalid_variant` at `type`. A body without one gets `422 missing` there.
+- **Cash in a currency.** `cash_in` and `cash_out` take `asset_id`, or `currency` for the owner's fiat asset of that currency. A currency the owner hasn't used yet gets its fiat asset ([assets](#assets)).
+  - Neither gets `422 missing` at `asset_id`, and both get `422 ambiguous_asset` at `asset_id`.
+  - A code the ISO 4217 list doesn't hold gets `422 unknown_currency` at `currency`.
+- **References.** A command that names another owner's account or asset, anywhere in its body, gets `404`, as a missing one does. The composite foreign key refuses it, and nothing is posted.
+- **Opening day.** A leg at an account whose `opened_on` is known is dated on or after it. A command with an earlier leg gets `422 account_not_opened` at the field that dates the leg, such as `booked_on`, `received_on`, `credit.booked_on` or `fees.0.booked_on`, and nothing is posted ([accounting.md](accounting.md#opening-day)).
+- **The list.** `GET /operations` is [paginated](#pagination) in `(occurred_on, id)` order.
+  - `account_id`, `asset_id` and `lot_id` match an operation that has one current leg meeting every one of them sent. `lot_id` matches through the leg's lot allocations.
+  - So an account finds the transfers it sent and those it received, each with all its legs, fees included. With `asset_id` as well, it finds only those with a leg of that asset at that account.
+  - `from_date` and `to_date` bound `occurred_on`, and both count.
+  - A filter that names another owner's record matches nothing. A filter isn't a reference, so the answer is an empty list, not `404`.
+- **Positions.** `GET /positions` returns `{as_of, positions}`, one entry per account and asset with a leg by the end of `as_of`, ordered by account, then asset.
+  - Only accounts in ledger mode are listed. A snapshot-mode balance comes from its observations, never from its legs ([accounting.md](accounting.md#snapshot-mode)), and `POST /balance-snapshots` records them from step 2.8 on.
+  - An entry is `{holder, asset_id, quantity, history_status}`. Step 2.7 adds the `availability` breakdown and the transit holders that the [example](#positions) shows.
+  - `quantity` is `null`, with `history_status: "before_first_anchor"`, before the account's history starts ([accounting.md](accounting.md#ledger-mode)).
 
 ### Documents and review
 

@@ -16,7 +16,14 @@ from pydantic import (
 )
 from pydantic_core import PydanticCustomError
 
-from src.api.schemas import Date, DecimalStr, RateStr, RequestModel, Text
+from src.api.schemas import (
+    CurrencyCode,
+    Date,
+    DecimalStr,
+    RateStr,
+    RequestModel,
+    Text,
+)
 from src.catalog.core import identifiers
 from src.catalog.core.accounts import KINDS_WITHOUT_INSTITUTION
 from src.common import errors
@@ -38,7 +45,6 @@ type EarlyWithdrawal = Literal["allowed", "with_penalty", "not_allowed"]
 type PaymentKind = Literal["interest", "principal"]
 
 CountryCode = Annotated[str, StringConstraints(pattern=r"^[A-Z]{2}$")]
-CurrencyCode = Annotated[str, StringConstraints(pattern=r"^[A-Z]{3}$")]
 IdentifierText = Annotated[Text, StringConstraints(strip_whitespace=True)]
 # The unique index holds keys of at most 2,704 bytes; 128 characters are <= 512.
 _STORED_LENGTH = StringConstraints(max_length=128)
@@ -141,11 +147,14 @@ class DepositTerms(RequestModel):
 class AccountChanges(RequestModel):
     """The fields to change. A field left out keeps its value, and none can be
     cleared. ``closed_on`` closes the account, and ``institution_id`` records a
-    pension provider once it is known. A new label renames the account, which
-    keeps its ID. ``terms`` adds the version of the deposit terms in effect from
-    its ``effective_on``, or replaces the version of that date."""
+    pension provider once it is known. ``opened_on`` corrects the day the account
+    opened, which can't fall after its closing day or after a leg already posted
+    to it. A new label renames the account, which keeps its ID. ``terms`` adds the
+    version of the deposit terms in effect from its ``effective_on``, or replaces
+    the version of that date."""
 
     label: Text | MISSING = MISSING
+    opened_on: Date | MISSING = MISSING
     closed_on: Date | MISSING = MISSING
     institution_id: UUID | MISSING = MISSING
     terms: DepositTerms | MISSING = MISSING

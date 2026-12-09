@@ -3,7 +3,7 @@
 This is the ordered build plan for the Portfolio Ledger service. The behaviour it implements is defined in the [specification](../portfolio-ledger-spec-en.md). The design decisions behind each step are in the other documents in this folder.
 
 - **Spec version:** 1.3, 4 December 2026
-- **Plan status:** in progress. Stage 0 is done. Steps 1.1–1.7 are done, with authentication rebuilt on Keycloak ([ADR-0017](decisions/0017-keycloak-oidc-local-authorization.md)). Step 1.8 is in progress.
+- **Plan status:** in progress. Stages 0 and 1 are done, with authentication rebuilt on Keycloak ([ADR-0017](decisions/0017-keycloak-oidc-local-authorization.md)). Steps 2.1–2.4 are done.
 
 ## How to use this plan
 
@@ -382,7 +382,7 @@ See [accounting.md](accounting.md#operation-variants).
 **Goal.** Manual operations are posted through the single shared handler.
 
 **Build.**
-- `ledger/posting_handler.py::post_operation(uow, command, source)`. It does not manage the transaction. Manual entry and import commit both use it.
+- `ledger/posting_handler.py::post_operation(session, owner, command)`. It does not manage the transaction. Manual entry and import commit both use it. Step 3.9 adds its `source`.
 - `ledger/service.py` opens the owner transaction.
 - `POST /operations` takes a discriminated union on `type`.
 - `GET /operations`:
@@ -454,6 +454,7 @@ See [accounting.md](accounting.md#concurrency-and-locking).
 - A checkpoint reports `calculated`, `stated` and `difference`.
 - Snapshot tracking mode.
 - Every balance carries a `history_status`.
+- `GET /positions` anchors on the active opening. `test_a01_fx_deposit_interest.py` and `test_a04_crypto_transfer_fee.py` start from openings, as their worked examples do. Until this step they post a `cash_in` on the opening day.
 
 **Files.** `ledger/core/balances.py`, `ledger/posting_handler.py::record_snapshot`, `ledger/routes.py`
 

@@ -8,8 +8,10 @@ import pytest
 from src.catalog.core.accounts import (
     has_deposit_terms,
     may_record_institution,
+    opening_day_refusal,
     status_on,
 )
+from src.common.errors import CLOSED_BEFORE_OPENED, LEGS_BEFORE_OPENING
 from src.common.ids import new_id
 
 PROVIDER = new_id()
@@ -70,3 +72,35 @@ def test_an_account_is_closed_from_its_closing_day_on(
     closed_on: date | None, day: date, status: str
 ) -> None:
     assert status_on(closed_on, day) == status
+
+
+OCT_2 = date(2026, 10, 2)
+OCT_5 = date(2026, 10, 5)
+
+
+@pytest.mark.parametrize(
+    ("opened_on", "closed_on", "first_leg_on", "refusal"),
+    [
+        (OCT_2, None, None, None),
+        (OCT_5, None, OCT_5, None),
+        (OCT_5, None, OCT_2, LEGS_BEFORE_OPENING),
+        (OCT_5, OCT_5, None, None),
+        (OCT_5, OCT_2, None, CLOSED_BEFORE_OPENED),
+        (OCT_5, OCT_2, OCT_2, CLOSED_BEFORE_OPENED),
+    ],
+    ids=[
+        "no-history",
+        "on-the-first-leg",
+        "after-a-leg",
+        "on-the-closing-day",
+        "after-the-closing-day",
+        "after-both",
+    ],
+)
+def test_an_account_opens_by_its_first_leg_and_its_closing_day(
+    opened_on: date,
+    closed_on: date | None,
+    first_leg_on: date | None,
+    refusal: str | None,
+) -> None:
+    assert opening_day_refusal(opened_on, closed_on, first_leg_on) == refusal

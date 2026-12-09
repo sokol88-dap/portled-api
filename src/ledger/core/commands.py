@@ -3,7 +3,23 @@
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
+from typing import ClassVar, Literal
 from uuid import UUID
+
+type OperationType = Literal[
+    "cash_in",
+    "cash_out",
+    "transfer",
+    "fx",
+    "buy",
+    "sell",
+    "interest",
+    "dividend",
+    "fee",
+    "tax_withheld",
+    "restrict",
+    "release",
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,6 +70,8 @@ class IncomeComponents:
 
 @dataclass(frozen=True, slots=True)
 class CashIn:
+    operation_type: ClassVar[OperationType] = "cash_in"
+
     account_id: UUID
     asset_id: UUID
     quantity: Decimal
@@ -62,6 +80,8 @@ class CashIn:
 
 @dataclass(frozen=True, slots=True)
 class CashOut:
+    operation_type: ClassVar[OperationType] = "cash_out"
+
     account_id: UUID
     asset_id: UUID
     quantity: Decimal
@@ -71,6 +91,8 @@ class CashOut:
 @dataclass(frozen=True, slots=True)
 class Transfer:
     """No ``received_on``: the receipt is unknown, and the units stay in transit."""
+
+    operation_type: ClassVar[OperationType] = "transfer"
 
     from_account_id: UUID
     to_account_id: UUID
@@ -84,6 +106,8 @@ class Transfer:
 
 @dataclass(frozen=True, slots=True)
 class Fx:
+    operation_type: ClassVar[OperationType] = "fx"
+
     debit: FxLeg
     credit: FxLeg
     fees: tuple[ItemisedFee, ...] = ()
@@ -91,6 +115,8 @@ class Fx:
 
 @dataclass(frozen=True, slots=True)
 class Buy:
+    operation_type: ClassVar[OperationType] = "buy"
+
     custody_account_id: UUID
     asset_id: UUID
     units: Decimal
@@ -104,6 +130,8 @@ class Buy:
 
 @dataclass(frozen=True, slots=True)
 class Sell:
+    operation_type: ClassVar[OperationType] = "sell"
+
     custody_account_id: UUID
     asset_id: UUID
     units: Decimal
@@ -118,6 +146,8 @@ class Sell:
 
 @dataclass(frozen=True, slots=True)
 class Interest:
+    operation_type: ClassVar[OperationType] = "interest"
+
     account_id: UUID
     asset_id: UUID
     net_amount: Decimal
@@ -127,6 +157,8 @@ class Interest:
 
 @dataclass(frozen=True, slots=True)
 class Dividend:
+    operation_type: ClassVar[OperationType] = "dividend"
+
     account_id: UUID
     asset_id: UUID
     net_amount: Decimal
@@ -136,6 +168,8 @@ class Dividend:
 
 @dataclass(frozen=True, slots=True)
 class Fee:
+    operation_type: ClassVar[OperationType] = "fee"
+
     account_id: UUID
     asset_id: UUID
     amount: Decimal
@@ -144,6 +178,8 @@ class Fee:
 
 @dataclass(frozen=True, slots=True)
 class TaxWithheld:
+    operation_type: ClassVar[OperationType] = "tax_withheld"
+
     account_id: UUID
     asset_id: UUID
     amount: Decimal
@@ -152,6 +188,8 @@ class TaxWithheld:
 
 @dataclass(frozen=True, slots=True)
 class Restrict:
+    operation_type: ClassVar[OperationType] = "restrict"
+
     account_id: UUID
     asset_id: UUID
     quantity: Decimal
@@ -160,6 +198,8 @@ class Restrict:
 
 @dataclass(frozen=True, slots=True)
 class Release:
+    operation_type: ClassVar[OperationType] = "release"
+
     account_id: UUID
     asset_id: UUID
     quantity: Decimal

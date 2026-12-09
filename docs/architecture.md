@@ -142,10 +142,12 @@ Spec §7 (DRY) requires manual entries and confirmed imports to share one postin
 
 | Caller | Transaction opened by | Calls |
 |---|---|---|
-| `POST /operations` | `ledger.service.create_operation` | `posting_handler.post_operation(uow, command, source=ManualSource)` |
+| `POST /operations` | `ledger.service.create_operation` | `posting_handler.post_operation(session, owner, command)` |
 | `POST /operations/{id}/corrections` | `ledger.service.correct_operation` | `posting_handler.correct_operation(...)` |
 | `POST /balance-snapshots` | `ledger.service.record_snapshot` | `posting_handler.record_snapshot(...)` |
 | `POST /imports/{id}/commit` | `imports.service.commit` | the same three functions, plus `catalog.service.add_terms_version`, once per item, with `source=ImportSource(job, evidence)` |
+
+`post_operation` plans the command and checks its legs against their accounts' opening days ([accounting.md](accounting.md#opening-day)) first, so a command they refuse writes nothing. It then writes the operation, its original revision with the command as the payload, and the legs with their components. It returns the operation's ID. It takes no `source` yet: every revision is the owner's own until step 3.9 adds the columns that record one ([data-model.md](data-model.md#ledger)).
 
 ## Tracing one transfer
 
@@ -163,7 +165,7 @@ The spec asks reviewers to trace a transfer from its HTTP handler to its journal
    - a credit at `to`
    - any fee legs
    - the lot allocations
-5. `ledger/repository.py::insert_revision` and `insert_movements` write `operation_revisions`, `movements` and `lot_allocations`.
+5. `ledger/repository.py::insert_operation` and `insert_movements` write `operations`, `operation_revisions`, `movements` and `lot_allocations`.
 6. `ledger/core/invariants.py::first_negative_end_of_day` checks every affected (holder, asset, bucket) series. A violation returns `409 insufficient_quantity`.
 7. The test is `tests/acceptance/test_a02_securities_transit_lots.py`, with unit coverage in `tests/unit/ledger/test_plan_transfer.py`.
 

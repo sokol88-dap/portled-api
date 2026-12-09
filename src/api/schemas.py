@@ -4,7 +4,8 @@ import re
 from collections.abc import Callable
 from datetime import date
 from decimal import Decimal
-from typing import Annotated, Final, LiteralString
+from typing import Annotated, Final, Literal, LiteralString
+from uuid import UUID
 
 from pydantic import (
     BaseModel,
@@ -94,3 +95,13 @@ Date = Annotated[date, BeforeValidator(_business_date)]
 _STORABLE_TEXT: Final = r"^[^\x00]*$"
 
 Text = Annotated[str, StringConstraints(min_length=1, pattern=_STORABLE_TEXT)]
+CurrencyCode = Annotated[str, StringConstraints(pattern=r"^[A-Z]{3}$")]
+
+
+class AccountHolder(BaseModel):
+    """An account that holds units: one side of a leg, or a position."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    kind: Literal["account"] = "account"
+    account_id: UUID

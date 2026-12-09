@@ -32,6 +32,10 @@ NOT_POSITIVE: Final = "not_positive"
 DUPLICATE_LOT: Final = "duplicate_lot"
 LOTS_EXCEED_QUANTITY: Final = "lots_exceed_quantity"
 NOT_BEFORE_OPENING: Final = "not_before_opening"
+INVALID_VARIANT: Final = "invalid_variant"
+AMBIGUOUS_ASSET: Final = "ambiguous_asset"
+ACCOUNT_NOT_OPENED: Final = "account_not_opened"
+LEGS_BEFORE_OPENING: Final = "legs_before_opening"
 
 
 class NotFound(Exception):

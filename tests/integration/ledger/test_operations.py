@@ -1,0 +1,644 @@
+"""Manual operations over HTTP (docs/api.md#ledger-and-portfolio)."""
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from decimal import Decimal
+from typing import TYPE_CHECKING, Any
+
+import httpx2
+import pytest
+from fastapi.testclient import TestClient
+
+from src.common.ids import new_id
+from src.db.uow import UnitOfWork
+from src.ledger import schemas, service
+
+if TYPE_CHECKING:
+    from conftest import IdentityProvider, MakeLedger
+
+OPERATIONS = "/api/v1/operations"
+ACCOUNTS = "/api/v1/accounts"
+ASSETS = "/api/v1/assets"
+DAY = "2026-11-02"
+NEXT_DAY = "2026-11-03"
+
+type Json = dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class Book:
+    """One owner's accounts and assets, created over HTTP."""
+
+    headers: dict[str, str]
+    wallet_a: str
+    wallet_b: str
+    bank: str
+    coin: str
+    usd: str
+    gel: str
+
+
+def created_id(response: httpx2.Response) -> str:
+    assert response.status_code == 201, response.text
+    id_: str = response.json()["id"]
+    return id_
+
+
+def open_book(client: TestClient, headers: dict[str, str]) -> Book:
+    def account(label: str, currencies: list[str]) -> str:
+        body = {
+            "kind": "wallet",
+            "label": label,
+            "tracking_mode": "ledger",
+            "currencies": currencies,
+        }
+        return created_id(client.post(ACCOUNTS, json=body, headers=headers))
+
+    def fiat(code: str) -> str:
+        found = client.get(ASSETS, params={"identifier": code}, headers=headers)
+        id_: str = found.json()[0]["id"]
+        return id_
+
+    wallet_a, wallet_b = account("Wallet A", []), account("Wallet B", [])
+    bank = account("Current", ["GEL", "USD"])
+    coin = {"class": "crypto", "name": "Coin C"}
+    return Book(
+        headers=headers,
+        wallet_a=wallet_a,
+        wallet_b=wallet_b,
+        bank=bank,
+        coin=created_id(client.post(ASSETS, json=coin, headers=headers)),
+        usd=fiat("USD"),
+        gel=fiat("GEL"),
+    )
+
+
+@pytest.fixture
+def alice(client: TestClient, identity_provider: IdentityProvider) -> Book:
+    return open_book(client, identity_provider.bearer("alice"))
+
+
+@pytest.fixture
+def boris(client: TestClient, identity_provider: IdentityProvider) -> Book:
+    return open_book(client, identity_provider.bearer("boris"))
+
+
+def stored(quantity: str) -> str:
+    """A quantity as ``NUMERIC(38,18)`` keeps it."""
+    return f"{Decimal(quantity):.18f}"
+
+
+def leg(
+    leg_no: int,
+    role: str,
+    holder: Json,
+    asset_id: str,
+    quantity: str,
+    effective_on: str = DAY,
+    *,
+    bucket: str = "available",
+    components: tuple[Json, ...] = (),
+) -> Json:
+    return {
+        "leg_no": leg_no,
+        "holder": holder,
+        "asset_id": asset_id,
+        "bucket": bucket,
+        "quantity": stored(quantity),
+        "effective_on": effective_on,
+        "role": role,
+        "components": list(components),
+    }
+
+
+def at(account_id: str) -> Json:
+    return {"kind": "account", "account_id": account_id}
+
+
+def transfer(book: Book, **changes: object) -> Json:
+    return {
+        "type": "transfer",
+        "from_account_id": book.wallet_a,
+        "to_account_id": book.wallet_b,
+        "asset_id": book.coin,
+        "quantity": "0.400",
+        "sent_on": DAY,
+        "received_on": DAY,
+        "fees": [
+            {"account_id": book.wallet_a, "asset_id": book.coin, "quantity": "0.005"}
+        ],
+        **changes,
+    }
+
+
+def cash_in(book: Book, booked_on: str = DAY, **changes: object) -> Json:
+    return {
+        "type": "cash_in",
+        "account_id": book.bank,
+        "asset_id": book.usd,
+        "quantity": "1000",
+        "booked_on": booked_on,
+        **changes,
+    }
+
+
+def charge(kind: str) -> Callable[[Book], tuple[Json, list[Json]]]:
+    def case(book: Book) -> tuple[Json, list[Json]]:
+        body = {
+            "type": kind,
+            "account_id": book.bank,
+            "asset_id": book.usd,
+            "amount": "1.50",
+            "booked_on": DAY,
+        }
+        return body, [leg(1, kind, at(book.bank), book.usd, "-1.50")]
+
+    return case
+
+
+def income(kind: str) -> Callable[[Book], tuple[Json, list[Json]]]:
+    def case(book: Book) -> tuple[Json, list[Json]]:
+        body = {
+            "type": kind,
+            "account_id": book.bank,
+            "asset_id": book.gel,
+            "net_amount": "20",
+            "booked_on": DAY,
+        }
+        return body, [leg(1, kind, at(book.bank), book.gel, "20")]
+
+    return case
+
+
+def cash_case(kind: str, sign: str) -> Callable[[Book], tuple[Json, list[Json]]]:
+    def case(book: Book) -> tuple[Json, list[Json]]:
+        body = {**cash_in(book), "type": kind}
+        return body, [leg(1, kind, at(book.bank), book.usd, f"{sign}1000")]
+
+    return case
+
+
+def transfer_case(book: Book) -> tuple[Json, list[Json]]:
+    return transfer(book), [
+        leg(1, "transfer_out", at(book.wallet_a), book.coin, "-0.400"),
+        leg(2, "transfer_in", at(book.wallet_b), book.coin, "0.400"),
+        leg(3, "fee", at(book.wallet_a), book.coin, "-0.005"),
+    ]
+
+
+def fx_case(book: Book) -> tuple[Json, list[Json]]:
+    body = {
+        "type": "fx",
+        "debit": {
+            "account_id": book.bank,
+            "asset_id": book.usd,
+            "amount": "1000",
+            "booked_on": DAY,
+        },
+        "credit": {
+            "account_id": book.bank,
+            "asset_id": book.gel,
+            "amount": "2700",
+            "booked_on": NEXT_DAY,
+        },
+    }
+    return body, [
+        leg(1, "fx_debit", at(book.bank), book.usd, "-1000"),
+        leg(2, "fx_credit", at(book.bank), book.gel, "2700", NEXT_DAY),
+    ]
+
+
+VARIANTS: dict[str, Callable[[Book], tuple[Json, list[Json]]]] = {
+    "cash_in": cash_case("cash_in", ""),
+    "cash_out": cash_case("cash_out", "-"),
+    "transfer": transfer_case,
+    "fx": fx_case,
+    "interest": income("interest"),
+    "dividend": income("dividend"),
+    "fee": charge("fee"),
+    "tax_withheld": charge("tax_withheld"),
+}
+
+
+@pytest.mark.parametrize("kind", VARIANTS)
+def test_each_operation_type_posts_its_legs_and_reads_back_the_same(
+    client: TestClient, alice: Book, kind: str
+) -> None:
+    body, legs = VARIANTS[kind](alice)
+
+    posted = client.post(OPERATIONS, json=body, headers=alice.headers)
+
+    assert posted.status_code == 201, posted.text
+    operation = posted.json()
+    assert operation == {
+        "id": operation["id"],
+        "type": kind,
+        "status": "active",
+        "revision": 1,
+        "occurred_on": DAY,
+        "movements": legs,
+    }
+    read = client.get(f"{OPERATIONS}/{operation['id']}", headers=alice.headers)
+    assert read.json() == operation
+
+
+def test_a_transfer_received_later_passes_through_its_transit_holder(
+    client: TestClient, alice: Book
+) -> None:
+    body = transfer(alice, received_on=NEXT_DAY, fees=[])
+
+    operation = client.post(OPERATIONS, json=body, headers=alice.headers).json()
+
+    transit = {"kind": "transit", "operation_id": operation["id"]}
+    assert operation["movements"] == [
+        leg(1, "transfer_out", at(alice.wallet_a), alice.coin, "-0.400"),
+        leg(2, "transit_in", transit, alice.coin, "0.400", bucket="in_transit"),
+        leg(
+            3,
+            "transit_out",
+            transit,
+            alice.coin,
+            "-0.400",
+            NEXT_DAY,
+            bucket="in_transit",
+        ),
+        leg(4, "transfer_in", at(alice.wallet_b), alice.coin, "0.400", NEXT_DAY),
+    ]
+
+
+def test_income_keeps_its_disclosed_components_on_its_leg(
+    client: TestClient, alice: Book
+) -> None:
+    body = {
+        "type": "dividend",
+        "account_id": alice.bank,
+        "asset_id": alice.usd,
+        "net_amount": "8.50",
+        "booked_on": DAY,
+        "components": {
+            "gross": {"asset_id": alice.usd, "amount": "10"},
+            "withholding": [
+                {"asset_id": alice.usd, "amount": "1.50", "account_id": alice.bank}
+            ],
+        },
+    }
+
+    operation = client.post(OPERATIONS, json=body, headers=alice.headers).json()
+
+    assert operation["movements"] == [
+        leg(
+            1,
+            "dividend",
+            at(alice.bank),
+            alice.usd,
+            "8.50",
+            components=(
+                {
+                    "kind": "gross",
+                    "asset_id": alice.usd,
+                    "amount": stored("10"),
+                    "account_id": None,
+                },
+                {
+                    "kind": "withholding",
+                    "asset_id": alice.usd,
+                    "amount": stored("1.50"),
+                    "account_id": alice.bank,
+                },
+            ),
+        )
+    ]
+
+
+def without(body: Json, key: str) -> Json:
+    return {name: value for name, value in body.items() if name != key}
+
+
+def test_a_currency_names_the_owners_fiat_asset(
+    client: TestClient, alice: Book
+) -> None:
+    body = {**without(cash_in(alice), "asset_id"), "currency": "USD"}
+
+    operation = client.post(OPERATIONS, json=body, headers=alice.headers).json()
+
+    assert operation["movements"][0]["asset_id"] == alice.usd
+
+
+def test_a_currency_the_owner_has_not_used_gets_its_fiat_asset(
+    client: TestClient, alice: Book
+) -> None:
+    body = {**without(cash_in(alice), "asset_id"), "currency": "EUR"}
+
+    operation = client.post(OPERATIONS, json=body, headers=alice.headers).json()
+
+    euro = client.get(ASSETS, params={"identifier": "EUR"}, headers=alice.headers)
+    assert [operation["movements"][0]["asset_id"]] == [
+        asset["id"] for asset in euro.json()
+    ]
+
+
+@pytest.mark.parametrize(
+    ("changes", "fields"),
+    [
+        ({}, [{"path": "asset_id", "reason": "missing"}]),
+        ({"currency": "XXZ"}, [{"path": "currency", "reason": "unknown_currency"}]),
+    ],
+    ids=["neither", "unknown_currency"],
+)
+def test_cash_without_a_known_asset_is_refused(
+    client: TestClient, alice: Book, changes: Json, fields: list[Json]
+) -> None:
+    body = {**without(cash_in(alice), "asset_id"), **changes}
+
+    response = client.post(OPERATIONS, json=body, headers=alice.headers)
+
+    assert response.status_code == 422
+    assert response.json()["error"]["fields"] == fields
+
+
+def test_cash_naming_both_an_asset_and_a_currency_is_refused(
+    client: TestClient, alice: Book
+) -> None:
+    response = client.post(
+        OPERATIONS, json=cash_in(alice, currency="USD"), headers=alice.headers
+    )
+
+    assert response.status_code == 422
+    assert response.json()["error"]["fields"] == [
+        {"path": "asset_id", "reason": "ambiguous_asset"}
+    ]
+
+
+REFUSED_FIELDS: dict[str, tuple[Callable[[Book], Json], list[Json]]] = {
+    "pydantic": (
+        lambda book: transfer(
+            book,
+            fees=[
+                {"account_id": book.wallet_a, "asset_id": book.coin, "quantity": 0.5}
+            ],
+        ),
+        [{"path": "fees.0.quantity", "reason": "invalid_decimal"}],
+    ),
+    "core": (
+        lambda book: transfer(book, received_on="2026-11-01"),
+        [{"path": "received_on", "reason": "received_before_sent"}],
+    ),
+    "unknown_type": (
+        lambda book: transfer(book, type="barter"),
+        [{"path": "type", "reason": "invalid_variant"}],
+    ),
+    "no_type": (
+        lambda book: without(transfer(book), "type"),
+        [{"path": "type", "reason": "missing"}],
+    ),
+    "owner_id": (
+        lambda book: transfer(book, owner_id=book.wallet_a),
+        [{"path": "owner_id", "reason": "owner_override_forbidden"}],
+    ),
+}
+
+
+@pytest.mark.parametrize("refusal", REFUSED_FIELDS)
+def test_a_refused_field_is_named_relative_to_the_operation(
+    client: TestClient, alice: Book, refusal: str
+) -> None:
+    body, fields = REFUSED_FIELDS[refusal]
+
+    response = client.post(OPERATIONS, json=body(alice), headers=alice.headers)
+
+    assert response.status_code == 422
+    assert response.json()["error"]["fields"] == fields
+
+
+FOREIGN_REFERENCES: dict[str, Callable[[Book, Book], Json]] = {
+    "account": lambda alice, boris: cash_in(alice, account_id=boris.bank),
+    "asset": lambda alice, boris: cash_in(alice, asset_id=boris.usd),
+    "receiver": lambda alice, boris: transfer(alice, to_account_id=boris.wallet_b),
+    "fee_account": lambda alice, boris: transfer(
+        alice,
+        fees=[{"account_id": boris.wallet_a, "asset_id": alice.coin, "quantity": "1"}],
+    ),
+    "fx_credit_asset": lambda alice, boris: {
+        **fx_case(alice)[0],
+        "credit": {**fx_case(alice)[0]["credit"], "asset_id": boris.gel},
+    },
+    "component_asset": lambda alice, boris: {
+        **income("interest")(alice)[0],
+        "components": {"withholding": [{"asset_id": boris.gel, "amount": "1"}]},
+    },
+}
+
+
+@pytest.mark.parametrize("reference", FOREIGN_REFERENCES)
+def test_a_command_naming_another_owners_record_gets_404_and_posts_nothing(
+    client: TestClient, alice: Book, boris: Book, reference: str
+) -> None:
+    body = FOREIGN_REFERENCES[reference](alice, boris)
+
+    response = client.post(OPERATIONS, json=body, headers=alice.headers)
+
+    assert response.status_code == 404
+    assert response.json()["error"]["reason"] == "not_found"
+    for owner in (alice, boris):
+        listed = client.get(OPERATIONS, headers=owner.headers).json()
+        assert listed == {"items": [], "next_cursor": None}
+
+
+def test_another_owners_operation_gets_404(
+    client: TestClient, alice: Book, boris: Book
+) -> None:
+    posted = created_id(
+        client.post(OPERATIONS, json=cash_in(alice), headers=alice.headers)
+    )
+
+    for id_ in (posted, str(new_id())):
+        response = client.get(f"{OPERATIONS}/{id_}", headers=boris.headers)
+        assert response.status_code == 404
+
+
+def post(client: TestClient, book: Book, body: Json) -> str:
+    return created_id(client.post(OPERATIONS, json=body, headers=book.headers))
+
+
+def listed(client: TestClient, book: Book, **filters: str) -> list[str]:
+    response = client.get(OPERATIONS, params=filters, headers=book.headers)
+    assert response.status_code == 200, response.text
+    return [operation["id"] for operation in response.json()["items"]]
+
+
+def test_the_list_is_chronological_with_the_id_breaking_ties(
+    client: TestClient, alice: Book
+) -> None:
+    later = post(client, alice, cash_in(alice, NEXT_DAY))
+    first = post(client, alice, cash_in(alice))
+    second = post(client, alice, cash_in(alice))
+
+    assert listed(client, alice) == [first, second, later]
+
+
+def test_the_list_items_are_the_operations_as_read_one_by_one(
+    client: TestClient, alice: Book
+) -> None:
+    sent = post(client, alice, transfer(alice))
+
+    items = client.get(OPERATIONS, headers=alice.headers).json()["items"]
+
+    assert items == [client.get(f"{OPERATIONS}/{sent}", headers=alice.headers).json()]
+
+
+def test_pages_follow_the_cursor_to_the_end(client: TestClient, alice: Book) -> None:
+    posted = [post(client, alice, cash_in(alice)) for _ in range(3)]
+
+    first = client.get(OPERATIONS, params={"limit": 2}, headers=alice.headers).json()
+    rest = client.get(
+        OPERATIONS,
+        params={"limit": 2, "cursor": first["next_cursor"]},
+        headers=alice.headers,
+    ).json()
+
+    assert [item["id"] for item in first["items"]] == posted[:2]
+    assert [item["id"] for item in rest["items"]] == posted[2:]
+    assert rest["next_cursor"] is None
+
+
+def test_a_cursor_the_api_did_not_write_is_refused(
+    client: TestClient, alice: Book
+) -> None:
+    response = client.get(OPERATIONS, params={"cursor": "x!"}, headers=alice.headers)
+
+    assert response.status_code == 422
+    assert response.json()["error"]["fields"] == [
+        {"path": "cursor", "reason": "invalid_cursor"}
+    ]
+
+
+def test_an_account_lists_the_transfers_it_sent_and_received(
+    client: TestClient, alice: Book
+) -> None:
+    sent = post(client, alice, transfer(alice))
+    deposited = post(client, alice, cash_in(alice))
+
+    assert listed(client, alice, account_id=alice.wallet_a) == [sent]
+    assert listed(client, alice, account_id=alice.wallet_b) == [sent]
+    assert listed(client, alice, account_id=alice.bank) == [deposited]
+
+
+def test_the_list_filters_by_asset_type_and_date(
+    client: TestClient, alice: Book
+) -> None:
+    sent = post(client, alice, transfer(alice))
+    deposited = post(client, alice, cash_in(alice, NEXT_DAY))
+
+    assert listed(client, alice, asset_id=alice.coin) == [sent]
+    assert listed(client, alice, asset_id=alice.usd) == [deposited]
+    assert listed(client, alice, type="cash_in") == [deposited]
+    assert listed(client, alice, from_date=NEXT_DAY) == [deposited]
+    assert listed(client, alice, to_date=DAY) == [sent]
+    assert listed(client, alice, from_date=DAY, to_date=NEXT_DAY) == [sent, deposited]
+
+
+def test_an_account_and_an_asset_match_only_on_the_same_leg(
+    client: TestClient, alice: Book
+) -> None:
+    """The fee is paid at Wallet A in USD, so Wallet B holds no USD leg."""
+    fee = {"account_id": alice.wallet_a, "asset_id": alice.usd, "quantity": "1"}
+    sent = post(client, alice, transfer(alice, fees=[fee]))
+
+    assert listed(client, alice, account_id=alice.wallet_a, asset_id=alice.usd) == [
+        sent
+    ]
+    assert listed(client, alice, account_id=alice.wallet_b, asset_id=alice.usd) == []
+
+
+def opened_wallet(client: TestClient, book: Book, opened_on: str) -> str:
+    body = {
+        "kind": "wallet",
+        "label": "New wallet",
+        "tracking_mode": "ledger",
+        "opened_on": opened_on,
+    }
+    return created_id(client.post(ACCOUNTS, json=body, headers=book.headers))
+
+
+OPENS_LATER: dict[str, tuple[Callable[[Book, str], Json], list[Json]]] = {
+    "cash_in": (
+        lambda book, late: cash_in(book, account_id=late),
+        [{"path": "booked_on", "reason": "account_not_opened"}],
+    ),
+    "receiver": (
+        lambda book, late: transfer(book, to_account_id=late, fees=[]),
+        [{"path": "received_on", "reason": "account_not_opened"}],
+    ),
+    "fee_account": (
+        lambda book, late: transfer(
+            book,
+            fees=[
+                {
+                    "account_id": late,
+                    "asset_id": book.coin,
+                    "quantity": "0.005",
+                    "booked_on": DAY,
+                }
+            ],
+        ),
+        [{"path": "fees.0.booked_on", "reason": "account_not_opened"}],
+    ),
+    "fx_credit": (
+        lambda book, late: {
+            **fx_case(book)[0],
+            "credit": {**fx_case(book)[0]["credit"], "account_id": late},
+        },
+        [{"path": "credit.booked_on", "reason": "account_not_opened"}],
+    ),
+}
+
+
+@pytest.mark.parametrize("leg", OPENS_LATER)
+def test_a_leg_dated_before_its_account_opens_is_refused_and_posts_nothing(
+    client: TestClient, alice: Book, leg: str
+) -> None:
+    """A leg before the opening day would fall before the implicit zero anchor,
+    which no balance counts past (docs/accounting.md#ledger-mode)."""
+    late = opened_wallet(client, alice, "2026-11-04")
+    body, fields = OPENS_LATER[leg]
+
+    response = client.post(OPERATIONS, json=body(alice, late), headers=alice.headers)
+
+    assert response.status_code == 422
+    assert response.json()["error"]["fields"] == fields
+    assert listed(client, alice) == []
+
+
+def test_a_leg_on_its_accounts_opening_day_is_posted(
+    client: TestClient, alice: Book
+) -> None:
+    opened = opened_wallet(client, alice, DAY)
+
+    response = client.post(
+        OPERATIONS, json=cash_in(alice, account_id=opened), headers=alice.headers
+    )
+
+    assert response.status_code == 201, response.text
+
+
+def test_another_owners_operations_are_never_listed(
+    client: TestClient, alice: Book, boris: Book
+) -> None:
+    own = post(client, alice, cash_in(alice))
+    post(client, boris, cash_in(boris))
+
+    assert listed(client, alice) == [own]
+    assert listed(client, alice, account_id=boris.bank) == []
+
+
+async def test_a_lot_lists_the_operations_that_move_it(
+    api_uow: UnitOfWork, make_ledger: MakeLedger
+) -> None:
+    """``make_ledger`` writes the lot and its allocations, which 2.4 can't post."""
+    ledger = await make_ledger("alice")
+
+    found = await service.list_operations(
+        api_uow, ledger.owner, schemas.OperationFilters(lot_id=ledger.lot), None
+    )
+
+    assert [operation.id for operation in found] == [ledger.transfer]
