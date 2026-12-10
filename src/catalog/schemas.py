@@ -96,6 +96,8 @@ class NewAccount(RequestModel):
     currencies: list[CurrencyCode] = Field(default_factory=list[CurrencyCode])
     custody_country: CountryCode | None = None
     opened_on: Date | None = None
+    # An overdraft or margin account: its fiat may go below zero (A09).
+    allow_negative: bool = False
 
     @field_validator("institution_id")
     @classmethod
@@ -194,6 +196,7 @@ class Account(BaseModel):
     custody_country: str | None
     opened_on: Date | None
     closed_on: Date | None
+    allow_negative: bool
     status: AccountStatus
     terms: DepositTerms | None
 

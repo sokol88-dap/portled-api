@@ -103,6 +103,7 @@ def test_an_account_records_what_the_owner_states(
         "currencies": ["USD", "GEL"],
         "custody_country": "GE",
         "opened_on": "2026-10-02",
+        "allow_negative": True,
     }
 
     account = created(client.post(ACCOUNTS, json=body, headers=alice))
@@ -130,6 +131,7 @@ def test_a_pension_account_needs_no_institution_or_balance(
         "custody_country": None,
         "opened_on": None,
         "closed_on": None,
+        "allow_negative": False,
         "status": "open",
         "terms": None,
     }

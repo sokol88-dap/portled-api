@@ -70,6 +70,25 @@ DecimalStr = Annotated[
     PlainSerializer(format_decimal, return_type=str, when_used="json"),
     WithJsonSchema({"type": "string", "pattern": STORABLE_DECIMAL_STRING.pattern}),
 ]
+
+
+def _computed_total(value: object) -> Decimal:
+    """A total comes from the API's own arithmetic, so a request can never send one."""
+    if not isinstance(value, Decimal):
+        raise PydanticCustomError(
+            INVALID_DECIMAL, "A total is computed by the API, never sent."
+        )
+    return value
+
+
+# A total the API derives, such as a balance, can need more digits than one stored
+# value holds. It is never refused, only written out in full.
+TotalStr = Annotated[
+    Decimal,
+    PlainValidator(_computed_total),
+    PlainSerializer(format_decimal, return_type=str, when_used="json"),
+    WithJsonSchema({"type": "string", "pattern": r"^-?[0-9]+(\.[0-9]+)?$"}),
+]
 RateStr = Annotated[
     Decimal,
     PlainValidator(_decimal_within(STORABLE_RATE_STRING, _RATE_MESSAGE)),
@@ -95,6 +114,10 @@ Date = Annotated[date, BeforeValidator(_business_date)]
 _STORABLE_TEXT: Final = r"^[^\x00]*$"
 
 Text = Annotated[str, StringConstraints(min_length=1, pattern=_STORABLE_TEXT)]
+# docs/api.md#idempotency: 1–255 printable ASCII characters.
+IdempotencyKey = Annotated[
+    str, StringConstraints(min_length=1, max_length=255, pattern=r"^[\x20-\x7E]*$")
+]
 CurrencyCode = Annotated[str, StringConstraints(pattern=r"^[A-Z]{3}$")]
 
 

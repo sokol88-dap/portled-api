@@ -25,7 +25,7 @@ from src.common.ids import OwnerId
 from src.db.uow import UnitOfWork
 from src.ledger import schemas
 from src.ledger import service as ledger
-from src.ledger.repository import Operation
+from src.ledger.idempotency import Reply
 
 if TYPE_CHECKING:
     from conftest import MakeUser
@@ -130,7 +130,7 @@ async def test_a_posting_that_waits_for_a_later_opening_day_is_checked_against_i
     while the posting waits to read it."""
     owner = await make_user("alice")
     wallet, coin = await open_wallet(api_uow, owner, opened_on)
-    postings: list[asyncio.Task[Operation]] = []
+    postings: list[asyncio.Task[Reply]] = []
 
     async def post_while_the_opening_day_moves() -> None:
         postings.append(
@@ -175,5 +175,6 @@ async def test_an_opening_day_move_that_waits_for_a_posting_sees_its_leg(
 
     with pytest.raises(InvalidFields) as refusal:
         await moves[0]
-    assert [leg.effective_on for leg in posted.movements] == [BOOKED_ON]
+    legs = schemas.Operation.model_validate(posted.body).movements
+    assert [leg.effective_on for leg in legs] == [BOOKED_ON]
     assert refusal.value.fields == (("opened_on", LEGS_BEFORE_OPENING),)

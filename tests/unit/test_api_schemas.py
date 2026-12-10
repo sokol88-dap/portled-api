@@ -10,7 +10,7 @@ from hypothesis import given
 from hypothesis import strategies as st
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
-from src.api.schemas import Date, DecimalStr, RateStr, RequestModel
+from src.api.schemas import Date, DecimalStr, RateStr, RequestModel, TotalStr
 
 
 class Lot(RequestModel):
@@ -110,6 +110,33 @@ def test_a_decimal_computed_by_the_service_is_written_without_an_exponent() -> N
     assert json.loads(position.model_dump_json()) == {
         "quantity": "100",
         "as_of": "2026-11-30",
+    }
+
+
+def test_a_total_beyond_numeric_38_18_is_written_in_full() -> None:
+    total = Decimal("199999999999999999998.000000000000000001")
+
+    assert TypeAdapter(TotalStr).dump_python(total, mode="json") == (
+        "199999999999999999998.000000000000000001"
+    )
+
+
+@pytest.mark.parametrize(
+    "sent",
+    ['"100"', "100", "1e25", '"1E+2"'],
+    ids=["string", "number", "float", "exponent"],
+)
+def test_a_total_is_never_taken_from_a_request(sent: str) -> None:
+    with pytest.raises(ValidationError) as refusal:
+        TypeAdapter(TotalStr).validate_json(sent)
+
+    assert refusal.value.errors()[0]["type"] == "invalid_decimal"
+
+
+def test_a_total_is_published_as_a_decimal_string_of_any_length() -> None:
+    assert TypeAdapter(TotalStr).json_schema() == {
+        "type": "string",
+        "pattern": r"^-?[0-9]+(\.[0-9]+)?$",
     }
 
 

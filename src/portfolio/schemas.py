@@ -4,7 +4,7 @@ from uuid import UUID
 
 from pydantic import BaseModel
 
-from src.api.schemas import AccountHolder, Date, DecimalStr, RequestModel
+from src.api.schemas import AccountHolder, Date, RequestModel, TotalStr
 from src.ledger.core.balances import HistoryStatus
 
 
@@ -23,7 +23,7 @@ class Position(BaseModel):
 
     holder: AccountHolder
     asset_id: UUID
-    quantity: DecimalStr | None
+    quantity: TotalStr | None
     history_status: HistoryStatus
 
 

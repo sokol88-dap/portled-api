@@ -17,7 +17,7 @@ from uuid import UUID
 
 from src.common.decimals import LEDGER_CONTEXT
 from src.common.errors import NOT_BEFORE_OPENING, InvalidField
-from src.ledger.core.movements import Bucket, Movement
+from src.ledger.core.movements import Bucket
 
 type HistoryStatus = Literal["anchored", "unanchored", "before_first_anchor"]
 
@@ -30,6 +30,13 @@ class DatedQuantity(Protocol):
 
     @property
     def quantity(self) -> Decimal: ...
+
+
+class BucketedQuantity(DatedQuantity, Protocol):
+    """A signed quantity booked on a day in one bucket: a leg, or a day's net."""
+
+    @property
+    def bucket(self) -> Bucket: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,9 +53,13 @@ class Snapshot:
 
 @dataclass(frozen=True, slots=True)
 class Anchor:
-    """The quantity at the end of ``on``, which a ledger-mode balance starts from."""
+    """The quantity at the end of ``on``, which a ledger-mode balance starts from.
 
-    on: date
+    ``on`` is ``None`` for a zero before every day: that of an account opened on
+    the calendar's first day, which has no day before it.
+    """
+
+    on: date | None
     quantity: Decimal
 
 
@@ -107,12 +118,13 @@ def select_anchor(
     if opening is not None:
         return Anchor(opening.observed_on, opening.quantity)
     if opened_on is not None:
-        return Anchor(opened_on - timedelta(days=1), Decimal(0))
+        day_before = None if opened_on == date.min else opened_on - timedelta(days=1)
+        return Anchor(day_before, Decimal(0))
     return None
 
 
 def bucket_anchor(
-    anchor: Anchor | None, bucket: Bucket, movements: Iterable[Movement]
+    anchor: Anchor | None, bucket: Bucket, movements: Iterable[BucketedQuantity]
 ) -> Anchor | None:
     """The part of the whole holding's ``anchor`` that one bucket starts from.
 
@@ -127,7 +139,8 @@ def bucket_anchor(
             (
                 movement.quantity
                 for movement in movements
-                if movement.bucket == "blocked" and movement.effective_on <= anchor.on
+                if movement.bucket == "blocked"
+                and _holds(anchor, movement.effective_on)
             ),
             Decimal(0),
         )
@@ -143,7 +156,7 @@ def balance_as_of(
     anchor: Anchor | None, movements: Iterable[DatedQuantity], as_of: date
 ) -> Balance:
     """The balance at the end of ``as_of``."""
-    if anchor is not None and as_of < anchor.on:
+    if anchor is not None and anchor.on is not None and as_of < anchor.on:
         return Balance(None, "before_first_anchor")
     start, counted = _counted(anchor, movements)
     with localcontext(LEDGER_CONTEXT):
@@ -246,8 +259,13 @@ def _counted(
     if anchor is None:
         return Decimal(0), list(movements)
     return anchor.quantity, [
-        movement for movement in movements if movement.effective_on > anchor.on
+        movement for movement in movements if not _holds(anchor, movement.effective_on)
     ]
+
+
+def _holds(anchor: Anchor, day: date) -> bool:
+    """Whether ``anchor`` already includes what was booked on ``day``."""
+    return anchor.on is not None and day <= anchor.on
 
 
 def _active(snapshots: Iterable[Snapshot]) -> list[Snapshot]:

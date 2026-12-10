@@ -5,6 +5,11 @@ from http import HTTPStatus
 from fastapi import FastAPI
 
 from src.api.errors import ErrorEnvelope
+from src.common.errors import (
+    ASSET_IDENTIFIER_EXISTS,
+    IDEMPOTENCY_KEY_REUSED,
+    INSUFFICIENT_QUANTITY,
+)
 
 ACCESS_TOKEN: dict[str, object] = {"security": [{"oidc": []}, {"bearerToken": []}]}
 
@@ -21,16 +26,27 @@ _ERROR_DESCRIPTIONS = {
         "not_found: the record, or one the request refers to, is missing or"
         " belongs to another owner."
     ),
-    HTTPStatus.CONFLICT: (
-        "asset_identifier_exists: an identifier sent is already another asset's."
-        " asset_id names that asset."
-    ),
     HTTPStatus.UNPROCESSABLE_CONTENT: (
         "validation_error: fields lists each invalid field and its reason."
     ),
     HTTPStatus.SERVICE_UNAVAILABLE: (
         "identity_provider_unavailable: the access token can't be checked now."
         " Retry-After says when to retry."
+    ),
+}
+# A 409 lists only the reasons its own route gives (conflict_responses).
+_CONFLICT_DESCRIPTIONS = {
+    ASSET_IDENTIFIER_EXISTS: (
+        "asset_identifier_exists: an identifier sent is already another asset's."
+        " asset_id names that asset."
+    ),
+    IDEMPOTENCY_KEY_REUSED: (
+        "idempotency_key_reused: the Idempotency-Key was sent before with another body."
+    ),
+    INSUFFICIENT_QUANTITY: (
+        "insufficient_quantity: the change would leave a balance below zero at the"
+        " end of a day. shortfall names the holder, asset, bucket, day and missing"
+        " quantity."
     ),
 }
 _ERROR_ENVELOPE_REF = {"$ref": f"#/components/schemas/{ErrorEnvelope.__name__}"}
@@ -43,6 +59,18 @@ def error_responses(*statuses: HTTPStatus) -> dict[int | str, dict[str, object]]
             "description": _ERROR_DESCRIPTIONS[status],
         }
         for status in statuses
+    }
+
+
+def conflict_responses(*reasons: str) -> dict[int | str, dict[str, object]]:
+    """The route's 409, described by the reasons it can give."""
+    return {
+        HTTPStatus.CONFLICT.value: {
+            "model": ErrorEnvelope,
+            "description": " ".join(
+                _CONFLICT_DESCRIPTIONS[reason] for reason in reasons
+            ),
+        }
     }
 
 

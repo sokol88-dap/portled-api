@@ -15,6 +15,7 @@ from src.common.ids import OwnerId, new_id
 from src.db.uow import UnitOfWork
 from src.ledger import repository
 from src.ledger.core.commands import CashIn, ItemisedFee, Transfer
+from src.ledger.core.invariants import DailyNet
 from src.ledger.posting_handler import post_operation
 from src.ledger.tables import operation_revisions, operations
 
@@ -119,6 +120,7 @@ async def test_the_first_revision_keeps_the_command_as_its_payload(
     api_uow: UnitOfWork, alice: Wallets
 ) -> None:
     async with api_uow.owner_transaction(alice.owner) as session:
+        await post_operation(session, alice.owner, alice.funding())
         sent = await post_operation(session, alice.owner, alice.transfer())
 
     async with api_uow.owner_transaction(alice.owner) as session:
@@ -169,3 +171,36 @@ async def test_a_refused_command_writes_nothing(
         written = await session.scalar(select(func.count()).select_from(operations))
 
     assert written == 0
+
+
+async def test_a_holdings_legs_are_read_as_daily_nets_with_its_history_folded(
+    api_uow: UnitOfWork, alice: Wallets
+) -> None:
+    """Legs on or before the anchor's day fold into it, the rest before ``since``
+    into the day before it, and each day from ``since`` on stays its own."""
+    booked = [
+        (date(2026, 11, day), quantity)
+        for day, quantity in [(1, 1), (2, 2), (4, 4), (5, 8), (6, 16), (6, 32)]
+    ]
+    async with api_uow.owner_transaction(alice.owner) as session:
+        for on, quantity in booked:
+            await post_operation(
+                session,
+                alice.owner,
+                CashIn(alice.wallet_a, alice.coin, Decimal(quantity), on),
+            )
+
+    async with api_uow.owner_transaction(alice.owner) as session:
+        nets = await repository.daily_nets(
+            session,
+            alice.wallet_a,
+            alice.coin,
+            anchor_on=date(2026, 11, 2),
+            since=date(2026, 11, 6),
+        )
+
+    assert nets == [
+        DailyNet("available", date(2026, 11, 2), Decimal(3)),
+        DailyNet("available", date(2026, 11, 5), Decimal(12)),
+        DailyNet("available", date(2026, 11, 6), Decimal(48)),
+    ]

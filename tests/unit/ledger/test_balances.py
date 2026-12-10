@@ -92,6 +92,17 @@ def test_without_an_opening_the_anchor_is_zero_the_day_before_opened_on() -> Non
     assert anchor == Anchor(OCTOBER_1, Decimal(0))
 
 
+def test_an_account_opened_on_the_first_day_counts_every_leg_from_zero() -> None:
+    """The calendar has no day before 0001-01-01, so the zero comes before every
+    day, and the balance is still anchored."""
+    first_day = date.min
+    anchor = select_anchor((), opened_on=first_day)
+    legs = [*restrict(2, first_day), cash_in(5, first_day)]
+
+    assert balance_as_of(anchor, legs, first_day) == Balance(Decimal(5), "anchored")
+    assert bucket_anchor(anchor, "blocked", legs) == Anchor(None, Decimal(0))
+
+
 def test_without_an_opening_or_opened_on_there_is_no_anchor() -> None:
     anchor = select_anchor([statement(125, OCTOBER_1)], opened_on=None)
 

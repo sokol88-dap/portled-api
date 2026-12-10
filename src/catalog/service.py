@@ -136,6 +136,7 @@ async def create_account(
         custody_country=new.custody_country,
         opened_on=new.opened_on,
         closed_on=None,
+        allow_negative=new.allow_negative,
         currencies=tuple(sorted(set(new.currencies))),
     )
     async with refused_writes(_refusal), uow.owner_transaction(owner) as session:

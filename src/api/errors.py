@@ -13,16 +13,22 @@ from pydantic import BaseModel
 from starlette.exceptions import HTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from src.api.schemas import AccountHolder, Date, TotalStr
 from src.common.errors import (
     ASSET_IDENTIFIER_EXISTS,
     EXTRA_FORBIDDEN,
+    IDEMPOTENCY_KEY_REUSED,
+    INSUFFICIENT_QUANTITY,
     INTERNAL_SERVER_ERROR,
     OWNER_OVERRIDE_FORBIDDEN,
     VALIDATION_ERROR,
     AssetIdentifierExists,
+    IdempotencyKeyReused,
     InvalidFields,
     NotFound,
 )
+from src.ledger.core.invariants import InsufficientQuantity
+from src.ledger.core.movements import Bucket
 
 logger = logging.getLogger(__name__)
 
@@ -37,11 +43,23 @@ class FieldError(BaseModel):
     reason: str
 
 
+class Shortfall(BaseModel):
+    """The holder's bucket of an asset that would end ``on`` with ``quantity``
+    units too few."""
+
+    holder: AccountHolder
+    asset_id: UUID
+    bucket: Bucket
+    on: Date
+    quantity: TotalStr
+
+
 class ErrorDetail(BaseModel):
     reason: str
     message: str
     fields: list[FieldError]
     asset_id: UUID | None = None
+    shortfall: Shortfall | None = None
 
 
 class ErrorEnvelope(BaseModel):
@@ -55,9 +73,14 @@ def envelope(
     message: str,
     fields: Sequence[FieldError] = (),
     asset_id: UUID | None = None,
+    shortfall: Shortfall | None = None,
 ) -> dict[str, object]:
     detail = ErrorDetail(
-        reason=reason, message=message, fields=list(fields), asset_id=asset_id
+        reason=reason,
+        message=message,
+        fields=list(fields),
+        asset_id=asset_id,
+        shortfall=shortfall,
     )
     return ErrorEnvelope(error=detail).model_dump(mode="json", exclude_none=True)
 
@@ -118,6 +141,37 @@ async def asset_identifier_exists(
             ASSET_IDENTIFIER_EXISTS,
             "An identifier sent belongs to another asset.",
             asset_id=error.asset_id,
+        ),
+        status_code=HTTPStatus.CONFLICT,
+    )
+
+
+async def idempotency_key_reused(
+    _request: Request, _error: IdempotencyKeyReused
+) -> JSONResponse:
+    return JSONResponse(
+        envelope(
+            IDEMPOTENCY_KEY_REUSED, "This Idempotency-Key was sent with another body."
+        ),
+        status_code=HTTPStatus.CONFLICT,
+    )
+
+
+async def insufficient_quantity(
+    _request: Request, error: InsufficientQuantity
+) -> JSONResponse:
+    short = error.shortfall
+    return JSONResponse(
+        envelope(
+            INSUFFICIENT_QUANTITY,
+            "The change would leave a balance below zero at the end of a day.",
+            shortfall=Shortfall(
+                holder=AccountHolder(account_id=short.account_id),
+                asset_id=short.asset_id,
+                bucket=short.bucket,
+                on=short.on,
+                quantity=short.quantity,
+            ),
         ),
         status_code=HTTPStatus.CONFLICT,
     )

@@ -9,9 +9,18 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
+from operator import attrgetter, itemgetter
 from uuid import UUID
 
-from src.ledger.core.balances import Anchor, DatedQuantity, end_of_day_balances
+from src.common.errors import INSUFFICIENT_QUANTITY
+from src.ledger.core.balances import (
+    Anchor,
+    BucketedQuantity,
+    DatedQuantity,
+    bucket_anchor,
+    end_of_day_balances,
+)
+from src.ledger.core.movements import Bucket, Holder, Movement
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,6 +59,43 @@ class LotConflict:
     operation_ids: tuple[UUID, ...]
 
 
+@dataclass(frozen=True, slots=True)
+class HoldingShortfall:
+    """An account's (asset, bucket) that ends ``on`` with ``quantity`` units too few."""
+
+    account_id: UUID
+    asset_id: UUID
+    bucket: Bucket
+    on: date
+    quantity: Decimal
+
+
+class InsufficientQuantity(Exception):
+    def __init__(self, shortfall: HoldingShortfall) -> None:
+        super().__init__(INSUFFICIENT_QUANTITY)
+        self.shortfall = shortfall
+
+
+@dataclass(frozen=True, slots=True)
+class DailyNet:
+    """What one bucket's legs net to on one day."""
+
+    bucket: Bucket
+    effective_on: date
+    quantity: Decimal
+
+
+@dataclass(frozen=True, slots=True)
+class Holding:
+    """An account's asset: its anchor, and its current legs of every bucket, or
+    their daily nets."""
+
+    account_id: UUID
+    asset_id: UUID
+    anchor: Anchor | None
+    legs: tuple[BucketedQuantity, ...]
+
+
 def first_negative_end_of_day(
     anchor: Anchor | None, movements: Iterable[DatedQuantity], checked_from: date
 ) -> Shortfall | None:
@@ -65,9 +111,85 @@ def first_negative_end_of_day(
     return None
 
 
+def is_checked(tracking_mode: str, allow_negative: bool, fiat: bool) -> bool:
+    """Whether a holding must end every day at zero or above.
+
+    A snapshot-mode balance never comes from its legs (docs/accounting.md#snapshot-mode),
+    and an ``allow_negative`` account may overdraw its fiat.
+    """
+    return tracking_mode == "ledger" and not (allow_negative and fiat)
+
+
+def refuse_shortfall(holdings: Iterable[Holding], posted: Iterable[Movement]) -> None:
+    """Refuse a posting that leaves a holding's bucket below zero at the end of a day,
+    and lower than it was.
+
+    ``holdings`` are the checked ones the posted legs are at, with those legs among
+    their own. A day the posting doesn't lower is never refused, so a holding that
+    is already short can still take a credit. Of several short buckets, the first
+    by account, asset and bucket is named.
+    """
+    series = _posted_by_bucket(posted)
+    for holding in sorted(holdings, key=attrgetter("account_id", "asset_id")):
+        buckets = series.get((holding.account_id, holding.asset_id), {})
+        for bucket, legs in sorted(buckets.items(), key=itemgetter(0)):
+            shortfall = _first_lowered_below_zero(
+                bucket_anchor(holding.anchor, bucket, holding.legs),
+                [leg for leg in holding.legs if leg.bucket == bucket],
+                legs,
+            )
+            if shortfall is not None:
+                raise InsufficientQuantity(
+                    HoldingShortfall(
+                        holding.account_id,
+                        holding.asset_id,
+                        bucket,
+                        shortfall.on,
+                        shortfall.quantity,
+                    )
+                )
+
+
+def _first_lowered_below_zero(
+    anchor: Anchor | None,
+    movements: Iterable[DatedQuantity],
+    posted: Iterable[DatedQuantity],
+) -> Shortfall | None:
+    """The first day that ends below 0 and lower than it would without ``posted``.
+
+    ``movements`` include ``posted``. A day ends lower exactly when the posted
+    movements up to it net below zero, so the days before the first of them are
+    never refused.
+    """
+    # The anchor's quantity is in both balances, so the difference starts from 0.
+    from_zero = None if anchor is None else Anchor(anchor.on, Decimal(0))
+    posted_net = dict(end_of_day_balances(from_zero, posted))
+    net = Decimal(0)
+    for day, balance in end_of_day_balances(anchor, movements):
+        net = posted_net.get(day, net)
+        if balance < 0 and net < 0:
+            return Shortfall(day, balance.copy_negate())
+    return None
+
+
+def _posted_by_bucket(
+    posted: Iterable[Movement],
+) -> dict[tuple[Holder, UUID], dict[Bucket, list[Movement]]]:
+    """The posted legs of each holder's asset, by bucket."""
+    grouped: dict[tuple[Holder, UUID], dict[Bucket, list[Movement]]] = {}
+    for leg in posted:
+        grouped.setdefault((leg.holder, leg.asset_id), {}).setdefault(
+            leg.bucket, []
+        ).append(leg)
+    return grouped
+
+
 def anchor_shortfall(anchor: Anchor | None) -> Shortfall | None:
-    """How far an opening, as it is recorded or adopted, is below zero."""
-    if anchor is None or anchor.quantity >= 0:
+    """How far an opening, as it is recorded or adopted, is below zero.
+
+    An anchor before every day is an implicit zero, never an opening.
+    """
+    if anchor is None or anchor.on is None or anchor.quantity >= 0:
         return None
     return Shortfall(anchor.on, anchor.quantity.copy_negate())
 

@@ -104,6 +104,19 @@ def test_a_position_counts_the_legs_up_to_the_end_of_as_of(
     ]
 
 
+def test_a_balance_larger_than_one_stored_value_is_reported(
+    client: TestClient, alice: dict[str, str]
+) -> None:
+    account, asset = wallet(client, alice), coin(client, alice)
+    largest = "99999999999999999999"
+    for _ in range(2):
+        cash(client, alice, account, asset, largest, "2026-11-02")
+
+    [held] = positions(client, alice, as_of="2026-11-02")["positions"]
+
+    assert Decimal(held["quantity"]) == 2 * Decimal(largest)
+
+
 def test_without_an_opening_date_a_position_is_unanchored(
     client: TestClient, alice: dict[str, str]
 ) -> None:
@@ -112,6 +125,26 @@ def test_without_an_opening_date_a_position_is_unanchored(
 
     assert positions(client, alice, as_of="2026-11-02")["positions"] == [
         position(account, asset, "10", "unanchored")
+    ]
+
+
+@pytest.mark.parametrize(
+    ("opened_on", "history_status"),
+    [("0001-01-01", "anchored"), (None, "unanchored")],
+    ids=["opened-that-day", "no-opening-day"],
+)
+def test_legs_on_the_calendars_first_day_are_posted_and_counted(
+    client: TestClient,
+    alice: dict[str, str],
+    opened_on: str | None,
+    history_status: str,
+) -> None:
+    account, asset = wallet(client, alice, opened_on), coin(client, alice)
+    cash(client, alice, account, asset, "10", "0001-01-01")
+    cash(client, alice, account, asset, "-4", "2026-11-02")
+
+    assert positions(client, alice, as_of="2026-11-02")["positions"] == [
+        position(account, asset, "6", history_status)
     ]
 
 
