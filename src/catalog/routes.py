@@ -7,7 +7,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query
 
-from src.api.openapi import ACCESS_TOKEN, error_responses
+from src.api.openapi import ACCESS_TOKEN, conflict_responses, error_responses
 from src.auth.dependencies import CurrentUserDependency
 from src.auth.identity import CurrentUser
 from src.catalog import service
@@ -29,6 +29,7 @@ from src.catalog.schemas import (
     SettingsChanges,
 )
 from src.common.clock import Clock
+from src.common.errors import ASSET_IDENTIFIER_EXISTS
 from src.db.uow import UnitOfWork
 
 _AUTHENTICATED = error_responses(
@@ -40,19 +41,14 @@ _ABOUT_A_RECORD = error_responses(
     HTTPStatus.NOT_FOUND,
     HTTPStatus.SERVICE_UNAVAILABLE,
 )
-_SENDING_IDENTIFIERS = error_responses(
-    HTTPStatus.UNAUTHORIZED,
-    HTTPStatus.FORBIDDEN,
-    HTTPStatus.CONFLICT,
-    HTTPStatus.SERVICE_UNAVAILABLE,
-)
-_SENDING_IDENTIFIERS_FOR_A_RECORD = error_responses(
-    HTTPStatus.UNAUTHORIZED,
-    HTTPStatus.FORBIDDEN,
-    HTTPStatus.NOT_FOUND,
-    HTTPStatus.CONFLICT,
-    HTTPStatus.SERVICE_UNAVAILABLE,
-)
+_SENDING_IDENTIFIERS = {
+    **_AUTHENTICATED,
+    **conflict_responses(ASSET_IDENTIFIER_EXISTS),
+}
+_SENDING_IDENTIFIERS_FOR_A_RECORD = {
+    **_ABOUT_A_RECORD,
+    **conflict_responses(ASSET_IDENTIFIER_EXISTS),
+}
 
 
 def catalog_router(

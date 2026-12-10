@@ -12,12 +12,17 @@ from src.common.ids import new_id
 from src.ledger.core.balances import Anchor, Snapshot, bucket_anchor, select_anchor
 from src.ledger.core.commands import CashIn, CashOut, Release, Restrict
 from src.ledger.core.invariants import (
+    Holding,
+    HoldingShortfall,
+    InsufficientQuantity,
     LotConflict,
     PostedAllocation,
     Shortfall,
     anchor_shortfall,
     first_negative_end_of_day,
+    is_checked,
     lot_conflicts,
+    refuse_shortfall,
 )
 from src.ledger.core.movements import Bucket, Movement
 from src.ledger.core.posting import (
@@ -157,6 +162,124 @@ def test_movements_already_in_the_anchor_cannot_fall_short() -> None:
         first_negative_end_of_day(Anchor(june(30), Decimal(10)), movements, june(1))
         is None
     )
+
+
+def holding(*legs: Movement, anchor: Anchor | None = None) -> Holding:
+    return Holding(ACCOUNT, GEL, anchor, legs)
+
+
+def shortfall_refused(
+    holdings: list[Holding], posted: list[Movement]
+) -> HoldingShortfall:
+    with pytest.raises(InsufficientQuantity) as refusal:
+        refuse_shortfall(holdings, posted)
+    return refusal.value.shortfall
+
+
+def test_a_posting_that_overdraws_a_holding_is_refused_with_its_shortfall() -> None:
+    debit = cash(Decimal(-15), june(3))
+
+    refused = shortfall_refused([holding(cash(Decimal(10), june(2)), debit)], [debit])
+
+    assert refused == HoldingShortfall(ACCOUNT, GEL, "available", june(3), Decimal(5))
+
+
+def test_a_backdated_debit_that_leaves_a_later_day_short_is_refused() -> None:
+    backdated = cash(Decimal(-5), june(3))
+    legs = [cash(Decimal(10), june(2)), backdated, cash(Decimal(-8), june(5))]
+
+    refused = shortfall_refused([holding(*legs)], [backdated])
+
+    assert (refused.on, refused.quantity) == (june(5), Decimal(3))
+
+
+def test_days_before_the_earliest_posted_leg_are_not_checked() -> None:
+    credit = cash(Decimal(10), june(3))
+
+    refuse_shortfall([holding(cash(Decimal(-5), june(2)), credit)], [credit])
+
+
+def test_a_credit_into_a_holding_already_short_is_not_refused() -> None:
+    credit = cash(Decimal(5), june(3))
+
+    refuse_shortfall([holding(cash(Decimal(-10), june(2)), credit)], [credit])
+
+
+def test_a_debit_that_deepens_a_later_shortfall_is_refused_with_the_whole_lack() -> (
+    None
+):
+    debit = cash(Decimal(-1), june(5))
+    legs = [cash(Decimal(10), june(2)), debit, cash(Decimal(-20), june(10))]
+
+    refused = shortfall_refused([holding(*legs)], [debit])
+
+    assert (refused.on, refused.quantity) == (june(10), Decimal(11))
+
+
+def test_a_day_the_posting_leaves_as_it_was_is_not_refused() -> None:
+    """The debit and the credit cancel out by 6 June, the day already short."""
+    posted = [cash(Decimal(-5), june(3)), cash(Decimal(5), june(4))]
+    legs = [cash(Decimal(10), june(2)), *posted, cash(Decimal(-20), june(6))]
+
+    refuse_shortfall([holding(*legs)], posted)
+
+
+def test_the_holding_starts_from_its_anchor() -> None:
+    debit = cash(Decimal(-15), june(3))
+
+    refuse_shortfall([holding(debit, anchor=Anchor(june(1), Decimal(20)))], [debit])
+
+
+def test_each_bucket_of_a_holding_is_checked_on_its_own() -> None:
+    released = release(5, june(5))
+
+    refused = shortfall_refused(
+        [holding(cash(Decimal(10), june(2)), *released)], released
+    )
+
+    assert (refused.bucket, refused.on, refused.quantity) == (
+        "blocked",
+        june(5),
+        Decimal(5),
+    )
+
+
+def test_of_two_short_holdings_the_first_by_account_is_refused() -> None:
+    first, second = sorted([new_id(), new_id()])
+    debits = [
+        plan_cash_out(CashOut(account, GEL, Decimal(1), june(2))).movements[0]
+        for account in (second, first)
+    ]
+    holdings = [
+        Holding(account, GEL, None, (debit,))
+        for account, debit in zip((second, first), debits, strict=True)
+    ]
+
+    refused = shortfall_refused(holdings, debits)
+
+    assert refused.account_id == first
+
+
+def test_a_holding_left_out_of_the_check_is_never_refused() -> None:
+    debit = cash(Decimal(-15), june(3))
+
+    refuse_shortfall([], [debit])
+
+
+@pytest.mark.parametrize(
+    ("tracking_mode", "allow_negative", "fiat", "checked"),
+    [
+        ("ledger", False, True, True),
+        ("ledger", True, True, False),
+        ("ledger", True, False, True),
+        ("snapshot", False, False, False),
+    ],
+    ids=["fiat", "fiat-allowed-negative", "security-allowed-negative", "snapshot"],
+)
+def test_which_holdings_must_stay_at_zero_or_above(
+    tracking_mode: str, allow_negative: bool, fiat: bool, checked: bool
+) -> None:
+    assert is_checked(tracking_mode, allow_negative, fiat) is checked
 
 
 # A plan posts no zero leg.

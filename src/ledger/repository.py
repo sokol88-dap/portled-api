@@ -3,16 +3,28 @@
 from collections import defaultdict
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 from typing import Any, Literal
 from uuid import UUID
 
-from sqlalchemy import Row, Select, func, insert, select, tuple_
+from sqlalchemy import (
+    ColumnElement,
+    Date,
+    Row,
+    Select,
+    case,
+    func,
+    insert,
+    literal,
+    select,
+    tuple_,
+)
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.catalog.tables import accounts
+from src.catalog.tables import accounts, assets
 from src.common.ids import OwnerId, new_id
+from src.ledger.core.invariants import DailyNet
 from src.ledger.core.movements import Component, Movement
 from src.ledger.tables import (
     lot_allocations,
@@ -59,6 +71,15 @@ class Operation:
     revision: int
     occurred_on: date
     movements: tuple[PostedLeg, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class PostingAccount:
+    """What a posting checks about an account it writes legs at."""
+
+    opened_on: date | None
+    tracking_mode: str
+    allow_negative: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -174,22 +195,73 @@ async def insert_movements(
         await session.execute(insert(operation_components), components)
 
 
-async def opening_days(
+async def posting_accounts(
     session: AsyncSession, account_ids: Collection[UUID]
-) -> dict[UUID, date]:
-    """The day each of ``account_ids`` opened, for those whose day is known.
-
-    Another owner's account is invisible, so it has none. Every visible account is
-    locked FOR KEY SHARE until the transaction ends, one with no day too. A change
-    of an opening day locks its account FOR UPDATE, so the two take turns: a
-    posting never writes a leg against a day that has changed since it read it.
-    """
+) -> dict[UUID, PostingAccount]:
+    """Each of ``account_ids`` the owner has. Another owner's account is invisible."""
     rows = await session.execute(
-        select(accounts.c.id, accounts.c.opened_on)
-        .where(accounts.c.id.in_(account_ids))
-        .with_for_update(key_share=True)
+        select(
+            accounts.c.id,
+            accounts.c.opened_on,
+            accounts.c.tracking_mode,
+            accounts.c.allow_negative,
+        ).where(accounts.c.id.in_(account_ids))
     )
-    return {row.id: row.opened_on for row in rows if row.opened_on is not None}
+    return {
+        row.id: PostingAccount(row.opened_on, row.tracking_mode, row.allow_negative)
+        for row in rows
+    }
+
+
+async def fiat_assets(session: AsyncSession, asset_ids: Collection[UUID]) -> set[UUID]:
+    """Those of ``asset_ids`` that are fiat currencies."""
+    found = await session.scalars(
+        select(assets.c.id).where(
+            assets.c.id.in_(asset_ids), assets.c.asset_class == "fiat"
+        )
+    )
+    return set(found)
+
+
+async def daily_nets(
+    session: AsyncSession,
+    account_id: UUID,
+    asset_id: UUID,
+    *,
+    anchor_on: date | None,
+    since: date,
+) -> list[DailyNet]:
+    """The holding's current legs, as each bucket's net per day from ``since`` on.
+
+    The legs before ``since`` are folded into two days, which leaves every balance
+    from ``since`` on as it was: those on or before the anchor's day into that day,
+    because the anchor holds them, and the rest into the day before ``since``.
+    """
+    days: list[tuple[ColumnElement[bool], ColumnElement[date]]] = [
+        (movements.c.effective_on >= since, movements.c.effective_on)
+    ]
+    if anchor_on is not None:
+        days.append((movements.c.effective_on <= anchor_on, literal(anchor_on, Date)))
+    # No leg is earlier than the calendar's first day, so then nothing folds into
+    # the day before, which doesn't exist.
+    day_before = since if since == date.min else since - timedelta(days=1)
+    day = case(*days, else_=literal(day_before, Date))
+    # Grouped outside, so the day's parameters are bound once.
+    legs = (
+        select(movements.c.bucket, day.label("day"), movements.c.quantity)
+        .where(
+            movements.c.is_current,
+            movements.c.account_id == account_id,
+            movements.c.asset_id == asset_id,
+        )
+        .subquery()
+    )
+    rows = await session.execute(
+        select(legs.c.bucket, legs.c.day, func.sum(legs.c.quantity).label("quantity"))
+        .group_by(legs.c.bucket, legs.c.day)
+        .order_by(legs.c.bucket, legs.c.day)
+    )
+    return [DailyNet(row.bucket, row.day, row.quantity) for row in rows]
 
 
 async def first_leg_on(session: AsyncSession, account_id: UUID) -> date | None:

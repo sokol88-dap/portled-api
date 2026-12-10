@@ -117,6 +117,7 @@ The full standard, with its reasons, is in `docs/engineering-practices.md`. In s
   - Money, quantities, prices and rates are `Decimal`, computed in `common.decimals.LEDGER_CONTEXT`.
   - The database type is `NUMERIC(38,18)`, except for a rate, which is `NUMERIC(12,8)` with its `rate_unit` ([data-model.md](docs/data-model.md#conventions)).
   - The API uses decimal strings: `DecimalStr`, and `RateStr` for a rate. One that needs more digits than its column holds gets `422 scale_exceeded`.
+  - A total the API derives for a response, such as a balance or a shortfall, is `TotalStr`: written out in full, never refused, and never taken from a request.
   - Never use `float`.
 - **Identity and access** ([ADR-0017](docs/decisions/0017-keycloak-oidc-local-authorization.md), [security.md](docs/security.md#identity-and-access)).
   - Keycloak is the identity provider. It keeps every credential: passwords, MFA, sessions, refresh tokens. Portled never stores, checks or issues one.

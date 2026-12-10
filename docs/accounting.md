@@ -63,7 +63,7 @@ A leg at an account is dated on or after the account's `opened_on`, when that da
 - `posting.py::refuse_before_opening` refuses each such leg with `account_not_opened`. It names the field that dates the leg, which the plan records as the leg's `dated_by`: `sent_on` for a transfer's sending leg, `received_on` for its receiving leg, `fees.N.booked_on` for a fee with its own date.
 - A field that dates several legs, such as `sent_on` for a transfer and its fees, is named once.
 - `posting_handler.post_operation` reads the opening days of the plan's accounts under the owner's row policy and runs the check before it writes anything. Another owner's account has no opening day there, so its foreign key refuses it later (`404`).
-- The read locks those accounts `FOR KEY SHARE` until the posting commits, whether their day is known or not. A change of an opening day locks its account `FOR UPDATE`, which conflicts with it, so a posting and that change take turns. The one that waits sees what the other committed: the posting checks the new day, or the change sees the new leg. Postings share the lock, so they don't wait for each other here.
+- Before that read, `ledger/locking.py::lock_for_posting` locks those accounts `FOR NO KEY UPDATE` until the posting commits, whether their day is known or not ([lock order](#concurrency-and-locking)). A change of an opening day locks its account `FOR UPDATE`, which conflicts with it, so a posting and that change take turns. The one that waits sees what the other committed: the posting checks the new day, or the change sees the new leg. Two postings at one account take turns too.
 - A mistaken opening day is corrected with `PATCH /accounts/{id}` ([api.md](api.md#catalog-and-settings)). It can move earlier at any time. It can move later only up to the account's earliest current leg (`legs_before_opening`), so no posted leg ever falls before it (`catalog/core/accounts.py::opening_day_refusal`).
 
 **Itemised fees.** Each entry of `fees[]` has `account_id`, `asset_id`, `quantity` and an optional `booked_on`, the date its statement books it. A fee without one is booked on its row's default date above. The spec preserves each leg's own booking date, fees included ([spec §3](../portfolio-ledger-spec-en.md#3-data-model)).
@@ -132,7 +132,7 @@ Every account has a tracking mode: `ledger` or `snapshot`.
 
 1. **Choose the anchor** for each (account, asset), in this order (`select_anchor`):
    1. The **active `opening` snapshot**, if there is one. There can be at most one.
-   2. Otherwise, if `opened_on` is known, an implicit zero at the end of `opened_on − 1 day`.
+   2. Otherwise, if `opened_on` is known, an implicit zero at the end of `opened_on − 1 day`. An account opened on 0001-01-01, the calendar's first day, has no day before it: its zero comes before every day, so every leg counts and the balance is still anchored.
    3. Otherwise there is no anchor. Balances start from zero over all movements and carry `history_status: "unanchored"`, which signals incomplete history.
 
    The anchor is the whole holding. Each bucket starts from its part of it (`bucket_anchor`). An opening doesn't say how much of the holding was blocked, but the ledger's restrictions up to its date do: those units stay blocked, and the rest is available. History before the opening can be incomplete, so the restrictions never block more than the opening holds, or less than nothing.
@@ -198,17 +198,26 @@ The invariants are checked after the writes, inside the same transaction, from t
 | The end-of-day portion of every (lot, holder) is ≥ 0 | `409 lot_not_available` |
 | A correction or void must not remove units that later lot allocations depend on | `409 lot_allocation_conflict`, listing the dependent operation IDs |
 
+A posting checks each (account, asset, bucket) its legs are at, after it has written them (`refuse_shortfall`). It reads each bucket's net per day from its earliest day on, and the earlier legs as two totals per bucket: those the anchor holds, and the rest (`repository.daily_nets`). For a posting on 0001-01-01 nothing is earlier. It refuses a day that ends below zero and lower than it would without the posting: one where the posting's own legs up to that day net below zero. So days before its first leg are never refused, and a holding that is already short, such as one written before this check existed, can still take a credit. A debit that deepens a later shortfall is refused, with that day's whole lack. Some holdings are never checked (`is_checked`):
+- a snapshot-mode account's, because its balance never comes from its legs ([snapshot mode](#snapshot-mode))
+- fiat at an account with `allow_negative`, such as an overdraft or margin account. Any other asset there is still checked.
+- a transit holder's, because it holds only what its own transfer sent
+
+A refused posting rolls back, and the error names the first short (account, asset, bucket) by ID, with the day and the missing quantity ([api.md](api.md#errors)).
+
 Only end-of-day values are checked, so the order of movements within a day never matters. Days before the earliest affected date are not checked again, because the change leaves them as they were. A posting never moves an anchor, so the anchor's own day isn't checked with it. An opening below zero is reported as it is recorded or adopted (`anchor_shortfall`).
 
 A lot conflict names the operations that draw on the portion (a negative allocation) on a day it ends below zero, each once. A day the portion stays below zero with no draw adds no conflict: the conflict began on an earlier day, one that had a draw. `lot_allocation_conflict` lists them as the dependent operations. A transit holder's portion is identified by its transfer.
 
 ## Concurrency and locking
 
-- Isolation level is **READ COMMITTED**, with explicit row locks taken in one **global order**:
+- Isolation level is **READ COMMITTED**, set on the engine (`db/engine.py`) whatever the server's default, with explicit row locks taken in one **global order**:
 
   `import_jobs → operations (by id) → accounts (by id) → lots (by id)`
 
 - Locks use `SELECT … ORDER BY id FOR NO KEY UPDATE`. This does not conflict with the `KEY SHARE` locks that foreign-key checks take.
+- `ledger/locking.py::lock_for_posting` owns the order. `post_operation` calls it with the plan's accounts as soon as it has planned the command, before it reads them or writes anything.
+- An `Idempotency-Key` is claimed before any lock is taken ([idempotency](#idempotency)). A duplicate request waits on the key and holds no lock meanwhile.
 - Two writers that touch the same account are serialised on that account's lock. The second writer re-reads the committed state before it checks invariants. Of two debits that together exceed the available units, one succeeds and the other gets `409` (A09).
 - An import commit computes up front the union of everything it will touch, and locks it all in the same order. That rules out deadlocks between an import commit and manual posting.
 
@@ -220,13 +229,13 @@ A lot conflict names the operations that draw on the portion (a negative allocat
 
    `INSERT INTO idempotency_keys (owner_id, method, resource, key, fingerprint) … ON CONFLICT DO NOTHING`
 
-   The resource is the method plus the concrete path, for example `POST /operations/0193…/corrections`. The fingerprint is the SHA-256 of the canonical JSON body.
+   The resource is the method plus the concrete path, for example `POST /operations/0193…/corrections`. The fingerprint is the SHA-256 of the body as the API validated it, written as JSON with sorted keys and no whitespace (`ledger/idempotency.py::fingerprint`). So key order and whitespace never change it, and leaving out an optional field is the same body as sending its default.
 2. **If the row was inserted**, the command runs. Its status and response body are written to the same row before `COMMIT`.
 3. **If the row already existed**, compare fingerprints:
    - Same body: replay the stored status and body, with the header `Idempotent-Replayed: true`.
    - Different body: return `409 idempotency_key_reused`.
 4. **Concurrent identical requests.** The second insert waits on the unique index until the first transaction finishes. It then sees the conflict and replays the stored response. The two requests produce one record.
-5. **Rollback.** If the first transaction rolls back, its key row disappears with it. A retry then runs the command normally.
+5. **Rollback.** If the first transaction rolls back, its key row disappears with it. A refused command rolls back too, whether it got `404`, `409` or `422`, so only a command that succeeded leaves a key. A retry then runs the command normally.
 
 Keys are scoped by owner, because `owner_id` is part of the primary key. Alice and Boris can use the same key without affecting each other (A12).
 
@@ -381,7 +390,8 @@ The ledger holds exactly one FX conversion, one internal transfer and 20 GEL of 
 | `ledger/core/posting.py` | `plan_cash_in`, `plan_cash_out`, `plan_transfer`, `plan_fx`, `plan_buy`, `plan_sell`, `plan_interest`, `plan_dividend`, `plan_fee`, `plan_tax_withheld`, `plan_restrict`, `plan_release`, `refuse_before_opening` | `posting_handler.post_operation` |
 | `ledger/core/balances.py` | `select_anchor`, `bucket_anchor`, `balance_as_of`, `end_of_day_balances`, `reconcile_checkpoint`, `snapshot_mode_balance`, `adopt_earlier_opening` | positions, snapshots, import checks, invariants |
 | `ledger/core/lots.py` | `attribute_lots`, `attributable_cost`, `lot_portions_as_of` | posting, `GET /lots` |
-| `ledger/core/invariants.py` | `first_negative_end_of_day`, `anchor_shortfall`, `lot_conflicts` | posting, snapshots, corrections |
+| `ledger/core/invariants.py` | `refuse_shortfall`, `is_checked` | posting |
+| `ledger/core/invariants.py` | `first_negative_end_of_day`, `anchor_shortfall`, `lot_conflicts` | snapshots, corrections |
 | `ledger/core/corrections.py` | `earliest_changed_date` | corrections |
 | `portfolio/core/availability.py` | `availability_breakdown` | `GET /positions`, summary |
 | `portfolio/core/valuation.py` | `value_positions`, `select_quote`, `fx_factor` | `GET /portfolio/summary` |

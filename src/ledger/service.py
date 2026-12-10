@@ -5,6 +5,7 @@ key, as one that names a missing record does, so both are ``NotFound``.
 """
 
 from datetime import date
+from http import HTTPStatus
 from uuid import UUID
 
 from sqlalchemy.exc import IntegrityError
@@ -26,9 +27,13 @@ from src.db.errors import (
     violated_constraint,
 )
 from src.db.uow import UnitOfWork
-from src.ledger import repository, schemas
+from src.ledger import idempotency, repository, schemas
 from src.ledger.core.commands import Command
+from src.ledger.idempotency import KeyedRequest, Reply
 from src.ledger.posting_handler import post_operation
+
+# The status a posted operation is answered with. Its idempotency key keeps it.
+POSTED = HTTPStatus.CREATED
 
 # The references a command sends: each one is the caller's own record or none.
 _SENT_REFERENCES = frozenset(
@@ -42,12 +47,35 @@ _SENT_REFERENCES = frozenset(
 
 
 async def create_operation(
-    uow: UnitOfWork, owner: OwnerId, request: schemas.OperationRequest
-) -> repository.Operation:
+    uow: UnitOfWork,
+    owner: OwnerId,
+    request: schemas.OperationRequest,
+    idempotency_key: str | None = None,
+) -> Reply:
+    """Post the operation, or replay the reply its key already has.
+
+    The key, the operation and the reply commit together (ADR-0013).
+    """
+    keyed = None
+    if idempotency_key is not None:
+        body = request.model_dump(mode="json")
+        keyed = KeyedRequest(
+            "POST", "/operations", idempotency_key, idempotency.fingerprint(body)
+        )
     async with refused_writes(_refusal), uow.owner_transaction(owner) as session:
+        replayed = await idempotency.claim(session, owner, keyed)
+        if replayed is not None:
+            return replayed
         command = await _command(session, owner, request)
         operation_id = await post_operation(session, owner, command)
-        return _found(await repository.find_operation(session, operation_id))
+        posted = _found(await repository.find_operation(session, operation_id))
+        # As FastAPI would write it: by alias, so a replay matches the documented body.
+        operation = schemas.Operation.model_validate(posted).model_dump(
+            mode="json", by_alias=True
+        )
+        reply = Reply(POSTED, operation)
+        await idempotency.record(session, owner, keyed, reply)
+        return reply
 
 
 async def list_operations(

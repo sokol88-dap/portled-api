@@ -10,7 +10,7 @@ from uuid import UUID, uuid4
 import pytest
 from alembic.script import ScriptDirectory
 from pydantic import SecretStr
-from sqlalchemy import select
+from sqlalchemy import select, text
 
 from src.api.health import PACKAGED_MIGRATIONS, schema_versions
 from src.auth.service import IdentityTaken, ListingNotAllowed, link_identity, list_users
@@ -75,6 +75,29 @@ async def test_each_transaction_sees_only_its_owners_rows(
             seen.append(list(await session.scalars(select(users.c.id))))
 
     assert seen == [[alice], [boris], []]
+
+
+async def test_a_transaction_reads_committed_whatever_the_server_default(
+    driver: DatabaseDriver, worker_database: WorkerDatabase
+) -> None:
+    """A posting re-reads what the writer it waited for committed
+    (docs/accounting.md#concurrency-and-locking), which needs READ COMMITTED."""
+    engine = create_database_engine(
+        on(driver, worker_database.settings_for("portled_api")), pool_size=1
+    )
+    try:
+        async with engine.connect() as connection:
+            await connection.execute(
+                text("SET SESSION default_transaction_isolation = 'repeatable read'")
+            )
+            await connection.commit()
+
+        async with UnitOfWork(engine).system_transaction() as session:
+            isolation = await session.scalar(text("SHOW transaction_isolation"))
+    finally:
+        await engine.dispose()
+
+    assert isolation == "read committed"
 
 
 async def test_an_institution_the_owner_lacks_is_not_found(

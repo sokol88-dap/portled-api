@@ -147,7 +147,7 @@ Spec §7 (DRY) requires manual entries and confirmed imports to share one postin
 | `POST /balance-snapshots` | `ledger.service.record_snapshot` | `posting_handler.record_snapshot(...)` |
 | `POST /imports/{id}/commit` | `imports.service.commit` | the same three functions, plus `catalog.service.add_terms_version`, once per item, with `source=ImportSource(job, evidence)` |
 
-`post_operation` plans the command and checks its legs against their accounts' opening days ([accounting.md](accounting.md#opening-day)) first, so a command they refuse writes nothing. It then writes the operation, its original revision with the command as the payload, and the legs with their components. It returns the operation's ID. It takes no `source` yet: every revision is the owner's own until step 3.9 adds the columns that record one ([data-model.md](data-model.md#ledger)).
+`post_operation` plans the command, locks its accounts ([accounting.md](accounting.md#concurrency-and-locking)) and checks its legs against their opening days ([accounting.md](accounting.md#opening-day)) first, so a command they refuse writes nothing. It then writes the operation, its original revision with the command as the payload, and the legs with their components. Last, it checks the [invariants](accounting.md#invariants) against what the transaction now holds. It returns the operation's ID. It takes no `source` yet: every revision is the owner's own until step 3.9 adds the columns that record one ([data-model.md](data-model.md#ledger)).
 
 ## Tracing one transfer
 
@@ -158,15 +158,15 @@ The spec asks reviewers to trace a transfer from its HTTP handler to its journal
    - opens `owner_transaction`
    - claims the `Idempotency-Key`
    - resolves `from_account_id`, `to_account_id`, `asset_id` and the lots under RLS. Any foreign ID returns `404`.
-3. `ledger/locking.py::lock_for_posting` locks the operation, then the accounts sorted by ID, then the lots sorted by ID.
-4. `ledger/posting_handler.py::post_operation` calls `ledger/core/posting.py::plan_transfer(command)`, which returns a `PostingPlan`:
+3. `ledger/posting_handler.py::post_operation` calls `ledger/core/posting.py::plan_transfer(command)`, which returns a `PostingPlan`:
    - a debit at `from`
    - a credit to transit and a debit from transit, when the transfer is not same-day
    - a credit at `to`
    - any fee legs
    - the lot allocations
+4. `ledger/locking.py::lock_for_posting` locks the accounts the plan's legs are at, sorted by ID, `FOR NO KEY UPDATE` ([lock order](accounting.md#concurrency-and-locking)).
 5. `ledger/repository.py::insert_operation` and `insert_movements` write `operations`, `operation_revisions`, `movements` and `lot_allocations`.
-6. `ledger/core/invariants.py::first_negative_end_of_day` checks every affected (holder, asset, bucket) series. A violation returns `409 insufficient_quantity`.
+6. `ledger/core/invariants.py::refuse_shortfall` checks every affected (holder, asset, bucket) series for a day the transfer leaves below zero and lower than it was. A violation returns `409 insufficient_quantity`.
 7. The test is `tests/acceptance/test_a02_securities_transit_lots.py`, with unit coverage in `tests/unit/ledger/test_plan_transfer.py`.
 
 ## Extension points

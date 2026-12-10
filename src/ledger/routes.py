@@ -6,16 +6,23 @@ from http import HTTPStatus
 from typing import Annotated, Any
 from uuid import UUID
 
-from fastapi import APIRouter, Body, Depends, Query, Request, Response
+from fastapi import APIRouter, Body, Depends, Header, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 from pydantic import TypeAdapter
 
-from src.api.openapi import ACCESS_TOKEN, error_responses
+from src.api.openapi import ACCESS_TOKEN, conflict_responses, error_responses
 from src.api.pagination import CursorPagination, Page
+from src.api.schemas import IdempotencyKey
 from src.auth.dependencies import CurrentUserDependency
 from src.auth.identity import CurrentUser
-from src.common.errors import INVALID_VARIANT, MISSING
+from src.common.errors import (
+    IDEMPOTENCY_KEY_REUSED,
+    INSUFFICIENT_QUANTITY,
+    INVALID_VARIANT,
+    MISSING,
+)
 from src.db.uow import UnitOfWork
 from src.ledger import schemas, service
 
@@ -28,6 +35,22 @@ _ABOUT_A_RECORD = error_responses(
     HTTPStatus.NOT_FOUND,
     HTTPStatus.SERVICE_UNAVAILABLE,
 )
+_REPLAYED_HEADER = "Idempotent-Replayed"
+_REPLAYED = {_REPLAYED_HEADER: "true"}
+_POSTED: dict[int | str, dict[str, object]] = {
+    **_ABOUT_A_RECORD,
+    **conflict_responses(IDEMPOTENCY_KEY_REUSED, INSUFFICIENT_QUANTITY),
+    service.POSTED.value: {
+        "description": "The operation as it was posted, or as it was first posted.",
+        "headers": {
+            _REPLAYED_HEADER: {
+                "description": "Sent only when an Idempotency-Key replays the first"
+                " response.",
+                "schema": {"type": "string", "enum": ["true"]},
+            }
+        },
+    },
+}
 
 
 class OperationRoute(APIRoute):
@@ -74,18 +97,29 @@ def ledger_router(current_user: CurrentUserDependency, uow: UnitOfWork) -> APIRo
 
     @operation_bodies.post(
         "/operations",
-        status_code=HTTPStatus.CREATED,
+        status_code=service.POSTED,
+        response_model=schemas.Operation,
         openapi_extra=ACCESS_TOKEN,
-        responses=_ABOUT_A_RECORD,
+        responses=_POSTED,
     )
     async def create_operation(
         user: Annotated[CurrentUser, caller],
         operation: Annotated[schemas.OperationRequest, Body()],
-    ) -> schemas.Operation:
+        idempotency_key: Annotated[
+            IdempotencyKey | None, Header(alias="Idempotency-Key")
+        ] = None,
+    ) -> JSONResponse:
         """Post one operation. ``type`` selects its variant, and the response
-        lists the legs it posted."""
-        posted = await service.create_operation(uow, user.owner_id, operation)
-        return schemas.Operation.model_validate(posted)
+        lists the legs it posted. A retry with the same ``Idempotency-Key`` and
+        body gets the first response again, with ``Idempotent-Replayed: true``."""
+        reply = await service.create_operation(
+            uow, user.owner_id, operation, idempotency_key
+        )
+        return JSONResponse(
+            reply.body,
+            status_code=reply.status_code,
+            headers=_REPLAYED if reply.replayed else None,
+        )
 
     @router.get("/operations", openapi_extra=ACCESS_TOKEN, responses=_AUTHENTICATED)
     async def list_operations(

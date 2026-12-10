@@ -30,7 +30,7 @@ ERROR_STATUSES = {
     "PATCH /api/v1/assets/{asset_id}": ["401", "403", "404", "409", "422", "503"],
     "GET /api/v1/settings": AUTHENTICATED,
     "PATCH /api/v1/settings": AUTHENTICATED,
-    "POST /api/v1/operations": ABOUT_A_RECORD,
+    "POST /api/v1/operations": ["401", "403", "404", "409", "422", "503"],
     "GET /api/v1/operations": AUTHENTICATED,
     "GET /api/v1/operations/{operation_id}": ABOUT_A_RECORD,
     "GET /api/v1/positions": AUTHENTICATED,
@@ -137,3 +137,37 @@ def test_under_a_path_prefix_requests_from_the_documentation_go_under_it(
     schema = open_client(settings).get("https://ledger.example/openapi.json").json()
 
     assert schema["servers"] == [{"url": "/ledger"}]
+
+
+def test_each_conflict_lists_only_the_reasons_its_route_gives(
+    client: TestClient,
+) -> None:
+    operations = api_operations(client)
+
+    conflicts = {
+        operation: operations[operation]["responses"]["409"]["description"]
+        for operation in ("POST /api/v1/assets", "POST /api/v1/operations")
+    }
+
+    assert "asset_identifier_exists" in conflicts["POST /api/v1/assets"]
+    assert "insufficient_quantity" not in conflicts["POST /api/v1/assets"]
+    assert "idempotency_key_reused" in conflicts["POST /api/v1/operations"]
+    assert "insufficient_quantity" in conflicts["POST /api/v1/operations"]
+    assert "asset_identifier_exists" not in conflicts["POST /api/v1/operations"]
+
+
+def test_a_posted_operation_declares_the_replay_header(client: TestClient) -> None:
+    created = api_operations(client)["POST /api/v1/operations"]["responses"]["201"]
+
+    assert created["headers"]["Idempotent-Replayed"]["schema"] == {
+        "type": "string",
+        "enum": ["true"],
+    }
+
+
+def test_a_shortfall_names_its_bucket_from_the_leg_buckets(client: TestClient) -> None:
+    schemas = client.get("/openapi.json").json()["components"]["schemas"]
+
+    bucket = schemas["Shortfall"]["properties"]["bucket"]
+    assert bucket == schemas["Leg"]["properties"]["bucket"]
+    assert schemas["Bucket"]["enum"] == ["available", "blocked", "in_transit"]

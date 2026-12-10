@@ -52,7 +52,15 @@ def create_database_engine(
     pool: dict[str, int] = (
         {} if pool_size is None else {"pool_size": pool_size, "max_overflow": 0}
     )
-    engine = create_async_engine(url, hide_parameters=True, **pool)
+    engine = create_async_engine(
+        url,
+        hide_parameters=True,
+        # Set here, not left to the server's default: a writer that waited for a
+        # lock must read what the other one committed
+        # (docs/accounting.md#concurrency-and-locking).
+        isolation_level="READ COMMITTED",
+        **pool,
+    )
     if database.driver == "asyncpg":
         event.listen(engine.sync_engine, "connect", _store_dates_as_days)
     return engine

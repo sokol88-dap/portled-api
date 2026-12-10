@@ -78,6 +78,7 @@ class Account:
     custody_country: str | None
     opened_on: date | None
     closed_on: date | None
+    allow_negative: bool
     currencies: tuple[str, ...]
     terms_versions: tuple[DepositTerms, ...] = ()
     status: str | None = None
@@ -138,6 +139,7 @@ _ACCOUNTS = (
         accounts.c.custody_country,
         accounts.c.opened_on,
         accounts.c.closed_on,
+        accounts.c.allow_negative,
         _CURRENCIES.label("currencies"),
         deposit_terms.c.id.label("terms_id"),
         deposit_terms.c.effective_on,
@@ -355,6 +357,7 @@ async def insert_account(
             custody_country=account.custody_country,
             opened_on=account.opened_on,
             closed_on=account.closed_on,
+            allow_negative=account.allow_negative,
         )
     )
     if account.currencies:
@@ -667,6 +670,7 @@ def _account(rows: Sequence[Row[*tuple[Any, ...]]]) -> Account:
         custody_country=first.custody_country,
         opened_on=first.opened_on,
         closed_on=first.closed_on,
+        allow_negative=first.allow_negative,
         currencies=tuple(sorted(first.currencies or ())),
         terms_versions=tuple(
             _deposit_terms(list(version))

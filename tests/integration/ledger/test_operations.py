@@ -142,6 +142,13 @@ def cash_in(book: Book, booked_on: str = DAY, **changes: object) -> Json:
     }
 
 
+def fund(client: TestClient, book: Book, account_id: str, asset_id: str) -> str:
+    """Deposit 1000 units on DAY, so a debit that draws on them leaves no balance
+    below zero."""
+    body = cash_in(book, account_id=account_id, asset_id=asset_id)
+    return created_id(client.post(OPERATIONS, json=body, headers=book.headers))
+
+
 def charge(kind: str) -> Callable[[Book], tuple[Json, list[Json]]]:
     def case(book: Book) -> tuple[Json, list[Json]]:
         body = {
@@ -225,6 +232,8 @@ def test_each_operation_type_posts_its_legs_and_reads_back_the_same(
     client: TestClient, alice: Book, kind: str
 ) -> None:
     body, legs = VARIANTS[kind](alice)
+    fund(client, alice, alice.bank, alice.usd)
+    fund(client, alice, alice.wallet_a, alice.coin)
 
     posted = client.post(OPERATIONS, json=body, headers=alice.headers)
 
@@ -246,6 +255,7 @@ def test_a_transfer_received_later_passes_through_its_transit_holder(
     client: TestClient, alice: Book
 ) -> None:
     body = transfer(alice, received_on=NEXT_DAY, fees=[])
+    fund(client, alice, alice.wallet_a, alice.coin)
 
     operation = client.post(OPERATIONS, json=body, headers=alice.headers).json()
 
@@ -479,11 +489,15 @@ def test_the_list_is_chronological_with_the_id_breaking_ties(
 def test_the_list_items_are_the_operations_as_read_one_by_one(
     client: TestClient, alice: Book
 ) -> None:
+    funded = fund(client, alice, alice.wallet_a, alice.coin)
     sent = post(client, alice, transfer(alice))
 
     items = client.get(OPERATIONS, headers=alice.headers).json()["items"]
 
-    assert items == [client.get(f"{OPERATIONS}/{sent}", headers=alice.headers).json()]
+    assert items == [
+        client.get(f"{OPERATIONS}/{id_}", headers=alice.headers).json()
+        for id_ in (funded, sent)
+    ]
 
 
 def test_pages_follow_the_cursor_to_the_end(client: TestClient, alice: Book) -> None:
@@ -515,10 +529,11 @@ def test_a_cursor_the_api_did_not_write_is_refused(
 def test_an_account_lists_the_transfers_it_sent_and_received(
     client: TestClient, alice: Book
 ) -> None:
+    funded = fund(client, alice, alice.wallet_a, alice.coin)
     sent = post(client, alice, transfer(alice))
     deposited = post(client, alice, cash_in(alice))
 
-    assert listed(client, alice, account_id=alice.wallet_a) == [sent]
+    assert listed(client, alice, account_id=alice.wallet_a) == [funded, sent]
     assert listed(client, alice, account_id=alice.wallet_b) == [sent]
     assert listed(client, alice, account_id=alice.bank) == [deposited]
 
@@ -526,15 +541,20 @@ def test_an_account_lists_the_transfers_it_sent_and_received(
 def test_the_list_filters_by_asset_type_and_date(
     client: TestClient, alice: Book
 ) -> None:
+    funded = fund(client, alice, alice.wallet_a, alice.coin)
     sent = post(client, alice, transfer(alice))
     deposited = post(client, alice, cash_in(alice, NEXT_DAY))
 
-    assert listed(client, alice, asset_id=alice.coin) == [sent]
+    assert listed(client, alice, asset_id=alice.coin) == [funded, sent]
     assert listed(client, alice, asset_id=alice.usd) == [deposited]
-    assert listed(client, alice, type="cash_in") == [deposited]
+    assert listed(client, alice, type="cash_in") == [funded, deposited]
     assert listed(client, alice, from_date=NEXT_DAY) == [deposited]
-    assert listed(client, alice, to_date=DAY) == [sent]
-    assert listed(client, alice, from_date=DAY, to_date=NEXT_DAY) == [sent, deposited]
+    assert listed(client, alice, to_date=DAY) == [funded, sent]
+    assert listed(client, alice, from_date=DAY, to_date=NEXT_DAY) == [
+        funded,
+        sent,
+        deposited,
+    ]
 
 
 def test_an_account_and_an_asset_match_only_on_the_same_leg(
@@ -542,10 +562,13 @@ def test_an_account_and_an_asset_match_only_on_the_same_leg(
 ) -> None:
     """The fee is paid at Wallet A in USD, so Wallet B holds no USD leg."""
     fee = {"account_id": alice.wallet_a, "asset_id": alice.usd, "quantity": "1"}
+    fund(client, alice, alice.wallet_a, alice.coin)
+    funded = fund(client, alice, alice.wallet_a, alice.usd)
     sent = post(client, alice, transfer(alice, fees=[fee]))
 
     assert listed(client, alice, account_id=alice.wallet_a, asset_id=alice.usd) == [
-        sent
+        funded,
+        sent,
     ]
     assert listed(client, alice, account_id=alice.wallet_b, asset_id=alice.usd) == []
 

@@ -12,6 +12,8 @@ VALIDATION_ERROR: Final = "validation_error"
 INTERNAL_SERVER_ERROR: Final = "internal_server_error"
 IDENTITY_PROVIDER_UNAVAILABLE: Final = "identity_provider_unavailable"
 ASSET_IDENTIFIER_EXISTS: Final = "asset_identifier_exists"
+IDEMPOTENCY_KEY_REUSED: Final = "idempotency_key_reused"
+INSUFFICIENT_QUANTITY: Final = "insufficient_quantity"
 
 MISSING: Final = "missing"
 EXTRA_FORBIDDEN: Final = "extra_forbidden"
@@ -59,3 +61,10 @@ class AssetIdentifierExists(Exception):
     def __init__(self, asset_id: UUID) -> None:
         super().__init__(ASSET_IDENTIFIER_EXISTS)
         self.asset_id = asset_id
+
+
+class IdempotencyKeyReused(Exception):
+    """The ``Idempotency-Key`` was sent before with another body."""
+
+    def __init__(self) -> None:
+        super().__init__(IDEMPOTENCY_KEY_REUSED)

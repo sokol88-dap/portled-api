@@ -58,6 +58,7 @@ accounts = Table(
     Column("custody_country", String(2)),
     Column("opened_on", Date),
     Column("closed_on", Date),
+    Column("allow_negative", Boolean, nullable=False),
 )
 
 account_currencies = Table(

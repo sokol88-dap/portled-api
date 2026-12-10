@@ -63,7 +63,7 @@ The application's database code is async ([ADR-0018](decisions/0018-async-sqlalc
 - **The app runs on a loop of its own.** `TestClient` runs the app on a loop in another thread, so a route test stays a plain `def` test unless it also awaits. The app uses the engine that `create_app` builds, never a test's engine. A fixture that gives the app an engine of its own disposes it on the client's loop, with `client.portal.call(engine.dispose)`.
 - **The CLI starts its own loop.** A test runs a command with `asyncio.to_thread`, because `asyncio.run` refuses to start inside a running loop.
 - **Events.** An async engine's events are those of `engine.sync_engine`, and a handler still gets a sync `Connection`.
-- **Both drivers.** The suite runs on asyncpg. `tests/integration/db/test_drivers.py` runs what depends on the driver on each one: the owner context, the database's refusals as the services read them, the first and last dates written on one driver and read on the other, the readiness check of a server that refuses connections, and the migrations up and down.
+- **Both drivers.** The suite runs on asyncpg. `tests/integration/db/test_drivers.py` runs what depends on the driver on each one: the owner context, the READ COMMITTED isolation that each transaction sets whatever the server's default, the database's refusals as the services read them, the first and last dates written on one driver and read on the other, the readiness check of a server that refuses connections, and the migrations up and down.
 - **libpq variables in your shell.** The engines read `PGSSLMODE`, `PGSSLROOTCERT` and the other libpq variables, and `~/.postgresql/root.crt`, from the environment the tests run in. Where those make asyncpg refuse to start ([TLS to the database](operations.md#tls-to-the-database)), run the suite with them unset and `PGSSLMODE=disable`: the test container has no TLS. The unit tests of the engine and the CLI set their own.
 
 ## Identity provider
@@ -165,7 +165,7 @@ The steps that deliver each scenario are listed in [development-plan.md](develop
 
 ### Concurrency tests
 
-A09 and A14 race real transactions, each on a connection of its own. They are not simulated. The races in `tests/integration` work the same way: first requests of one identity (`auth/test_provisioning.py`), one fiat asset needed at once (`catalog/test_fiat_assets.py`), one identifier registered at once (`catalog/test_assets.py`), and two changes that swap identifiers (`catalog/test_asset_concurrency.py`).
+A09 and A14 race real transactions, each on a connection of its own. They are not simulated. The races in `tests/integration` work the same way: first requests of one identity (`auth/test_provisioning.py`), one fiat asset needed at once (`catalog/test_fiat_assets.py`), one identifier registered at once (`catalog/test_assets.py`), two changes that swap identifiers (`catalog/test_asset_concurrency.py`), and two transfers in opposite directions between the same accounts (`ledger/test_posting_concurrency.py`).
 - **On the role engines**, each racer is an asyncio task, run with `asyncio.gather`. An `asyncio.Barrier` releases them at the same moment.
 - **Over HTTP**, against `live_server`, each racer is a thread, and a `threading.Barrier` releases them.
 - Each test repeats the race 20 times, to make an ordering it would otherwise miss more likely.
