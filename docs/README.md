@@ -14,8 +14,8 @@ If a document here disagrees with the spec, the spec wins. Fix the document.
 | Stage | Scope | Status |
 |---|---|---|
 | 0. Foundation | Tooling, config, roles and baseline migration, test DB, app and readiness, Docker and Compose, CI | Done: steps 0.1–0.7 merged |
-| 1. Identity and catalog | RLS, Keycloak and local users, access tokens, institutions, accounts, assets, deposit terms, settings | In progress: 1.1–1.7 done, authentication rebuilt on Keycloak ([ADR-0017](decisions/0017-keycloak-oidc-local-authorization.md)); 1.8 in progress |
-| 2. Manual accounting | Ledger, transfers, lots, restrictions, snapshots, corrections, valuation | Not started |
+| 1. Identity and catalog | RLS, Keycloak and local users, access tokens, institutions, accounts, assets, deposit terms, settings | Done: steps 1.1–1.8 merged, authentication rebuilt on Keycloak ([ADR-0017](decisions/0017-keycloak-oidc-local-authorization.md)) |
+| 2. Manual accounting | Ledger, transfers, lots, restrictions, snapshots, corrections, valuation | In progress: steps 2.1–2.4 |
 | 3. Documents | Intake, worker, readers, extraction, checks, matching, review, commit | Not started |
 | 4. Build and acceptance | Image hardening, Compose smoke test, A01–A15, evaluation, handoff | Not started |
 

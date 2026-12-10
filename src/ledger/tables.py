@@ -55,6 +55,8 @@ operation_components = Table(
     Column("component", Text, nullable=False),
     Column("amount", Quantity, nullable=False),
     Column("asset_id", Uuid, nullable=False),
+    Column("account_id", Uuid),
+    Column("booked_movement_id", Uuid),
 )
 
 operation_links = Table(

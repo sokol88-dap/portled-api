@@ -34,7 +34,9 @@ from src.common.errors import AssetIdentifierExists, InvalidFields, NotFound
 from src.config import ApiSettings, OidcSettings
 from src.db.engine import create_database_engine
 from src.db.uow import UnitOfWork
+from src.ledger.routes import ledger_router
 from src.logging import log_as_json
+from src.portfolio.routes import portfolio_router
 
 TITLE = "Portfolio Ledger"
 OPENAPI_URL = "/openapi.json"
@@ -91,7 +93,12 @@ def create_app(
     app.include_router(
         api_v1_router(
             current_user,
-            [auth_router(current_user), catalog_router(current_user, uow, clock)],
+            [
+                auth_router(current_user),
+                catalog_router(current_user, uow, clock),
+                ledger_router(current_user, uow),
+                portfolio_router(current_user, uow),
+            ],
         )
     )
     publish_security_schemes(app, settings.oidc.issuer)

@@ -396,12 +396,13 @@ async def list_accounts(
 
 
 async def update_account(session: AsyncSession, account: Account) -> None:
-    """Only the label, closing date and institution change once an account is open."""
+    """Only the label, the dates and the institution change once an account is open."""
     await session.execute(
         update(accounts)
         .where(accounts.c.id == account.id)
         .values(
             label=account.label,
+            opened_on=account.opened_on,
             closed_on=account.closed_on,
             institution_id=account.institution_id,
         )

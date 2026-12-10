@@ -1,6 +1,6 @@
 """The signed legs a plan posts, with their lots and components (docs/accounting.md#model)."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
 from decimal import Decimal
 from typing import Literal
@@ -66,6 +66,9 @@ class LotAllocation:
 
 @dataclass(frozen=True, slots=True)
 class Movement:
+    """``dated_by`` is the path of the command field its date comes from, so a
+    refusal of that date names it. It is not part of the leg's value."""
+
     holder: Holder
     asset_id: UUID
     quantity: Decimal
@@ -74,3 +77,4 @@ class Movement:
     bucket: Bucket = "available"
     lots: tuple[LotAllocation, ...] = ()
     components: tuple[Component, ...] = ()
+    dated_by: str = field(default="", compare=False)

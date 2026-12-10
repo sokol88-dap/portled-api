@@ -30,6 +30,20 @@ ERROR_STATUSES = {
     "PATCH /api/v1/assets/{asset_id}": ["401", "403", "404", "409", "422", "503"],
     "GET /api/v1/settings": AUTHENTICATED,
     "PATCH /api/v1/settings": AUTHENTICATED,
+    "POST /api/v1/operations": ABOUT_A_RECORD,
+    "GET /api/v1/operations": AUTHENTICATED,
+    "GET /api/v1/operations/{operation_id}": ABOUT_A_RECORD,
+    "GET /api/v1/positions": AUTHENTICATED,
+}
+OPERATION_TYPES = {
+    "cash_in",
+    "cash_out",
+    "transfer",
+    "fx",
+    "interest",
+    "dividend",
+    "fee",
+    "tax_withheld",
 }
 
 
@@ -87,6 +101,17 @@ def test_every_api_operation_documents_its_errors_with_the_error_envelope(
         operation: dict.fromkeys(statuses, ERROR_ENVELOPE)
         for operation, statuses in ERROR_STATUSES.items()
     }
+
+
+def test_an_operation_is_published_as_one_of_its_variants_by_type(
+    client: TestClient,
+) -> None:
+    body = api_operations(client)["POST /api/v1/operations"]["requestBody"]
+    schema = body["content"]["application/json"]["schema"]
+
+    assert schema["discriminator"]["propertyName"] == "type"
+    assert set(schema["discriminator"]["mapping"]) == OPERATION_TYPES
+    assert len(schema["oneOf"]) == len(OPERATION_TYPES)
 
 
 def test_fastapis_own_validation_error_schema_is_not_published(

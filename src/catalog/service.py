@@ -4,8 +4,7 @@ Another owner's record is invisible and a reference to one breaks a composite
 foreign key, so both are ``NotFound``, like a missing record.
 """
 
-from collections.abc import AsyncGenerator, Collection, Iterable, Sequence
-from contextlib import asynccontextmanager
+from collections.abc import Collection, Iterable, Sequence
 from dataclasses import replace
 from datetime import date
 from uuid import UUID
@@ -18,6 +17,7 @@ from src.catalog import repository, schemas
 from src.catalog.core.accounts import (
     has_deposit_terms,
     may_record_institution,
+    opening_day_refusal,
     status_on,
 )
 from src.catalog.core.deposit_terms import (
@@ -43,10 +43,12 @@ from src.common.ids import OwnerId, new_id
 from src.db.errors import (
     CHECK_VIOLATION,
     FOREIGN_KEY_VIOLATION,
+    refused_writes,
     sqlstate,
     violated_constraint,
 )
 from src.db.uow import UnitOfWork
+from src.ledger import repository as ledger
 
 
 async def list_institutions(
@@ -68,7 +70,7 @@ async def create_institution(
     institution = repository.Institution(
         id=new_id(), name=new.name, type=new.type, country=new.country
     )
-    async with _database_refusals(), uow.owner_transaction(owner) as session:
+    async with refused_writes(_refusal), uow.owner_transaction(owner) as session:
         await repository.insert_institution(session, owner, institution)
     return institution
 
@@ -91,7 +93,7 @@ async def change_institution(
 ) -> repository.Institution:
     # model_dump leaves out the fields the request left out.
     given = repository.InstitutionChanges(**changes.model_dump())
-    async with _database_refusals(), uow.owner_transaction(owner) as session:
+    async with refused_writes(_refusal), uow.owner_transaction(owner) as session:
         institution = await repository.update_institution(
             session, institution_id, given
         )
@@ -136,7 +138,7 @@ async def create_account(
         closed_on=None,
         currencies=tuple(sorted(set(new.currencies))),
     )
-    async with _database_refusals(), uow.owner_transaction(owner) as session:
+    async with refused_writes(_refusal), uow.owner_transaction(owner) as session:
         await _ensure_fiat_assets(session, owner, new.currencies)
         await repository.insert_account(session, owner, account)
     return _on(account, today)
@@ -157,7 +159,7 @@ async def change_account(
     changes: schemas.AccountChanges,
     today: date,
 ) -> repository.Account:
-    async with _database_refusals(), uow.owner_transaction(owner) as session:
+    async with refused_writes(_refusal), uow.owner_transaction(owner) as session:
         account = _found(
             await repository.find_account(session, account_id, for_update=True)
         )
@@ -168,6 +170,14 @@ async def change_account(
             account.kind, account.institution_id, changed.institution_id
         ):
             raise InvalidField("institution_id", INSTITUTION_CHANGE_FORBIDDEN)
+        if changes.opened_on is not MISSING:
+            refusal = opening_day_refusal(
+                changes.opened_on,
+                changed.closed_on,
+                await ledger.first_leg_on(session, account_id),
+            )
+            if refusal is not None:
+                raise InvalidField("opened_on", refusal)
         if changed != account:
             await repository.update_account(session, changed)
         if changes.terms is not MISSING:
@@ -350,18 +360,6 @@ async def _register_identifiers(
     )
     if holder is not None:
         raise AssetIdentifierExists(holder)
-
-
-@asynccontextmanager
-async def _database_refusals() -> AsyncGenerator[None]:
-    """Turn a refused write into the caller's error once the transaction rolls back."""
-    try:
-        yield
-    except IntegrityError as error:
-        refusal = _refusal(error)
-        if refusal is None:
-            raise
-        raise refusal from None
 
 
 def _refusal(error: IntegrityError) -> Exception | None:

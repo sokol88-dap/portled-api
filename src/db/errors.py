@@ -1,6 +1,9 @@
 """Read what PostgreSQL refused without importing a driver, which may be absent."""
 
-from sqlalchemy.exc import DBAPIError
+from collections.abc import AsyncGenerator, Callable
+from contextlib import asynccontextmanager
+
+from sqlalchemy.exc import DBAPIError, IntegrityError
 
 UNIQUE_VIOLATION = "23505"
 FOREIGN_KEY_VIOLATION = "23503"
@@ -21,3 +24,21 @@ def violated_constraint(error: DBAPIError) -> str | None:
 
 def _text(value: object) -> str | None:
     return value if isinstance(value, str) else None
+
+
+@asynccontextmanager
+async def refused_writes(
+    refusal: Callable[[IntegrityError], Exception | None],
+) -> AsyncGenerator[None]:
+    """Raise the caller's error for a refused write once its transaction rolls back.
+
+    ``refusal`` names that error, or None for a refusal the caller can't explain,
+    which then propagates as it is.
+    """
+    try:
+        yield
+    except IntegrityError as error:
+        refused = refusal(error)
+        if refused is None:
+            raise
+        raise refused from None

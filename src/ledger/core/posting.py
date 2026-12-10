@@ -13,6 +13,7 @@ from uuid import UUID
 
 from src.common.decimals import LEDGER_CONTEXT, is_storable
 from src.common.errors import (
+    ACCOUNT_NOT_OPENED,
     DUPLICATE_LOT,
     LOTS_EXCEED_QUANTITY,
     NOT_POSITIVE,
@@ -60,6 +61,20 @@ class PostingPlan:
 
     movements: tuple[Movement, ...]
 
+    @property
+    def occurred_on(self) -> date:
+        """The operation's place in history: the date of its earliest leg."""
+        return min(movement.effective_on for movement in self.movements)
+
+    @property
+    def accounts(self) -> frozenset[UUID]:
+        """The accounts its legs are at. A transit holder is none of them."""
+        return frozenset(
+            movement.holder
+            for movement in self.movements
+            if movement.holder != "transit"
+        )
+
 
 def plan_cash_in(command: CashIn) -> PostingPlan:
     _refuse(_not_positive(("quantity", command.quantity)))
@@ -71,6 +86,7 @@ def plan_cash_in(command: CashIn) -> PostingPlan:
                 command.quantity,
                 command.booked_on,
                 "cash_in",
+                dated_by="booked_on",
             ),
         )
     )
@@ -86,6 +102,7 @@ def plan_cash_out(command: CashOut) -> PostingPlan:
                 command.quantity.copy_negate(),
                 command.booked_on,
                 "cash_out",
+                dated_by="booked_on",
             ),
         )
     )
@@ -101,7 +118,10 @@ def plan_transfer(command: Transfer) -> PostingPlan:
         _lot_refusals(command.lots, command.quantity),
     )
     return PostingPlan(
-        (*_transfer_legs(command), *_fee_legs(command.fees, command.sent_on))
+        (
+            *_transfer_legs(command),
+            *_fee_legs(command.fees, command.sent_on, "sent_on"),
+        )
     )
 
 
@@ -120,6 +140,7 @@ def plan_fx(command: Fx) -> PostingPlan:
                 debit.amount.copy_negate(),
                 debit.booked_on,
                 "fx_debit",
+                dated_by="debit.booked_on",
             ),
             Movement(
                 credit.account_id,
@@ -127,8 +148,9 @@ def plan_fx(command: Fx) -> PostingPlan:
                 credit.amount,
                 credit.booked_on,
                 "fx_credit",
+                dated_by="credit.booked_on",
             ),
-            *_fee_legs(command.fees, debit.booked_on),
+            *_fee_legs(command.fees, debit.booked_on, "debit.booked_on"),
         )
     )
 
@@ -144,7 +166,7 @@ def plan_buy(command: Buy) -> PostingPlan:
         ),
         _unstorable("fees", fee_amount),
     )
-    settled_on = command.settle_on or command.trade_on
+    settled_on, settled_by = _settlement(command)
     lot = NewLot(
         acquired_on=command.trade_on,
         original_quantity=command.units,
@@ -161,6 +183,7 @@ def plan_buy(command: Buy) -> PostingPlan:
                 command.trade_on,
                 "purchase",
                 lots=(LotAllocation(lot, command.units, basis="explicit"),),
+                dated_by="trade_on",
             ),
             Movement(
                 command.cash_account_id,
@@ -168,8 +191,9 @@ def plan_buy(command: Buy) -> PostingPlan:
                 command.trade_amount.copy_negate(),
                 settled_on,
                 "payment",
+                dated_by=settled_by,
             ),
-            *_fee_legs(command.fees, settled_on),
+            *_fee_legs(command.fees, settled_on, settled_by),
         )
     )
 
@@ -184,7 +208,7 @@ def plan_sell(command: Sell) -> PostingPlan:
         ),
         _lot_refusals(command.lots, command.units),
     )
-    settled_on = command.settle_on or command.trade_on
+    settled_on, settled_by = _settlement(command)
     return PostingPlan(
         (
             Movement(
@@ -194,6 +218,7 @@ def plan_sell(command: Sell) -> PostingPlan:
                 command.trade_on,
                 "sale",
                 lots=_lots_out(command.lots),
+                dated_by="trade_on",
             ),
             Movement(
                 command.cash_account_id,
@@ -201,8 +226,9 @@ def plan_sell(command: Sell) -> PostingPlan:
                 command.proceeds,
                 settled_on,
                 "proceeds",
+                dated_by=settled_by,
             ),
-            *_fee_legs(command.fees, settled_on),
+            *_fee_legs(command.fees, settled_on, settled_by),
         )
     )
 
@@ -252,6 +278,26 @@ def plan_operation(command: Command) -> PostingPlan:
     return PLANS[type(command)](command)
 
 
+def refuse_before_opening(plan: PostingPlan, opened_on: Mapping[UUID, date]) -> None:
+    """Refuse a leg dated before its account opened, at the field that dates it.
+
+    The account held nothing the day before it opened, and a balance counts only
+    the legs after that implicit anchor (docs/accounting.md#ledger-mode), so no
+    balance would ever count such a leg. ``opened_on`` holds the accounts whose
+    opening day is known.
+    """
+    # A dict, so a field that dates several legs, as sent_on does a transfer's
+    # sending leg and its fees, is named once.
+    refused: dict[Refusal, None] = {}
+    for leg in plan.movements:
+        if leg.holder == "transit":
+            continue
+        opened = opened_on.get(leg.holder)
+        if opened is not None and leg.effective_on < opened:
+            refused[leg.dated_by, ACCOUNT_NOT_OPENED] = None
+    _refuse(refused)
+
+
 def _transfer_legs(command: Transfer) -> tuple[Movement, ...]:
     """Same day: account to account. Otherwise through transit until received."""
     asset_id, quantity = command.asset_id, command.quantity
@@ -263,6 +309,7 @@ def _transfer_legs(command: Transfer) -> tuple[Movement, ...]:
         command.sent_on,
         "transfer_out",
         lots=lots_out,
+        dated_by="sent_on",
     )
     if command.received_on == command.sent_on:
         received = Movement(
@@ -272,6 +319,7 @@ def _transfer_legs(command: Transfer) -> tuple[Movement, ...]:
             command.sent_on,
             "transfer_in",
             lots=lots_in,
+            dated_by="received_on",
         )
         return (sent, received)
     dispatched = Movement(
@@ -282,6 +330,7 @@ def _transfer_legs(command: Transfer) -> tuple[Movement, ...]:
         "transit_in",
         bucket="in_transit",
         lots=lots_in,
+        dated_by="sent_on",
     )
     if command.received_on is None:
         return (sent, dispatched)
@@ -296,6 +345,7 @@ def _transfer_legs(command: Transfer) -> tuple[Movement, ...]:
             "transit_out",
             bucket="in_transit",
             lots=lots_out,
+            dated_by="received_on",
         ),
         Movement(
             command.to_account_id,
@@ -304,6 +354,7 @@ def _transfer_legs(command: Transfer) -> tuple[Movement, ...]:
             command.received_on,
             "transfer_in",
             lots=lots_in,
+            dated_by="received_on",
         ),
     )
 
@@ -320,6 +371,7 @@ def _income(command: Interest | Dividend, role: Role) -> PostingPlan:
                 command.booked_on,
                 role,
                 components=_components(command.components),
+                dated_by="booked_on",
             ),
         )
     )
@@ -353,6 +405,7 @@ def _charge(command: Fee | TaxWithheld, role: Role) -> PostingPlan:
                 command.amount.copy_negate(),
                 command.booked_on,
                 role,
+                dated_by="booked_on",
             ),
         )
     )
@@ -367,14 +420,25 @@ def _between_buckets(
     return PostingPlan(
         (
             Movement(
-                account_id, asset_id, quantity.copy_negate(), on, role, bucket=source
+                account_id,
+                asset_id,
+                quantity.copy_negate(),
+                on,
+                role,
+                bucket=source,
+                dated_by="on",
             ),
-            Movement(account_id, asset_id, quantity, on, role, bucket=target),
+            Movement(
+                account_id, asset_id, quantity, on, role, bucket=target, dated_by="on"
+            ),
         )
     )
 
 
-def _fee_legs(fees: tuple[ItemisedFee, ...], default_on: date) -> tuple[Movement, ...]:
+def _fee_legs(
+    fees: tuple[ItemisedFee, ...], default_on: date, default_by: str
+) -> tuple[Movement, ...]:
+    """Each fee on its own ``booked_on``, or else on its operation's ``default_on``."""
     return tuple(
         Movement(
             fee.account_id,
@@ -382,9 +446,17 @@ def _fee_legs(fees: tuple[ItemisedFee, ...], default_on: date) -> tuple[Movement
             fee.quantity.copy_negate(),
             fee.booked_on or default_on,
             "fee",
+            dated_by=default_by if fee.booked_on is None else f"fees.{index}.booked_on",
         )
-        for fee in fees
+        for index, fee in enumerate(fees)
     )
+
+
+def _settlement(command: Buy | Sell) -> tuple[date, str]:
+    """The cash moves on settlement, or on the trade date when there is none."""
+    if command.settle_on is None:
+        return command.trade_on, "trade_on"
+    return command.settle_on, "settle_on"
 
 
 def _lot_fee_amount(command: Buy) -> Decimal | None:

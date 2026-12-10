@@ -4,6 +4,8 @@ from datetime import date
 from typing import Final
 from uuid import UUID
 
+from src.common.errors import CLOSED_BEFORE_OPENED, LEGS_BEFORE_OPENING
+
 KINDS_WITHOUT_INSTITUTION: Final = frozenset({"wallet", "pension"})
 
 
@@ -20,3 +22,18 @@ def has_deposit_terms(kind: str) -> bool:
 def status_on(closed_on: date | None, day: date) -> str:
     """A business day is taken whole: an account is closed on its closing day."""
     return "open" if closed_on is None or day < closed_on else "closed"
+
+
+def opening_day_refusal(
+    opened_on: date, closed_on: date | None, first_leg_on: date | None
+) -> str | None:
+    """Why the account can't have opened on ``opened_on``, or None if it can.
+
+    It can't open after it closed. Nor can it open after a leg already posted to
+    it, which would then fall before the day it opened (docs/accounting.md#opening-day).
+    """
+    if closed_on is not None and closed_on < opened_on:
+        return CLOSED_BEFORE_OPENED
+    if first_leg_on is not None and first_leg_on < opened_on:
+        return LEGS_BEFORE_OPENING
+    return None

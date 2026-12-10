@@ -13,6 +13,8 @@ if TYPE_CHECKING:
 
 INSTITUTIONS = "/api/v1/institutions"
 ACCOUNTS = "/api/v1/accounts"
+ASSETS = "/api/v1/assets"
+OPERATIONS = "/api/v1/operations"
 WALLET = {"kind": "wallet", "label": "Hot wallet", "tracking_mode": "ledger"}
 PENSION = {"kind": "pension", "label": "Pension", "tracking_mode": "snapshot"}
 
@@ -199,6 +201,79 @@ def test_no_other_account_changes_institution(
         [{"path": "institution_id", "reason": "institution_change_forbidden"}],
     )
     assert client.get(f"{ACCOUNTS}/{account['id']}", headers=alice).json() == account
+
+
+def cash_in(
+    client: TestClient, headers: dict[str, str], account_id: object, booked_on: str
+) -> httpx2.Response:
+    coin = created(
+        client.post(ASSETS, json={"class": "crypto", "name": "Coin C"}, headers=headers)
+    )
+    body = {
+        "type": "cash_in",
+        "account_id": account_id,
+        "asset_id": coin["id"],
+        "quantity": "1",
+        "booked_on": booked_on,
+    }
+    return client.post(OPERATIONS, json=body, headers=headers)
+
+
+def test_an_earlier_opening_day_takes_older_history(
+    client: TestClient, alice: dict[str, str]
+) -> None:
+    """A mistaken opening day would otherwise refuse the older statements."""
+    account = created(
+        client.post(ACCOUNTS, json={**WALLET, "opened_on": "2026-10-02"}, headers=alice)
+    )
+    refused = cash_in(client, alice, account["id"], "2026-09-15")
+
+    corrected = client.patch(
+        f"{ACCOUNTS}/{account['id']}", json={"opened_on": "2026-09-01"}, headers=alice
+    )
+
+    assert refused.status_code == 422
+    assert corrected.status_code == 200
+    assert corrected.json() == {**account, "opened_on": "2026-09-01"}
+    assert cash_in(client, alice, account["id"], "2026-09-15").status_code == 201
+
+
+def test_the_opening_day_can_move_up_to_the_first_posted_leg(
+    client: TestClient, alice: dict[str, str]
+) -> None:
+    account = created(
+        client.post(ACCOUNTS, json={**WALLET, "opened_on": "2026-10-02"}, headers=alice)
+    )
+    assert cash_in(client, alice, account["id"], "2026-10-05").status_code == 201
+    path = f"{ACCOUNTS}/{account['id']}"
+
+    past_the_leg = client.patch(path, json={"opened_on": "2026-10-06"}, headers=alice)
+    on_the_leg = client.patch(path, json={"opened_on": "2026-10-05"}, headers=alice)
+
+    assert invalid_fields(past_the_leg) == (
+        422,
+        [{"path": "opened_on", "reason": "legs_before_opening"}],
+    )
+    assert on_the_leg.status_code == 200
+    assert on_the_leg.json()["opened_on"] == "2026-10-05"
+
+
+def test_the_opening_day_cannot_move_past_the_closing_day(
+    client: TestClient, alice: dict[str, str]
+) -> None:
+    account = created(
+        client.post(ACCOUNTS, json={**WALLET, "opened_on": "2026-10-02"}, headers=alice)
+    )
+    path = f"{ACCOUNTS}/{account['id']}"
+    closed = client.patch(path, json={"closed_on": "2026-10-31"}, headers=alice).json()
+
+    response = client.patch(path, json={"opened_on": "2026-11-01"}, headers=alice)
+
+    assert invalid_fields(response) == (
+        422,
+        [{"path": "opened_on", "reason": "closed_before_opened"}],
+    )
+    assert client.get(path, headers=alice).json() == closed
 
 
 @pytest.mark.parametrize(
@@ -442,14 +517,22 @@ def test_an_invalid_account_is_refused(
     ("change", "field"),
     [
         ({"closed_on": None}, "closed_on"),
+        ({"opened_on": None}, "opened_on"),
         ({"label": None}, "label"),
         ({"institution_id": None}, "institution_id"),
         ({"kind": "bank"}, "kind"),
         ({"terms": None}, "terms"),
     ],
-    ids=["reopen", "clear-label", "clear-institution", "change-kind", "clear-terms"],
+    ids=[
+        "reopen",
+        "clear-opening-date",
+        "clear-label",
+        "clear-institution",
+        "change-kind",
+        "clear-terms",
+    ],
 )
-def test_a_change_is_limited_to_label_closing_date_institution_and_terms(
+def test_a_change_is_limited_to_label_dates_institution_and_terms(
     client: TestClient, alice: dict[str, str], change: dict[str, object], field: str
 ) -> None:
     account = created(client.post(ACCOUNTS, json=WALLET, headers=alice))

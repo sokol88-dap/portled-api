@@ -9,6 +9,7 @@ from typing import get_args
 import pytest
 
 from src.common.errors import (
+    ACCOUNT_NOT_OPENED,
     DUPLICATE_LOT,
     LOTS_EXCEED_QUANTITY,
     NOT_POSITIVE,
@@ -33,6 +34,7 @@ from src.ledger.core.commands import (
     Interest,
     ItemisedFee,
     LotPortion,
+    OperationType,
     Release,
     Restrict,
     Sell,
@@ -40,7 +42,12 @@ from src.ledger.core.commands import (
     Transfer,
 )
 from src.ledger.core.movements import Component, LotAllocation, Movement, NewLot, Role
-from src.ledger.core.posting import PLANS, PostingPlan, plan_operation
+from src.ledger.core.posting import (
+    PLANS,
+    PostingPlan,
+    plan_operation,
+    refuse_before_opening,
+)
 
 BROKER_C = new_id()
 BROKER_D = new_id()
@@ -205,6 +212,16 @@ def test_fx_keeps_each_legs_own_account_amount_and_date() -> None:
         Movement(BROKER_C, GEL, Decimal("271.35"), JUNE_5, "fx_credit"),
         Movement(DEPOSIT, USD, Decimal("-0.50"), JUNE_3, "fee"),
     )
+
+
+def test_an_operation_occurs_on_the_date_of_its_earliest_leg() -> None:
+    fx = Fx(
+        debit=FxLeg(DEPOSIT, USD, Decimal("100.00"), JUNE_5),
+        credit=FxLeg(BROKER_C, GEL, Decimal("271.35"), JUNE_3),
+        fees=(ItemisedFee(DEPOSIT, USD, Decimal("0.50"), booked_on=JUNE_11),),
+    )
+
+    assert plan_operation(fx).occurred_on == JUNE_3
 
 
 def buy(fees: tuple[ItemisedFee, ...] = (), settle_on: date | None = None) -> Buy:
@@ -501,6 +518,12 @@ def test_every_command_type_has_a_plan_for_its_own_class() -> None:
     assert planned == {kind: kind for kind in get_args(Command.__value__)}
 
 
+def test_each_command_names_its_own_operation_type() -> None:
+    named = [kind.operation_type for kind in get_args(Command.__value__)]
+
+    assert sorted(named) == sorted(get_args(OperationType.__value__))
+
+
 def test_a_sell_credits_the_proceeds_and_its_fees_on_settlement() -> None:
     sell = replace(
         SELL, settle_on=JUNE_13, fees=(ItemisedFee(DEPOSIT, RUB, Decimal(2)),)
@@ -551,3 +574,117 @@ def test_a_repeated_lot_does_not_hide_an_excess() -> None:
         ("lots.1.lot_id", DUPLICATE_LOT),
         ("lots", LOTS_EXCEED_QUANTITY),
     )
+
+
+JUNE_4 = date(2024, 6, 4)
+
+
+@pytest.mark.parametrize(
+    ("command", "dated_by"),
+    [
+        (CashIn(DEPOSIT, GEL, Decimal(1), JUNE_3), ["booked_on"]),
+        (
+            Transfer(
+                BROKER_C,
+                BROKER_D,
+                SHARE,
+                Decimal(4),
+                JUNE_11,
+                JUNE_13,
+                fees=(
+                    ItemisedFee(BROKER_C, RUB, Decimal(1)),
+                    ItemisedFee(BROKER_C, RUB, Decimal(1), booked_on=JUNE_13),
+                ),
+            ),
+            [
+                "sent_on",
+                "sent_on",
+                "received_on",
+                "received_on",
+                "sent_on",
+                "fees.1.booked_on",
+            ],
+        ),
+        (
+            Transfer(BROKER_C, BROKER_D, SHARE, Decimal(4), JUNE_11, JUNE_11),
+            ["sent_on", "received_on"],
+        ),
+        (
+            Fx(
+                FxLeg(DEPOSIT, USD, Decimal(1), JUNE_3),
+                FxLeg(DEPOSIT, GEL, Decimal(2), JUNE_5),
+                fees=(ItemisedFee(DEPOSIT, USD, Decimal(1)),),
+            ),
+            ["debit.booked_on", "credit.booked_on", "debit.booked_on"],
+        ),
+        (
+            buy((ItemisedFee(DEPOSIT, RUB, Decimal(1)),), settle_on=JUNE_5),
+            ["trade_on", "settle_on", "settle_on"],
+        ),
+        (buy(), ["trade_on", "trade_on"]),
+        (
+            Sell(BROKER_C, SHARE, Decimal(4), DEPOSIT, RUB, Decimal(400), JUNE_11),
+            ["trade_on", "trade_on"],
+        ),
+        (Interest(DEPOSIT, GEL, Decimal(20), JUNE_3), ["booked_on"]),
+        (TaxWithheld(DEPOSIT, GEL, Decimal(2), JUNE_3), ["booked_on"]),
+        (Restrict(BROKER_C, SHARE, Decimal(2), JUNE_13), ["on", "on"]),
+    ],
+    ids=[
+        "cash_in",
+        "transfer",
+        "same_day",
+        "fx",
+        "buy",
+        "buy_unsettled",
+        "sell",
+        "interest",
+        "charge",
+        "restrict",
+    ],
+)
+def test_each_leg_names_the_field_that_dates_it(
+    command: Command, dated_by: list[str]
+) -> None:
+    assert [leg.dated_by for leg in plan_operation(command).movements] == dated_by
+
+
+def test_legs_dated_before_their_account_opens_are_refused_at_their_fields() -> None:
+    transfer = Transfer(
+        BROKER_C,
+        BROKER_D,
+        SHARE,
+        Decimal(4),
+        JUNE_3,
+        JUNE_5,
+        fees=(ItemisedFee(BROKER_C, RUB, Decimal(1)),),
+    )
+
+    with pytest.raises(InvalidFields) as refusal:
+        refuse_before_opening(
+            plan_operation(transfer), {BROKER_C: JUNE_4, BROKER_D: JUNE_11}
+        )
+
+    assert refusal.value.fields == (
+        ("sent_on", ACCOUNT_NOT_OPENED),
+        ("received_on", ACCOUNT_NOT_OPENED),
+    )
+
+
+def test_legs_from_the_opening_day_on_and_at_unknown_openings_pass() -> None:
+    transfer = Transfer(BROKER_C, BROKER_D, SHARE, Decimal(4), JUNE_3, JUNE_5)
+
+    refuse_before_opening(plan_operation(transfer), {BROKER_D: JUNE_5})
+
+
+def test_a_plan_names_the_accounts_its_legs_are_at() -> None:
+    transfer = Transfer(
+        BROKER_C,
+        BROKER_D,
+        SHARE,
+        Decimal(4),
+        JUNE_3,
+        fees=(ItemisedFee(DEPOSIT, RUB, Decimal(1)),),
+    )
+
+    assert plan_operation(transfer).accounts == {BROKER_C, DEPOSIT}

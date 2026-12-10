@@ -57,6 +57,15 @@ The `type` in `POST /operations` selects one of twelve variants ([spec: operatio
 
   Disclosed components aren't legs, so a plan doesn't check them.
 
+### Opening day
+
+A leg at an account is dated on or after the account's `opened_on`, when that day is known. The account held nothing the day before it opened, and a balance counts only the legs after that implicit anchor ([ledger mode](#ledger-mode)), so no balance would ever count an earlier leg.
+- `posting.py::refuse_before_opening` refuses each such leg with `account_not_opened`. It names the field that dates the leg, which the plan records as the leg's `dated_by`: `sent_on` for a transfer's sending leg, `received_on` for its receiving leg, `fees.N.booked_on` for a fee with its own date.
+- A field that dates several legs, such as `sent_on` for a transfer and its fees, is named once.
+- `posting_handler.post_operation` reads the opening days of the plan's accounts under the owner's row policy and runs the check before it writes anything. Another owner's account has no opening day there, so its foreign key refuses it later (`404`).
+- The read locks those accounts `FOR KEY SHARE` until the posting commits, whether their day is known or not. A change of an opening day locks its account `FOR UPDATE`, which conflicts with it, so a posting and that change take turns. The one that waits sees what the other committed: the posting checks the new day, or the change sees the new leg. Postings share the lock, so they don't wait for each other here.
+- A mistaken opening day is corrected with `PATCH /accounts/{id}` ([api.md](api.md#catalog-and-settings)). It can move earlier at any time. It can move later only up to the account's earliest current leg (`legs_before_opening`), so no posted leg ever falls before it (`catalog/core/accounts.py::opening_day_refusal`).
+
 **Itemised fees.** Each entry of `fees[]` has `account_id`, `asset_id`, `quantity` and an optional `booked_on`, the date its statement books it. A fee without one is booked on its row's default date above. The spec preserves each leg's own booking date, fees included ([spec §3](../portfolio-ledger-spec-en.md#3-data-model)).
 
 Every leg records three dates:
@@ -369,7 +378,7 @@ The ledger holds exactly one FX conversion, one internal transfer and 20 GEL of 
 
 | Module | Function | Used by |
 |---|---|---|
-| `ledger/core/posting.py` | `plan_cash_in`, `plan_cash_out`, `plan_transfer`, `plan_fx`, `plan_buy`, `plan_sell`, `plan_interest`, `plan_dividend`, `plan_fee`, `plan_tax_withheld`, `plan_restrict`, `plan_release` | `posting_handler.post_operation` |
+| `ledger/core/posting.py` | `plan_cash_in`, `plan_cash_out`, `plan_transfer`, `plan_fx`, `plan_buy`, `plan_sell`, `plan_interest`, `plan_dividend`, `plan_fee`, `plan_tax_withheld`, `plan_restrict`, `plan_release`, `refuse_before_opening` | `posting_handler.post_operation` |
 | `ledger/core/balances.py` | `select_anchor`, `bucket_anchor`, `balance_as_of`, `end_of_day_balances`, `reconcile_checkpoint`, `snapshot_mode_balance`, `adopt_earlier_opening` | positions, snapshots, import checks, invariants |
 | `ledger/core/lots.py` | `attribute_lots`, `attributable_cost`, `lot_portions_as_of` | posting, `GET /lots` |
 | `ledger/core/invariants.py` | `first_negative_end_of_day`, `anchor_shortfall`, `lot_conflicts` | posting, snapshots, corrections |

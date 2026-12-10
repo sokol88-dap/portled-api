@@ -1,0 +1,122 @@
+"""Ledger use cases, each in the caller's owner transaction.
+
+A command that names another owner's account or asset breaks a composite foreign
+key, as one that names a missing record does, so both are ``NotFound``.
+"""
+
+from datetime import date
+from uuid import UUID
+
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from src.catalog import repository as catalog
+from src.common.errors import (
+    AMBIGUOUS_ASSET,
+    MISSING,
+    UNKNOWN_CURRENCY,
+    InvalidField,
+    NotFound,
+)
+from src.common.ids import OwnerId
+from src.db.errors import (
+    FOREIGN_KEY_VIOLATION,
+    refused_writes,
+    sqlstate,
+    violated_constraint,
+)
+from src.db.uow import UnitOfWork
+from src.ledger import repository, schemas
+from src.ledger.core.commands import Command
+from src.ledger.posting_handler import post_operation
+
+# The references a command sends: each one is the caller's own record or none.
+_SENT_REFERENCES = frozenset(
+    {
+        "fk_movements_owner_id_account_id_accounts",
+        "fk_movements_owner_id_asset_id_assets",
+        "fk_operation_components_owner_id_account_id_accounts",
+        "fk_operation_components_owner_id_asset_id_assets",
+    }
+)
+
+
+async def create_operation(
+    uow: UnitOfWork, owner: OwnerId, request: schemas.OperationRequest
+) -> repository.Operation:
+    async with refused_writes(_refusal), uow.owner_transaction(owner) as session:
+        command = await _command(session, owner, request)
+        operation_id = await post_operation(session, owner, command)
+        return _found(await repository.find_operation(session, operation_id))
+
+
+async def list_operations(
+    uow: UnitOfWork,
+    owner: OwnerId,
+    filters: schemas.OperationFilters,
+    after: tuple[date, UUID] | None,
+) -> list[repository.Operation]:
+    """Up to ``filters.limit + 1`` operations, so the caller can tell if more follow."""
+    async with uow.owner_transaction(owner) as session:
+        return await repository.list_operations(
+            session,
+            account_id=filters.account_id,
+            asset_id=filters.asset_id,
+            lot_id=filters.lot_id,
+            operation_type=filters.type,
+            from_date=filters.from_date,
+            to_date=filters.to_date,
+            after=after,
+            limit=filters.limit,
+        )
+
+
+async def get_operation(
+    uow: UnitOfWork, owner: OwnerId, operation_id: UUID
+) -> repository.Operation:
+    async with uow.owner_transaction(owner) as session:
+        return _found(await repository.find_operation(session, operation_id))
+
+
+async def _command(
+    session: AsyncSession, owner: OwnerId, request: schemas.OperationRequest
+) -> Command:
+    if isinstance(request, schemas.CashInRequest | schemas.CashOutRequest):
+        return request.command(await _cash_asset(session, owner, request))
+    return request.command()
+
+
+async def _cash_asset(
+    session: AsyncSession, owner: OwnerId, request: schemas.CashRequest
+) -> UUID:
+    """The asset sent, or the owner's fiat asset of the currency sent instead.
+
+    A currency the owner hasn't used yet gets its fiat asset now.
+    """
+    match request.asset_id, request.currency:
+        case UUID() as asset_id, None:
+            return asset_id
+        case None, str() as currency:
+            fiat = await catalog.ensure_fiat_assets(session, owner, [currency])
+            if currency not in fiat:
+                raise InvalidField("currency", UNKNOWN_CURRENCY)
+            return fiat[currency]
+        case None, None:
+            raise InvalidField("asset_id", MISSING)
+        case _:
+            raise InvalidField("asset_id", AMBIGUOUS_ASSET)
+
+
+def _found(operation: repository.Operation | None) -> repository.Operation:
+    if operation is None:
+        raise NotFound()
+    return operation
+
+
+def _refusal(error: IntegrityError) -> Exception | None:
+    if (
+        sqlstate(error) == FOREIGN_KEY_VIOLATION
+        and violated_constraint(error) in _SENT_REFERENCES
+    ):
+        return NotFound()
+    return None
