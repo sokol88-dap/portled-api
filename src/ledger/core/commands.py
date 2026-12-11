@@ -23,19 +23,21 @@ type OperationType = Literal[
 
 
 @dataclass(frozen=True, slots=True)
+class LotPortion:
+    lot_id: UUID
+    quantity: Decimal
+
+
+@dataclass(frozen=True, slots=True)
 class ItemisedFee:
-    """No ``booked_on``: the fee is booked on its operation's default date."""
+    """No ``booked_on``: the fee is booked on its operation's default date.
+    ``lots`` names the lots a fee in a security or a coin is paid from."""
 
     account_id: UUID
     asset_id: UUID
     quantity: Decimal
     booked_on: date | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class LotPortion:
-    lot_id: UUID
-    quantity: Decimal
+    lots: tuple[LotPortion, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

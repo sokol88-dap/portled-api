@@ -34,12 +34,15 @@ ERROR_STATUSES = {
     "GET /api/v1/operations": AUTHENTICATED,
     "GET /api/v1/operations/{operation_id}": ABOUT_A_RECORD,
     "GET /api/v1/positions": AUTHENTICATED,
+    "GET /api/v1/lots": AUTHENTICATED,
 }
 OPERATION_TYPES = {
     "cash_in",
     "cash_out",
     "transfer",
     "fx",
+    "buy",
+    "sell",
     "interest",
     "dividend",
     "fee",
@@ -153,6 +156,7 @@ def test_each_conflict_lists_only_the_reasons_its_route_gives(
     assert "insufficient_quantity" not in conflicts["POST /api/v1/assets"]
     assert "idempotency_key_reused" in conflicts["POST /api/v1/operations"]
     assert "insufficient_quantity" in conflicts["POST /api/v1/operations"]
+    assert "lot_not_available" in conflicts["POST /api/v1/operations"]
     assert "asset_identifier_exists" not in conflicts["POST /api/v1/operations"]
 
 
@@ -171,3 +175,13 @@ def test_a_shortfall_names_its_bucket_from_the_leg_buckets(client: TestClient) -
     bucket = schemas["Shortfall"]["properties"]["bucket"]
     assert bucket == schemas["Leg"]["properties"]["bucket"]
     assert schemas["Bucket"]["enum"] == ["available", "blocked", "in_transit"]
+
+
+def test_a_legs_lots_may_be_absent_from_a_reply_replayed_from_before_lots(
+    client: TestClient,
+) -> None:
+    """An Idempotency-Key replays the reply it stored, which may predate lots."""
+    leg = client.get("/openapi.json").json()["components"]["schemas"]["Leg"]
+
+    assert {"lots", "lot_status"}.isdisjoint(leg["required"])
+    assert "components" in leg["required"]

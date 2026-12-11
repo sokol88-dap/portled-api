@@ -20,6 +20,8 @@ from src.common.errors import (
     IDEMPOTENCY_KEY_REUSED,
     INSUFFICIENT_QUANTITY,
     INTERNAL_SERVER_ERROR,
+    LOT_ALLOCATION_CONFLICT,
+    LOT_NOT_AVAILABLE,
     OWNER_OVERRIDE_FORBIDDEN,
     VALIDATION_ERROR,
     AssetIdentifierExists,
@@ -27,7 +29,11 @@ from src.common.errors import (
     InvalidFields,
     NotFound,
 )
-from src.ledger.core.invariants import InsufficientQuantity
+from src.ledger.core.invariants import (
+    InsufficientQuantity,
+    LotAllocationConflict,
+    LotNotAvailable,
+)
 from src.ledger.core.movements import Bucket
 
 logger = logging.getLogger(__name__)
@@ -60,6 +66,7 @@ class ErrorDetail(BaseModel):
     fields: list[FieldError]
     asset_id: UUID | None = None
     shortfall: Shortfall | None = None
+    operation_ids: list[UUID] | None = None
 
 
 class ErrorEnvelope(BaseModel):
@@ -74,6 +81,7 @@ def envelope(
     fields: Sequence[FieldError] = (),
     asset_id: UUID | None = None,
     shortfall: Shortfall | None = None,
+    operation_ids: Sequence[UUID] | None = None,
 ) -> dict[str, object]:
     detail = ErrorDetail(
         reason=reason,
@@ -81,6 +89,7 @@ def envelope(
         fields=list(fields),
         asset_id=asset_id,
         shortfall=shortfall,
+        operation_ids=None if operation_ids is None else list(operation_ids),
     )
     return ErrorEnvelope(error=detail).model_dump(mode="json", exclude_none=True)
 
@@ -152,6 +161,29 @@ async def idempotency_key_reused(
     return JSONResponse(
         envelope(
             IDEMPOTENCY_KEY_REUSED, "This Idempotency-Key was sent with another body."
+        ),
+        status_code=HTTPStatus.CONFLICT,
+    )
+
+
+async def lot_not_available(_request: Request, _error: LotNotAvailable) -> JSONResponse:
+    return JSONResponse(
+        envelope(
+            LOT_NOT_AVAILABLE,
+            "A lot allocation would draw more than the lot's portion at that holder.",
+        ),
+        status_code=HTTPStatus.CONFLICT,
+    )
+
+
+async def lot_allocation_conflict(
+    _request: Request, error: LotAllocationConflict
+) -> JSONResponse:
+    return JSONResponse(
+        envelope(
+            LOT_ALLOCATION_CONFLICT,
+            "The change would break the lot allocations of later operations.",
+            operation_ids=error.operation_ids,
         ),
         status_code=HTTPStatus.CONFLICT,
     )

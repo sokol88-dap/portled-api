@@ -9,6 +9,8 @@ from src.common.errors import (
     ASSET_IDENTIFIER_EXISTS,
     IDEMPOTENCY_KEY_REUSED,
     INSUFFICIENT_QUANTITY,
+    LOT_ALLOCATION_CONFLICT,
+    LOT_NOT_AVAILABLE,
 )
 
 ACCESS_TOKEN: dict[str, object] = {"security": [{"oidc": []}, {"bearerToken": []}]}
@@ -47,6 +49,14 @@ _CONFLICT_DESCRIPTIONS = {
         "insufficient_quantity: the change would leave a balance below zero at the"
         " end of a day. shortfall names the holder, asset, bucket, day and missing"
         " quantity."
+    ),
+    LOT_NOT_AVAILABLE: (
+        "lot_not_available: a lot allocation would draw more than the lot's portion"
+        " at that holder."
+    ),
+    LOT_ALLOCATION_CONFLICT: (
+        "lot_allocation_conflict: the change would break the lot allocations of"
+        " later operations. operation_ids lists them."
     ),
 }
 _ERROR_ENVELOPE_REF = {"$ref": f"#/components/schemas/{ErrorEnvelope.__name__}"}

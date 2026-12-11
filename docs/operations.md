@@ -363,7 +363,7 @@ The API logs why it refuses a token, as `auth.token_rejected` with a `reason`, n
 1. Back up the database and the originals volume (see below).
 2. Compare your `.env` with the new `.env.example`, and add each variable it gains, keeping your existing passwords. A required variable that is missing stops every Compose command, `migrate` included. Remove variables it no longer lists.
 3. Pull or build the new image.
-4. If one of the new revisions needs the old API stopped, stop it: `docker compose stop api`. Revision 0009 does ([Upgrading to assets](#upgrading-to-assets)). An upgrade across revision 0006 follows [Upgrading to Keycloak](#upgrading-to-keycloak) instead of these steps. An old API left running answers `/health/ready` with `503` once `migrate` moves the database past the head it ships with, until step 6 replaces it.
+4. If one of the new revisions needs the old API stopped, stop it: `docker compose stop api`. Revisions 0009 and 0013 do ([Upgrading to assets](#upgrading-to-assets), [Upgrading to lots](#upgrading-to-lots)). An upgrade across revision 0006 follows [Upgrading to Keycloak](#upgrading-to-keycloak) instead of these steps. An old API left running answers `/health/ready` with `503` once `migrate` moves the database past the head it ships with, until step 6 replaces it.
 5. Run `docker compose run --rm migrate`. Alembic applies only the new revisions, as `portled_migrator`.
 6. Run `docker compose up -d api worker`. It starts the new API, and replaces a running one. Readiness returns `503` until the schema matches the head shipped with the image, so an API on a new image never serves against an old schema.
 
@@ -386,6 +386,12 @@ While the API still runs the old version, have each owner correct such an accoun
 Revision 0009 adds assets. It gives each owner the fiat asset of every currency its accounts hold, with the currency's ISO name, as opening such an account now does ([api.md](api.md#assets)).
 
 An upgrade that applies it stops the old API before `migrate` runs, at step 4 of [the usual steps](#upgrading-an-existing-database). The old API opens accounts without fiat assets, so an account it opened after the migration would hold a currency that no asset stands for.
+
+### Upgrading to lots
+
+Revision 0013 marks `unresolved` each leg that took non-fiat units out of an account before lots existed, and each of a transfer's legs that carried them on, as posting such a leg now does ([accounting.md](accounting.md#lots-and-cost-lineage)). `GET /lots` then reports those units as `unresolved_attribution`, not `no_lot`. It also checks that `lot_status` holds no other value, and indexes `lot_allocations` by movement and by lot.
+
+An upgrade that applies it stops the old API before `migrate` runs, at step 4 of [the usual steps](#upgrading-an-existing-database). The old API names no lot and marks no leg, so a draw it posted after the migration would look like units that came with no lot.
 
 ### Upgrading to Keycloak
 

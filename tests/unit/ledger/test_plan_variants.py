@@ -11,9 +11,11 @@ import pytest
 from src.common.errors import (
     ACCOUNT_NOT_OPENED,
     DUPLICATE_LOT,
+    FIAT_ASSET,
     LOTS_EXCEED_QUANTITY,
     NOT_POSITIVE,
     RECEIVED_BEFORE_SENT,
+    SAME_ACCOUNT,
     SCALE_EXCEEDED,
     SETTLED_BEFORE_TRADED,
     InvalidFields,
@@ -47,6 +49,7 @@ from src.ledger.core.posting import (
     PostingPlan,
     plan_operation,
     refuse_before_opening,
+    refuse_fiat_trade,
 )
 
 BROKER_C = new_id()
@@ -144,6 +147,24 @@ def test_a_transfer_received_before_it_was_sent_is_refused() -> None:
         plan_operation(transfer)
 
     assert refusal.value.fields == (("received_on", RECEIVED_BEFORE_SENT),)
+
+
+def test_a_transfer_to_its_own_account_is_refused() -> None:
+    """Its receipt would cover its own draw, even of a lot the account never held."""
+    transfer = Transfer(
+        from_account_id=BROKER_C,
+        to_account_id=BROKER_C,
+        asset_id=SHARE,
+        quantity=Decimal(4),
+        sent_on=JUNE_11,
+        received_on=JUNE_11,
+        lots=(LotPortion(LOT, Decimal(4)),),
+    )
+
+    with pytest.raises(InvalidFields) as refusal:
+        plan_operation(transfer)
+
+    assert refusal.value.fields == (("to_account_id", SAME_ACCOUNT),)
 
 
 @pytest.mark.parametrize(
@@ -254,6 +275,33 @@ def test_a_buy_opens_a_lot_and_pays_on_settlement() -> None:
         Movement(DEPOSIT, RUB, Decimal(-1000), JUNE_5, "payment"),
         Movement(DEPOSIT, RUB, Decimal("-1.5"), JUNE_5, "fee"),
     )
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        buy(),
+        Sell(
+            custody_account_id=BROKER_C,
+            asset_id=SHARE,
+            units=Decimal(4),
+            cash_account_id=DEPOSIT,
+            cash_asset_id=RUB,
+            proceeds=Decimal(520),
+            trade_on=JUNE_11,
+        ),
+    ],
+    ids=["buy", "sell"],
+)
+def test_a_trade_of_cash_is_refused(command: Buy | Sell) -> None:
+    """Cash is in no lot: an exchange of currencies is an ``fx``."""
+    plan = plan_operation(command)
+
+    with pytest.raises(InvalidFields) as refusal:
+        refuse_fiat_trade(plan, fiat={SHARE})
+
+    assert refusal.value.fields == (("asset_id", FIAT_ASSET),)
+    refuse_fiat_trade(plan, fiat={RUB})
 
 
 def test_a_buy_settled_before_its_trade_date_is_refused() -> None:
@@ -688,3 +736,35 @@ def test_a_plan_names_the_accounts_its_legs_are_at() -> None:
     )
 
     assert plan_operation(transfer).accounts == {BROKER_C, DEPOSIT}
+
+
+def fee_in_shares(*lots: LotPortion) -> Sell:
+    """SELL, with a fee of 2 shares at custody naming ``lots``."""
+    return replace(SELL, fees=(ItemisedFee(BROKER_C, SHARE, Decimal(2), lots=lots),))
+
+
+def test_a_fee_carries_the_lots_its_command_names() -> None:
+    fee_leg = plan_operation(fee_in_shares(LotPortion(LOT, Decimal(2)))).movements[-1]
+
+    assert fee_leg.lots == (LotAllocation(LOT, Decimal(-2), basis="explicit"),)
+
+
+@pytest.mark.parametrize(
+    ("lots", "refused"),
+    [
+        ((LotPortion(LOT, Decimal(3)),), ("fees.0.lots", LOTS_EXCEED_QUANTITY)),
+        ((LotPortion(LOT, Decimal(0)),), ("fees.0.lots.0.quantity", NOT_POSITIVE)),
+        (
+            (LotPortion(LOT, Decimal(1)), LotPortion(LOT, Decimal(1))),
+            ("fees.0.lots.1.lot_id", DUPLICATE_LOT),
+        ),
+    ],
+    ids=["more-than-the-fee", "not-positive", "named-twice"],
+)
+def test_a_fees_lots_are_refused_at_its_own_fields(
+    lots: tuple[LotPortion, ...], refused: tuple[str, str]
+) -> None:
+    with pytest.raises(InvalidFields) as refusal:
+        plan_operation(fee_in_shares(*lots))
+
+    assert refusal.value.fields == (refused,)

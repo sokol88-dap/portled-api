@@ -11,6 +11,7 @@ from pydantic import (
     BaseModel,
     BeforeValidator,
     ConfigDict,
+    Field,
     PlainSerializer,
     PlainValidator,
     StringConstraints,
@@ -128,3 +129,15 @@ class AccountHolder(BaseModel):
 
     kind: Literal["account"] = "account"
     account_id: UUID
+
+
+class TransitHolder(BaseModel):
+    """The transfer's own holder of the units it has sent and not yet delivered."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    kind: Literal["transit"] = "transit"
+    operation_id: UUID
+
+
+Holder = Annotated[AccountHolder | TransitHolder, Field(discriminator="kind")]

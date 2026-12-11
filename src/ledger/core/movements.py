@@ -32,6 +32,14 @@ type Role = Literal[
 
 
 type ComponentKind = Literal["gross", "withholding", "fee"]
+type LotBasis = Literal["explicit", "single_candidate", "import"]
+# Some of the units a leg moves have no lot named: a correction that names their
+# lots resolves them (docs/accounting.md#lots-and-cost-lineage).
+type LotStatus = Literal["unresolved"]
+
+# Legs that move units between the buckets of one holder take nothing out of it,
+# and change nothing a lot accounts for.
+BETWEEN_BUCKETS: frozenset[Role] = frozenset({"restrict", "release"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,7 +69,7 @@ class LotAllocation:
 
     lot: UUID | NewLot
     quantity: Decimal
-    basis: Literal["explicit", "single_candidate", "import"]
+    basis: LotBasis
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,4 +85,5 @@ class Movement:
     bucket: Bucket = "available"
     lots: tuple[LotAllocation, ...] = ()
     components: tuple[Component, ...] = ()
+    lot_status: LotStatus | None = None
     dated_by: str = field(default="", compare=False)

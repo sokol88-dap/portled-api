@@ -14,6 +14,8 @@ IDENTITY_PROVIDER_UNAVAILABLE: Final = "identity_provider_unavailable"
 ASSET_IDENTIFIER_EXISTS: Final = "asset_identifier_exists"
 IDEMPOTENCY_KEY_REUSED: Final = "idempotency_key_reused"
 INSUFFICIENT_QUANTITY: Final = "insufficient_quantity"
+LOT_NOT_AVAILABLE: Final = "lot_not_available"
+LOT_ALLOCATION_CONFLICT: Final = "lot_allocation_conflict"
 
 MISSING: Final = "missing"
 EXTRA_FORBIDDEN: Final = "extra_forbidden"
@@ -38,6 +40,8 @@ INVALID_VARIANT: Final = "invalid_variant"
 AMBIGUOUS_ASSET: Final = "ambiguous_asset"
 ACCOUNT_NOT_OPENED: Final = "account_not_opened"
 LEGS_BEFORE_OPENING: Final = "legs_before_opening"
+SAME_ACCOUNT: Final = "same_account"
+FIAT_ASSET: Final = "fiat_asset"
 
 
 class NotFound(Exception):

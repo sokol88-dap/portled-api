@@ -5,8 +5,16 @@ refuses a command it can't post, naming every field at fault at once. Signs flip
 with ``copy_negate``, which is exact in any context.
 """
 
-from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass
+from collections.abc import (
+    Callable,
+    Collection,
+    Hashable,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
+from dataclasses import dataclass, replace
 from datetime import date
 from decimal import Decimal, localcontext
 from uuid import UUID
@@ -15,11 +23,14 @@ from src.common.decimals import LEDGER_CONTEXT, is_storable
 from src.common.errors import (
     ACCOUNT_NOT_OPENED,
     DUPLICATE_LOT,
+    FIAT_ASSET,
     LOTS_EXCEED_QUANTITY,
     NOT_POSITIVE,
     RECEIVED_BEFORE_SENT,
+    SAME_ACCOUNT,
     SCALE_EXCEEDED,
     SETTLED_BEFORE_TRADED,
+    InvalidField,
     InvalidFields,
 )
 from src.ledger.core.commands import (
@@ -41,7 +52,9 @@ from src.ledger.core.commands import (
     TaxWithheld,
     Transfer,
 )
+from src.ledger.core.lots import Attribution, HeldLeg, attribute_lots
 from src.ledger.core.movements import (
+    BETWEEN_BUCKETS,
     Bucket,
     Component,
     ComponentKind,
@@ -54,12 +67,75 @@ from src.ledger.core.movements import (
 # A field at fault, as ``(dotted path, reason)``.
 type Refusal = tuple[str, str]
 
+# A transfer's units go on to the receiver on these legs, through transit or not.
+_CARRYING_ON: frozenset[Role] = frozenset({"transit_in", "transit_out", "transfer_in"})
+# The legs of a trade's units: cash is never traded, it is exchanged.
+_TRADED: frozenset[Role] = frozenset({"purchase", "sale"})
+
+
+@dataclass(frozen=True, slots=True)
+class LotDraw:
+    """Units a leg takes out of an account on ``on``, the lots its command names
+    for them, and the positions of the legs that carry them
+    (docs/accounting.md#lots-and-cost-lineage)."""
+
+    account_id: UUID
+    asset_id: UUID
+    quantity: Decimal
+    on: date
+    lots: tuple[LotPortion, ...]
+    legs: tuple[int, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class OpenedLot:
+    """A lot a plan opens, named before it is written, in its leg's asset."""
+
+    id: UUID
+    asset_id: UUID
+    lot: NewLot
+
 
 @dataclass(frozen=True, slots=True)
 class PostingPlan:
     """The legs in order, ``leg_no`` being position + 1."""
 
     movements: tuple[Movement, ...]
+
+    @property
+    def draws(self) -> tuple[LotDraw, ...]:
+        """The units its legs take out of accounts, each drawing on the lots there.
+
+        A move between buckets takes nothing out. A transfer's sending leg draws
+        for its later legs too, which carry the same units on to the receiver.
+        """
+        return tuple(
+            LotDraw(
+                leg.holder,
+                leg.asset_id,
+                leg.quantity.copy_negate(),
+                leg.effective_on,
+                tuple(
+                    LotPortion(allocation.lot, allocation.quantity.copy_negate())
+                    for allocation in leg.lots
+                    if isinstance(allocation.lot, UUID)
+                ),
+                (index, *self._carrying_on(leg)),
+            )
+            for index, leg in enumerate(self.movements)
+            if leg.holder != "transit"
+            and leg.quantity < 0
+            and leg.role not in BETWEEN_BUCKETS
+        )
+
+    def _carrying_on(self, leg: Movement) -> tuple[int, ...]:
+        if leg.role != "transfer_out":
+            return ()
+        return tuple(
+            index
+            for index, later in enumerate(self.movements)
+            if later.role in _CARRYING_ON
+        )
 
     @property
     def occurred_on(self) -> date:
@@ -109,8 +185,10 @@ def plan_cash_out(command: CashOut) -> PostingPlan:
 
 
 def plan_transfer(command: Transfer) -> PostingPlan:
+    """Refused to its own account: its receipt would cover its own draw there."""
     _refuse(
         _not_positive(("quantity", command.quantity)),
+        _same_account(command),
         _fee_refusals(command.fees),
         _out_of_order(
             "received_on", command.sent_on, command.received_on, RECEIVED_BEFORE_SENT
@@ -278,6 +356,96 @@ def plan_operation(command: Command) -> PostingPlan:
     return PLANS[type(command)](command)
 
 
+def name_new_lots(
+    plan: PostingPlan, lot_ids: Iterator[UUID]
+) -> tuple[PostingPlan, tuple[OpenedLot, ...]]:
+    """The plan with each lot it opens named from ``lot_ids``, and those lots.
+
+    Named before its draws are attributed, so a draw can take units of a lot the
+    plan itself opens, such as a buy's fee paid in the units bought.
+    """
+    opened: dict[NewLot, OpenedLot] = {}
+    legs: list[Movement] = []
+    for leg in plan.movements:
+        lots: list[LotAllocation] = []
+        for allocation in leg.lots:
+            if isinstance(allocation.lot, NewLot):
+                if allocation.lot not in opened:
+                    opened[allocation.lot] = OpenedLot(
+                        next(lot_ids), leg.asset_id, allocation.lot
+                    )
+                lots.append(replace(allocation, lot=opened[allocation.lot].id))
+            else:
+                lots.append(allocation)
+        legs.append(replace(leg, lots=tuple(lots)))
+    return replace(plan, movements=tuple(legs)), tuple(opened.values())
+
+
+def named_lot(lot: UUID | NewLot) -> UUID:
+    """The ID of a lot a leg carries, which ``name_new_lots`` gives a new one."""
+    if isinstance(lot, NewLot):
+        raise TypeError(
+            "A lot a plan opens is named (name_new_lots) before its legs are"
+            " attributed or written."
+        )
+    return lot
+
+
+def attribute_draws[H: Hashable](
+    plan: PostingPlan,
+    held: Mapping[LotDraw, Sequence[HeldLeg[H]]],
+    unmeasured: Collection[UUID] = (),
+) -> PostingPlan:
+    """The plan with the lots each draw in ``held`` comes from, on its legs.
+
+    ``held`` maps a draw to its source's legs up to the end of its day, before the
+    plan. The draws are attributed by day, then in leg order. The plan's own legs
+    there up to a draw's day count too: what its earlier draws took, and what it
+    brings in, such as a buy's new lot. The lots named
+    come first, then the single candidate. Units no lot accounts for leave the
+    draw's legs ``unresolved``. A draw from an ``unmeasured`` account, whose legs
+    never say what it holds, takes only the lots named. A draw left out of
+    ``held``, such as one of cash, keeps its legs as they are.
+    """
+    legs = list(plan.movements)
+    # By day, so a fee booked before its transfer draws first; then in leg order.
+    draws = sorted(
+        (draw for draw in plan.draws if draw in held),
+        key=lambda draw: (draw.on, draw.legs[0]),
+    )
+    pending = {index for draw in draws for index in draw.legs}
+    for draw in draws:
+        pending.difference_update(draw.legs)
+        source: list[HeldLeg[UUID]] = []
+        if draw.account_id not in unmeasured:
+            before = [
+                HeldLeg(
+                    draw.account_id,
+                    leg.quantity,
+                    leg.effective_on,
+                    leg.lots,
+                    leg.lot_status,
+                    leg.measured,
+                )
+                for leg in held[draw]
+            ]
+            source = [*before, *_own_legs(legs, draw, pending)]
+        attribution = attribute_lots(draw.quantity, draw.lots, source, on=draw.on)
+        for index in draw.legs:
+            legs[index] = _attributed(legs[index], attribution)
+    return replace(plan, movements=tuple(legs))
+
+
+def refuse_fiat_trade(plan: PostingPlan, fiat: Collection[UUID]) -> None:
+    """Refuse a buy or sell of cash: cash is in no lot.
+
+    ``fiat`` holds the plan's assets that are fiat. An exchange of currencies is
+    an ``fx``.
+    """
+    if any(leg.role in _TRADED and leg.asset_id in fiat for leg in plan.movements):
+        raise InvalidField("asset_id", FIAT_ASSET)
+
+
 def refuse_before_opening(plan: PostingPlan, opened_on: Mapping[UUID, date]) -> None:
     """Refuse a leg dated before its account opened, at the field that dates it.
 
@@ -356,6 +524,42 @@ def _transfer_legs(command: Transfer) -> tuple[Movement, ...]:
             lots=lots_in,
             dated_by="received_on",
         ),
+    )
+
+
+def _own_legs(
+    legs: Sequence[Movement], draw: LotDraw, pending: Collection[int]
+) -> list[HeldLeg[UUID]]:
+    """The plan's legs at the draw's source, but its own and those still to draw."""
+    return [
+        HeldLeg(
+            draw.account_id,
+            leg.quantity,
+            leg.effective_on,
+            tuple(
+                LotPortion(named_lot(allocation.lot), allocation.quantity)
+                for allocation in leg.lots
+            ),
+            leg.lot_status,
+        )
+        for index, leg in enumerate(legs)
+        if index not in pending
+        and index not in draw.legs
+        and leg.holder == draw.account_id
+        and leg.asset_id == draw.asset_id
+        and leg.role not in BETWEEN_BUCKETS
+    ]
+
+
+def _attributed(leg: Movement, attribution: Attribution) -> Movement:
+    """``leg`` carrying the attributed lots, signed like it."""
+    return replace(
+        leg,
+        lots=tuple(
+            replace(lot, quantity=lot.quantity.copy_sign(leg.quantity))
+            for lot in attribution.lots
+        ),
+        lot_status="unresolved" if attribution.unattributed else None,
     )
 
 
@@ -446,6 +650,7 @@ def _fee_legs(
             fee.quantity.copy_negate(),
             fee.booked_on or default_on,
             "fee",
+            lots=_lots_out(fee.lots),
             dated_by=default_by if fee.booked_on is None else f"fees.{index}.booked_on",
         )
         for index, fee in enumerate(fees)
@@ -493,14 +698,30 @@ def _not_positive(*amounts: tuple[str, Decimal]) -> list[Refusal]:
 
 
 def _fee_refusals(fees: tuple[ItemisedFee, ...]) -> list[Refusal]:
-    return _not_positive(
-        *((f"fees.{index}.quantity", fee.quantity) for index, fee in enumerate(fees))
-    )
+    return [
+        *_not_positive(
+            *(
+                (f"fees.{index}.quantity", fee.quantity)
+                for index, fee in enumerate(fees)
+            )
+        ),
+        *(
+            refusal
+            for index, fee in enumerate(fees)
+            for refusal in _lot_refusals(fee.lots, fee.quantity, f"fees.{index}.lots")
+        ),
+    ]
 
 
 def _unstorable(path: str, derived: Decimal | None) -> list[Refusal]:
     """A total the plan derives can need more digits than any input it adds up."""
     return [] if derived is None or is_storable(derived) else [(path, SCALE_EXCEEDED)]
+
+
+def _same_account(command: Transfer) -> list[Refusal]:
+    if command.from_account_id == command.to_account_id:
+        return [("to_account_id", SAME_ACCOUNT)]
+    return []
 
 
 def _out_of_order(
@@ -509,33 +730,36 @@ def _out_of_order(
     return [(path, reason)] if later is not None and later < earlier else []
 
 
-def _lot_refusals(portions: tuple[LotPortion, ...], moved: Decimal) -> list[Refusal]:
-    """``lots[]`` may leave units unattributed (docs/accounting.md#lots-and-cost-lineage).
+def _lot_refusals(
+    portions: tuple[LotPortion, ...], moved: Decimal, path: str = "lots"
+) -> list[Refusal]:
+    """``lots[]`` at ``path`` may leave units unattributed
+    (docs/accounting.md#lots-and-cost-lineage).
 
     The total is compared only when every quantity is positive: a negative portion
     would let it fit, and a negative ``moved`` is refused at its own field.
     """
     nonpositive = _not_positive(
         *(
-            (f"lots.{index}.quantity", portion.quantity)
+            (f"{path}.{index}.quantity", portion.quantity)
             for index, portion in enumerate(portions)
         )
     )
-    refused = [*nonpositive, *_repeated_lots(portions)]
+    refused = [*nonpositive, *_repeated_lots(portions, path)]
     if nonpositive or moved <= 0:
         return refused
     with localcontext(LEDGER_CONTEXT):
         named = sum((portion.quantity for portion in portions), Decimal(0))
     if named > moved:
-        refused.append(("lots", LOTS_EXCEED_QUANTITY))
+        refused.append((path, LOTS_EXCEED_QUANTITY))
     return refused
 
 
-def _repeated_lots(portions: tuple[LotPortion, ...]) -> list[Refusal]:
+def _repeated_lots(portions: tuple[LotPortion, ...], path: str) -> list[Refusal]:
     seen: set[UUID] = set()
     refused: list[Refusal] = []
     for index, portion in enumerate(portions):
         if portion.lot_id in seen:
-            refused.append((f"lots.{index}.lot_id", DUPLICATE_LOT))
+            refused.append((f"{path}.{index}.lot_id", DUPLICATE_LOT))
         seen.add(portion.lot_id)
     return refused
