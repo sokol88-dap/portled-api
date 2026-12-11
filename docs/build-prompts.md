@@ -516,6 +516,7 @@ Focus:
 - The original revision, with its reason, source and evidence, stays visible in GET /operations/{id}.
 - Corrections support Idempotency-Key through the same mechanism as step 2.5.
 - Complete a pending transfer with a correction that adds received_on.
+- A correction re-checks the later lot bounds and single_candidate draws it touches, with lot_overdrafts and unsettled_inferences, as a posting does since step 2.6.
 - Write the correction part of test_a10_corrections_recovery.py.
 
 Plan first: before writing code, show me your plan (files, tables, functions, tests) and wait for my OK.

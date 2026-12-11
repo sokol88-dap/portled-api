@@ -368,7 +368,7 @@ See [accounting.md](accounting.md#operation-variants).
   - `snapshot_mode_balance`
   - `adopt_earlier_opening`
 - `ledger/core/lots.py`: `attribute_lots` and `attributable_cost`.
-- `ledger/core/invariants.py`: `first_negative_end_of_day` and `lot_conflicts`.
+- `ledger/core/invariants.py`: `first_negative_end_of_day` and `lot_conflicts`. Step 2.6 replaced `lot_conflicts` with `lot_overdrafts` and `unsettled_inferences`.
 - `ledger/core/corrections.py`: `earliest_changed_date`.
 
 **Files.** `ledger/core/*`
@@ -472,6 +472,7 @@ See [accounting.md](accounting.md#concurrency-and-locking).
 - `409` is returned for a stale revision, or when the correction contradicts lots or balances.
 - `GET /operations/{id}` shows the revisions.
 - A pending transfer is completed by a correction that adds `received_on` ([accounting.md](accounting.md#transfers-and-transit)).
+- A correction re-checks the later lot bounds and `single_candidate` draws it touches, as a posting does since step 2.6 (`lot_overdrafts`, `unsettled_inferences`, [accounting.md](accounting.md#invariants)).
 
 **Files.** `ledger/core/corrections.py`, `ledger/posting_handler.py::correct_operation`
 

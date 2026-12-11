@@ -28,7 +28,7 @@ from src.db.errors import (
 )
 from src.db.uow import UnitOfWork
 from src.ledger import idempotency, repository, schemas
-from src.ledger.core.commands import Command
+from src.ledger.core.commands import Command, FiatAsset
 from src.ledger.idempotency import KeyedRequest, Reply
 from src.ledger.posting_handler import post_operation
 
@@ -42,6 +42,10 @@ _SENT_REFERENCES = frozenset(
         "fk_movements_owner_id_asset_id_assets",
         "fk_operation_components_owner_id_account_id_accounts",
         "fk_operation_components_owner_id_asset_id_assets",
+        # A buy writes the lot it opens before its legs.
+        "fk_lots_owner_id_asset_id_assets",
+        # A lot of another asset is as unknown here as a missing one.
+        "fk_lot_allocations_owner_id_lot_id_asset_id_lots",
     }
 )
 
@@ -109,30 +113,47 @@ async def get_operation(
 async def _command(
     session: AsyncSession, owner: OwnerId, request: schemas.OperationRequest
 ) -> Command:
-    if isinstance(request, schemas.CashInRequest | schemas.CashOutRequest):
-        return request.command(await _cash_asset(session, owner, request))
-    return request.command()
+    match request:
+        case schemas.CashInRequest() | schemas.CashOutRequest():
+            return request.command(await _cash_asset(session, owner, request))
+        case schemas.BuyRequest():
+            currency = request.trade_currency
+            fiat = await _fiat_asset(session, owner, currency, "trade_currency")
+            return request.command(FiatAsset(fiat, currency))
+        case schemas.SellRequest():
+            return request.command(
+                await _fiat_asset(session, owner, request.currency, "currency")
+            )
+        case _:
+            return request.command()
 
 
 async def _cash_asset(
     session: AsyncSession, owner: OwnerId, request: schemas.CashRequest
 ) -> UUID:
-    """The asset sent, or the owner's fiat asset of the currency sent instead.
-
-    A currency the owner hasn't used yet gets its fiat asset now.
-    """
+    """The asset sent, or the owner's fiat asset of the currency sent instead."""
     match request.asset_id, request.currency:
         case UUID() as asset_id, None:
             return asset_id
         case None, str() as currency:
-            fiat = await catalog.ensure_fiat_assets(session, owner, [currency])
-            if currency not in fiat:
-                raise InvalidField("currency", UNKNOWN_CURRENCY)
-            return fiat[currency]
+            return await _fiat_asset(session, owner, currency, "currency")
         case None, None:
             raise InvalidField("asset_id", MISSING)
         case _:
             raise InvalidField("asset_id", AMBIGUOUS_ASSET)
+
+
+async def _fiat_asset(
+    session: AsyncSession, owner: OwnerId, currency: str, path: str
+) -> UUID:
+    """The owner's fiat asset of ``currency``, sent at ``path``.
+
+    A currency the owner hasn't used yet gets its fiat asset now.
+    """
+    fiat = await catalog.ensure_fiat_assets(session, owner, [currency])
+    if currency not in fiat:
+        raise InvalidField(path, UNKNOWN_CURRENCY)
+    return fiat[currency]
 
 
 def _found(operation: repository.Operation | None) -> repository.Operation:

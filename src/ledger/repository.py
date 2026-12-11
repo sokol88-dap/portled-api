@@ -5,6 +5,8 @@ from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from datetime import date, timedelta
 from decimal import Decimal
+from itertools import groupby
+from operator import attrgetter
 from typing import Any, Literal
 from uuid import UUID
 
@@ -13,21 +15,33 @@ from sqlalchemy import (
     Date,
     Row,
     Select,
+    Uuid,
     case,
     func,
     insert,
     literal,
     select,
     tuple_,
+    union_all,
 )
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.catalog.tables import accounts, assets
 from src.common.ids import OwnerId, new_id
+from src.ledger.core.commands import LotPortion
 from src.ledger.core.invariants import DailyNet
-from src.ledger.core.movements import Component, Movement
+from src.ledger.core.lots import HeldLeg, measures_holdings
+from src.ledger.core.movements import (
+    BETWEEN_BUCKETS,
+    Component,
+    LotBasis,
+    LotStatus,
+    Movement,
+)
+from src.ledger.core.posting import OpenedLot, named_lot
 from src.ledger.tables import (
     lot_allocations,
+    lots,
     movements,
     operation_components,
     operation_revisions,
@@ -49,16 +63,44 @@ class TransitHolder:
     kind: Literal["transit"] = "transit"
 
 
+type StoredHolder = AccountHolder | TransitHolder
+
+
+@dataclass(frozen=True, slots=True)
+class LegLot:
+    """A portion of a lot that a leg carries, signed like the leg."""
+
+    lot_id: UUID
+    quantity: Decimal
+    basis: LotBasis
+
+
 @dataclass(frozen=True, slots=True)
 class PostedLeg:
     leg_no: int
-    holder: AccountHolder | TransitHolder
+    holder: StoredHolder
     asset_id: UUID
     bucket: str
     quantity: Decimal
     effective_on: date
     role: str
     components: tuple[Component, ...]
+    lots: tuple[LegLot, ...]
+    lot_status: LotStatus | None
+
+
+@dataclass(frozen=True, slots=True)
+class Lot:
+    """A lot a buy opened. It is never split (ADR-0007)."""
+
+    id: UUID
+    origin_operation_id: UUID
+    acquired_on: date
+    original_quantity: Decimal
+    cost_amount: Decimal | None
+    cost_currency: str | None
+    fee_amount: Decimal | None
+    cost_status: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,6 +152,7 @@ _LEGS = select(
     movements.c.quantity,
     movements.c.effective_on,
     movements.c.role,
+    movements.c.lot_status,
 ).where(movements.c.is_current)
 
 
@@ -154,8 +197,22 @@ async def insert_movements(
     revision_id: UUID,
     legs: Sequence[Movement],
 ) -> None:
-    """Each leg, numbered in order, and the components it nets, linked to it."""
+    """Each leg, numbered in order, with its lot allocations and the components it
+    nets. Every lot a leg carries is named, and written (``insert_lots``)."""
     leg_ids = [new_id() for _ in legs]
+    allocations = [
+        {
+            "owner_id": owner,
+            "id": new_id(),
+            "movement_id": leg_id,
+            "lot_id": named_lot(allocation.lot),
+            "asset_id": leg.asset_id,
+            "quantity": allocation.quantity,
+            "basis": allocation.basis,
+        }
+        for leg_id, leg in zip(leg_ids, legs, strict=True)
+        for allocation in leg.lots
+    ]
     await session.execute(
         insert(movements),
         [
@@ -173,10 +230,13 @@ async def insert_movements(
                 "effective_on": leg.effective_on,
                 "role": leg.role,
                 "is_current": True,
+                "lot_status": leg.lot_status,
             }
             for leg_no, (leg_id, leg) in enumerate(zip(leg_ids, legs, strict=True), 1)
         ],
     )
+    if allocations:
+        await session.execute(insert(lot_allocations), allocations)
     components = [
         {
             "owner_id": owner,
@@ -193,6 +253,33 @@ async def insert_movements(
     ]
     if components:
         await session.execute(insert(operation_components), components)
+
+
+async def insert_lots(
+    session: AsyncSession,
+    owner: OwnerId,
+    operation_id: UUID,
+    opened: Sequence[OpenedLot],
+) -> None:
+    """Each lot the operation opens, with the operation as its origin."""
+    await session.execute(
+        insert(lots),
+        [
+            {
+                "owner_id": owner,
+                "id": opened_lot.id,
+                "asset_id": opened_lot.asset_id,
+                "origin_operation_id": operation_id,
+                "acquired_on": opened_lot.lot.acquired_on,
+                "original_quantity": opened_lot.lot.original_quantity,
+                "cost_amount": opened_lot.lot.cost_amount,
+                "cost_currency": opened_lot.lot.cost_currency,
+                "fee_amount": opened_lot.lot.fee_amount,
+                "cost_status": "known",
+            }
+            for opened_lot in opened
+        ],
+    )
 
 
 async def posting_accounts(
@@ -365,6 +452,170 @@ async def account_movements(
     return [AccountMovement(*row) for row in rows]
 
 
+async def lot_legs(
+    session: AsyncSession, asset_id: UUID, account_id: UUID, *, through: date
+) -> list[HeldLeg[UUID]]:
+    """The asset's current legs at the account up to the end of ``through``, each
+    with its operation and the lot portions it carries.
+
+    A snapshot-mode account's legs are unmeasured: its balance comes from its
+    observations, never from its legs (``measures_holdings``). A move between
+    buckets changes nothing a lot accounts for, so it is left out.
+    """
+    rows = (
+        await session.execute(
+            select(
+                movements.c.id,
+                movements.c.operation_id,
+                movements.c.quantity,
+                movements.c.effective_on,
+                movements.c.lot_status,
+                accounts.c.tracking_mode,
+                lot_allocations.c.lot_id,
+                lot_allocations.c.quantity.label("allocated"),
+                lot_allocations.c.basis,
+            )
+            .join_from(
+                movements,
+                lot_allocations,
+                lot_allocations.c.movement_id == movements.c.id,
+                isouter=True,
+            )
+            .join_from(movements, accounts, movements.c.account_id == accounts.c.id)
+            .where(
+                movements.c.is_current,
+                movements.c.asset_id == asset_id,
+                movements.c.account_id == account_id,
+                movements.c.effective_on <= through,
+                movements.c.role.not_in(BETWEEN_BUCKETS),
+            )
+            .order_by(movements.c.id, lot_allocations.c.id)
+        )
+    ).all()
+    held: list[HeldLeg[UUID]] = []
+    for _, grouped in groupby(rows, attrgetter("id")):
+        allocations = list(grouped)
+        leg = allocations[0]
+        lotted = [row for row in allocations if row.lot_id is not None]
+        held.append(
+            HeldLeg(
+                account_id,
+                leg.quantity,
+                leg.effective_on,
+                tuple(LotPortion(row.lot_id, row.allocated) for row in lotted),
+                leg.lot_status,
+                measures_holdings(leg.tracking_mode),
+                operation_id=leg.operation_id,
+                inferred=any(row.basis == "single_candidate" for row in lotted),
+            )
+        )
+    return held
+
+
+async def lot_holdings(
+    session: AsyncSession,
+    asset_id: UUID,
+    *,
+    through: date,
+    account_id: UUID | None = None,
+) -> list[HeldLeg[StoredHolder]]:
+    """The asset's current legs up to the end of ``through``, summed per holder,
+    lot status and tracking mode, with the lot portions they carry summed per lot.
+
+    Summed in the query, so a long history comes back as a few rows; the sums give
+    the same portions as the legs would (``lot_portions_as_of``). With
+    ``account_id``, only that account's. Moves between buckets are left out.
+    """
+    query = (
+        select(
+            movements.c.id,
+            movements.c.account_id,
+            case((movements.c.account_id.is_(None), movements.c.operation_id)).label(
+                "transfer_id"
+            ),
+            movements.c.quantity,
+            movements.c.lot_status,
+            accounts.c.tracking_mode,
+        )
+        .join_from(
+            movements, accounts, movements.c.account_id == accounts.c.id, isouter=True
+        )
+        .where(
+            movements.c.is_current,
+            movements.c.asset_id == asset_id,
+            movements.c.effective_on <= through,
+            movements.c.role.not_in(BETWEEN_BUCKETS),
+        )
+    )
+    if account_id is not None:
+        query = query.where(movements.c.account_id == account_id)
+    legs = query.cte("legs")
+    holding = (
+        legs.c.account_id,
+        legs.c.transfer_id,
+        legs.c.lot_status,
+        legs.c.tracking_mode,
+    )
+    # One statement, so the totals and the lots' portions see one snapshot: a
+    # posting committed between two statements would pair old with new.
+    rows = (
+        await session.execute(
+            union_all(
+                select(
+                    *holding,
+                    literal(None, Uuid).label("lot_id"),
+                    func.sum(legs.c.quantity).label("quantity"),
+                ).group_by(*holding),
+                select(
+                    *holding,
+                    lot_allocations.c.lot_id,
+                    func.sum(lot_allocations.c.quantity),
+                )
+                .join_from(
+                    legs, lot_allocations, lot_allocations.c.movement_id == legs.c.id
+                )
+                .group_by(*holding, lot_allocations.c.lot_id),
+            )
+        )
+    ).all()
+    totals = [row for row in rows if row.lot_id is None]
+    portions: defaultdict[tuple[Any, ...], list[LotPortion]] = defaultdict(list)
+    for row in rows:
+        if row.lot_id is not None:
+            portions[tuple(row[:4])].append(LotPortion(row.lot_id, row.quantity))
+    return [
+        HeldLeg(
+            AccountHolder(row.account_id)
+            if row.account_id is not None
+            else TransitHolder(row.transfer_id),
+            row.quantity,
+            through,
+            tuple(portions[tuple(row[:4])]),
+            row.lot_status,
+            measures_holdings(row.tracking_mode),
+        )
+        for row in totals
+    ]
+
+
+async def find_lots(
+    session: AsyncSession, lot_ids: Collection[UUID]
+) -> dict[UUID, Lot]:
+    rows = await session.execute(
+        select(
+            lots.c.id,
+            lots.c.origin_operation_id,
+            lots.c.acquired_on,
+            lots.c.original_quantity,
+            lots.c.cost_amount,
+            lots.c.cost_currency,
+            lots.c.fee_amount,
+            lots.c.cost_status,
+        ).where(lots.c.id.in_(lot_ids))
+    )
+    return {row.id: Lot(*row) for row in rows}
+
+
 async def _operations(
     session: AsyncSession, query: Select[*tuple[Any, ...]]
 ) -> list[Operation]:
@@ -379,11 +630,13 @@ async def _operations(
             ).order_by(movements.c.operation_id, movements.c.leg_no)
         )
     ).all()
-    components = await _components(session, [leg.id for leg in legs])
+    leg_ids = [leg.id for leg in legs]
+    components = await _components(session, leg_ids)
+    carried = await _leg_lots(session, leg_ids)
     legs_by_operation: defaultdict[UUID, list[PostedLeg]] = defaultdict(list)
     for leg in legs:
         legs_by_operation[leg.operation_id].append(
-            _leg(leg, components.get(leg.id, ()))
+            _leg(leg, components.get(leg.id, ()), carried.get(leg.id, ()))
         )
     return [
         Operation(
@@ -423,19 +676,49 @@ async def _components(
     return {leg_id: tuple(parts) for leg_id, parts in netted.items()}
 
 
-def _leg(row: Row[*tuple[Any, ...]], components: tuple[Component, ...]) -> PostedLeg:
-    holder = (
-        TransitHolder(row.operation_id)
-        if row.account_id is None
-        else AccountHolder(row.account_id)
-    )
+async def _leg_lots(
+    session: AsyncSession, leg_ids: Sequence[UUID]
+) -> dict[UUID, tuple[LegLot, ...]]:
+    """The lot portions each leg carries, in the order they were written."""
+    rows = (
+        await session.execute(
+            select(
+                lot_allocations.c.movement_id,
+                lot_allocations.c.lot_id,
+                lot_allocations.c.quantity,
+                lot_allocations.c.basis,
+            )
+            .where(lot_allocations.c.movement_id.in_(leg_ids))
+            .order_by(lot_allocations.c.movement_id, lot_allocations.c.id)
+        )
+    ).all()
+    return {
+        leg_id: tuple(LegLot(row.lot_id, row.quantity, row.basis) for row in carried)
+        for leg_id, carried in groupby(rows, attrgetter("movement_id"))
+    }
+
+
+def _holder(row: Row[*tuple[Any, ...]]) -> StoredHolder:
+    """A leg with no account is held by its own transfer's transit holder."""
+    if row.account_id is None:
+        return TransitHolder(row.operation_id)
+    return AccountHolder(row.account_id)
+
+
+def _leg(
+    row: Row[*tuple[Any, ...]],
+    components: tuple[Component, ...],
+    carried: tuple[LegLot, ...],
+) -> PostedLeg:
     return PostedLeg(
         leg_no=row.leg_no,
-        holder=holder,
+        holder=_holder(row),
         asset_id=row.asset_id,
         bucket=row.bucket,
         quantity=row.quantity,
         effective_on=row.effective_on,
         role=row.role,
         components=components,
+        lots=carried,
+        lot_status=row.lot_status,
     )

@@ -5,14 +5,20 @@ so the checks look only at each day's closing value.
 """
 
 from collections import defaultdict
-from collections.abc import Iterable
-from dataclasses import dataclass
+from collections.abc import Hashable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
 from datetime import date
-from decimal import Decimal
+from decimal import Decimal, localcontext
+from itertools import groupby
 from operator import attrgetter, itemgetter
 from uuid import UUID
 
-from src.common.errors import INSUFFICIENT_QUANTITY
+from src.common.decimals import LEDGER_CONTEXT
+from src.common.errors import (
+    INSUFFICIENT_QUANTITY,
+    LOT_ALLOCATION_CONFLICT,
+    LOT_NOT_AVAILABLE,
+)
 from src.ledger.core.balances import (
     Anchor,
     BucketedQuantity,
@@ -20,6 +26,7 @@ from src.ledger.core.balances import (
     bucket_anchor,
     end_of_day_balances,
 )
+from src.ledger.core.lots import HeldLeg, LotSource
 from src.ledger.core.movements import Bucket, Holder, Movement
 
 
@@ -29,34 +36,6 @@ class Shortfall:
 
     on: date
     quantity: Decimal
-
-
-@dataclass(frozen=True, slots=True)
-class PostedAllocation:
-    """A current movement's lot allocation, with the movement's operation and date.
-
-    ``holder_id`` is the movement's account, or for a transit holder its transfer.
-    """
-
-    operation_id: UUID
-    holder_id: UUID
-    lot_id: UUID
-    quantity: Decimal
-    effective_on: date
-
-
-@dataclass(frozen=True, slots=True)
-class LotConflict:
-    """A lot's portion at one holder that ends ``on`` below zero.
-
-    ``operation_ids`` are the operations drawing on that portion that day.
-    """
-
-    lot_id: UUID
-    holder_id: UUID
-    on: date
-    shortfall: Decimal
-    operation_ids: tuple[UUID, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,6 +53,31 @@ class InsufficientQuantity(Exception):
     def __init__(self, shortfall: HoldingShortfall) -> None:
         super().__init__(INSUFFICIENT_QUANTITY)
         self.shortfall = shortfall
+
+
+class LotNotAvailable(Exception):
+    """A lot allocation draws more than the lot's portion at its holder."""
+
+    def __init__(self) -> None:
+        super().__init__(LOT_NOT_AVAILABLE)
+
+
+class LotAllocationConflict(Exception):
+    """A change would break lot allocations later operations made."""
+
+    def __init__(self, operation_ids: tuple[UUID, ...]) -> None:
+        super().__init__(LOT_ALLOCATION_CONFLICT)
+        self.operation_ids = operation_ids
+
+
+@dataclass(frozen=True, slots=True)
+class LotOverdraft:
+    """A lot drawn on ``on`` beyond what its holder could still hold of it, by
+    the operations drawing on it that day."""
+
+    lot_id: UUID
+    on: date
+    operation_ids: tuple[UUID, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -194,35 +198,146 @@ def anchor_shortfall(anchor: Anchor | None) -> Shortfall | None:
     return Shortfall(anchor.on, anchor.quantity.copy_negate())
 
 
-def lot_conflicts(
-    allocations: Iterable[PostedAllocation], checked_from: date
-) -> tuple[LotConflict, ...]:
-    """The days from ``checked_from`` that a draw leaves a lot's portion below 0.
+@dataclass(slots=True)
+class _SharedCap:
+    """What the ``lots`` together may still hold at their holder."""
 
-    One conflict per lot, holder and day. A day the portion stays below zero with no
-    draw adds nothing: the conflict began on an earlier day, one that had a draw.
+    lots: frozenset[UUID]
+    room: Decimal
+
+
+@dataclass(slots=True)
+class SharedCaps:
+    """The caps on what sets of a holder's lots may still hold together.
+
+    A cap is added at the end of a day units left the holder with no lot named,
+    if its lots' bounds then add up to more than it holds: the units that left may
+    have been any of theirs. Named allocations afterwards keep each cap up to date,
+    so a later day needs no cap of its own unless units leave unnamed again.
     """
-    portions: defaultdict[tuple[UUID, UUID], list[PostedAllocation]] = defaultdict(list)
-    for allocation in allocations:
-        portions[allocation.lot_id, allocation.holder_id].append(allocation)
-    conflicts: list[LotConflict] = []
-    for (lot_id, holder_id), posted in portions.items():
-        # A portion has no anchor: it is the sum of every allocation to date.
-        for day, portion in end_of_day_balances(None, posted):
-            drawing = _drawing_on(day, posted)
-            if day >= checked_from and portion < 0 and drawing:
-                conflicts.append(
-                    LotConflict(lot_id, holder_id, day, portion.copy_negate(), drawing)
+
+    caps: list[_SharedCap] = field(default_factory=list[_SharedCap])
+
+    def __len__(self) -> int:
+        return len(self.caps)
+
+    def allocate(self, lot_id: UUID, quantity: Decimal) -> None:
+        with localcontext(LEDGER_CONTEXT):
+            for cap in self.caps:
+                if lot_id in cap.lots:
+                    cap.room += quantity
+
+    def short(self, lot_id: UUID) -> bool:
+        """Whether a cap the lot is in has been drawn below zero."""
+        return any(cap.room < 0 for cap in self.caps if lot_id in cap.lots)
+
+    def close_day(
+        self, bounds: Mapping[UUID, Decimal], holding: Decimal, *, drew_unnamed: bool
+    ) -> None:
+        if not drew_unnamed:
+            return
+        held = {lot_id: bound for lot_id, bound in bounds.items() if bound > 0}
+        ceiling = max(holding, Decimal(0))
+        with localcontext(LEDGER_CONTEXT):
+            if sum(held.values(), Decimal(0)) > ceiling:
+                self.caps.append(_SharedCap(frozenset(held), ceiling))
+
+
+def lot_overdrafts[H: Hashable](
+    legs: Sequence[HeldLeg[H]], checked_from: date
+) -> tuple[LotOverdraft, ...]:
+    """The days from ``checked_from`` that a draw takes more of a lot than its
+    holder could still hold of it.
+
+    ``legs`` are one holder's legs of one asset. A lot's bound is its allocations to
+    date. Where the holder's legs say what it holds, its lots are also capped
+    together after units leave it with no lot named (``SharedCaps``). It returns at
+    once when nothing is drawn from ``checked_from`` on, since then nothing can be
+    overdrawn.
+    """
+    if not any(
+        portion.quantity < 0 and leg.effective_on >= checked_from
+        for leg in legs
+        for portion in leg.lots
+    ):
+        return ()
+    measured = all(leg.measured for leg in legs)
+    bounds: dict[UUID, Decimal] = {}
+    caps = SharedCaps()
+    holding = Decimal(0)
+    overdrafts: list[LotOverdraft] = []
+    with localcontext(LEDGER_CONTEXT):
+        for day, on_day in groupby(sorted(legs, key=_held_on), key=_held_on):
+            drawing: defaultdict[UUID, dict[UUID, None]] = defaultdict(dict)
+            drew_unnamed = False
+            for leg in on_day:
+                holding += leg.quantity
+                allocated = Decimal(0)
+                for portion in leg.lots:
+                    bounds[portion.lot_id] = (
+                        bounds.get(portion.lot_id, Decimal(0)) + portion.quantity
+                    )
+                    caps.allocate(portion.lot_id, portion.quantity)
+                    allocated += portion.quantity
+                    if portion.quantity < 0 and leg.operation_id is not None:
+                        drawing[portion.lot_id][leg.operation_id] = None
+                drew_unnamed = drew_unnamed or leg.quantity < allocated
+            if day >= checked_from:
+                overdrafts.extend(
+                    LotOverdraft(lot_id, day, tuple(operations))
+                    for lot_id, operations in drawing.items()
+                    if bounds[lot_id] < 0 or caps.short(lot_id)
                 )
-    return tuple(conflicts)
+            if measured:
+                caps.close_day(bounds, holding, drew_unnamed=drew_unnamed)
+    return tuple(overdrafts)
 
 
-def _drawing_on(day: date, posted: list[PostedAllocation]) -> tuple[UUID, ...]:
-    """The operations drawing on the portion that day, each named once."""
-    return tuple(
-        dict.fromkeys(
-            allocation.operation_id
-            for allocation in posted
-            if allocation.effective_on == day and allocation.quantity < 0
-        )
-    )
+def unsettled_inferences[H: Hashable](
+    legs: Sequence[HeldLeg[H]], checked_from: date, posting: UUID
+) -> tuple[UUID, ...]:
+    """The operations whose single-candidate draw, from ``checked_from`` on, the
+    history no longer bears out: their lot is no longer the only one it could be.
+
+    ``legs`` are one holder's legs of one asset, ``posting``'s included. A day's
+    single-candidate draws are checked together, each one's lot set aside, since
+    one can't vouch for another: both may have taken either lot. ``posting``'s own
+    draws are among them, but only other operations are named.
+    """
+    if not any(
+        leg.inferred and leg.quantity < 0 and leg.effective_on >= checked_from
+        for leg in legs
+    ):
+        return ()
+    source = LotSource()
+    unsettled: dict[UUID, None] = {}
+    for day, on_day in groupby(sorted(legs, key=_held_on), key=_held_on):
+        day_legs = list(on_day)
+        inferred = [leg for leg in day_legs if leg.inferred and leg.quantity < 0]
+        if inferred and day >= checked_from:
+            set_aside = {id(leg) for leg in inferred}
+            before = source.copy()
+            for leg in day_legs:
+                if id(leg) not in set_aside:
+                    before.add(leg)
+            with localcontext(LEDGER_CONTEXT):
+                drawn = sum((leg.quantity for leg in inferred), Decimal(0))
+            lot_id = before.single_candidate(drawn.copy_negate())
+            if lot_id is None or any(
+                portion.lot_id != lot_id for leg in inferred for portion in leg.lots
+            ):
+                unsettled.update(
+                    dict.fromkeys(
+                        leg.operation_id
+                        for leg in inferred
+                        if leg.operation_id is not None and leg.operation_id != posting
+                    )
+                )
+        for leg in day_legs:
+            source.add(leg)
+        source.close_day()
+    return tuple(unsettled)
+
+
+def _held_on[H: Hashable](leg: HeldLeg[H]) -> date:
+    return leg.effective_on

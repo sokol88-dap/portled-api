@@ -9,13 +9,22 @@ from uuid import UUID
 import pytest
 from sqlalchemy import func, insert, select
 
+from src.catalog.repository import ensure_fiat_assets
 from src.catalog.tables import accounts, assets
 from src.common.errors import InvalidFields
 from src.common.ids import OwnerId, new_id
 from src.db.uow import UnitOfWork
 from src.ledger import repository
-from src.ledger.core.commands import CashIn, ItemisedFee, Transfer
+from src.ledger.core.commands import (
+    Buy,
+    CashIn,
+    FiatAsset,
+    ItemisedFee,
+    Restrict,
+    Transfer,
+)
 from src.ledger.core.invariants import DailyNet
+from src.ledger.core.posting import plan_operation
 from src.ledger.posting_handler import post_operation
 from src.ledger.tables import operation_revisions, operations
 
@@ -153,6 +162,7 @@ async def test_the_first_revision_keeps_the_command_as_its_payload(
                     "asset_id": str(alice.coin),
                     "quantity": "0.005",
                     "booked_on": None,
+                    "lots": [],
                 }
             ],
         },
@@ -204,3 +214,56 @@ async def test_a_holdings_legs_are_read_as_daily_nets_with_its_history_folded(
         DailyNet("available", date(2026, 11, 5), Decimal(12)),
         DailyNet("available", date(2026, 11, 6), Decimal(48)),
     ]
+
+
+async def test_legs_carrying_a_lot_not_yet_named_are_never_written(
+    api_uow: UnitOfWork, alice: Wallets
+) -> None:
+    """``name_new_lots`` gives a buy's lot its ID before its legs are written."""
+    buy = Buy(
+        custody_account_id=alice.wallet_a,
+        asset_id=alice.coin,
+        units=Decimal(1),
+        cash_account_id=alice.wallet_a,
+        trade_currency=FiatAsset(new_id(), "USD"),
+        trade_amount=Decimal(10),
+        trade_on=SENT_ON,
+    )
+
+    with pytest.raises(TypeError, match="named"):
+        async with api_uow.owner_transaction(alice.owner) as session:
+            await repository.insert_movements(
+                session, alice.owner, new_id(), new_id(), plan_operation(buy).movements
+            )
+
+
+async def test_a_restriction_at_the_source_leaves_its_only_lot_the_candidate(
+    api_uow: UnitOfWork, alice: Wallets
+) -> None:
+    """A move between buckets takes no units out, so they stay the lot's."""
+    async with api_uow.owner_transaction(alice.owner) as session:
+        usd = (await ensure_fiat_assets(session, alice.owner, ["USD"]))["USD"]
+        for command in (
+            CashIn(alice.wallet_a, usd, Decimal(100), SENT_ON),
+            Buy(
+                alice.wallet_a,
+                alice.coin,
+                Decimal(10),
+                alice.wallet_a,
+                FiatAsset(usd, "USD"),
+                Decimal(100),
+                SENT_ON,
+            ),
+            Restrict(alice.wallet_a, alice.coin, Decimal(2), SENT_ON),
+        ):
+            await post_operation(session, alice.owner, command)
+        transfer = Transfer(
+            alice.wallet_a, alice.wallet_b, alice.coin, Decimal(4), SENT_ON, SENT_ON
+        )
+        sent = await post_operation(session, alice.owner, transfer)
+        posted = await repository.find_operation(session, sent)
+
+    assert posted is not None
+    assert [
+        (lot.basis, leg.lot_status) for leg in posted.movements for lot in leg.lots
+    ] == [("single_candidate", None), ("single_candidate", None)]

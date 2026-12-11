@@ -1,17 +1,27 @@
 """The caller's holdings (docs/api.md#ledger-and-portfolio)."""
 
 from http import HTTPStatus
+from operator import attrgetter
 from typing import Annotated
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query
+from pydantic import TypeAdapter
 
 from src.api.openapi import ACCESS_TOKEN, error_responses
+from src.api.pagination import CursorPagination, Page
 from src.api.schemas import AccountHolder
 from src.auth.dependencies import CurrentUserDependency
 from src.auth.identity import CurrentUser
 from src.db.uow import UnitOfWork
 from src.portfolio import service
-from src.portfolio.schemas import Position, PositionQuery, Positions
+from src.portfolio.schemas import (
+    LotHolding,
+    LotQuery,
+    Position,
+    PositionQuery,
+    Positions,
+)
 
 _AUTHENTICATED = error_responses(
     HTTPStatus.UNAUTHORIZED, HTTPStatus.FORBIDDEN, HTTPStatus.SERVICE_UNAVAILABLE
@@ -21,6 +31,7 @@ _AUTHENTICATED = error_responses(
 def portfolio_router(current_user: CurrentUserDependency, uow: UnitOfWork) -> APIRouter:
     router = APIRouter(prefix="/api/v1", tags=["portfolio"])
     caller = Depends(current_user)
+    pagination = CursorPagination(TypeAdapter(tuple[UUID, UUID]))
 
     @router.get("/positions", openapi_extra=ACCESS_TOKEN, responses=_AUTHENTICATED)
     async def list_positions(
@@ -41,6 +52,21 @@ def portfolio_router(current_user: CurrentUserDependency, uow: UnitOfWork) -> AP
                 )
                 for position in found
             ],
+        )
+
+    @router.get("/lots", openapi_extra=ACCESS_TOKEN, responses=_AUTHENTICATED)
+    async def list_lots(
+        user: Annotated[CurrentUser, caller], query: Annotated[LotQuery, Query()]
+    ) -> Page[LotHolding]:
+        """The asset's units at each holder at the end of ``as_of``: each lot's
+        portion, then the units no lot accounts for, by reason. By holder, then
+        lot; a transit holder's place is its transfer's ID."""
+        after = None if query.cursor is None else pagination.decode(query.cursor)
+        found = await service.lots(uow, user.owner_id, query, after)
+        page = pagination.page(found, query.limit, attrgetter("place"))
+        return Page(
+            items=[LotHolding.model_validate(item) for item in page.items],
+            next_cursor=page.next_cursor,
         )
 
     return router

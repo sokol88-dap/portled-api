@@ -2,7 +2,6 @@
 
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
-from uuid import UUID
 
 import pytest
 from hypothesis import given
@@ -15,13 +14,10 @@ from src.ledger.core.invariants import (
     Holding,
     HoldingShortfall,
     InsufficientQuantity,
-    LotConflict,
-    PostedAllocation,
     Shortfall,
     anchor_shortfall,
     first_negative_end_of_day,
     is_checked,
-    lot_conflicts,
     refuse_shortfall,
 )
 from src.ledger.core.movements import Bucket, Movement
@@ -311,93 +307,3 @@ def test_the_order_of_movements_never_changes_the_result(data: st.DataObject) ->
     assert first_negative_end_of_day(anchor, shuffled, checked_from) == (
         first_negative_end_of_day(anchor, movements, checked_from)
     )
-
-
-# A02's lot L1 (docs/accounting.md#a02--broker-b--broker-c--broker-d). A transit
-# holder is identified by its transfer.
-L1 = new_id()
-BUY, T1, T2 = new_id(), new_id(), new_id()
-BROKER_B, BROKER_C, BROKER_D = new_id(), new_id(), new_id()
-
-
-def posted(operation: UUID, holder: UUID, quantity: int, on: date) -> PostedAllocation:
-    return PostedAllocation(operation, holder, L1, Decimal(quantity), on)
-
-
-BOUGHT = [posted(BUY, BROKER_B, 10, june(3))]
-T1_ALLOCATIONS = [
-    posted(T1, BROKER_B, -10, june(5)),
-    posted(T1, T1, 10, june(5)),
-    posted(T1, T1, -10, june(10)),
-    posted(T1, BROKER_C, 10, june(10)),
-]
-T2_ALLOCATIONS = [
-    posted(T2, BROKER_C, -4, june(11)),
-    posted(T2, T2, 4, june(11)),
-    posted(T2, T2, -4, june(13)),
-    posted(T2, BROKER_D, 4, june(13)),
-]
-
-
-def test_a02_every_portion_of_l1_stays_covered() -> None:
-    allocations = [*BOUGHT, *T1_ALLOCATIONS, *T2_ALLOCATIONS]
-
-    assert lot_conflicts(allocations, checked_from=june(3)) == ()
-
-
-def test_voiding_the_transfer_to_broker_c_leaves_t2_without_units() -> None:
-    allocations = [*BOUGHT, *T2_ALLOCATIONS]
-
-    conflicts = lot_conflicts(allocations, checked_from=june(5))
-
-    assert conflicts == (
-        LotConflict(
-            L1, BROKER_C, on=june(11), shortfall=Decimal(4), operation_ids=(T2,)
-        ),
-    )
-
-
-def test_a_receipt_later_the_same_day_covers_a_draw() -> None:
-    allocations = [
-        posted(T2, BROKER_C, -4, june(10)),
-        posted(T1, BROKER_C, 10, june(10)),
-    ]
-
-    assert lot_conflicts(allocations, checked_from=june(10)) == ()
-
-
-def test_a_day_without_a_draw_adds_no_conflict() -> None:
-    allocations = [
-        *BOUGHT,
-        posted(T2, BROKER_C, -6, june(11)),
-        posted(T1, BROKER_C, 2, june(12)),
-    ]
-
-    conflicts = lot_conflicts(allocations, checked_from=june(3))
-
-    assert conflicts == (
-        LotConflict(
-            L1, BROKER_C, on=june(11), shortfall=Decimal(6), operation_ids=(T2,)
-        ),
-    )
-
-
-def test_an_operation_drawing_twice_in_a_day_is_named_once() -> None:
-    allocations = [
-        posted(T2, BROKER_C, -1, june(11)),
-        posted(T2, BROKER_C, -2, june(11)),
-    ]
-
-    conflicts = lot_conflicts(allocations, checked_from=june(11))
-
-    assert conflicts == (
-        LotConflict(
-            L1, BROKER_C, on=june(11), shortfall=Decimal(3), operation_ids=(T2,)
-        ),
-    )
-
-
-def test_lot_conflicts_before_the_checked_date_are_not_reported() -> None:
-    allocations = [*BOUGHT, *T2_ALLOCATIONS]
-
-    assert lot_conflicts(allocations, checked_from=june(12)) == ()

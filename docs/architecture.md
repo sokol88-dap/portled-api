@@ -165,9 +165,11 @@ The spec asks reviewers to trace a transfer from its HTTP handler to its journal
    - any fee legs
    - the lot allocations
 4. `ledger/locking.py::lock_for_posting` locks the accounts the plan's legs are at, sorted by ID, `FOR NO KEY UPDATE` ([lock order](accounting.md#concurrency-and-locking)).
-5. `ledger/repository.py::insert_operation` and `insert_movements` write `operations`, `operation_revisions`, `movements` and `lot_allocations`.
-6. `ledger/core/invariants.py::refuse_shortfall` checks every affected (holder, asset, bucket) series for a day the transfer leaves below zero and lower than it was. A violation returns `409 insufficient_quantity`.
-7. The test is `tests/acceptance/test_a02_securities_transit_lots.py`, with unit coverage in `tests/unit/ledger/test_plan_transfer.py`.
+5. For each draw of the plan in an asset that isn't fiat, here the units and any fee in them, `ledger/repository.py::lot_legs` reads the source's legs up to the draw's day, and `ledger/core/posting.py::attribute_draws` puts the lots they come from on the legs that carry them ([attribution](accounting.md#lots-and-cost-lineage)).
+6. `ledger/repository.py::insert_operation` and `insert_movements` write `operations`, `operation_revisions`, `movements` and `lot_allocations`.
+7. `ledger/core/invariants.py::refuse_shortfall` checks every affected (holder, asset, bucket) series for a day the transfer leaves below zero and lower than it was. A violation returns `409 insufficient_quantity`.
+8. At each account and asset the transfer has a leg at, `ledger/repository.py::lot_legs` reads the legs again, now with the transfer's own. `invariants.py::lot_overdrafts` checks that no draw takes more of a lot than the account could still hold of it, and `unsettled_inferences` that each later single-candidate draw still has only one lot it could be. The transfer's own draw beyond its lot returns `409 lot_not_available`. A later operation's draw it would break returns `409 lot_allocation_conflict`, naming that operation ([invariants](accounting.md#invariants)).
+9. The test is `tests/acceptance/test_a02_securities_transit_lots.py`, with unit coverage in `tests/unit/ledger/test_plan_variants.py` and `tests/unit/ledger/test_plan_attribution.py`.
 
 ## Extension points
 

@@ -21,10 +21,10 @@ This document adds the conventions and design decisions behind the [HTTP API con
 ### Pagination
 
 - These lists are paginated: operations, lots, import items, and the import list.
-- Each one has a deterministic order with an ID tie-breaker. For example, operations are ordered by `(occurred_on, id)`.
+- Each one has a deterministic order with an ID tie-breaker. For example, operations are ordered by `(occurred_on, id)`, and lots by holder, then lot ([lots](#ledger-and-portfolio)).
 - Parameters: `limit` (default 50, maximum 200) and `cursor`. The cursor is an opaque base64url value that encodes the last sort key. A cursor that isn't written exactly as the API writes one gets `422`, with the field reason `invalid_cursor`: not base64url without padding, or not the compact JSON of a sort key. A cursor isn't signed, so a client can still write a valid one of its own. That only moves where its own list starts.
 - The response has the shape `{"items": [...], "next_cursor": "…" | null}`. The last page has `next_cursor: null`.
-- `api/pagination.py` provides `Page[T]`, the `Limit` parameter and `CursorPagination`. A repository fetches one row more than `limit` after the cursor's key. `CursorPagination.page` keeps `limit` rows, and the extra row, if there is one, means there is a next page.
+- `api/pagination.py` provides `Page[T]`, the `Limit` parameter and `CursorPagination`. A repository fetches one row more than `limit` after the cursor's key. `CursorPagination.page` keeps `limit` rows, and the extra row, if there is one, means there is a next page. Lot holdings are derived from the legs, so `portfolio/service.py::lots` derives them all, keeps the `limit + 1` after the cursor's key, and only then reads their lots.
 
 ### Idempotency
 
@@ -61,6 +61,7 @@ Every error uses the same envelope. FastAPI's default `422` body is replaced wit
 - A service raises `NotFound`, `InvalidFields` (or `InvalidField` for one field) or `AssetIdentifierExists` from `common/errors.py`. The app answers `NotFound` with `404 not_found`, the same answer as an unknown route, `InvalidFields` with `422 validation_error`, naming each field and its reason, and `AssetIdentifierExists` with `409 asset_identifier_exists`. `InvalidFields` is for a value whose answer depends on what the database holds, such as a country code that `ref_countries` doesn't hold, or a change that the stored record rules out. The ledger core raises it too, for a rule on a command that every entry point shares, such as `received_before_sent` ([accounting.md](accounting.md#operation-variants)).
 - `409 asset_identifier_exists` adds `asset_id` to the error: the owner's asset that has the identifier. No other error has it.
 - `409 insufficient_quantity` adds `shortfall` to the error: `{holder, asset_id, bucket, on, quantity}`. The holder's bucket of that asset would end the day `on` with `quantity` units too few ([accounting.md](accounting.md#invariants)). `holder` has a leg's shape, `{"kind": "account", "account_id"}`, and `bucket` a leg's values. No other error has it. The ledger core raises it as `InsufficientQuantity` (`ledger/core/invariants.py`).
+- `409 lot_allocation_conflict` adds `operation_ids` to the error: the later operations whose lot allocations the change would break ([accounting.md](accounting.md#invariants)). No other error has it.
 - Errors include only details of objects the current owner can see.
 
 ### Reason codes
@@ -77,8 +78,8 @@ Every error uses the same envelope. FastAPI's default `422` body is replaced wit
 | 409 | `idempotency_key_reused` | The same key was sent with a different body. |
 | 409 | `stale_revision` | `expected_revision` is behind the current revision. |
 | 409 | `insufficient_quantity` | The change would make an end-of-day balance negative. |
-| 409 | `lot_not_available` | A lot allocation is more than the lot's portion at that holder. |
-| 409 | `lot_allocation_conflict` | A correction or void would break later allocations. |
+| 409 | `lot_not_available` | A lot allocation is more than the lot's portion at that holder, or than the holder could still hold of it after units left with no lot named. |
+| 409 | `lot_allocation_conflict` | A change would break later allocations: a correction or void, or a posting dated on or before a later draw that it would leave short of its lot, or whose single candidate it would unsettle. `operation_ids` names them. |
 | 409 | `opening_exists` | A second opening was sent without `adopt_as_opening`. |
 | 409 | `asset_identifier_exists` | An identifier sent is already another asset's. The error's `asset_id` names that asset. |
 | 409 | `import_not_in_review` | A review or commit action was sent while the import is in another stage. |
@@ -86,7 +87,7 @@ Every error uses the same envelope. FastAPI's default `422` body is replaced wit
 | 409 | `import_already_committed` | The import was already committed. This applies even with a new idempotency key. |
 | 409 | `candidate_already_linked` | Two items try to link the same target. |
 | 413 | `file_too_large` | The upload is larger than `PORTLED_MAX_UPLOAD_BYTES`. |
-| 422 | `validation_error` | Wraps field-level reasons: `missing`, `extra_forbidden`, `invalid_decimal`, `scale_exceeded`, `invalid_date`, `invalid_timestamp`, `invalid_cursor`, `unknown_currency`, `unknown_country`, `invalid_isin`, `closed_before_opened`, `institution_change_forbidden`, `not_a_term_deposit`, `received_before_sent`, `settled_before_traded`, `not_positive`, `duplicate_lot`, `lots_exceed_quantity`, `not_before_opening`, `owner_override_forbidden`, `account_closed`, `empty_file`, `invalid_variant`, `ambiguous_asset`, `account_not_opened`, `legs_before_opening`. |
+| 422 | `validation_error` | Wraps field-level reasons: `missing`, `extra_forbidden`, `invalid_decimal`, `scale_exceeded`, `invalid_date`, `invalid_timestamp`, `invalid_cursor`, `unknown_currency`, `unknown_country`, `invalid_isin`, `closed_before_opened`, `institution_change_forbidden`, `not_a_term_deposit`, `received_before_sent`, `settled_before_traded`, `not_positive`, `duplicate_lot`, `lots_exceed_quantity`, `not_before_opening`, `owner_override_forbidden`, `account_closed`, `empty_file`, `invalid_variant`, `ambiguous_asset`, `account_not_opened`, `legs_before_opening`, `same_account`, `fiat_asset`. |
 | 500 | `internal_server_error` | An exception that nothing handled. |
 | 503 | `identity_provider_unavailable` | No trusted signing key can decide the access token, because the identity provider can't be reached. The response includes `Retry-After` ([security.md](security.md#signing-keys)). |
 | 503 | — | `/health/ready` while startup is incomplete. The body is `{"status":"starting"}`. |
@@ -189,23 +190,27 @@ One security or cryptoasset has one asset in an owner's catalog, whichever broke
 | `GET /balance-snapshots` | B | Filters: `account_id`, `asset_id`, `date`, `purpose`. Each snapshot comes with its evidence and its checkpoint reconciliation. |
 | `POST /balance-snapshots` | B | Body `{account_id, asset_id, observed_on, quantity, available?, blocked?, restricted?, in_transit?, purpose, document_date?, source, supersedes_id?, reason?, adopt_as_opening?}`. |
 | `GET /positions` | B | Requires `as_of`. Optional `account_id` and `asset_id`. Returns native quantities by holder, with the availability breakdown and the history status. |
-| `GET /lots` | B | Requires `as_of` and `asset_id`. Optional `account_id`. Returns open lot portions, the attributable cost, the currency, and the original purchase. |
+| `GET /lots` | B | Requires `as_of` and `asset_id`. Optional `account_id`. Paginated. Returns open lot portions, the attributable cost, the currency, and the original purchase, and the units no lot accounts for, with a reason. |
 | `GET /portfolio/summary` | B | Requires `as_of`. Optional `currency` and `group_by` (`account_kind` \| `institution` \| `country` \| `currency`). |
 | `GET /quotes` | B | Filters: `asset_id`, `quote_currency`, `from_date`, `to_date`. |
 | `POST /quotes` | B | Body `{asset_id, quote_currency, quoted_on, price, source}`. |
 
 - **Operations.** An operation is `{id, type, status, revision, occurred_on, movements}`.
   - `status` is `active` or `voided`. `occurred_on` is the date of its earliest leg.
-  - Each leg is `{leg_no, holder, asset_id, bucket, quantity, effective_on, role, components}`, in leg order ([leg roles](accounting.md#leg-roles)).
+  - Each leg is `{leg_no, holder, asset_id, bucket, quantity, effective_on, role, components, lots, lot_status}`, in leg order ([leg roles](accounting.md#leg-roles)). A reply an `Idempotency-Key` replays from before lots existed has neither `lots` nor `lot_status`, so OpenAPI marks both optional.
   - A holder is `{"kind": "account", "account_id"}`, or `{"kind": "transit", "operation_id"}` for units in transit, where `operation_id` is the transfer's own.
   - `components` lists the parts an `interest` or `dividend` leg nets, each `{kind, asset_id, amount, account_id}`. Every other leg has none.
+  - `lots` lists the lot portions a leg carries, each `{lot_id, quantity, basis}`, signed like the leg. `basis` is `explicit` for a lot the command named, and for a buy's new lot, or `single_candidate` ([accounting.md](accounting.md#lots-and-cost-lineage)).
+  - `lot_status` is `unresolved` on a leg that carries non-fiat units no lot was named for: a leg taking them out of an account, and a transfer's legs carrying them on. Otherwise it is `null`.
   - `POST /operations` returns the operation as `GET /operations/{id}` reads it, quantities at their stored precision included.
 - **Type.** An unknown `type` gets `422 invalid_variant` at `type`. A body without one gets `422 missing` there.
 - **Cash in a currency.** `cash_in` and `cash_out` take `asset_id`, or `currency` for the owner's fiat asset of that currency. A currency the owner hasn't used yet gets its fiat asset ([assets](#assets)).
   - Neither gets `422 missing` at `asset_id`, and both get `422 ambiguous_asset` at `asset_id`.
   - A code the ISO 4217 list doesn't hold gets `422 unknown_currency` at `currency`.
-- **References.** A command that names another owner's account or asset, anywhere in its body, gets `404`, as a missing one does. The composite foreign key refuses it, and nothing is posted.
+- **Trades.** A `buy` takes its `trade_currency`, and a `sell` its `currency`, as an ISO 4217 code. The cash leg is in the owner's fiat asset of that currency, which a currency the owner hasn't used yet gets ([assets](#assets)). A code the list doesn't hold gets `422 unknown_currency` at that field. A `buy` or `sell` of a fiat asset gets `422 fiat_asset` at `asset_id`: cash is in no lot, and an exchange of currencies is an `fx`. A `transfer` to the account it is sent from gets `422 same_account` at `to_account_id`.
+- **References.** A command that names another owner's account, asset or lot, anywhere in its body, gets `404`, as a missing one does. So does a lot of another asset than the one moved. The composite foreign key refuses it, and nothing is posted.
 - **Balances.** A command that would leave a balance below zero at the end of a day gets `409 insufficient_quantity`, and nothing is posted ([accounting.md](accounting.md#invariants)).
+- **Lots.** A command whose lot allocations would leave a lot's portion at an account below zero at the end of a day gets `409 lot_not_available`, and nothing is posted. So does `lots[]` that names more of a lot than the source could still hold, or a lot it doesn't hold. A command that would break a later operation's allocations, or leave its single candidate no longer the only lot it could be, gets `409 lot_allocation_conflict`.
 - **Opening day.** A leg at an account whose `opened_on` is known is dated on or after it. A command with an earlier leg gets `422 account_not_opened` at the field that dates the leg, such as `booked_on`, `received_on`, `credit.booked_on` or `fees.0.booked_on`, and nothing is posted ([accounting.md](accounting.md#opening-day)).
 - **The list.** `GET /operations` is [paginated](#pagination) in `(occurred_on, id)` order.
   - `account_id`, `asset_id` and `lot_id` match an operation that has one current leg meeting every one of them sent. `lot_id` matches through the leg's lot allocations.
@@ -216,6 +221,12 @@ One security or cryptoasset has one asset in an owner's catalog, whichever broke
   - Only accounts in ledger mode are listed. A snapshot-mode balance comes from its observations, never from its legs ([accounting.md](accounting.md#snapshot-mode)), and `POST /balance-snapshots` records them from step 2.8 on.
   - An entry is `{holder, asset_id, quantity, history_status}`. Step 2.7 adds the `availability` breakdown and the transit holders that the [example](#positions) shows.
   - `quantity` is `null`, with `history_status: "before_first_anchor"`, before the account's history starts ([accounting.md](accounting.md#ledger-mode)).
+- **Lot holdings.** `GET /lots` returns a [page](#pagination) of the asset's units at each holder at the end of `as_of`. Cash is in no lot, so a fiat asset has none. At a snapshot-mode account, whose balance never comes from its legs, no units with no lot are listed: only its lots' portions and the units that moved in or out of it unresolved. An asset the owner doesn't have has none either: a filter isn't a reference.
+  - An entry is `{holder, lot, quantity, attributable_cost, reason}`. `holder` has a leg's shape: units in transit are at their transfer's transit holder. `account_id` leaves transit holders out.
+  - A lot's portion has `lot: {id, origin_operation_id, acquired_on, original_quantity, cost_amount, cost_currency, fee_amount, cost_status}`, where `origin_operation_id` is the buy. `attributable_cost` is in `cost_currency`, written out in full (`TotalStr`), and `null` when the cost is unknown. `reason` is `null`.
+  - Totals and lots' portions are read in one statement, so they see the same committed postings.
+  - Units no lot accounts for have `lot: null` and `attributable_cost: null`, one entry per `reason`: `unresolved_attribution` or `no_lot` ([accounting.md](accounting.md#lots-and-cost-lineage)). A holder's entries add up to its holding, so this entry is below zero where units left without their lots named.
+  - The order is by holder, then by lot. Units outside every lot follow the holder's lots. A transit holder's place is its transfer's ID. A quantity of zero is left out.
 
 ### Documents and review
 
@@ -258,10 +269,10 @@ Idempotency-Key: example-broker-c-broker-d-04
   "revision": 1,
   "type": "transfer",
   "movements": [
-    {"leg_no": 1, "holder": {"kind": "account", "account_id": "…-broker-c"}, "asset_id": "…-share", "bucket": "available", "quantity": "-4", "effective_on": "2024-06-11", "role": "transfer_out", "lots": [{"lot_id": "…-lot1", "quantity": "-4"}]},
-    {"leg_no": 2, "holder": {"kind": "transit", "operation_id": "0193a6d0-…"}, "asset_id": "…-share", "bucket": "in_transit", "quantity": "4", "effective_on": "2024-06-11", "role": "transit_in", "lots": [{"lot_id": "…-lot1", "quantity": "4"}]},
-    {"leg_no": 3, "holder": {"kind": "transit", "operation_id": "0193a6d0-…"}, "asset_id": "…-share", "bucket": "in_transit", "quantity": "-4", "effective_on": "2024-06-13", "role": "transit_out", "lots": [{"lot_id": "…-lot1", "quantity": "-4"}]},
-    {"leg_no": 4, "holder": {"kind": "account", "account_id": "…-broker-d"}, "asset_id": "…-share", "bucket": "available", "quantity": "4", "effective_on": "2024-06-13", "role": "transfer_in", "lots": [{"lot_id": "…-lot1", "quantity": "4"}]}
+    {"leg_no": 1, "holder": {"kind": "account", "account_id": "…-broker-c"}, "asset_id": "…-share", "bucket": "available", "quantity": "-4", "effective_on": "2024-06-11", "role": "transfer_out", "components": [], "lots": [{"lot_id": "…-lot1", "quantity": "-4", "basis": "explicit"}], "lot_status": null},
+    {"leg_no": 2, "holder": {"kind": "transit", "operation_id": "0193a6d0-…"}, "asset_id": "…-share", "bucket": "in_transit", "quantity": "4", "effective_on": "2024-06-11", "role": "transit_in", "components": [], "lots": [{"lot_id": "…-lot1", "quantity": "4", "basis": "explicit"}], "lot_status": null},
+    {"leg_no": 3, "holder": {"kind": "transit", "operation_id": "0193a6d0-…"}, "asset_id": "…-share", "bucket": "in_transit", "quantity": "-4", "effective_on": "2024-06-13", "role": "transit_out", "components": [], "lots": [{"lot_id": "…-lot1", "quantity": "-4", "basis": "explicit"}], "lot_status": null},
+    {"leg_no": 4, "holder": {"kind": "account", "account_id": "…-broker-d"}, "asset_id": "…-share", "bucket": "available", "quantity": "4", "effective_on": "2024-06-13", "role": "transfer_in", "components": [], "lots": [{"lot_id": "…-lot1", "quantity": "4", "basis": "explicit"}], "lot_status": null}
   ]
 }
 ```
@@ -293,6 +304,34 @@ Idempotency-Key: example-broker-c-broker-d-04
 ```
 
 A transit holder appears with `"holder": {"kind": "transit", "operation_id": …, "from_account_id": …, "to_account_id": …, "sent_on": …}`. Its whole quantity sits in `in_transit`.
+
+### Lots
+
+`GET /api/v1/lots?as_of=2024-06-14&asset_id=…-share` (A02, quantities shortened)
+
+```json
+{
+  "items": [
+    {
+      "holder": {"kind": "account", "account_id": "…-broker-c"},
+      "lot": {"id": "…-lot1", "origin_operation_id": "…-buy", "acquired_on": "2024-06-03", "original_quantity": "10", "cost_amount": "1000", "cost_currency": "RUB", "fee_amount": "0", "cost_status": "known"},
+      "quantity": "6",
+      "attributable_cost": "600",
+      "reason": null
+    },
+    {
+      "holder": {"kind": "account", "account_id": "…-broker-d"},
+      "lot": {"id": "…-lot1", "origin_operation_id": "…-buy", "acquired_on": "2024-06-03", "original_quantity": "10", "cost_amount": "1000", "cost_currency": "RUB", "fee_amount": "0", "cost_status": "known"},
+      "quantity": "4",
+      "attributable_cost": "400",
+      "reason": null
+    }
+  ],
+  "next_cursor": null
+}
+```
+
+Units no lot accounts for appear as `{"holder": …, "lot": null, "quantity": "4", "attributable_cost": null, "reason": "unresolved_attribution"}`.
 
 ### Portfolio summary (A06, `currency=USD`)
 

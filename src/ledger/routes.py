@@ -21,6 +21,8 @@ from src.common.errors import (
     IDEMPOTENCY_KEY_REUSED,
     INSUFFICIENT_QUANTITY,
     INVALID_VARIANT,
+    LOT_ALLOCATION_CONFLICT,
+    LOT_NOT_AVAILABLE,
     MISSING,
 )
 from src.db.uow import UnitOfWork
@@ -39,7 +41,12 @@ _REPLAYED_HEADER = "Idempotent-Replayed"
 _REPLAYED = {_REPLAYED_HEADER: "true"}
 _POSTED: dict[int | str, dict[str, object]] = {
     **_ABOUT_A_RECORD,
-    **conflict_responses(IDEMPOTENCY_KEY_REUSED, INSUFFICIENT_QUANTITY),
+    **conflict_responses(
+        IDEMPOTENCY_KEY_REUSED,
+        INSUFFICIENT_QUANTITY,
+        LOT_NOT_AVAILABLE,
+        LOT_ALLOCATION_CONFLICT,
+    ),
     service.POSTED.value: {
         "description": "The operation as it was posted, or as it was first posted.",
         "headers": {

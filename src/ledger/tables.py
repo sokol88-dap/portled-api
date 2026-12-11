@@ -1,6 +1,16 @@
 """The ledger tables (docs/data-model.md#ledger)."""
 
-from sqlalchemy import Boolean, Column, Date, Integer, LargeBinary, Table, Text, Uuid
+from sqlalchemy import (
+    Boolean,
+    Column,
+    Date,
+    Integer,
+    LargeBinary,
+    String,
+    Table,
+    Text,
+    Uuid,
+)
 from sqlalchemy.dialects.postgresql import JSONB
 
 from src.db.base import Base, Quantity
@@ -44,6 +54,7 @@ movements = Table(
     Column("effective_on", Date, nullable=False),
     Column("role", Text, nullable=False),
     Column("is_current", Boolean, nullable=False),
+    Column("lot_status", Text),
 )
 
 operation_components = Table(
@@ -90,6 +101,9 @@ lots = Table(
     Column("origin_operation_id", Uuid, nullable=False),
     Column("acquired_on", Date, nullable=False),
     Column("original_quantity", Quantity, nullable=False),
+    Column("cost_amount", Quantity),
+    Column("cost_currency", String(3)),
+    Column("fee_amount", Quantity),
     Column("cost_status", Text, nullable=False),
 )
 

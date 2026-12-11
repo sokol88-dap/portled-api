@@ -54,6 +54,7 @@ The `type` in `POST /operations` selects one of twelve variants ([spec: operatio
   | An amount that a leg posts, when it is zero or negative: a `quantity`, `units`, `trade_amount`, `proceeds`, `net_amount` or `amount`, an FX leg's `amount`, a fee's `quantity`, or a lot portion's `quantity`. The plan gives each leg its sign. | that field, such as `quantity`, `debit.amount`, `fees.N.quantity` or `lots.N.quantity` | `not_positive` |
   | A lot named twice in `lots[]` | `lots.N.lot_id`, for each repeat | `duplicate_lot` |
   | `lots[]` that name more units than the `transfer` or `sell` moves. This is checked only when the quantity and every portion are positive, so a negative quantity is never blamed on `lots`. | `lots` | `lots_exceed_quantity` |
+  | A `transfer` to the account it is sent from: its receipt would cover its own draw there, even of a lot the account never held | `to_account_id` | `same_account` |
 
   Disclosed components aren't legs, so a plan doesn't check them.
 
@@ -66,7 +67,7 @@ A leg at an account is dated on or after the account's `opened_on`, when that da
 - Before that read, `ledger/locking.py::lock_for_posting` locks those accounts `FOR NO KEY UPDATE` until the posting commits, whether their day is known or not ([lock order](#concurrency-and-locking)). A change of an opening day locks its account `FOR UPDATE`, which conflicts with it, so a posting and that change take turns. The one that waits sees what the other committed: the posting checks the new day, or the change sees the new leg. Two postings at one account take turns too.
 - A mistaken opening day is corrected with `PATCH /accounts/{id}` ([api.md](api.md#catalog-and-settings)). It can move earlier at any time. It can move later only up to the account's earliest current leg (`legs_before_opening`), so no posted leg ever falls before it (`catalog/core/accounts.py::opening_day_refusal`).
 
-**Itemised fees.** Each entry of `fees[]` has `account_id`, `asset_id`, `quantity` and an optional `booked_on`, the date its statement books it. A fee without one is booked on its row's default date above. The spec preserves each leg's own booking date, fees included ([spec §3](../portfolio-ledger-spec-en.md#3-data-model)).
+**Itemised fees.** Each entry of `fees[]` has `account_id`, `asset_id`, `quantity`, an optional `booked_on`, the date its statement books it, and an optional `lots[]`, the lots a fee in a security or a coin is paid from. A fee's `lots[]` is refused as a transfer's is, at `fees.N.lots`. A fee without one is booked on its row's default date above. The spec preserves each leg's own booking date, fees included ([spec §3](../portfolio-ledger-spec-en.md#3-data-model)).
 
 Every leg records three dates:
 - the `document_date` of the source, on the revision
@@ -103,14 +104,28 @@ Every leg has a `role`, which says what it does in its operation:
   - `cost_status = known`
 
   An opening balance of a security creates no lot, so the cost status of those units is `unknown`.
-- **Lots are never split** ([ADR-0007](decisions/0007-unsplit-lots-with-allocations.md)). Every security movement carries lot allocations, which move portions of the **same lot** between holders. For any lot L, holder H and date D, the portion of L at H on D is the sum of the allocation quantities on L across current movements at H with `effective_on ≤ D`.
+- **Which assets have lots.** Every asset except fiat: securities and crypto. Cash is in no lot, so a leg of fiat carries no allocations and is never unresolved. A `buy` or `sell` of a fiat asset is an exchange of currencies, which is an `fx`, so `posting_handler.post_operation` refuses it with `422 fiat_asset` at `asset_id` (`posting.py::refuse_fiat_trade`).
+- **Lots are never split** ([ADR-0007](decisions/0007-unsplit-lots-with-allocations.md)). Every security movement carries lot allocations, which move portions of the **same lot** between holders. For any lot L, holder H and date D, the portion of L at H on D is the sum of the allocation quantities on L across current movements at H with `effective_on ≤ D` (`lots.py::lot_portions_as_of`).
 - **Attributable cost** of a portion is `cost_amount × portion / original_quantity`. It is computed at precision 50 and rounded only for display. A partial transfer keeps the lineage of both portions: both still point to the same original lot and the same purchase.
 - **Attribution order** when a transfer or sale needs lots:
   1. `lots[]` given explicitly in the command: basis `explicit`. Each portion is positive and names a different lot. Together they may leave part of the units unattributed, but never name more units than move.
-  2. Exactly one candidate lot with enough units at the source holder: basis `single_candidate`. A candidate is a lot with a positive portion there. With two candidates, several allocations are possible, so even one large enough to cover the units is not chosen. The one candidate must also hold every unit at the source: units outside every lot, such as an opening's, could be the ones that move.
+  2. Exactly one candidate lot with enough units at the source holder: basis `single_candidate`. A candidate is a lot with a positive portion there. With two candidates, several allocations are possible, so even one large enough to cover the units is not chosen. Nor may units that no lot accounts for have passed through the source, in or out, by the end of that day. Units with no lot, such as an opening's, could be the ones that move. Units that left unresolved could have been the lot's, so the lot may now hold units of none, even where those that came and went cancel in the holding. From then on no lot there is the single candidate, until a correction names the lots of those units.
   3. Anything else: the movement is still posted, with `lot_status = unresolved`. `GET /lots` reports the unattributed quantity along with a reason. A later correction that supplies `lots[]` resolves it.
 
   The service never guesses the order (there is no FIFO), because the choice matters for future tax calculations.
+- **Attributing a posting.** Every leg that takes units out of an account draws on the lots there (`PostingPlan.draws`): a `transfer_out`, a `sale`, a `payment`, an `fx_debit`, a `cash_out`, a `fee`, a `tax_withheld`, and each itemised fee. A move between buckets takes nothing out. A draw records the account, the asset, the units and the day they leave, the lots its command named (a transfer's or sale's `lots[]`), and the legs that carry the units: a transfer's sending leg draws for `transit_in`, `transit_out` and `transfer_in` too.
+  - Under the accounts' locks, `posting_handler.post_operation` reads each source's current legs of the asset once, up to its latest draw's day, before it writes its own (`repository.lot_legs`). A draw that names its lots reads none. Moves between buckets are left out: they take nothing out and change nothing a lot accounts for.
+  - `lots.py::attribute_lots` applies rule 2 to those legs. Any leg that moved units no lot accounts for blocks the single candidate, even where such units came and went and cancel in the holding. Otherwise the candidates are the lots with a positive portion there (`lot_portions_as_of`).
+  - A day that ends with nothing held at the source clears what came before it: every unit held since came after it, so neither units of no lot nor a lot's leftover portion from before that day can be the ones that move.
+  - A single candidate is chosen against the history known when the draw is posted. A later posting dated on or before it at the same account and asset can make that lot no longer the only candidate, as a backfilled `cash_in` or a second buy can. Such a posting is refused with `409 lot_allocation_conflict`, naming the operations whose draws it would unsettle ([invariants](#invariants)).
+  - `posting.py::attribute_draws` puts each draw's attribution on its legs, signed like each leg. Units left unattributed set `lot_status = unresolved` on them. The draws are attributed by day, then in leg order, so a fee booked before its transfer draws first. Each one counts the posting's own legs at its source up to its day too: what its earlier draws took, and what the posting brings in. So a fee in the units a transfer moves draws on their lot, a fee charged at the receiver counts the units the transfer delivers, and a buy's fee in the units bought draws on the lot the buy opens. A draw of fiat names no lot.
+  - A `buy`'s `purchase` leg carries its new lot, basis `explicit`. The handler names the lot before it attributes the draws (`posting.py::name_new_lots`), then writes it, with the buy as its `origin_operation_id`, before the legs.
+  - A snapshot-mode account's legs never say what it holds ([snapshot mode](#snapshot-mode), `lots.py::measures_holdings`). So a draw from one reads nothing there and takes only the lots its command names: no lot there is ever the single candidate. The lot check still counts the allocations there, so `lots[]` can't name more of a lot than it holds.
+- **What `GET /lots` reports.** For each holder, accounts and transit holders alike, each lot's portion, then the units no lot accounts for, one entry per reason ([api.md](api.md#ledger-and-portfolio)). At a snapshot-mode account no units with no lot are inferred, because its legs never say what it holds. Its lots' portions are listed, and so are the units that moved in or out of it without their lots named, as `unresolved_attribution`. Those that left it are owed, or its lots would count them a second time beside the receiver's. Those that came in are listed, or they would count nowhere while their sender owes them.
+  - `unresolved_attribution`: units moved by a leg whose `lot_status` is `unresolved`.
+  - `no_lot`: units that came by a leg that opens no lot, such as a `cash_in`, an `fx_credit` or an opening.
+
+  A holder's entries add up to its holding. Units that left without their lots named stay in the lots' portions at the source, so the source's `unresolved_attribution` entry is below zero until a correction names them.
 
 ## Availability
 
@@ -207,7 +222,15 @@ A refused posting rolls back, and the error names the first short (account, asse
 
 Only end-of-day values are checked, so the order of movements within a day never matters. Days before the earliest affected date are not checked again, because the change leaves them as they were. A posting never moves an anchor, so the anchor's own day isn't checked with it. An opening below zero is reported as it is recorded or adopted (`anchor_shortfall`).
 
-A lot conflict names the operations that draw on the portion (a negative allocation) on a day it ends below zero, each once. A day the portion stays below zero with no draw adds no conflict: the conflict began on an earlier day, one that had a draw. `lot_allocation_conflict` lists them as the dependent operations. A transit holder's portion is identified by its transfer.
+A posting also checks the lots at each account and asset it has a leg at, after it has written them, from its earliest leg there on (`posting_handler`, with `lot_overdrafts` and `unsettled_inferences`):
+- **Lot bound.** A lot's bound at an account is its allocations to date. At the end of a day units left the account with no lot named, if its lots' bounds then add up to more than it holds, those lots together are capped at what it holds: the units that left may have been any of theirs (`SharedCaps`). The account's legs must say what it holds. Named allocations afterwards keep the cap up to date, so two lots can't both claim the same surviving units, and only another day units leave unnamed adds a cap. A day a draw leaves a lot's bound, or a cap it is in, below zero is refused. If the posting itself draws, it gets `409 lot_not_available`, so `lots[]` can't name more of a lot than the source could still hold. If a later operation draws, the posting gets `409 lot_allocation_conflict`, naming it.
+- **Single candidates.** Each day's `single_candidate` draws at that account, dated on or after the posting's leg, are attributed again together, against the history with the posting in it and their own lots set aside: one draw's inference can't vouch for another's, as both may have taken either lot. If their lot is no longer the only one they could be, the posting gets `409 lot_allocation_conflict`, naming the other operations among them.
+
+Moves between buckets are left out of both checks. Each check returns at once when the posting has nothing it could fail: no named draw from the posting's day on, or no single-candidate draw.
+
+A transit holder's portion comes only from its own transfer, so it isn't checked.
+
+An overdraft names the operations that draw on the lot (a negative allocation) on a day its bound or a cap it is in ends below zero, each once (`LotOverdraft`). A day that stays below zero with no draw adds none: the overdraft began on an earlier day, one that had a draw. `lot_allocation_conflict` lists them as the dependent operations.
 
 ## Concurrency and locking
 
@@ -229,7 +252,7 @@ A lot conflict names the operations that draw on the portion (a negative allocat
 
    `INSERT INTO idempotency_keys (owner_id, method, resource, key, fingerprint) … ON CONFLICT DO NOTHING`
 
-   The resource is the method plus the concrete path, for example `POST /operations/0193…/corrections`. The fingerprint is the SHA-256 of the body as the API validated it, written as JSON with sorted keys and no whitespace (`ledger/idempotency.py::fingerprint`). So key order and whitespace never change it, and leaving out an optional field is the same body as sending its default.
+   The resource is the method plus the concrete path, for example `POST /operations/0193…/corrections`. The fingerprint is the SHA-256 of the body as the API validated it, written as JSON with sorted keys and no whitespace (`ledger/idempotency.py::fingerprint`). So key order and whitespace never change it, and leaving out an optional field is the same body as sending its default. A field a request gained later is left out of that body while it is empty, so a key stored before it existed still matches: a transfer's `lots` (`TransferRequest`).
 2. **If the row was inserted**, the command runs. Its status and response body are written to the same row before `COMMIT`.
 3. **If the row already existed**, compare fingerprints:
    - Same body: replay the stored status and body, with the header `Idempotent-Replayed: true`.
@@ -387,11 +410,11 @@ The ledger holds exactly one FX conversion, one internal transfer and 20 GEL of 
 
 | Module | Function | Used by |
 |---|---|---|
-| `ledger/core/posting.py` | `plan_cash_in`, `plan_cash_out`, `plan_transfer`, `plan_fx`, `plan_buy`, `plan_sell`, `plan_interest`, `plan_dividend`, `plan_fee`, `plan_tax_withheld`, `plan_restrict`, `plan_release`, `refuse_before_opening` | `posting_handler.post_operation` |
+| `ledger/core/posting.py` | `plan_cash_in`, `plan_cash_out`, `plan_transfer`, `plan_fx`, `plan_buy`, `plan_sell`, `plan_interest`, `plan_dividend`, `plan_fee`, `plan_tax_withheld`, `plan_restrict`, `plan_release`, `refuse_before_opening`, `refuse_fiat_trade`, `name_new_lots`, `attribute_draws` | `posting_handler.post_operation` |
 | `ledger/core/balances.py` | `select_anchor`, `bucket_anchor`, `balance_as_of`, `end_of_day_balances`, `reconcile_checkpoint`, `snapshot_mode_balance`, `adopt_earlier_opening` | positions, snapshots, import checks, invariants |
-| `ledger/core/lots.py` | `attribute_lots`, `attributable_cost`, `lot_portions_as_of` | posting, `GET /lots` |
-| `ledger/core/invariants.py` | `refuse_shortfall`, `is_checked` | posting |
-| `ledger/core/invariants.py` | `first_negative_end_of_day`, `anchor_shortfall`, `lot_conflicts` | snapshots, corrections |
+| `ledger/core/lots.py` | `attribute_lots`, `attributable_cost`, `lot_portions_as_of`, `measures_holdings` | posting, `GET /lots` |
+| `ledger/core/invariants.py` | `refuse_shortfall`, `is_checked`, `lot_overdrafts`, `unsettled_inferences` | posting |
+| `ledger/core/invariants.py` | `first_negative_end_of_day`, `anchor_shortfall`, `lot_overdrafts`, `unsettled_inferences` | snapshots, corrections |
 | `ledger/core/corrections.py` | `earliest_changed_date` | corrections |
 | `portfolio/core/availability.py` | `availability_breakdown` | `GET /positions`, summary |
 | `portfolio/core/valuation.py` | `value_positions`, `select_quote`, `fx_factor` | `GET /portfolio/summary` |

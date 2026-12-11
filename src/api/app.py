@@ -39,7 +39,11 @@ from src.common.errors import (
 from src.config import ApiSettings, OidcSettings
 from src.db.engine import create_database_engine
 from src.db.uow import UnitOfWork
-from src.ledger.core.invariants import InsufficientQuantity
+from src.ledger.core.invariants import (
+    InsufficientQuantity,
+    LotAllocationConflict,
+    LotNotAvailable,
+)
 from src.ledger.routes import ledger_router
 from src.logging import log_as_json
 from src.portfolio.routes import portfolio_router
@@ -86,6 +90,8 @@ def create_app(
             AssetIdentifierExists: errors.asset_identifier_exists,
             IdempotencyKeyReused: errors.idempotency_key_reused,
             InsufficientQuantity: errors.insufficient_quantity,
+            LotNotAvailable: errors.lot_not_available,
+            LotAllocationConflict: errors.lot_allocation_conflict,
         },
     )
     app.include_router(readiness_router(engine))

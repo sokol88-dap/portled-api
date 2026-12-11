@@ -10,28 +10,53 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from src.api.pagination import DEFAULT_LIMIT, MAX_LIMIT
 from src.api.schemas import (
-    AccountHolder,
     CurrencyCode,
     Date,
     DecimalStr,
+    Holder,
     RequestModel,
 )
 from src.ledger.core import commands
 from src.ledger.core.commands import OperationType
-from src.ledger.core.movements import Bucket, ComponentKind, Role
+from src.ledger.core.movements import Bucket, ComponentKind, LotBasis, LotStatus, Role
+
+
+class LotPortion(RequestModel):
+    """Units of the lot ``lot_id`` among those the operation moves."""
+
+    lot_id: UUID
+    quantity: DecimalStr
+
+    def portion(self) -> commands.LotPortion:
+        return commands.LotPortion(self.lot_id, self.quantity)
+
+
+def _lots(lots: list[LotPortion]) -> tuple[commands.LotPortion, ...]:
+    return tuple(portion.portion() for portion in lots)
 
 
 class ItemisedFee(RequestModel):
     """A fee the statement itemises, booked on ``booked_on``, or by default on
-    the operation's own date."""
+    the operation's own date. ``lots`` names the lots a fee in a security or a
+    coin is paid from; without it, the only lot there that could pay it."""
 
     account_id: UUID
     asset_id: UUID
     quantity: DecimalStr
     booked_on: Date | None = None
+    # Left out of the dump while empty, as a transfer's lots are (ADR-0013).
+    lots: list[LotPortion] = Field(
+        default_factory=list[LotPortion], exclude_if=lambda lots: not lots
+    )
 
     def fee(self) -> commands.ItemisedFee:
-        return commands.ItemisedFee(**self.model_dump())
+        return commands.ItemisedFee(
+            self.account_id,
+            self.asset_id,
+            self.quantity,
+            self.booked_on,
+            _lots(self.lots),
+        )
 
 
 def _fees(fees: list[ItemisedFee]) -> tuple[commands.ItemisedFee, ...]:
@@ -70,7 +95,8 @@ class CashOutRequest(_Cash):
 
 class TransferRequest(RequestModel):
     """Units moved between two of the owner's accounts. Without ``received_on``,
-    or received on a later day, they wait in transit."""
+    or received on a later day, they wait in transit. ``lots`` names the lots
+    they come from; without it, the only lot at the sender that could be theirs."""
 
     type: Literal["transfer"]
     from_account_id: UUID
@@ -79,6 +105,11 @@ class TransferRequest(RequestModel):
     quantity: DecimalStr
     sent_on: Date
     received_on: Date | None = None
+    # Left out of the dump while empty: a transfer's idempotency fingerprint then
+    # stays the one its key stored before transfers took lots (ADR-0013).
+    lots: list[LotPortion] = Field(
+        default_factory=list[LotPortion], exclude_if=lambda lots: not lots
+    )
     fees: list[ItemisedFee] = Field(default_factory=list[ItemisedFee])
 
     def command(self) -> commands.Transfer:
@@ -89,6 +120,70 @@ class TransferRequest(RequestModel):
             quantity=self.quantity,
             sent_on=self.sent_on,
             received_on=self.received_on,
+            lots=_lots(self.lots),
+            fees=_fees(self.fees),
+        )
+
+
+class BuyRequest(RequestModel):
+    """Units bought into a custody account and paid from a cash account. The
+    units arrive on ``trade_on``, which opens a lot costing ``trade_amount``. The
+    cash and fees leave on ``settle_on``, or else on ``trade_on``."""
+
+    type: Literal["buy"]
+    custody_account_id: UUID
+    asset_id: UUID
+    units: DecimalStr
+    cash_account_id: UUID
+    trade_amount: DecimalStr
+    trade_currency: CurrencyCode
+    trade_on: Date
+    settle_on: Date | None = None
+    fees: list[ItemisedFee] = Field(default_factory=list[ItemisedFee])
+
+    def command(self, trade_currency: commands.FiatAsset) -> commands.Buy:
+        return commands.Buy(
+            custody_account_id=self.custody_account_id,
+            asset_id=self.asset_id,
+            units=self.units,
+            cash_account_id=self.cash_account_id,
+            trade_currency=trade_currency,
+            trade_amount=self.trade_amount,
+            trade_on=self.trade_on,
+            settle_on=self.settle_on,
+            fees=_fees(self.fees),
+        )
+
+
+class SellRequest(RequestModel):
+    """Units sold from a custody account, the proceeds credited to a cash account.
+    The units leave on ``trade_on``. The cash arrives, and fees leave, on
+    ``settle_on``, or else on ``trade_on``. ``lots`` names the lots the units
+    come from; without it, the only lot in custody that could be theirs."""
+
+    type: Literal["sell"]
+    custody_account_id: UUID
+    asset_id: UUID
+    units: DecimalStr
+    cash_account_id: UUID
+    proceeds: DecimalStr
+    currency: CurrencyCode
+    trade_on: Date
+    settle_on: Date | None = None
+    lots: list[LotPortion] = Field(default_factory=list[LotPortion])
+    fees: list[ItemisedFee] = Field(default_factory=list[ItemisedFee])
+
+    def command(self, cash_asset_id: UUID) -> commands.Sell:
+        return commands.Sell(
+            custody_account_id=self.custody_account_id,
+            asset_id=self.asset_id,
+            units=self.units,
+            cash_account_id=self.cash_account_id,
+            cash_asset_id=cash_asset_id,
+            proceeds=self.proceeds,
+            trade_on=self.trade_on,
+            settle_on=self.settle_on,
+            lots=_lots(self.lots),
             fees=_fees(self.fees),
         )
 
@@ -215,6 +310,8 @@ OperationRequest = Annotated[
     | CashOutRequest
     | TransferRequest
     | FxRequest
+    | BuyRequest
+    | SellRequest
     | InterestRequest
     | DividendRequest
     | FeeRequest
@@ -239,15 +336,6 @@ class OperationFilters(RequestModel):
     cursor: str | None = None
 
 
-class TransitHolder(BaseModel):
-    """The transfer's own holder of the units it has sent and not yet delivered."""
-
-    model_config = ConfigDict(from_attributes=True)
-
-    kind: Literal["transit"] = "transit"
-    operation_id: UUID
-
-
 class LegComponent(BaseModel):
     """A part of the amount its leg nets, as the statement disclosed it."""
 
@@ -259,19 +347,35 @@ class LegComponent(BaseModel):
     account_id: UUID | None
 
 
+class LegLot(BaseModel):
+    """A portion of a lot the leg carries, signed like the leg. ``basis`` says how
+    it was found: named in the command, or the only lot that could hold it."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    lot_id: UUID
+    quantity: DecimalStr
+    basis: LotBasis
+
+
 class Leg(BaseModel):
-    """A signed quantity of one asset at one holder, booked on ``effective_on``."""
+    """A signed quantity of one asset at one holder, booked on ``effective_on``.
+    ``lot_status`` is ``unresolved`` when some of its units have no lot named. A
+    reply an ``Idempotency-Key`` replays from before lots existed has neither
+    ``lots`` nor ``lot_status``."""
 
     model_config = ConfigDict(from_attributes=True)
 
     leg_no: int
-    holder: Annotated[AccountHolder | TransitHolder, Field(discriminator="kind")]
+    holder: Holder
     asset_id: UUID
     bucket: Bucket
     quantity: DecimalStr
     effective_on: Date
     role: Role
     components: list[LegComponent]
+    lots: list[LegLot] = Field(default_factory=list[LegLot])
+    lot_status: LotStatus | None = None
 
 
 class Operation(BaseModel):

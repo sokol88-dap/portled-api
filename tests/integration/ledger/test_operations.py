@@ -98,6 +98,7 @@ def leg(
     *,
     bucket: str = "available",
     components: tuple[Json, ...] = (),
+    lot_status: str | None = None,
 ) -> Json:
     return {
         "leg_no": leg_no,
@@ -108,7 +109,14 @@ def leg(
         "effective_on": effective_on,
         "role": role,
         "components": list(components),
+        "lots": [],
+        "lot_status": lot_status,
     }
+
+
+# The coin was funded with cash_in, which opens no lot, so no lot can account for
+# the coins a transfer or its fee takes (docs/accounting.md#lots-and-cost-lineage).
+UNRESOLVED = "unresolved"
 
 
 def at(account_id: str) -> Json:
@@ -187,9 +195,23 @@ def cash_case(kind: str, sign: str) -> Callable[[Book], tuple[Json, list[Json]]]
 
 def transfer_case(book: Book) -> tuple[Json, list[Json]]:
     return transfer(book), [
-        leg(1, "transfer_out", at(book.wallet_a), book.coin, "-0.400"),
-        leg(2, "transfer_in", at(book.wallet_b), book.coin, "0.400"),
-        leg(3, "fee", at(book.wallet_a), book.coin, "-0.005"),
+        leg(
+            1,
+            "transfer_out",
+            at(book.wallet_a),
+            book.coin,
+            "-0.400",
+            lot_status=UNRESOLVED,
+        ),
+        leg(
+            2,
+            "transfer_in",
+            at(book.wallet_b),
+            book.coin,
+            "0.400",
+            lot_status=UNRESOLVED,
+        ),
+        leg(3, "fee", at(book.wallet_a), book.coin, "-0.005", lot_status=UNRESOLVED),
     ]
 
 
@@ -261,8 +283,23 @@ def test_a_transfer_received_later_passes_through_its_transit_holder(
 
     transit = {"kind": "transit", "operation_id": operation["id"]}
     assert operation["movements"] == [
-        leg(1, "transfer_out", at(alice.wallet_a), alice.coin, "-0.400"),
-        leg(2, "transit_in", transit, alice.coin, "0.400", bucket="in_transit"),
+        leg(
+            1,
+            "transfer_out",
+            at(alice.wallet_a),
+            alice.coin,
+            "-0.400",
+            lot_status=UNRESOLVED,
+        ),
+        leg(
+            2,
+            "transit_in",
+            transit,
+            alice.coin,
+            "0.400",
+            bucket="in_transit",
+            lot_status=UNRESOLVED,
+        ),
         leg(
             3,
             "transit_out",
@@ -271,8 +308,17 @@ def test_a_transfer_received_later_passes_through_its_transit_holder(
             "-0.400",
             NEXT_DAY,
             bucket="in_transit",
+            lot_status=UNRESOLVED,
         ),
-        leg(4, "transfer_in", at(alice.wallet_b), alice.coin, "0.400", NEXT_DAY),
+        leg(
+            4,
+            "transfer_in",
+            at(alice.wallet_b),
+            alice.coin,
+            "0.400",
+            NEXT_DAY,
+            lot_status=UNRESOLVED,
+        ),
     ]
 
 
