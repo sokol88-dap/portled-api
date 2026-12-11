@@ -36,7 +36,7 @@ The `type` in `POST /operations` selects one of twelve variants ([spec: operatio
 | `sell` | `custody_account_id`, `asset_id`, `units`, `cash_account_id`, `proceeds`, `currency`, `trade_on`, `settle_on` (optional), `lots[]` (optional), `fees[]` | `−units` at custody on `trade_on`, with negative lot allocations. `+proceeds` at the cash account, and by default `−fee` legs, on `settle_on`, or on `trade_on` when there is none. |
 | `interest`, `dividend` | `account_id`, `asset_id` of the credit, `net_amount`, `booked_on`, `related_asset_id` (optional), `components {gross, withholding[], fees[]}` | One `+net` leg. Components are stored and linked to the leg. The net amount is posted **once**. |
 | `fee`, `tax_withheld` | `account_id`, `asset_id`, `amount`, `booked_on`, `related_operation_id` (optional) | One `−amount` leg. If `related_operation_id` is given, an `operation_links` row is written. Its `component_id` names the related operation's matching component, which stays as it was written. |
-| `restrict` | `account_id`, `asset_id`, `quantity`, `on`, `evidence` | `−q` available and `+q` blocked at the same account. Total units do not change. |
+| `restrict` | `account_id`, `asset_id`, `quantity`, `on`, `evidence` | `−q` available and `+q` blocked at the same account. Total units do not change. `evidence` is the owner's text of what blocks the units, such as the statement that reports it. The revision keeps it in its payload. |
 | `release` | same as `restrict` | `−q` blocked and `+q` available |
 
 **Posting plans.** A plan function takes one command and returns a `PostingPlan`, without touching the database:
@@ -91,7 +91,7 @@ Every leg has a `role`, which says what it does in its operation:
 ## Transfers and transit
 
 - One transfer is **one operation**, even when two different statements document its two legs ([spec](../portfolio-ledger-spec-en.md#operation-types)).
-- While units are in transit, they are counted **once**, under the transfer's own transit holder. Positions list them under the owner's in-transit holdings, together with `from_account_id`, `to_account_id` and `sent_on`.
+- While units are in transit, they are counted **once**, under the transfer's own transit holder. Positions list them under the owner's in-transit holdings, one entry per transfer and asset, together with `from_account_id`, `to_account_id` and `sent_on`. These come from the transfer's current revision, because a pending transfer has no leg at its receiver yet ([api.md](api.md#ledger-and-portfolio)).
 - **Completing a pending transfer.** A pending transfer is completed by a correction that adds `received_on`. The correction can come from a receiving statement during import review. It is checked against the transfer's revision ([import-pipeline.md](import-pipeline.md#ledger-matching)).
 
 ## Lots and cost lineage
@@ -134,10 +134,20 @@ Every leg has a `role`, which says what it does in its operation:
 | `available` | The stored `available` bucket, minus the contractual and pension portions below |
 | `blocked` | The stored `blocked` bucket, changed only by `restrict` and `release` |
 | `contractually_restricted` | Derived from the stored `available` quantity in a `term_deposit` account, when the deposit terms in effect on the date say early withdrawal is not allowed before maturity (`early_withdrawal = not_allowed`, [api.md](api.md#deposit-terms)) |
-| `pension_restricted` | Derived from the whole quantity of a `pension` account |
+| `pension_restricted` | Derived from the whole quantity of a `pension` account that is not blocked: its stored `available` quantity |
 | `in_transit` | The stored `in_transit` bucket, held by transit holders |
 
 Contractual and pension restrictions come from catalog facts, so they are derived instead of stored. A priced blocked asset counts **once** in `known_total`. Its restriction lowers only `available_known_total` ([spec: valuation](../portfolio-ledger-spec-en.md#4-accounting-rules)).
+
+`portfolio/core/availability.py` holds the rules:
+- `derived_restriction(account_kind, terms, on)` names what restricts an account's units at the end of `on`.
+  - A `pension` account's units are always restricted.
+  - A `term_deposit` account's units are restricted while the terms in effect that day say `early_withdrawal = not_allowed` and the deposit hasn't matured. It has matured on and after its `maturity_on`. With no `maturity_on` stated, it never matures. Before its first terms version, and with any other `early_withdrawal`, nothing restricts it.
+  - Any other kind of account, and a transit holder, has no derived restriction.
+- `availability_breakdown(stored, restriction)` splits a holding's stored buckets into the reported fields.
+  - A restriction takes the available units. Blocked units stay `blocked`, so each unit is counted once, and the fields add up to the holding's quantity.
+  - A shortfall, such as the overdrawn fiat of an `allow_negative` account, is never restricted: it stays in `available`.
+- The stored buckets of an account are its balances per bucket (`ledger/core/balances.py::bucket_balances_as_of`). Each bucket starts from its part of the anchor (`bucket_anchor`).
 
 ## Balances
 
@@ -209,13 +219,13 @@ The invariants are checked after the writes, inside the same transaction, from t
 
 | Invariant | Violation |
 |---|---|
-| The end-of-day quantity is ≥ 0 for every (holder, asset, bucket). Fiat is exempt when the account has `allow_negative`. | `409 insufficient_quantity`, with holder, asset, bucket, date and shortfall |
+| The end-of-day quantity is ≥ 0 for every (holder, asset, bucket). Available fiat is exempt when the account has `allow_negative`. | `409 insufficient_quantity`, with holder, asset, bucket, date and shortfall |
 | The end-of-day portion of every (lot, holder) is ≥ 0 | `409 lot_not_available` |
 | A correction or void must not remove units that later lot allocations depend on | `409 lot_allocation_conflict`, listing the dependent operation IDs |
 
-A posting checks each (account, asset, bucket) its legs are at, after it has written them (`refuse_shortfall`). It reads each bucket's net per day from its earliest day on, and the earlier legs as two totals per bucket: those the anchor holds, and the rest (`repository.daily_nets`). For a posting on 0001-01-01 nothing is earlier. It refuses a day that ends below zero and lower than it would without the posting: one where the posting's own legs up to that day net below zero. So days before its first leg are never refused, and a holding that is already short, such as one written before this check existed, can still take a credit. A debit that deepens a later shortfall is refused, with that day's whole lack. Some holdings are never checked (`is_checked`):
-- a snapshot-mode account's, because its balance never comes from its legs ([snapshot mode](#snapshot-mode))
-- fiat at an account with `allow_negative`, such as an overdraft or margin account. Any other asset there is still checked.
+A posting checks each (account, asset, bucket) its legs are at, after it has written them (`refuse_shortfall`). It reads each bucket's net per day from its earliest day on, and the earlier legs as two totals per bucket: those the anchor holds, and the rest (`repository.daily_nets`). For a posting on 0001-01-01 nothing is earlier. It refuses a day that ends below zero and lower than it would without the posting: one where the posting's own legs up to that day net below zero. So days before its first leg are never refused, and a holding that is already short, such as one written before this check existed, can still take a credit. A debit that deepens a later shortfall is refused, with that day's whole lack. Some buckets are never checked (`checked_buckets`):
+- every bucket of a snapshot-mode account's holding, because its balance never comes from its legs ([snapshot mode](#snapshot-mode)). So a `restrict` or `release` there is never refused either.
+- the `available` fiat at an account with `allow_negative`, such as an overdraft or margin account. Its `blocked` fiat is still checked, so it can't release more than it has blocked, and any other asset there is checked in full.
 - a transit holder's, because it holds only what its own transfer sent
 
 A refused posting rolls back, and the error names the first short (account, asset, bucket) by ID, with the day and the missing quantity ([api.md](api.md#errors)).
@@ -411,11 +421,11 @@ The ledger holds exactly one FX conversion, one internal transfer and 20 GEL of 
 | Module | Function | Used by |
 |---|---|---|
 | `ledger/core/posting.py` | `plan_cash_in`, `plan_cash_out`, `plan_transfer`, `plan_fx`, `plan_buy`, `plan_sell`, `plan_interest`, `plan_dividend`, `plan_fee`, `plan_tax_withheld`, `plan_restrict`, `plan_release`, `refuse_before_opening`, `refuse_fiat_trade`, `name_new_lots`, `attribute_draws` | `posting_handler.post_operation` |
-| `ledger/core/balances.py` | `select_anchor`, `bucket_anchor`, `balance_as_of`, `end_of_day_balances`, `reconcile_checkpoint`, `snapshot_mode_balance`, `adopt_earlier_opening` | positions, snapshots, import checks, invariants |
+| `ledger/core/balances.py` | `select_anchor`, `bucket_anchor`, `balance_as_of`, `bucket_balances_as_of`, `end_of_day_balances`, `reconcile_checkpoint`, `snapshot_mode_balance`, `adopt_earlier_opening` | positions, snapshots, import checks, invariants |
 | `ledger/core/lots.py` | `attribute_lots`, `attributable_cost`, `lot_portions_as_of`, `measures_holdings` | posting, `GET /lots` |
-| `ledger/core/invariants.py` | `refuse_shortfall`, `is_checked`, `lot_overdrafts`, `unsettled_inferences` | posting |
+| `ledger/core/invariants.py` | `refuse_shortfall`, `checked_buckets`, `lot_overdrafts`, `unsettled_inferences` | posting |
 | `ledger/core/invariants.py` | `first_negative_end_of_day`, `anchor_shortfall`, `lot_overdrafts`, `unsettled_inferences` | snapshots, corrections |
 | `ledger/core/corrections.py` | `earliest_changed_date` | corrections |
-| `portfolio/core/availability.py` | `availability_breakdown` | `GET /positions`, summary |
+| `portfolio/core/availability.py` | `derived_restriction`, `availability_breakdown` | `GET /positions`, summary |
 | `portfolio/core/valuation.py` | `value_positions`, `select_quote`, `fx_factor` | `GET /portfolio/summary` |
 | `portfolio/core/grouping.py` | `group_valuations` | `group_by` |

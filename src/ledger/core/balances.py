@@ -17,7 +17,7 @@ from uuid import UUID
 
 from src.common.decimals import LEDGER_CONTEXT
 from src.common.errors import NOT_BEFORE_OPENING, InvalidField
-from src.ledger.core.movements import Bucket
+from src.ledger.core.movements import BUCKETS, Bucket
 
 type HistoryStatus = Literal["anchored", "unanchored", "before_first_anchor"]
 
@@ -169,6 +169,28 @@ def balance_as_of(
             start,
         )
     return Balance(quantity, "unanchored" if anchor is None else "anchored")
+
+
+def bucket_balances_as_of(
+    anchor: Anchor | None, movements: Iterable[BucketedQuantity], as_of: date
+) -> dict[Bucket, Decimal] | None:
+    """Each bucket's balance at the end of ``as_of``, or None before the first anchor.
+
+    ``movements`` are the holding's, of every bucket. Each bucket starts from its
+    part of the anchor, so the balances add up to the holding's.
+    """
+    movements = list(movements)
+    balances: dict[Bucket, Decimal] = {}
+    for bucket in BUCKETS:
+        balance = balance_as_of(
+            bucket_anchor(anchor, bucket, movements),
+            [movement for movement in movements if movement.bucket == bucket],
+            as_of,
+        )
+        if balance.quantity is None:
+            return None
+        balances[bucket] = balance.quantity
+    return balances
 
 
 def end_of_day_balances(

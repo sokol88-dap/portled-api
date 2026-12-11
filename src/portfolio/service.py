@@ -1,25 +1,44 @@
 """Portfolio use cases, each in the caller's owner transaction."""
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import date
 from decimal import Decimal
 from itertools import groupby
 from operator import attrgetter
 from typing import Final
 from uuid import UUID
 
+from src.catalog import repository as catalog
 from src.common.ids import OwnerId
 from src.db.uow import UnitOfWork
 from src.ledger import repository as ledger
-from src.ledger.core.balances import Balance, balance_as_of, select_anchor
+from src.ledger.core.balances import (
+    HistoryStatus,
+    balance_as_of,
+    bucket_balances_as_of,
+    select_anchor,
+)
 from src.ledger.core.lots import (
     HeldPortion,
     Unattributed,
     attributable_cost,
     lot_portions_as_of,
 )
-from src.ledger.repository import AccountHolder, Lot, StoredHolder
+from src.ledger.repository import (
+    AccountHolder,
+    AccountMovement,
+    Lot,
+    StoredHolder,
+    TransitHolding,
+    TransitTransfer,
+)
 from src.portfolio import schemas
+from src.portfolio.core.availability import (
+    Availability,
+    availability_breakdown,
+    derived_restriction,
+)
 
 # The places after every lot ID: units outside every lot follow the holder's lots.
 _LAST_PLACE: Final = UUID(int=(1 << 128) - 1)
@@ -28,9 +47,13 @@ _NO_LOT_PLACE: Final = UUID(int=(1 << 128) - 2)
 
 @dataclass(frozen=True, slots=True)
 class Position:
-    account_id: UUID
+    """``quantity`` and ``availability`` are None before the account's history starts."""
+
+    holder: AccountHolder | TransitTransfer
     asset_id: UUID
-    balance: Balance
+    quantity: Decimal | None
+    availability: Availability | None
+    history_status: HistoryStatus
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,25 +71,27 @@ class LotHolding:
 async def positions(
     uow: UnitOfWork, owner: OwnerId, query: schemas.PositionQuery
 ) -> list[Position]:
-    """Each account and asset with a leg by the end of ``as_of``, and its balance."""
+    """Each account and asset with a leg by the end of ``as_of``, and each transfer's
+    units still in transit then, by holder, then asset. A transit holder's place is
+    its transfer's ID. It is no account's, so ``account_id`` leaves it out."""
     async with uow.owner_transaction(owner) as session:
-        legs = await ledger.account_movements(
+        legs, in_transit = await ledger.holdings_as_of(
             session,
             account_id=query.account_id,
             asset_id=query.asset_id,
             through=query.as_of,
         )
-    held: list[Position] = []
-    for (account_id, asset_id), grouped in groupby(
-        legs, attrgetter("account_id", "asset_id")
-    ):
-        holding = list(grouped)
-        # No opening balance is recorded yet, so the account's opening day anchors it.
-        anchor = select_anchor((), holding[0].opened_on)
-        held.append(
-            Position(account_id, asset_id, balance_as_of(anchor, holding, query.as_of))
+        accounts = await catalog.find_accounts(
+            session, {leg.account_id for leg in legs}
         )
-    return held
+    held = [
+        _at_account(accounts[account_id], asset_id, list(holding), query.as_of)
+        for (account_id, asset_id), holding in groupby(
+            legs, attrgetter("account_id", "asset_id")
+        )
+    ]
+    held.extend(_in_transit(holding) for holding in in_transit)
+    return sorted(held, key=_position_place)
 
 
 async def lots(
@@ -94,6 +119,48 @@ async def lots(
             session, {portion.lot_id for portion in page if portion.lot_id is not None}
         )
     return [_holding(portion, found) for portion in page]
+
+
+def _at_account(
+    account: catalog.Account,
+    asset_id: UUID,
+    legs: Sequence[AccountMovement],
+    as_of: date,
+) -> Position:
+    # No opening balance is recorded yet, so the account's opening day anchors it.
+    anchor = select_anchor((), account.opened_on)
+    balance = balance_as_of(anchor, legs, as_of)
+    stored = bucket_balances_as_of(anchor, legs, as_of)
+    availability = None
+    if stored is not None:
+        restriction = derived_restriction(account.kind, account.terms_versions, as_of)
+        availability = availability_breakdown(stored, restriction)
+    return Position(
+        AccountHolder(account.id),
+        asset_id,
+        balance.quantity,
+        availability,
+        balance.history_status,
+    )
+
+
+def _in_transit(holding: TransitHolding) -> Position:
+    """A transit holder starts from nothing when its transfer sends the units."""
+    return Position(
+        holding.holder,
+        holding.asset_id,
+        holding.quantity,
+        availability_breakdown({"in_transit": holding.quantity}, None),
+        "anchored",
+    )
+
+
+def _position_place(position: Position) -> tuple[UUID, UUID]:
+    holder = position.holder
+    holder_id = (
+        holder.account_id if isinstance(holder, AccountHolder) else holder.operation_id
+    )
+    return holder_id, position.asset_id
 
 
 def _place(portion: HeldPortion[StoredHolder]) -> tuple[UUID, UUID]:

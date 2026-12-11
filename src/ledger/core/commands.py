@@ -196,6 +196,7 @@ class Restrict:
     asset_id: UUID
     quantity: Decimal
     on: date
+    evidence: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -206,6 +207,7 @@ class Release:
     asset_id: UUID
     quantity: Decimal
     on: date
+    evidence: str
 
 
 type Command = (

@@ -47,6 +47,8 @@ OPERATION_TYPES = {
     "dividend",
     "fee",
     "tax_withheld",
+    "restrict",
+    "release",
 }
 
 

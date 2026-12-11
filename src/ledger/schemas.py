@@ -15,6 +15,7 @@ from src.api.schemas import (
     DecimalStr,
     Holder,
     RequestModel,
+    Text,
 )
 from src.ledger.core import commands
 from src.ledger.core.commands import OperationType
@@ -303,6 +304,38 @@ class TaxWithheldRequest(_Charge):
         )
 
 
+class _Restriction(RequestModel):
+    account_id: UUID
+    asset_id: UUID
+    quantity: DecimalStr
+    on: Date
+    evidence: Text
+
+
+class RestrictRequest(_Restriction):
+    """Units at an account blocked from ``on``: still held, but not available.
+    ``evidence`` says what blocks them, such as the statement that reports it."""
+
+    type: Literal["restrict"]
+
+    def command(self) -> commands.Restrict:
+        return commands.Restrict(
+            self.account_id, self.asset_id, self.quantity, self.on, self.evidence
+        )
+
+
+class ReleaseRequest(_Restriction):
+    """Blocked units at an account available again from ``on``. ``evidence`` says
+    what releases them."""
+
+    type: Literal["release"]
+
+    def command(self) -> commands.Release:
+        return commands.Release(
+            self.account_id, self.asset_id, self.quantity, self.on, self.evidence
+        )
+
+
 type CashRequest = CashInRequest | CashOutRequest
 
 OperationRequest = Annotated[
@@ -315,7 +348,9 @@ OperationRequest = Annotated[
     | InterestRequest
     | DividendRequest
     | FeeRequest
-    | TaxWithheldRequest,
+    | TaxWithheldRequest
+    | RestrictRequest
+    | ReleaseRequest,
     Field(discriminator="type"),
 ]
 

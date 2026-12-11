@@ -237,6 +237,21 @@ def fx_case(book: Book) -> tuple[Json, list[Json]]:
     ]
 
 
+def restrict_case(book: Book) -> tuple[Json, list[Json]]:
+    body = {
+        "type": "restrict",
+        "account_id": book.wallet_a,
+        "asset_id": book.coin,
+        "quantity": "2",
+        "on": DAY,
+        "evidence": "Wallet A statement: 2 coins pledged",
+    }
+    return body, [
+        leg(1, "restrict", at(book.wallet_a), book.coin, "-2"),
+        leg(2, "restrict", at(book.wallet_a), book.coin, "2", bucket="blocked"),
+    ]
+
+
 VARIANTS: dict[str, Callable[[Book], tuple[Json, list[Json]]]] = {
     "cash_in": cash_case("cash_in", ""),
     "cash_out": cash_case("cash_out", "-"),
@@ -246,6 +261,7 @@ VARIANTS: dict[str, Callable[[Book], tuple[Json, list[Json]]]] = {
     "dividend": income("dividend"),
     "fee": charge("fee"),
     "tax_withheld": charge("tax_withheld"),
+    "restrict": restrict_case,
 }
 
 
@@ -481,6 +497,10 @@ FOREIGN_REFERENCES: dict[str, Callable[[Book, Book], Json]] = {
     "component_asset": lambda alice, boris: {
         **income("interest")(alice)[0],
         "components": {"withholding": [{"asset_id": boris.gel, "amount": "1"}]},
+    },
+    "restricted_account": lambda alice, boris: {
+        **restrict_case(alice)[0],
+        "account_id": boris.wallet_a,
     },
 }
 

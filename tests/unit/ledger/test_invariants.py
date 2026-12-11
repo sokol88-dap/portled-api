@@ -16,8 +16,8 @@ from src.ledger.core.invariants import (
     InsufficientQuantity,
     Shortfall,
     anchor_shortfall,
+    checked_buckets,
     first_negative_end_of_day,
-    is_checked,
     refuse_shortfall,
 )
 from src.ledger.core.movements import Bucket, Movement
@@ -90,11 +90,17 @@ def in_bucket(bucket: Bucket, legs: list[Movement]) -> list[Movement]:
 
 
 def restrict(quantity: int, on: date) -> list[Movement]:
-    return list(plan_restrict(Restrict(ACCOUNT, GEL, Decimal(quantity), on)).movements)
+    return list(
+        plan_restrict(
+            Restrict(ACCOUNT, GEL, Decimal(quantity), on, "Pledged")
+        ).movements
+    )
 
 
 def release(quantity: int, on: date) -> list[Movement]:
-    return list(plan_release(Release(ACCOUNT, GEL, Decimal(quantity), on)).movements)
+    return list(
+        plan_release(Release(ACCOUNT, GEL, Decimal(quantity), on, "Pledged")).movements
+    )
 
 
 def test_a_release_with_nothing_blocked_falls_short() -> None:
@@ -160,8 +166,18 @@ def test_movements_already_in_the_anchor_cannot_fall_short() -> None:
     )
 
 
-def holding(*legs: Movement, anchor: Anchor | None = None) -> Holding:
-    return Holding(ACCOUNT, GEL, anchor, legs)
+EVERY_BUCKET: frozenset[Bucket] = frozenset({"available", "blocked", "in_transit"})
+# What an account that may overdraw its fiat still checks of it.
+OVERDRAWN_FIAT: frozenset[Bucket] = frozenset({"blocked", "in_transit"})
+NO_BUCKET: frozenset[Bucket] = frozenset()
+
+
+def holding(
+    *legs: Movement,
+    anchor: Anchor | None = None,
+    checked: frozenset[Bucket] = EVERY_BUCKET,
+) -> Holding:
+    return Holding(ACCOUNT, GEL, anchor, legs, checked)
 
 
 def shortfall_refused(
@@ -247,7 +263,7 @@ def test_of_two_short_holdings_the_first_by_account_is_refused() -> None:
         for account in (second, first)
     ]
     holdings = [
-        Holding(account, GEL, None, (debit,))
+        Holding(account, GEL, None, (debit,), EVERY_BUCKET)
         for account, debit in zip((second, first), debits, strict=True)
     ]
 
@@ -265,17 +281,28 @@ def test_a_holding_left_out_of_the_check_is_never_refused() -> None:
 @pytest.mark.parametrize(
     ("tracking_mode", "allow_negative", "fiat", "checked"),
     [
-        ("ledger", False, True, True),
-        ("ledger", True, True, False),
-        ("ledger", True, False, True),
-        ("snapshot", False, False, False),
+        ("ledger", False, True, EVERY_BUCKET),
+        ("ledger", True, True, OVERDRAWN_FIAT),
+        ("ledger", True, False, EVERY_BUCKET),
+        ("snapshot", False, False, NO_BUCKET),
     ],
     ids=["fiat", "fiat-allowed-negative", "security-allowed-negative", "snapshot"],
 )
-def test_which_holdings_must_stay_at_zero_or_above(
-    tracking_mode: str, allow_negative: bool, fiat: bool, checked: bool
+def test_which_buckets_of_a_holding_must_stay_at_zero_or_above(
+    tracking_mode: str, allow_negative: bool, fiat: bool, checked: frozenset[Bucket]
 ) -> None:
-    assert is_checked(tracking_mode, allow_negative, fiat) is checked
+    assert checked_buckets(tracking_mode, allow_negative, fiat) == checked
+
+
+def test_a_bucket_left_out_of_the_check_is_never_refused() -> None:
+    """An account that may overdraw its fiat still can't release what isn't blocked."""
+    overdraft = cash(Decimal(-15), june(3))
+    released = release(5, june(3))
+
+    refuse_shortfall([holding(overdraft, checked=OVERDRAWN_FIAT)], [overdraft])
+    refused = shortfall_refused([holding(*released, checked=OVERDRAWN_FIAT)], released)
+
+    assert (refused.bucket, refused.quantity) == ("blocked", Decimal(5))
 
 
 # A plan posts no zero leg.

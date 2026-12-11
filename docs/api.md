@@ -128,7 +128,7 @@ Signing in, signing out, and issuing, refreshing and revoking tokens happen at t
 | `PATCH /settings` | B | Each field can be changed on its own, and the others keep their values. An unknown currency returns `422 unknown_currency`, and an unknown `spending_country` `422 unknown_country`, each named by its field. `allow_cloud_processing` is `true` or `false`; anything else gets `422 bool_type`. Returns the settings as they are now. |
 
 - **Lists.** `GET /institutions`, `GET /accounts` and `GET /assets` return a JSON array, oldest first, of the records that match every filter sent. They aren't paginated: a catalog is small. An unknown query parameter gets `422 extra_forbidden`.
-- **Records.** An institution is `{id, name, type, country}`. An account is `{id, institution_id, kind, label, tracking_mode, currencies, custody_country, opened_on, closed_on, allow_negative, status, terms}`, where `status` and `terms` are those of the day the account is shown for: the `as_of` of `GET /accounts/{id}`, and today for every other response. `status` is `open` before the account's `closed_on`, and `closed` from that day on, so an account closed on a later day is still open today. `terms` is the version of its [deposit terms](#deposit-terms) in effect on that day, or `null`. `currencies` are in alphabetical order, and a currency sent twice is held once. `allow_negative` is `false` unless it is sent as `true`: then the account's fiat may go below zero ([accounting.md](accounting.md#invariants)). An asset is `{id, class, name, fiat_code, identifiers}`.
+- **Records.** An institution is `{id, name, type, country}`. An account is `{id, institution_id, kind, label, tracking_mode, currencies, custody_country, opened_on, closed_on, allow_negative, status, terms}`, where `status` and `terms` are those of the day the account is shown for: the `as_of` of `GET /accounts/{id}`, and today for every other response. `status` is `open` before the account's `closed_on`, and `closed` from that day on, so an account closed on a later day is still open today. `terms` is the version of its [deposit terms](#deposit-terms) in effect on that day, or `null`. `currencies` are in alphabetical order, and a currency sent twice is held once. `allow_negative` is `false` unless it is sent as `true`: then the account's available fiat may go below zero ([accounting.md](accounting.md#invariants)). An asset is `{id, class, name, fiat_code, identifiers}`.
 - **Codes.** `country`, `custody_country` and each currency are upper-case ISO codes, in a body and in the `country` filter. A code of the right form that the reference list doesn't hold gets `422 unknown_country` or `unknown_currency`. An unknown currency is named by its place in the list, such as `currencies.1`.
 - **Changes.** A `PATCH` sets only the fields it sends. `null` is refused (`422`): no field can be cleared, and a closed account isn't reopened. Renaming an account keeps its ID.
   - `closed_on` before the account's `opened_on` gets `422 closed_before_opened`.
@@ -217,10 +217,15 @@ One security or cryptoasset has one asset in an owner's catalog, whichever broke
   - So an account finds the transfers it sent and those it received, each with all its legs, fees included. With `asset_id` as well, it finds only those with a leg of that asset at that account.
   - `from_date` and `to_date` bound `occurred_on`, and both count.
   - A filter that names another owner's record matches nothing. A filter isn't a reference, so the answer is an empty list, not `404`.
-- **Positions.** `GET /positions` returns `{as_of, positions}`, one entry per account and asset with a leg by the end of `as_of`, ordered by account, then asset.
+- **Restrictions.** `restrict` and `release` take `{account_id, asset_id, quantity, on, evidence}` ([accounting.md](accounting.md#operation-variants)). `evidence` is required text: what blocks or releases the units, such as the statement that reports it. A `restrict` of more than is available, or a `release` of more than is blocked, gets `409 insufficient_quantity` with that `bucket` in its `shortfall`. Blocked units can't be moved out either: a debit that needs them gets the same answer for `available`. Two holdings are exempt, as [accounting.md](accounting.md#invariants) sets out: an `allow_negative` account's available fiat may go below zero, though its blocked fiat may not, and a snapshot-mode account's legs are never checked.
+- **Positions.** `GET /positions` returns `{as_of, positions}`: one entry per account and asset with a leg by the end of `as_of`, and one per transfer and asset with units in transit then ([example](#positions)).
   - Only accounts in ledger mode are listed. A snapshot-mode balance comes from its observations, never from its legs ([accounting.md](accounting.md#snapshot-mode)), and `POST /balance-snapshots` records them from step 2.8 on.
-  - An entry is `{holder, asset_id, quantity, history_status}`. Step 2.7 adds the `availability` breakdown and the transit holders that the [example](#positions) shows.
-  - `quantity` is `null`, with `history_status: "before_first_anchor"`, before the account's history starts ([accounting.md](accounting.md#ledger-mode)).
+  - An entry is `{holder, asset_id, quantity, availability, history_status}`. An account with nothing left is still listed, with a quantity of zero.
+  - `availability` is `{available, blocked, contractually_restricted, pension_restricted, in_transit}`. The parts add up to `quantity`. Only `available`, `blocked` and `in_transit` are stored. The contractual and pension parts are derived from the account's kind and the [deposit terms](#deposit-terms) in effect on `as_of` ([accounting.md](accounting.md#availability)).
+  - A transit holder is `{"kind": "transit", "operation_id", "from_account_id", "to_account_id", "sent_on"}`, where `operation_id` is the transfer's. It is listed from `sent_on` until the units are received, and while a transfer with no `received_on` stays pending. Its whole quantity is `in_transit`, and its `history_status` is `anchored`: it starts from nothing when the transfer sends the units.
+  - Legs at accounts and in transit are read in one statement, so they see the same committed postings. A transfer committed between two reads would count its units twice: still at its sender, and already in transit.
+  - The order is by holder, then by asset. A transit holder's place is its transfer's ID. `account_id` leaves transit holders out, as in `GET /lots`, and `asset_id` keeps those of the asset.
+  - `quantity` and `availability` are `null`, with `history_status: "before_first_anchor"`, before the account's history starts ([accounting.md](accounting.md#ledger-mode)).
 - **Lot holdings.** `GET /lots` returns a [page](#pagination) of the asset's units at each holder at the end of `as_of`. Cash is in no lot, so a fiat asset has none. At a snapshot-mode account, whose balance never comes from its legs, no units with no lot are listed: only its lots' portions and the units that moved in or out of it unresolved. An asset the owner doesn't have has none either: a filter isn't a reference.
   - An entry is `{holder, lot, quantity, attributable_cost, reason}`. `holder` has a leg's shape: units in transit are at their transfer's transit holder. `account_id` leaves transit holders out.
   - A lot's portion has `lot: {id, origin_operation_id, acquired_on, original_quantity, cost_amount, cost_currency, fee_amount, cost_status}`, where `origin_operation_id` is the buy. `attributable_cost` is in `cost_currency`, written out in full (`TotalStr`), and `null` when the cost is unknown. `reason` is `null`.
@@ -279,12 +284,19 @@ Idempotency-Key: example-broker-c-broker-d-04
 
 ### Positions
 
-`GET /api/v1/positions?as_of=2024-06-14&asset_id=…-share`
+`GET /api/v1/positions?as_of=2024-06-14&asset_id=…-share` (A02, quantities shortened)
 
 ```json
 {
   "as_of": "2024-06-14",
   "positions": [
+    {
+      "holder": {"kind": "account", "account_id": "…-broker-b"},
+      "asset_id": "…-share",
+      "quantity": "0",
+      "availability": {"available": "0", "blocked": "0", "contractually_restricted": "0", "pension_restricted": "0", "in_transit": "0"},
+      "history_status": "anchored"
+    },
     {
       "holder": {"kind": "account", "account_id": "…-broker-c"},
       "asset_id": "…-share",
@@ -303,7 +315,17 @@ Idempotency-Key: example-broker-c-broker-d-04
 }
 ```
 
-A transit holder appears with `"holder": {"kind": "transit", "operation_id": …, "from_account_id": …, "to_account_id": …, "sent_on": …}`. Its whole quantity sits in `in_transit`.
+At the end of 2024-06-12, T2's 4 shares are in transit:
+
+```json
+{
+  "holder": {"kind": "transit", "operation_id": "…-t2", "from_account_id": "…-broker-c", "to_account_id": "…-broker-d", "sent_on": "2024-06-11"},
+  "asset_id": "…-share",
+  "quantity": "4",
+  "availability": {"available": "0", "blocked": "0", "contractually_restricted": "0", "pension_restricted": "0", "in_transit": "4"},
+  "history_status": "anchored"
+}
+```
 
 ### Lots
 

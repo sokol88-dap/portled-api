@@ -88,7 +88,7 @@ async def transfer_both_ways_at_once(
 async def quantities(uow: UnitOfWork, owner: OwnerId) -> list[Decimal | None]:
     query = portfolio_schemas.PositionQuery.model_validate({"as_of": SENT_ON})
     held = await portfolio.positions(uow, owner, query)
-    return [position.balance.quantity for position in held]
+    return [position.quantity for position in held]
 
 
 async def test_transfers_in_opposite_directions_at_once_both_post(

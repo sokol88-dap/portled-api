@@ -1,6 +1,6 @@
 """Wire models of the portfolio endpoints (docs/api.md#ledger-and-portfolio)."""
 
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -14,6 +14,7 @@ from src.api.schemas import (
     Holder,
     RequestModel,
     TotalStr,
+    TransitHolder,
 )
 from src.ledger.core.balances import HistoryStatus
 from src.ledger.core.lots import Unattributed
@@ -28,13 +29,44 @@ class PositionQuery(RequestModel):
     asset_id: UUID | None = None
 
 
-class Position(BaseModel):
-    """A native quantity of one asset at one account. ``quantity`` is ``null``
-    before the account's history starts."""
+class TransitTransfer(TransitHolder):
+    """A transfer's transit holder, with the accounts it moves units between and the
+    day it sent them."""
 
-    holder: AccountHolder
+    from_account_id: UUID
+    to_account_id: UUID
+    sent_on: Date
+
+
+PositionHolder = Annotated[AccountHolder | TransitTransfer, Field(discriminator="kind")]
+
+
+class Availability(BaseModel):
+    """What may be done with a position's units. The parts add up to its quantity:
+    ``blocked`` by a restriction, ``contractually_restricted`` in a term deposit
+    whose terms rule out withdrawal before it matures, ``pension_restricted`` in a
+    pension account, ``in_transit`` under a transfer, and the rest ``available``."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    available: TotalStr
+    blocked: TotalStr
+    contractually_restricted: TotalStr
+    pension_restricted: TotalStr
+    in_transit: TotalStr
+
+
+class Position(BaseModel):
+    """A native quantity of one asset at one holder: an account, or a transfer's
+    transit holder while it holds units it sent. ``quantity`` and ``availability``
+    are ``null`` before the account's history starts."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    holder: PositionHolder
     asset_id: UUID
     quantity: TotalStr | None
+    availability: Availability | None
     history_status: HistoryStatus
 
 

@@ -115,7 +115,9 @@ def test_restrict_and_release_conserve_units_at_the_account(
     quantity: Decimal,
     on: date,
 ) -> None:
-    movements = plan_operation(kind(account_id, asset_id, quantity, on)).movements
+    movements = plan_operation(
+        kind(account_id, asset_id, quantity, on, "Pledged")
+    ).movements
 
     assert {(leg.holder, leg.effective_on) for leg in movements} == {(account_id, on)}
     assert by_asset(movements) == {asset_id: Decimal(0)}

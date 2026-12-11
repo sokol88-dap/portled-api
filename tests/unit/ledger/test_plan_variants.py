@@ -427,7 +427,7 @@ def test_a_separately_booked_charge_debits_one_account(
 
 
 def test_restrict_moves_units_from_available_to_blocked() -> None:
-    plan = plan_operation(Restrict(BROKER_C, SHARE, Decimal(2), JUNE_5))
+    plan = plan_operation(Restrict(BROKER_C, SHARE, Decimal(2), JUNE_5, "Pledged"))
 
     assert plan.movements == (
         Movement(BROKER_C, SHARE, Decimal(-2), JUNE_5, "restrict", bucket="available"),
@@ -436,7 +436,7 @@ def test_restrict_moves_units_from_available_to_blocked() -> None:
 
 
 def test_release_moves_units_from_blocked_back_to_available() -> None:
-    plan = plan_operation(Release(BROKER_C, SHARE, Decimal(2), JUNE_13))
+    plan = plan_operation(Release(BROKER_C, SHARE, Decimal(2), JUNE_13, "Pledged"))
 
     assert plan.movements == (
         Movement(BROKER_C, SHARE, Decimal(-2), JUNE_13, "release", bucket="blocked"),
@@ -487,8 +487,8 @@ ZERO_FEE = (ItemisedFee(DEPOSIT, RUB, Decimal(0)),)
         (Dividend(BROKER_C, USD, Decimal(-1), JUNE_5), "net_amount"),
         (Fee(BROKER_C, USD, Decimal(0), JUNE_5), "amount"),
         (TaxWithheld(BROKER_C, USD, Decimal(0), JUNE_5), "amount"),
-        (Restrict(BROKER_C, SHARE, Decimal(0), JUNE_5), "quantity"),
-        (Release(BROKER_C, SHARE, Decimal(-2), JUNE_5), "quantity"),
+        (Restrict(BROKER_C, SHARE, Decimal(0), JUNE_5, "Pledged"), "quantity"),
+        (Release(BROKER_C, SHARE, Decimal(-2), JUNE_5, "Pledged"), "quantity"),
     ],
     ids=[
         "cash_in",
@@ -676,7 +676,7 @@ JUNE_4 = date(2024, 6, 4)
         ),
         (Interest(DEPOSIT, GEL, Decimal(20), JUNE_3), ["booked_on"]),
         (TaxWithheld(DEPOSIT, GEL, Decimal(2), JUNE_3), ["booked_on"]),
-        (Restrict(BROKER_C, SHARE, Decimal(2), JUNE_13), ["on", "on"]),
+        (Restrict(BROKER_C, SHARE, Decimal(2), JUNE_13, "Pledged"), ["on", "on"]),
     ],
     ids=[
         "cash_in",
