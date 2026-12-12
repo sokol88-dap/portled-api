@@ -27,7 +27,7 @@ from src.ledger.core.balances import (
     end_of_day_balances,
 )
 from src.ledger.core.lots import HeldLeg, LotSource
-from src.ledger.core.movements import Bucket, Holder, Movement
+from src.ledger.core.movements import BUCKETS, Bucket, Holder, Movement
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,13 +91,14 @@ class DailyNet:
 
 @dataclass(frozen=True, slots=True)
 class Holding:
-    """An account's asset: its anchor, and its current legs of every bucket, or
-    their daily nets."""
+    """An account's asset: its anchor, its current legs of every bucket, or their
+    daily nets, and the buckets that must end every day at zero or above."""
 
     account_id: UUID
     asset_id: UUID
     anchor: Anchor | None
     legs: tuple[BucketedQuantity, ...]
+    checked: frozenset[Bucket]
 
 
 def first_negative_end_of_day(
@@ -115,13 +116,20 @@ def first_negative_end_of_day(
     return None
 
 
-def is_checked(tracking_mode: str, allow_negative: bool, fiat: bool) -> bool:
-    """Whether a holding must end every day at zero or above.
+def checked_buckets(
+    tracking_mode: str, allow_negative: bool, fiat: bool
+) -> frozenset[Bucket]:
+    """The buckets of a holding that must end every day at zero or above.
 
     A snapshot-mode balance never comes from its legs (docs/accounting.md#snapshot-mode),
-    and an ``allow_negative`` account may overdraw its fiat.
+    so none is. An ``allow_negative`` account may overdraw its available fiat, but
+    can't release more than it has blocked.
     """
-    return tracking_mode == "ledger" and not (allow_negative and fiat)
+    if tracking_mode != "ledger":
+        return frozenset()
+    if allow_negative and fiat:
+        return frozenset(BUCKETS) - {"available"}
+    return frozenset(BUCKETS)
 
 
 def refuse_shortfall(holdings: Iterable[Holding], posted: Iterable[Movement]) -> None:
@@ -137,6 +145,8 @@ def refuse_shortfall(holdings: Iterable[Holding], posted: Iterable[Movement]) ->
     for holding in sorted(holdings, key=attrgetter("account_id", "asset_id")):
         buckets = series.get((holding.account_id, holding.asset_id), {})
         for bucket, legs in sorted(buckets.items(), key=itemgetter(0)):
+            if bucket not in holding.checked:
+                continue
             shortfall = _first_lowered_below_zero(
                 bucket_anchor(holding.anchor, bucket, holding.legs),
                 [leg for leg in holding.legs if leg.bucket == bucket],

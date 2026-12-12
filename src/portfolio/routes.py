@@ -10,7 +10,6 @@ from pydantic import TypeAdapter
 
 from src.api.openapi import ACCESS_TOKEN, error_responses
 from src.api.pagination import CursorPagination, Page
-from src.api.schemas import AccountHolder
 from src.auth.dependencies import CurrentUserDependency
 from src.auth.identity import CurrentUser
 from src.db.uow import UnitOfWork
@@ -39,19 +38,13 @@ def portfolio_router(current_user: CurrentUserDependency, uow: UnitOfWork) -> AP
         query: Annotated[PositionQuery, Query()],
     ) -> Positions:
         """The native quantity of each asset at each account at the end of
-        ``as_of``, by account, then asset."""
+        ``as_of``, and of each transfer's units still in transit then, with what
+        may be done with them. By holder, then asset; a transit holder's place is
+        its transfer's ID, and ``account_id`` leaves it out."""
         found = await service.positions(uow, user.owner_id, query)
         return Positions(
             as_of=query.as_of,
-            positions=[
-                Position(
-                    holder=AccountHolder(account_id=position.account_id),
-                    asset_id=position.asset_id,
-                    quantity=position.balance.quantity,
-                    history_status=position.balance.history_status,
-                )
-                for position in found
-            ],
+            positions=[Position.model_validate(position) for position in found],
         )
 
     @router.get("/lots", openapi_extra=ACCESS_TOKEN, responses=_AUTHENTICATED)

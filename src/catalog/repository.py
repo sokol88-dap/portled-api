@@ -387,6 +387,14 @@ async def find_account(
     return found[0] if found else None
 
 
+async def find_accounts(
+    session: AsyncSession, account_ids: Collection[UUID]
+) -> dict[UUID, Account]:
+    """Those of ``account_ids`` the session's owner has, with every terms version."""
+    found = await _accounts(session, _ACCOUNTS.where(accounts.c.id.in_(account_ids)))
+    return {account.id: account for account in found}
+
+
 async def list_accounts(
     session: AsyncSession, institution_id: UUID | None, kind: str | None
 ) -> list[Account]:

@@ -167,7 +167,7 @@ def test_a_leg_taking_units_out_of_an_account_draws_them(command: Command) -> No
     "command",
     [
         CashIn(BROKER_B, SHARE, Decimal(3), JUNE_5),
-        Restrict(BROKER_B, SHARE, Decimal(3), JUNE_5),
+        Restrict(BROKER_B, SHARE, Decimal(3), JUNE_5, "Pledged"),
     ],
     ids=["cash_in", "restrict"],
 )

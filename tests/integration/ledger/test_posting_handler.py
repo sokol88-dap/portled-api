@@ -169,6 +169,31 @@ async def test_the_first_revision_keeps_the_command_as_its_payload(
     )
 
 
+async def test_a_restriction_keeps_its_evidence_in_its_revision(
+    api_uow: UnitOfWork, alice: Wallets
+) -> None:
+    evidence = "Wallet statement of 3 November: pledged"
+    restriction = Restrict(alice.wallet_a, alice.coin, Decimal(1), SENT_ON, evidence)
+    async with api_uow.owner_transaction(alice.owner) as session:
+        await post_operation(session, alice.owner, alice.funding())
+        restricted = await post_operation(session, alice.owner, restriction)
+
+    async with api_uow.owner_transaction(alice.owner) as session:
+        payload = await session.scalar(
+            select(operation_revisions.c.payload).where(
+                operation_revisions.c.operation_id == restricted
+            )
+        )
+
+    assert payload == {
+        "account_id": str(alice.wallet_a),
+        "asset_id": str(alice.coin),
+        "quantity": "1",
+        "on": "2026-11-03",
+        "evidence": evidence,
+    }
+
+
 async def test_a_refused_command_writes_nothing(
     api_uow: UnitOfWork, alice: Wallets
 ) -> None:
@@ -254,7 +279,7 @@ async def test_a_restriction_at_the_source_leaves_its_only_lot_the_candidate(
                 Decimal(100),
                 SENT_ON,
             ),
-            Restrict(alice.wallet_a, alice.coin, Decimal(2), SENT_ON),
+            Restrict(alice.wallet_a, alice.coin, Decimal(2), SENT_ON, "Pledged"),
         ):
             await post_operation(session, alice.owner, command)
         transfer = Transfer(

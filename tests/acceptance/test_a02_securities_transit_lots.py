@@ -1,11 +1,12 @@
-"""A02 (spec §8): Broker B → Broker C → Broker D, with transit and lot lineage.
+"""A02 (spec §8): Broker B → Broker C → Broker D, with transit, lot lineage and a
+restriction (docs/accounting.md#a02--broker-b--broker-c--broker-d).
 
-Covers the end of 12 June and the 400 RUB lot cost. The restriction on 14 June and
-the availability breakdown come with step 2.7. Broker B gets its roubles from a
-``cash_in`` on its opening day, because openings are recorded from step 2.8 on.
+Broker B gets its roubles from a ``cash_in`` on its opening day, because openings
+are recorded from step 2.8 on.
 """
 
 from dataclasses import dataclass
+from datetime import date, timedelta
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
@@ -24,6 +25,14 @@ POSITIONS = "/api/v1/positions"
 LOTS = "/api/v1/lots"
 OPENED_ON = "2024-06-01"
 BOUGHT_ON = "2024-06-03"
+RESTRICTED_ON = "2024-06-14"
+PARTS = (
+    "available",
+    "blocked",
+    "contractually_restricted",
+    "pension_restricted",
+    "in_transit",
+)
 
 type Json = dict[str, Any]
 
@@ -48,6 +57,7 @@ class Brokers:
     buy: Json
     t1: Json
     t2: Json
+    restriction: Json
 
     @property
     def lot(self) -> str:
@@ -126,7 +136,18 @@ def brokers(client: TestClient, alice: dict[str, str]) -> Brokers:
             "lots": [{"lot_id": lot_1, "quantity": "4"}],
         },
     )
-    return Brokers(broker_b, broker_c, broker_d, share, buy, t1, t2)
+    restriction = post(
+        OPERATIONS,
+        {
+            "type": "restrict",
+            "account_id": broker_c,
+            "asset_id": share,
+            "quantity": "2",
+            "on": RESTRICTED_ON,
+            "evidence": "Broker C statement of 14 June: 2 shares pledged",
+        },
+    )
+    return Brokers(broker_b, broker_c, broker_d, share, buy, t1, t2, restriction)
 
 
 def get(client: TestClient, alice: dict[str, str], path: str, **query: str) -> Json:
@@ -145,17 +166,116 @@ def portions(
     return found
 
 
+def positions(
+    client: TestClient, alice: dict[str, str], brokers: Brokers, as_of: str
+) -> list[Json]:
+    found: list[Json] = get(
+        client, alice, POSITIONS, as_of=as_of, asset_id=brokers.share
+    )["positions"]
+    return found
+
+
+def at_accounts(found: list[Json]) -> dict[str, Decimal]:
+    return {
+        position["holder"]["account_id"]: Decimal(position["quantity"])
+        for position in found
+        if position["holder"]["kind"] == "account"
+    }
+
+
+def breakdown(position: Json) -> dict[str, Decimal]:
+    """The position's availability, with the parts not named at zero."""
+    availability: dict[str, str] = position["availability"]
+    return {part: Decimal(availability[part]) for part in PARTS}
+
+
+def parts(**named: int) -> dict[str, Decimal]:
+    return {part: Decimal(named.get(part, 0)) for part in PARTS}
+
+
 def test_at_the_end_of_12_june_broker_c_holds_6_and_broker_d_none(
     client: TestClient, alice: dict[str, str], brokers: Brokers
 ) -> None:
-    found = get(client, alice, POSITIONS, as_of="2024-06-12", asset_id=brokers.share)
+    held = at_accounts(positions(client, alice, brokers, "2024-06-12"))
 
-    held = {
-        position["holder"]["account_id"]: Decimal(position["quantity"])
-        for position in found["positions"]
-    }
     assert held == {brokers.broker_b: Decimal(0), brokers.broker_c: Decimal(6)}
     assert brokers.broker_d not in held
+
+
+def test_at_the_end_of_12_june_t2_holds_4_in_transit_from_broker_c_to_broker_d(
+    client: TestClient, alice: dict[str, str], brokers: Brokers
+) -> None:
+    [transit] = [
+        position
+        for position in positions(client, alice, brokers, "2024-06-12")
+        if position["holder"]["kind"] == "transit"
+    ]
+
+    assert transit["holder"] == {
+        "kind": "transit",
+        "operation_id": brokers.t2["id"],
+        "from_account_id": brokers.broker_c,
+        "to_account_id": brokers.broker_d,
+        "sent_on": "2024-06-11",
+    }
+    assert Decimal(transit["quantity"]) == Decimal(4)
+    assert breakdown(transit) == parts(in_transit=4)
+
+
+def test_the_total_is_10_on_every_date(
+    client: TestClient, alice: dict[str, str], brokers: Brokers
+) -> None:
+    """Units in transit are counted once, under their transfer's transit holder."""
+    first, last = date.fromisoformat(BOUGHT_ON), date.fromisoformat(RESTRICTED_ON)
+    days = [first + timedelta(days=n) for n in range((last - first).days + 1)]
+
+    totals = {
+        day: sum(
+            (
+                Decimal(position["quantity"])
+                for position in positions(client, alice, brokers, day.isoformat())
+            ),
+            Decimal(0),
+        )
+        for day in days
+    }
+
+    assert totals == dict.fromkeys(days, Decimal(10))
+
+
+def test_on_14_june_2_of_the_6_shares_at_broker_c_are_blocked(
+    client: TestClient, alice: dict[str, str], brokers: Brokers
+) -> None:
+    found = positions(client, alice, brokers, RESTRICTED_ON)
+
+    assert {
+        position["holder"]["account_id"]: (
+            Decimal(position["quantity"]),
+            breakdown(position),
+            position["history_status"],
+        )
+        for position in found
+    } == {
+        brokers.broker_b: (Decimal(0), parts(), "anchored"),
+        brokers.broker_c: (Decimal(6), parts(available=4, blocked=2), "anchored"),
+        brokers.broker_d: (Decimal(4), parts(available=4), "anchored"),
+    }
+
+
+def test_the_restriction_keeps_the_units_and_their_lot_at_broker_c(
+    client: TestClient, alice: dict[str, str], brokers: Brokers
+) -> None:
+    restricted = get(client, alice, f"{OPERATIONS}/{brokers.restriction['id']}")
+    before = portions(client, alice, brokers, "2024-06-13")
+
+    assert [
+        (leg["role"], leg["bucket"], Decimal(leg["quantity"]), leg["lots"])
+        for leg in restricted["movements"]
+    ] == [
+        ("restrict", "available", Decimal(-2), []),
+        ("restrict", "blocked", Decimal(2), []),
+    ]
+    assert portions(client, alice, brokers, RESTRICTED_ON) == before
 
 
 def test_at_the_end_of_12_june_4_units_are_in_transit_and_counted_once(

@@ -20,7 +20,7 @@ from src.ledger.core.invariants import (
     Holding,
     LotAllocationConflict,
     LotNotAvailable,
-    is_checked,
+    checked_buckets,
     lot_overdrafts,
     refuse_shortfall,
     unsettled_inferences,
@@ -170,7 +170,8 @@ async def _refuse_shortfall(
     accounts: Mapping[UUID, PostingAccount],
     fiat: Collection[UUID],
 ) -> None:
-    """Check each holding the plan has a leg at, unless it may go below zero.
+    """Check the buckets of each holding the plan has a leg at that may not go below
+    zero.
 
     The legs are written, so every account is the owner's: another owner's would
     have broken a foreign key. ``fiat`` holds the plan's assets that are fiat.
@@ -181,9 +182,10 @@ async def _refuse_shortfall(
     holdings: list[Holding] = []
     for account_id, asset_id in held:
         account = accounts[account_id]
-        if not is_checked(
+        checked = checked_buckets(
             account.tracking_mode, account.allow_negative, asset_id in fiat
-        ):
+        )
+        if not checked:
             continue
         # No opening balance is recorded yet, so the opening day anchors it.
         anchor = select_anchor((), account.opened_on)
@@ -194,7 +196,7 @@ async def _refuse_shortfall(
             anchor_on=None if anchor is None else anchor.on,
             since=plan.occurred_on,
         )
-        holdings.append(Holding(account_id, asset_id, anchor, tuple(legs)))
+        holdings.append(Holding(account_id, asset_id, anchor, tuple(legs), checked))
     refuse_shortfall(holdings, plan.movements)
 
 

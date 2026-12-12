@@ -33,6 +33,7 @@ from src.ledger.core.invariants import DailyNet
 from src.ledger.core.lots import HeldLeg, measures_holdings
 from src.ledger.core.movements import (
     BETWEEN_BUCKETS,
+    Bucket,
     Component,
     LotBasis,
     LotStatus,
@@ -64,6 +65,27 @@ class TransitHolder:
 
 
 type StoredHolder = AccountHolder | TransitHolder
+
+
+@dataclass(frozen=True, slots=True)
+class TransitTransfer:
+    """A transfer's transit holder, with the accounts it moves units between and the
+    day it sent them."""
+
+    operation_id: UUID
+    from_account_id: UUID
+    to_account_id: UUID
+    sent_on: date
+    kind: Literal["transit"] = "transit"
+
+
+@dataclass(frozen=True, slots=True)
+class TransitHolding:
+    """Units of one asset a transfer has sent and not yet delivered."""
+
+    holder: TransitTransfer
+    asset_id: UUID
+    quantity: Decimal
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,11 +148,11 @@ class PostingAccount:
 
 @dataclass(frozen=True, slots=True)
 class AccountMovement:
-    """A current leg at an account, with the day the account opened."""
+    """A current leg at an account."""
 
     account_id: UUID
     asset_id: UUID
-    opened_on: date | None
+    bucket: Bucket
     effective_on: date
     quantity: Decimal
 
@@ -414,42 +436,101 @@ async def list_operations(
     )
 
 
-async def account_movements(
+async def holdings_as_of(
     session: AsyncSession,
     *,
     account_id: UUID | None,
     asset_id: UUID | None,
     through: date,
-) -> list[AccountMovement]:
-    """Current legs at ledger-mode accounts up to the end of ``through``, by account
-    and asset.
+) -> tuple[list[AccountMovement], list[TransitHolding]]:
+    """The current legs at ledger-mode accounts up to the end of ``through``, by
+    account and asset, and what each transfer holds in transit then.
 
-    A transit leg has no account, so the join leaves it out. A snapshot-mode
+    One statement, so both see the same committed postings: a transfer committed
+    between two would count its units at its sender and in transit. A snapshot-mode
     balance comes from its observations, never from its legs
-    (docs/accounting.md#snapshot-mode).
+    (docs/accounting.md#snapshot-mode). A transit holder is no account's, so
+    ``account_id`` leaves it out. A transfer that holds nothing then, not yet sent
+    or already received, is left out too.
     """
-    query = (
+    filters = [movements.c.is_current, movements.c.effective_on <= through]
+    if account_id is not None:
+        filters.append(movements.c.account_id == account_id)
+    if asset_id is not None:
+        filters.append(movements.c.asset_id == asset_id)
+    no_id, no_day = literal(None, Uuid), literal(None, Date)
+    at_accounts = (
         select(
             movements.c.account_id,
+            no_id.label("operation_id"),
             movements.c.asset_id,
-            accounts.c.opened_on,
+            movements.c.bucket,
             movements.c.effective_on,
             movements.c.quantity,
+            no_id.label("from_account_id"),
+            no_id.label("to_account_id"),
+            no_day.label("sent_on"),
         )
         .join_from(movements, accounts, movements.c.account_id == accounts.c.id)
-        .where(
-            movements.c.is_current,
-            movements.c.effective_on <= through,
-            accounts.c.tracking_mode == "ledger",
-        )
-        .order_by(movements.c.account_id, movements.c.asset_id, movements.c.id)
+        .where(*filters, accounts.c.tracking_mode == "ledger")
     )
-    if account_id is not None:
-        query = query.where(movements.c.account_id == account_id)
-    if asset_id is not None:
-        query = query.where(movements.c.asset_id == asset_id)
-    rows = (await session.execute(query)).all()
-    return [AccountMovement(*row) for row in rows]
+    sent = (
+        select(
+            movements.c.operation_id,
+            movements.c.revision_id,
+            movements.c.asset_id,
+            func.sum(movements.c.quantity).label("quantity"),
+        )
+        .where(*filters, movements.c.holder_kind == "transit")
+        .group_by(
+            movements.c.operation_id, movements.c.revision_id, movements.c.asset_id
+        )
+        .having(func.sum(movements.c.quantity) != 0)
+        .subquery()
+    )
+    # The transfer's ends are facts of its current revision: a pending transfer has
+    # no leg at its receiver yet.
+    transfer = operation_revisions.c.payload
+    in_transit = select(
+        no_id.label("account_id"),
+        sent.c.operation_id,
+        sent.c.asset_id,
+        literal("in_transit").label("bucket"),
+        no_day.label("effective_on"),
+        sent.c.quantity,
+        transfer["from_account_id"].astext.cast(Uuid),
+        transfer["to_account_id"].astext.cast(Uuid),
+        transfer["sent_on"].astext.cast(Date),
+    ).join_from(
+        sent, operation_revisions, operation_revisions.c.id == sent.c.revision_id
+    )
+    held = union_all(at_accounts, in_transit).subquery()
+    rows = (
+        await session.execute(
+            select(held).order_by(
+                held.c.account_id, held.c.asset_id, held.c.operation_id
+            )
+        )
+    ).all()
+    legs = [
+        AccountMovement(
+            row.account_id, row.asset_id, row.bucket, row.effective_on, row.quantity
+        )
+        for row in rows
+        if row.account_id is not None
+    ]
+    transfers = [
+        TransitHolding(
+            TransitTransfer(
+                row.operation_id, row.from_account_id, row.to_account_id, row.sent_on
+            ),
+            row.asset_id,
+            row.quantity,
+        )
+        for row in rows
+        if row.account_id is None
+    ]
+    return legs, transfers
 
 
 async def lot_legs(

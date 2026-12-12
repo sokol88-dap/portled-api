@@ -9,6 +9,7 @@ from uuid import UUID
 # An account, or the transit holder of the transfer being posted.
 type Holder = UUID | Literal["transit"]
 type Bucket = Literal["available", "blocked", "in_transit"]
+BUCKETS: tuple[Bucket, ...] = ("available", "blocked", "in_transit")
 type Role = Literal[
     "cash_in",
     "cash_out",

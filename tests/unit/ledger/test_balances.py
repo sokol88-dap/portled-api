@@ -17,6 +17,7 @@ from src.ledger.core.balances import (
     adopt_earlier_opening,
     balance_as_of,
     bucket_anchor,
+    bucket_balances_as_of,
     reconcile_checkpoint,
     select_anchor,
     snapshot_mode_balance,
@@ -41,11 +42,15 @@ def cash_in(quantity: int, booked_on: date) -> Movement:
 
 
 def restrict(quantity: int, on: date) -> tuple[Movement, ...]:
-    return plan_restrict(Restrict(CURRENT, GEL, Decimal(quantity), on)).movements
+    return plan_restrict(
+        Restrict(CURRENT, GEL, Decimal(quantity), on, "Pledged")
+    ).movements
 
 
 def release(quantity: int, on: date) -> tuple[Movement, ...]:
-    return plan_release(Release(CURRENT, GEL, Decimal(quantity), on)).movements
+    return plan_release(
+        Release(CURRENT, GEL, Decimal(quantity), on, "Pledged")
+    ).movements
 
 
 def opening(quantity: int, observed_on: date) -> Snapshot:
@@ -162,6 +167,43 @@ def test_incomplete_history_never_blocks_more_than_held_or_less_than_nothing(
 
 def test_an_unanchored_bucket_has_no_anchor() -> None:
     assert bucket_anchor(None, "blocked", []) is None
+
+
+def test_each_bucket_adds_its_own_movements_to_its_part_of_the_anchor() -> None:
+    movements = [
+        *restrict(20, date(2026, 9, 15)),
+        *restrict(5, OCTOBER_1),
+        cash_in(10, OCTOBER_1),
+        *release(3, date(2026, 10, 2)),
+    ]
+    anchor = Anchor(SEPTEMBER_30, Decimal(100))
+
+    assert bucket_balances_as_of(anchor, movements, OCTOBER_1) == {
+        "available": Decimal(85),
+        "blocked": Decimal(25),
+        "in_transit": Decimal(0),
+    }
+    assert bucket_balances_as_of(anchor, movements, date(2026, 10, 2)) == {
+        "available": Decimal(88),
+        "blocked": Decimal(22),
+        "in_transit": Decimal(0),
+    }
+
+
+def test_unanchored_buckets_sum_every_movement() -> None:
+    movements = [cash_in(10, SEPTEMBER_30), *restrict(4, OCTOBER_1)]
+
+    assert bucket_balances_as_of(None, movements, OCTOBER_1) == {
+        "available": Decimal(6),
+        "blocked": Decimal(4),
+        "in_transit": Decimal(0),
+    }
+
+
+def test_buckets_have_no_balance_before_the_first_anchor() -> None:
+    anchor = Anchor(OCTOBER_1, Decimal(100))
+
+    assert bucket_balances_as_of(anchor, [], SEPTEMBER_30) is None
 
 
 def test_movements_on_or_before_the_anchor_date_are_already_in_it() -> None:
