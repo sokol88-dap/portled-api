@@ -14,6 +14,7 @@ from uuid import UUID
 
 from src.common.decimals import LEDGER_CONTEXT
 from src.common.errors import LOTS_EXCEED_QUANTITY, InvalidField
+from src.ledger.core.balances import Anchor, DatedQuantity
 from src.ledger.core.commands import LotPortion
 from src.ledger.core.movements import LotAllocation, LotStatus
 
@@ -61,6 +62,15 @@ class HeldPortion[H: Hashable]:
     quantity: Decimal
     lot_id: UUID | None = None
     reason: Unattributed | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class HeldThrough:
+    """What a holder's legs bring up to the end of ``effective_on``, summed: one
+    dated quantity in place of the legs it sums, for ``anchor_leg``."""
+
+    effective_on: date
+    quantity: Decimal
 
 
 @dataclass(slots=True)
@@ -180,6 +190,32 @@ def lot_portions_as_of[H: Hashable](
         for key, quantity in sorted(portions.items(), key=_lots_first)
         if quantity
     ]
+
+
+def anchor_leg[H: Hashable](
+    holder: H, legs: Iterable[DatedQuantity], anchor: Anchor | None, *, through: date
+) -> HeldLeg[H] | None:
+    """What ``holder``'s anchor holds that its legs up to the anchor's day don't
+    say, as a leg on that day that carries no lot, or None if they say it all.
+
+    ``legs`` are the holder's, dated, up to the end of ``through`` and of the
+    anchor's day, and an anchor after ``through`` adds nothing to them. An opening states the whole holding, whatever the history
+    before it says. Units beyond its legs are in no lot, as a cash_in's are. Units
+    short of them left with their lots unnamed, so they are unresolved. An implicit
+    zero before the opening day has no leg before it, so it adds nothing
+    (docs/accounting.md#lots-and-cost-lineage).
+    """
+    if anchor is None or anchor.on is None or anchor.on > through:
+        return None
+    day = anchor.on
+    with localcontext(LEDGER_CONTEXT):
+        beyond = anchor.quantity - sum(
+            (leg.quantity for leg in legs if leg.effective_on <= day), Decimal(0)
+        )
+    if beyond == 0:
+        return None
+    lot_status: LotStatus | None = None if beyond > 0 else "unresolved"
+    return HeldLeg(holder, beyond, day, lot_status=lot_status)
 
 
 def measures_holdings(tracking_mode: str | None) -> bool:

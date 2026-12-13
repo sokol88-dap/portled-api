@@ -6,12 +6,15 @@ from decimal import Decimal
 import pytest
 
 from src.catalog.core.deposit_terms import DepositTerms
+from src.ledger.core.balances import StatedParts
 from src.ledger.core.movements import Bucket
 from src.portfolio.core.availability import (
     Availability,
+    DerivedRestrictions,
     Restriction,
     availability_breakdown,
     derived_restriction,
+    observed_availability,
 )
 
 OPENED_ON = date(2026, 10, 2)
@@ -176,3 +179,109 @@ def test_the_parts_add_up_to_the_holding(restriction: Restriction | None) -> Non
         ),
         Decimal(0),
     ) == Decimal(10)
+
+
+def parts(**stated: int) -> StatedParts:
+    return StatedParts(**{part: Decimal(value) for part, value in stated.items()})
+
+
+def split(
+    available: int = 0,
+    blocked: int = 0,
+    contractual: int = 0,
+    pension: int = 0,
+    in_transit: int = 0,
+) -> Availability:
+    return Availability(
+        Decimal(available),
+        Decimal(blocked),
+        Decimal(contractual),
+        Decimal(pension),
+        Decimal(in_transit),
+    )
+
+
+@pytest.mark.parametrize(
+    ("kind", "stated", "expected"),
+    [
+        ("wallet", parts(available=60, restricted=40), split(60, contractual=40)),
+        ("wallet", parts(restricted=40), split(60, contractual=40)),
+        ("wallet", parts(available=60), split(60, contractual=40)),
+        ("pension", parts(available=60), split(60, pension=40)),
+        (
+            "wallet",
+            parts(available=50, blocked=30, in_transit=10),
+            split(50, blocked=30, contractual=10, in_transit=10),
+        ),
+        (
+            "wallet",
+            parts(available=60, restricted=10, in_transit=0),
+            split(60, blocked=30, contractual=10),
+        ),
+        (
+            "wallet",
+            parts(available=60, restricted=10),
+            split(60, blocked=30, contractual=10),
+        ),
+    ],
+    ids=[
+        "available-and-restricted",
+        "restricted-only",
+        "available-only",
+        "pension-with-available",
+        "with-blocked-and-in-transit",
+        "blocked-the-one-part-missing",
+        "available-and-restricted-both-stated",
+    ],
+)
+def test_an_observation_that_says_what_is_available_is_reported_as_it_says(
+    kind: str, stated: StatedParts, expected: Availability
+) -> None:
+    """Units it doesn't call available are restricted: pension-restricted at a
+    pension account, contractually restricted at any other."""
+    unchanged = DerivedRestrictions(observed=None, as_of=None)
+
+    assert observed_availability(Decimal(100), stated, kind, unchanged) == expected
+
+
+@pytest.mark.parametrize(
+    ("kind", "derived", "expected"),
+    [
+        ("wallet", None, split(50, blocked=40, in_transit=10)),
+        ("pension", "pension", split(blocked=40, pension=50, in_transit=10)),
+    ],
+    ids=["wallet", "pension"],
+)
+def test_without_its_available_part_the_accounts_kind_restricts_the_rest(
+    kind: str, derived: Restriction | None, expected: Availability
+) -> None:
+    stated = parts(blocked=40, in_transit=10)
+    unchanged = DerivedRestrictions(observed=derived, as_of=derived)
+
+    assert observed_availability(Decimal(100), stated, kind, unchanged) == expected
+
+
+@pytest.mark.parametrize(
+    ("stated", "derived", "expected"),
+    [
+        (
+            parts(available=100),
+            DerivedRestrictions(observed=None, as_of="contractual"),
+            split(contractual=100),
+        ),
+        (
+            parts(restricted=100),
+            DerivedRestrictions(observed="contractual", as_of=None),
+            split(available=100),
+        ),
+    ],
+    ids=["terms-restrict-after-it", "deposit-matures-after-it"],
+)
+def test_a_restriction_that_changes_after_the_observation_decides_its_split(
+    stated: StatedParts, derived: DerivedRestrictions, expected: Availability
+) -> None:
+    """The observation's split was true on its day. Since then the account's
+    terms say otherwise, and they say what holds on the day asked about."""
+    assert (
+        observed_availability(Decimal(100), stated, "term_deposit", derived) == expected
+    )

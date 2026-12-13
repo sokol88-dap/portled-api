@@ -8,11 +8,13 @@ import pytest
 
 from src.common.errors import LOTS_EXCEED_QUANTITY, InvalidFields
 from src.common.ids import new_id
+from src.ledger.core.balances import Anchor
 from src.ledger.core.commands import LotPortion
 from src.ledger.core.lots import (
     Attribution,
     HeldLeg,
     HeldPortion,
+    anchor_leg,
     attributable_cost,
     attribute_lots,
     lot_portions_as_of,
@@ -37,6 +39,51 @@ def outside(
 ) -> HeldLeg[str]:
     """A leg at the source whose units no lot accounts for."""
     return HeldLeg(SOURCE, Decimal(quantity), on, lot_status=lot_status)
+
+
+OPENED = date(2024, 6, 1)
+
+
+@pytest.mark.parametrize(
+    ("opening", "expected"),
+    [
+        (12, outside(2, on=OPENED)),
+        (7, outside(-3, "unresolved", on=OPENED)),
+        (10, None),
+    ],
+    ids=["more-than-the-legs", "fewer-than-the-legs", "as-the-legs-say"],
+)
+def test_an_opening_holds_what_its_legs_up_to_its_day_dont_say(
+    opening: int, expected: HeldLeg[str] | None
+) -> None:
+    """More units are in no lot; fewer left with their lots unnamed."""
+    legs = [in_lot(L1, 10, date(2024, 5, 20)), in_lot(L2, 4, ON)]
+
+    anchor = Anchor(OPENED, Decimal(opening))
+
+    assert anchor_leg(SOURCE, legs, anchor, through=ON) == expected
+
+
+@pytest.mark.parametrize(
+    "anchor",
+    [None, Anchor(None, Decimal(0)), Anchor(date(2024, 6, 6), Decimal(12))],
+    ids=["unanchored", "before-every-day", "after-the-legs-read"],
+)
+def test_the_legs_say_everything_without_an_anchor_up_to_through(
+    anchor: Anchor | None,
+) -> None:
+    assert anchor_leg(SOURCE, [in_lot(L1, 10)], anchor, through=ON) is None
+
+
+def test_units_an_opening_holds_rule_out_a_single_candidate() -> None:
+    """The 3 units that move may be the opening's, which no lot accounts for."""
+    bought = in_lot(L1, 5)
+    opened = anchor_leg(SOURCE, [bought], Anchor(OPENED, Decimal(10)), through=ON)
+    assert opened is not None
+
+    attribution = attribute_lots(Decimal(3), (), [opened, bought], on=date(2024, 6, 6))
+
+    assert attribution == Attribution(lots=(), unattributed=Decimal(3))
 
 
 def test_explicit_lots_come_before_a_single_candidate() -> None:

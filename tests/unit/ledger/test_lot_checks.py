@@ -6,14 +6,16 @@ from decimal import Decimal
 from uuid import UUID
 
 from src.common.ids import new_id
+from src.ledger.core.balances import Anchor
 from src.ledger.core.commands import LotPortion
 from src.ledger.core.invariants import (
     LotOverdraft,
     SharedCaps,
+    anchor_lot_conflicts,
     lot_overdrafts,
     unsettled_inferences,
 )
-from src.ledger.core.lots import HeldLeg
+from src.ledger.core.lots import HeldLeg, anchor_leg
 from src.ledger.core.movements import LotStatus
 
 L1, L2 = new_id(), new_id()
@@ -57,6 +59,20 @@ def after_an_unresolved_sale(*, measured: bool = True) -> list[HeldLeg[str]]:
         leg(SALE_1, -9, june(3), lot_status="unresolved", measured=measured),
         leg(BUY_2, 10, june(4), L2, measured=measured),
     ]
+
+
+def test_units_an_opening_holds_count_toward_what_a_lot_may_still_be() -> None:
+    """10 units opened and L1 (5) bought, then 8 sent with no lot named: 7 remain,
+    and L1 may still be any 5 of them."""
+    legs = [
+        leg(BUY_1, 5, june(2), L1),
+        leg(TRANSFER, -8, june(3), lot_status="unresolved"),
+        leg(SALE_1, -1, june(4), L1),
+    ]
+    opened = anchor_leg(SOURCE, legs, Anchor(june(1), Decimal(10)), through=june(4))
+    assert opened is not None
+
+    assert lot_overdrafts([opened, *legs], checked_from=june(4)) == ()
 
 
 def test_a_lot_cannot_be_drawn_beyond_what_unresolved_sales_left_of_it() -> None:
@@ -153,6 +169,91 @@ def test_the_postings_own_inferences_and_named_draws_are_not_rechecked() -> None
     ]
 
     assert unsettled_inferences(legs, checked_from=june(1), posting=TRANSFER) == ()
+
+
+def test_an_opening_before_a_single_candidate_draw_unsettles_it() -> None:
+    """The 4 units sent may be among the 15 the opening holds, which no lot
+    accounts for."""
+    legs = [leg(BUY_1, 10, june(2), L1), inferred_transfer(june(3))]
+
+    conflicts = anchor_lot_conflicts(
+        SOURCE, legs, Anchor(june(1), Decimal(15)), previous=None
+    )
+
+    assert conflicts == (TRANSFER,)
+
+
+def test_an_opening_below_the_lots_caps_what_later_draws_may_take() -> None:
+    """20 units bought, but the opening holds 10: 10 left unnamed, so L1 and L2
+    together may still be 10, and the second sale takes 12."""
+    legs = [
+        leg(BUY_1, 10, june(1), L1),
+        leg(BUY_2, 10, june(2), L2),
+        leg(SALE_1, -6, june(4), L1),
+        leg(SALE_2, -6, june(5), L2),
+    ]
+
+    conflicts = anchor_lot_conflicts(
+        SOURCE, legs, Anchor(june(3), Decimal(10)), previous=None
+    )
+
+    assert conflicts == (SALE_2,)
+
+
+def test_an_opening_that_agrees_with_the_legs_changes_no_lot() -> None:
+    legs = [leg(BUY_1, 10, june(1), L1), inferred_transfer(june(3))]
+
+    conflicts = anchor_lot_conflicts(
+        SOURCE, legs, Anchor(june(2), Decimal(10)), previous=None
+    )
+
+    assert conflicts == ()
+
+
+def test_moving_an_opening_later_rechecks_from_its_old_day() -> None:
+    """On 1 June the opening held 5 units more, so after 10 left unnamed on
+    3 June, L1 could still be 5 of what remained. Moved to 5 June, it no longer
+    holds them, and the sale of 5 from L1 on 4 June has nothing to draw on."""
+    legs = [
+        leg(BUY_1, 10, june(2), L1),
+        leg(TRANSFER, -10, june(3), lot_status="unresolved"),
+        leg(SALE_1, -5, june(4), L1),
+    ]
+
+    conflicts = anchor_lot_conflicts(
+        SOURCE,
+        legs,
+        Anchor(june(5), Decimal(0)),
+        previous=Anchor(june(1), Decimal(5)),
+    )
+
+    assert conflicts == (SALE_1,)
+
+
+def test_a_single_candidate_before_an_unexplained_opening_is_unsettled() -> None:
+    """The opening holds 4 units its legs don't say, and they may have been there
+    any day before it: the units sent on 2 June may be among them."""
+    legs = [leg(BUY_1, 10, june(1), L1), inferred_transfer(june(2))]
+
+    conflicts = anchor_lot_conflicts(
+        SOURCE, legs, Anchor(june(5), Decimal(10)), previous=None
+    )
+
+    assert conflicts == (TRANSFER,)
+
+
+def test_draws_up_to_an_unknown_day_are_unsettled_but_the_postings_own() -> None:
+    legs = [leg(BUY_1, 10, june(1), L1), inferred_transfer(june(2))]
+
+    assert unsettled_inferences(
+        legs, checked_from=june(5), posting=BUY_2, unknown_through=june(5)
+    ) == (TRANSFER,)
+    assert (
+        unsettled_inferences(
+            legs, checked_from=june(5), posting=TRANSFER, unknown_through=june(5)
+        )
+        == ()
+    )
 
 
 def test_lots_share_the_units_that_survived_an_unresolved_sale() -> None:

@@ -123,6 +123,7 @@ async def test_a_snapshot_supersedes_only_one_of_its_own_account_and_asset(
                     observed_on=LATER,
                     quantity=Decimal(0),
                     purpose="statement",
+                    source="Statement 2",
                     supersedes_id=alice.snapshot,
                 )
             )

@@ -18,6 +18,7 @@ from src.ledger.core.invariants import (
     anchor_shortfall,
     checked_buckets,
     first_negative_end_of_day,
+    refuse_anchor_shortfall,
     refuse_shortfall,
 )
 from src.ledger.core.movements import Bucket, Movement
@@ -188,6 +189,93 @@ def shortfall_refused(
     return refusal.value.shortfall
 
 
+def anchor_refused(holding: Holding, previous: Anchor | None) -> HoldingShortfall:
+    with pytest.raises(InsufficientQuantity) as refusal:
+        refuse_anchor_shortfall(holding, previous)
+    return refusal.value.shortfall
+
+
+def test_an_opening_below_zero_is_refused_on_its_own_day() -> None:
+    refused = anchor_refused(holding(anchor=Anchor(june(1), Decimal(-5))), None)
+
+    assert refused == HoldingShortfall(ACCOUNT, GEL, "available", june(1), Decimal(5))
+
+
+def test_an_opening_that_leaves_a_later_day_short_is_refused() -> None:
+    legs = [cash(Decimal(5), june(2)), cash(Decimal(-20), june(3))]
+
+    refused = anchor_refused(
+        holding(*legs, anchor=Anchor(june(1), Decimal(10))),
+        Anchor(june(1), Decimal(20)),
+    )
+
+    assert refused == HoldingShortfall(ACCOUNT, GEL, "available", june(3), Decimal(5))
+
+
+def test_an_earlier_opening_that_leaves_a_day_before_the_last_short_is_refused() -> (
+    None
+):
+    """The day had no balance before: it was before the anchor."""
+    legs = [cash(Decimal(-5), june(3))]
+
+    refused = anchor_refused(
+        holding(*legs, anchor=Anchor(june(1), Decimal(0))),
+        Anchor(june(5), Decimal(10)),
+    )
+
+    assert refused == HoldingShortfall(ACCOUNT, GEL, "available", june(3), Decimal(5))
+
+
+def test_an_opening_that_releases_more_than_it_holds_blocked_is_refused() -> None:
+    legs = release(5, june(3))
+
+    refused = anchor_refused(
+        holding(*legs, anchor=Anchor(june(1), Decimal(10))),
+        Anchor(june(5), Decimal(10)),
+    )
+
+    assert refused == HoldingShortfall(ACCOUNT, GEL, "blocked", june(3), Decimal(5))
+
+
+def test_an_opening_that_covers_every_later_day_is_admitted() -> None:
+    legs = [cash(Decimal(-10), june(3)), cash(Decimal(-20), date(2024, 5, 1))]
+
+    refuse_anchor_shortfall(holding(*legs, anchor=Anchor(june(1), Decimal(10))), None)
+
+
+def test_an_opening_that_lessens_a_shortfall_it_leaves_is_admitted() -> None:
+    """A holding already short, as one written before postings were checked, can
+    take a correction that leaves it less short."""
+    legs = [cash(Decimal(-20), june(3))]
+
+    refuse_anchor_shortfall(
+        holding(*legs, anchor=Anchor(june(1), Decimal(12))),
+        Anchor(june(1), Decimal(10)),
+    )
+
+
+def test_an_opening_that_deepens_a_shortfall_is_refused_with_all_it_lacks() -> None:
+    legs = [cash(Decimal(-20), june(3))]
+
+    refused = anchor_refused(
+        holding(*legs, anchor=Anchor(june(1), Decimal(8))),
+        Anchor(june(1), Decimal(10)),
+    )
+
+    assert refused == HoldingShortfall(ACCOUNT, GEL, "available", june(3), Decimal(12))
+
+
+@pytest.mark.parametrize(
+    "checked", [OVERDRAWN_FIAT, NO_BUCKET], ids=["overdraft", "snapshot-mode"]
+)
+def test_an_opening_below_zero_in_an_unchecked_bucket_is_admitted(
+    checked: frozenset[Bucket],
+) -> None:
+    refuse_anchor_shortfall(
+        holding(anchor=Anchor(june(1), Decimal(-5)), checked=checked), None
+    )
+
+
 def test_a_posting_that_overdraws_a_holding_is_refused_with_its_shortfall() -> None:
     debit = cash(Decimal(-15), june(3))
 
@@ -292,6 +380,19 @@ def test_which_buckets_of_a_holding_must_stay_at_zero_or_above(
     tracking_mode: str, allow_negative: bool, fiat: bool, checked: frozenset[Bucket]
 ) -> None:
     assert checked_buckets(tracking_mode, allow_negative, fiat) == checked
+
+
+def test_a_restriction_backdated_before_the_opening_is_checked_after_it() -> None:
+    """The opening's 10 are all available until a restriction from before it
+    blocks 5 of them: the debit of 10 two days later then lacks 5."""
+    restricted = restrict(5, june(1))
+    legs = [*restricted, cash(Decimal(-10), june(3))]
+
+    refused = shortfall_refused(
+        [holding(*legs, anchor=Anchor(june(2), Decimal(10)))], restricted
+    )
+
+    assert refused == HoldingShortfall(ACCOUNT, GEL, "available", june(3), Decimal(5))
 
 
 def test_a_bucket_left_out_of_the_check_is_never_refused() -> None:

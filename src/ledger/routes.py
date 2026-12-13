@@ -1,4 +1,4 @@
-"""The caller's operations (docs/api.md#ledger-and-portfolio)."""
+"""The caller's operations and balance snapshots (docs/api.md#ledger-and-portfolio)."""
 
 from collections.abc import Callable, Coroutine
 from datetime import date
@@ -24,6 +24,7 @@ from src.common.errors import (
     LOT_ALLOCATION_CONFLICT,
     LOT_NOT_AVAILABLE,
     MISSING,
+    OPENING_EXISTS,
 )
 from src.db.uow import UnitOfWork
 from src.ledger import schemas, service
@@ -57,6 +58,14 @@ _POSTED: dict[int | str, dict[str, object]] = {
             }
         },
     },
+}
+
+
+_RECORDED: dict[int | str, dict[str, object]] = {
+    **_ABOUT_A_RECORD,
+    **conflict_responses(
+        OPENING_EXISTS, INSUFFICIENT_QUANTITY, LOT_ALLOCATION_CONFLICT
+    ),
 }
 
 
@@ -157,6 +166,36 @@ def ledger_router(current_user: CurrentUserDependency, uow: UnitOfWork) -> APIRo
     ) -> schemas.Operation:
         operation = await service.get_operation(uow, user.owner_id, operation_id)
         return schemas.Operation.model_validate(operation)
+
+    @router.post(
+        "/balance-snapshots",
+        status_code=HTTPStatus.CREATED,
+        openapi_extra=ACCESS_TOKEN,
+        responses=_RECORDED,
+    )
+    async def record_snapshot(
+        user: Annotated[CurrentUser, caller],
+        snapshot: Annotated[schemas.SnapshotRequest, Body()],
+    ) -> schemas.BalanceSnapshot:
+        """Record an observed end-of-day balance of one account's asset. A second
+        opening needs ``adopt_as_opening``, and an earlier date than the current
+        one's, which then becomes a checkpoint. A correction names the snapshot
+        it supersedes, with a ``reason``."""
+        recorded = await service.record_snapshot(uow, user.owner_id, snapshot)
+        return schemas.BalanceSnapshot.model_validate(recorded)
+
+    @router.get(
+        "/balance-snapshots", openapi_extra=ACCESS_TOKEN, responses=_AUTHENTICATED
+    )
+    async def list_snapshots(
+        user: Annotated[CurrentUser, caller],
+        filters: Annotated[schemas.SnapshotFilters, Query()],
+    ) -> list[schemas.BalanceSnapshot]:
+        """The caller's balance snapshots that match every filter sent, superseded
+        ones too, by account, asset, day and ID. Each active statement at a
+        ledger-mode account is reconciled with the ledger."""
+        found = await service.list_snapshots(uow, user.owner_id, filters)
+        return [schemas.BalanceSnapshot.model_validate(entry) for entry in found]
 
     router.include_router(operation_bodies)
     return router

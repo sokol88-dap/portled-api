@@ -224,3 +224,30 @@ type Command = (
     | Restrict
     | Release
 )
+
+
+@dataclass(frozen=True, slots=True)
+class RecordSnapshot:
+    """An observed end-of-day balance of one account's asset, its whole holding in
+    ``quantity``, with the breakdown its source states, if any.
+
+    A correction names the snapshot it supersedes and why. With
+    ``adopt_as_opening``, an opening earlier than the current one takes its place,
+    and the current one becomes a checkpoint
+    (docs/accounting.md#adopting-an-earlier-opening-backfill).
+    """
+
+    account_id: UUID
+    asset_id: UUID
+    observed_on: date
+    quantity: Decimal
+    purpose: Literal["opening", "statement"]
+    source: str
+    available: Decimal | None = None
+    blocked: Decimal | None = None
+    restricted: Decimal | None = None
+    in_transit: Decimal | None = None
+    document_date: date | None = None
+    supersedes_id: UUID | None = None
+    reason: str | None = None
+    adopt_as_opening: bool = False

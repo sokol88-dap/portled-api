@@ -5,12 +5,12 @@ so the checks look only at each day's closing value.
 """
 
 from collections import defaultdict
-from collections.abc import Hashable, Iterable, Mapping, Sequence
+from collections.abc import Hashable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date
 from decimal import Decimal, localcontext
 from itertools import groupby
-from operator import attrgetter, itemgetter
+from operator import attrgetter
 from uuid import UUID
 
 from src.common.decimals import LEDGER_CONTEXT
@@ -23,10 +23,11 @@ from src.ledger.core.balances import (
     Anchor,
     BucketedQuantity,
     DatedQuantity,
+    balances_on,
     bucket_anchor,
     end_of_day_balances,
 )
-from src.ledger.core.lots import HeldLeg, LotSource
+from src.ledger.core.lots import HeldLeg, LotSource, anchor_leg
 from src.ledger.core.movements import BUCKETS, Bucket, Holder, Movement
 
 
@@ -134,23 +135,32 @@ def checked_buckets(
 
 def refuse_shortfall(holdings: Iterable[Holding], posted: Iterable[Movement]) -> None:
     """Refuse a posting that leaves a holding's bucket below zero at the end of a day,
-    and lower than it was.
+    and lower than it would be without the posting.
 
     ``holdings`` are the checked ones the posted legs are at, with those legs among
     their own. A day the posting doesn't lower is never refused, so a holding that
-    is already short can still take a credit. Of several short buckets, the first
-    by account, asset and bucket is named.
+    is already short can still take a credit. A restriction or release dated on or
+    before the anchor changes how the anchor splits among the buckets, so the days
+    after the anchor are compared with that split undone too. Of several short
+    buckets, the first by account, asset and bucket is named.
     """
     series = _posted_by_bucket(posted)
     for holding in sorted(holdings, key=attrgetter("account_id", "asset_id")):
         buckets = series.get((holding.account_id, holding.asset_id), {})
-        for bucket, legs in sorted(buckets.items(), key=itemgetter(0)):
+        undone = [
+            DailyNet(leg.bucket, leg.effective_on, leg.quantity.copy_negate())
+            for legs in buckets.values()
+            for leg in legs
+        ]
+        without = [*holding.legs, *undone]
+        for bucket in sorted(buckets):
             if bucket not in holding.checked:
                 continue
-            shortfall = _first_lowered_below_zero(
+            shortfall = _first_deepened(
                 bucket_anchor(holding.anchor, bucket, holding.legs),
-                [leg for leg in holding.legs if leg.bucket == bucket],
-                legs,
+                _in_bucket(holding.legs, bucket),
+                bucket_anchor(holding.anchor, bucket, without),
+                _in_bucket(without, bucket),
             )
             if shortfall is not None:
                 raise InsufficientQuantity(
@@ -164,26 +174,28 @@ def refuse_shortfall(holdings: Iterable[Holding], posted: Iterable[Movement]) ->
                 )
 
 
-def _first_lowered_below_zero(
+def _first_deepened(
     anchor: Anchor | None,
     movements: Iterable[DatedQuantity],
-    posted: Iterable[DatedQuantity],
+    before_anchor: Anchor | None,
+    before_movements: Iterable[DatedQuantity],
 ) -> Shortfall | None:
-    """The first day that ends below 0 and lower than it would without ``posted``.
-
-    ``movements`` include ``posted``. A day ends lower exactly when the posted
-    movements up to it net below zero, so the days before the first of them are
-    never refused.
-    """
-    # The anchor's quantity is in both balances, so the difference starts from 0.
-    from_zero = None if anchor is None else Anchor(anchor.on, Decimal(0))
-    posted_net = dict(end_of_day_balances(from_zero, posted))
-    net = Decimal(0)
-    for day, balance in end_of_day_balances(anchor, movements):
-        net = posted_net.get(day, net)
-        if balance < 0 and net < 0:
-            return Shortfall(day, balance.copy_negate())
+    """The first day from the anchor's day on that ends below zero, and lower than
+    under ``before_anchor`` with ``before_movements``. A day that had no balance
+    before, being before that anchor, is newly short."""
+    shorts = list(_short_days(anchor, movements))
+    earlier = balances_on(before_anchor, before_movements, (s.on for s in shorts))
+    for short in shorts:
+        balance = earlier[short.on].quantity
+        if balance is None or short.quantity.copy_negate() < balance:
+            return short
     return None
+
+
+def _in_bucket(
+    legs: Iterable[BucketedQuantity], bucket: Bucket
+) -> list[BucketedQuantity]:
+    return [leg for leg in legs if leg.bucket == bucket]
 
 
 def _posted_by_bucket(
@@ -196,6 +208,50 @@ def _posted_by_bucket(
             leg.bucket, []
         ).append(leg)
     return grouped
+
+
+def refuse_anchor_shortfall(holding: Holding, previous: Anchor | None) -> None:
+    """Refuse an anchor, as an opening is recorded, corrected or adopted, that leaves
+    a checked bucket of the holding below zero at the end of a day, and lower than
+    under ``previous``: on its own day, or a later one.
+
+    A new anchor changes every balance after it. As a posting may, it may still
+    leave a holding that was already short, such as one written before postings
+    were checked, as short or less. A day before ``previous`` had no balance, so
+    any shortfall there is new. Of several short buckets, the first by name is
+    named, with the whole of what its day lacks.
+    """
+    for bucket in sorted(holding.checked):
+        legs = _in_bucket(holding.legs, bucket)
+        short = _first_deepened(
+            bucket_anchor(holding.anchor, bucket, holding.legs),
+            legs,
+            bucket_anchor(previous, bucket, holding.legs),
+            legs,
+        )
+        if short is not None:
+            raise InsufficientQuantity(
+                HoldingShortfall(
+                    holding.account_id,
+                    holding.asset_id,
+                    bucket,
+                    short.on,
+                    short.quantity,
+                )
+            )
+
+
+def _short_days(
+    anchor: Anchor | None, movements: Iterable[DatedQuantity]
+) -> Iterator[Shortfall]:
+    """Each day from the anchor's day on that ends below zero: a shortfall can begin
+    only on the anchor's own day, or on a day a movement is booked."""
+    opening = anchor_shortfall(anchor)
+    if opening is not None:
+        yield opening
+    for day, balance in end_of_day_balances(anchor, movements):
+        if balance < 0:
+            yield Shortfall(day, balance.copy_negate())
 
 
 def anchor_shortfall(anchor: Anchor | None) -> Shortfall | None:
@@ -304,7 +360,10 @@ def lot_overdrafts[H: Hashable](
 
 
 def unsettled_inferences[H: Hashable](
-    legs: Sequence[HeldLeg[H]], checked_from: date, posting: UUID
+    legs: Sequence[HeldLeg[H]],
+    checked_from: date,
+    posting: UUID | None,
+    unknown_through: date | None = None,
 ) -> tuple[UUID, ...]:
     """The operations whose single-candidate draw, from ``checked_from`` on, the
     history no longer bears out: their lot is no longer the only one it could be.
@@ -312,15 +371,28 @@ def unsettled_inferences[H: Hashable](
     ``legs`` are one holder's legs of one asset, ``posting``'s included. A day's
     single-candidate draws are checked together, each one's lot set aside, since
     one can't vouch for another: both may have taken either lot. ``posting``'s own
-    draws are among them, but only other operations are named.
+    draws are among them, but only other operations are named. With no posting,
+    as when an anchor moves, every one is named. Up to ``unknown_through`` the
+    history is incomplete: an opening then holds units its legs don't say, which
+    may have been there any day before it, so no single candidate there is borne
+    out, whatever its day.
     """
+    unsettled: dict[UUID, None] = dict.fromkeys(
+        leg.operation_id
+        for leg in legs
+        if unknown_through is not None
+        and leg.inferred
+        and leg.quantity < 0
+        and leg.effective_on <= unknown_through
+        and leg.operation_id is not None
+        and leg.operation_id != posting
+    )
     if not any(
         leg.inferred and leg.quantity < 0 and leg.effective_on >= checked_from
         for leg in legs
     ):
-        return ()
+        return tuple(unsettled)
     source = LotSource()
-    unsettled: dict[UUID, None] = {}
     for day, on_day in groupby(sorted(legs, key=_held_on), key=_held_on):
         day_legs = list(on_day)
         inferred = [leg for leg in day_legs if leg.inferred and leg.quantity < 0]
@@ -347,6 +419,40 @@ def unsettled_inferences[H: Hashable](
             source.add(leg)
         source.close_day()
     return tuple(unsettled)
+
+
+def anchor_lot_conflicts[H: Hashable](
+    holder: H,
+    legs: Sequence[HeldLeg[H]],
+    anchor: Anchor | None,
+    previous: Anchor | None,
+) -> tuple[UUID, ...]:
+    """The operations whose lot draws a new anchor of ``holder`` breaks, in place of
+    ``previous``: a draw beyond what its lot could still hold there, or a single
+    candidate no longer the only lot it could be.
+
+    ``legs`` are the holder's legs of one asset, every day of them. Each anchor
+    counts as a leg of no lot on its day (``anchor_leg``), so the lots are checked
+    again from the earlier of the two, where the history first differs. The units
+    of no lot the new anchor holds may have been there any day before it, so a
+    single candidate up to its day is unsettled too.
+    """
+    opened = anchor_leg(holder, legs, anchor, through=date.max)
+    replaced = anchor_leg(holder, legs, previous, through=date.max)
+    if opened == replaced:
+        return ()
+    checked_from = min(
+        leg.effective_on for leg in (opened, replaced) if leg is not None
+    )
+    held = list(legs) if opened is None else [opened, *legs]
+    dependent: dict[UUID, None] = {}
+    for overdraft in lot_overdrafts(held, checked_from):
+        dependent.update(dict.fromkeys(overdraft.operation_ids))
+    unknown_through = None if opened is None else opened.effective_on
+    dependent.update(
+        dict.fromkeys(unsettled_inferences(held, checked_from, None, unknown_through))
+    )
+    return tuple(dependent)
 
 
 def _held_on[H: Hashable](leg: HeldLeg[H]) -> date:

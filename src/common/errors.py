@@ -16,6 +16,7 @@ IDEMPOTENCY_KEY_REUSED: Final = "idempotency_key_reused"
 INSUFFICIENT_QUANTITY: Final = "insufficient_quantity"
 LOT_NOT_AVAILABLE: Final = "lot_not_available"
 LOT_ALLOCATION_CONFLICT: Final = "lot_allocation_conflict"
+OPENING_EXISTS: Final = "opening_exists"
 
 MISSING: Final = "missing"
 EXTRA_FORBIDDEN: Final = "extra_forbidden"
@@ -40,8 +41,13 @@ INVALID_VARIANT: Final = "invalid_variant"
 AMBIGUOUS_ASSET: Final = "ambiguous_asset"
 ACCOUNT_NOT_OPENED: Final = "account_not_opened"
 LEGS_BEFORE_OPENING: Final = "legs_before_opening"
+SNAPSHOTS_BEFORE_OPENING: Final = "snapshots_before_opening"
 SAME_ACCOUNT: Final = "same_account"
 FIAT_ASSET: Final = "fiat_asset"
+ALREADY_SUPERSEDED: Final = "already_superseded"
+BELOW_ZERO: Final = "below_zero"
+BREAKDOWN_MISMATCH: Final = "breakdown_mismatch"
+IN_TRANSIT_AT_ACCOUNT: Final = "in_transit_at_account"
 
 
 class NotFound(Exception):

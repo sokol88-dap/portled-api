@@ -13,7 +13,7 @@ This document defines the physical PostgreSQL schema that implements the logical
 | Indexes | Secondary indexes start with `owner_id`. The documented exceptions are the worker claim index on `import_jobs (stage, lease_expires_at)`, and the unique index on `users (identity_issuer, identity_subject)`, which finds a user before any owner context exists. |
 | Quantities, amounts, prices | `NUMERIC(38,18)`: 20 integer digits and 18 decimals, which covers ETH down to wei. The API rejects input that would need more precision (`422 scale_exceeded`). Without that check, PostgreSQL would silently round it. `tests/integration/db/test_schema_conventions.py` lists every `NUMERIC` column with its precision. |
 | Rates | `NUMERIC(12,8)` together with an explicit `rate_unit`. |
-| Dates | Business dates are `date`, the calendar date stated in the source. Timestamps are `timestamptz`, stored in UTC. A `recorded_at` or `created_at` defaults to `now()`, the start of the transaction, so the rows one command writes share it. |
+| Dates | Business dates are `date`, the calendar date stated in the source. Timestamps are `timestamptz`, stored in UTC. A `recorded_at` or `created_at` defaults to `now()`, the start of the transaction, so the rows one command writes share it. A balance snapshot's `recorded_at` is the exception: it is the time the row is written ([ledger](#ledger)). |
 | Immutability | Ledger history is append-only. Revisions, movements and balance snapshots are never updated in place, except for the `is_current` flag on movements. The API role has no `DELETE` on ledger tables. One migration rewrote history once: revision 0013 set `lot_status` on the legs posted before lots existed ([operations.md](operations.md#upgrading-to-lots)). |
 | Unknown values | Stored as `NULL`, together with a status column (for example `cost_status = 'unknown'`). A known zero is stored as `0`. |
 
@@ -67,7 +67,7 @@ Credentials, sessions and tokens live in Keycloak's own database, which Portled 
 | `operation_sources` | `owner_id`, `id`, `operation_id`, `account_id`, `source_system`, `external_id` | Unique on `(owner_id, account_id, source_system, external_id)`. These stable external IDs drive matching. |
 | `lots` | `owner_id`, `id`, `asset_id`, `origin_operation_id`, `acquired_on`, `original_quantity`, `cost_amount` NULL, `cost_currency` NULL, `fee_amount` NULL, `cost_status` (`known` \| `unknown` \| `partial`) | A lot is never split. See [ADR-0007](decisions/0007-unsplit-lots-with-allocations.md). `cost_currency` references `ref_currencies`. The cost columns are the only ones the API may update, when later evidence fills in an unknown cost. |
 | `lot_allocations` | `owner_id`, `id`, `movement_id`, `lot_id`, `asset_id`, `quantity` (signed), `basis` (`explicit` \| `single_candidate` \| `import`) | Moves part of a lot between holders. Composite FKs point to the movement and to the lot, and each includes `asset_id`, so the movement and the lot hold the same asset. Indexed on `(owner_id, movement_id)` and `(owner_id, lot_id)`, as a leg's lots and a lot's portions are read. |
-| `balance_snapshots` | `owner_id`, `id`, `account_id`, `asset_id`, `observed_on`, `quantity`, `available`, `blocked`, `restricted`, `in_transit` (each NULL when not stated), `purpose` (`opening` \| `statement`), `document_date`, `source_kind`, `supersedes_id` NULL UNIQUE, `reason`, `recorded_at`, `import_job_id` NULL | Immutable. A row counts as *active* while no other row supersedes it. At most one active `opening` may exist per (account, asset). A partial unique index can't enforce that, because activeness depends on other rows, so step 2.8 decides how the adoption flow enforces it. `UNIQUE (owner_id, supersedes_id)` lets a row be superseded once, and only by a row of the same account and asset. `source_kind` and `import_job_id` arrive with step 3.9, as on `operation_revisions`. |
+| `balance_snapshots` | `owner_id`, `id`, `account_id`, `asset_id`, `observed_on`, `quantity`, `available`, `blocked`, `restricted`, `in_transit` (each NULL when not stated), `purpose` (`opening` \| `statement`), `document_date`, `source`, `source_kind`, `supersedes_id` NULL UNIQUE, `reason`, `recorded_at`, `import_job_id` NULL | Immutable. A row counts as *active* while no other row supersedes it. At most one active `opening` may exist per (account, asset). A partial unique index can't enforce that, because activeness depends on other rows. Instead, recording a snapshot locks its account, so the writers of an account's snapshots take turns ([accounting.md](accounting.md#recording-snapshots)). `UNIQUE (owner_id, supersedes_id)` lets a row be superseded once, and only by a row of the same account and asset. `source` is the text that says where the figure comes from, such as the statement; revision 0014 added it, and gives a row kept through its downgrade the source `unknown`. `recorded_at` is set as the row is written, under its account's lock (`clock_timestamp()`), not at the start of the transaction, so it follows the order observations are written in. A demoted opening's copy keeps the opening's `recorded_at`. Revision 0014 also indexes `(owner_id, account_id, asset_id)`, which every posting reads its holdings' active openings by. `source_kind` and `import_job_id` arrive with step 3.9, as on `operation_revisions`. |
 | `quotes` | `owner_id`, `id`, `asset_id`, `quote_currency`, `quoted_on`, `price`, `source`, `recorded_at` | `price` is the price of one unit of `asset_id`, expressed in `quote_currency`. FX rates follow the same direction. `quote_currency` references `ref_currencies`. |
 | `idempotency_keys` | PK `(owner_id, method, resource, key)`, `id`, `fingerprint bytea`, `status_code` NULL, `response jsonb` NULL, `created_at` | Written in the same transaction as the command ([ADR-0013](decisions/0013-idempotency-in-write-transaction.md)). `status_code` and `response` stay `NULL` until the command has run, and a CHECK sets them together. `id` carries the `UNIQUE (owner_id, id)` every private table has. |
 
@@ -196,17 +196,26 @@ Only `auth/repository.py` calls the auth functions, which keeps all pre-authenti
 
 ```python
 @asynccontextmanager
-async def owner_transaction(self, owner_id: OwnerId) -> AsyncIterator[AsyncSession]:
-    async with self._sessionmaker() as session, session.begin():
-        await session.execute(select(func.set_config("app.owner_id", str(owner_id), True)))
+async def owner_transaction(
+    self, owner_id: OwnerId, *, isolation: Isolation = "READ COMMITTED"
+) -> AsyncIterator[AsyncSession]:
+    async with self._transaction(str(owner_id), isolation) as session:
         yield session
 
 @asynccontextmanager
 async def system_transaction(self) -> AsyncIterator[AsyncSession]:
+    async with self._transaction("", "READ COMMITTED") as session:
+        yield session
+
+@asynccontextmanager
+async def _transaction(self, owner: str, isolation: Isolation) -> AsyncIterator[AsyncSession]:
     async with self._sessionmaker() as session, session.begin():
-        await session.execute(select(func.set_config("app.owner_id", "", True)))
+        await session.connection(execution_options={"isolation_level": isolation})
+        await session.execute(select(func.set_config("app.owner_id", owner, True)))
         yield session
 ```
+
+`isolation="REPEATABLE READ"` is for a read that takes several statements, which then all see one committed state ([accounting.md](accounting.md#concurrency-and-locking)). SQLAlchemy sets it on the connection before the transaction begins, and resets it when the connection goes back to the pool.
 
 The sessions are async, through either driver ([ADR-0018](decisions/0018-async-sqlalchemy-with-asyncpg.md)).
 

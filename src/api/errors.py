@@ -22,6 +22,7 @@ from src.common.errors import (
     INTERNAL_SERVER_ERROR,
     LOT_ALLOCATION_CONFLICT,
     LOT_NOT_AVAILABLE,
+    OPENING_EXISTS,
     OWNER_OVERRIDE_FORBIDDEN,
     VALIDATION_ERROR,
     AssetIdentifierExists,
@@ -29,6 +30,7 @@ from src.common.errors import (
     InvalidFields,
     NotFound,
 )
+from src.ledger.core.balances import OpeningExists
 from src.ledger.core.invariants import (
     InsufficientQuantity,
     LotAllocationConflict,
@@ -184,6 +186,17 @@ async def lot_allocation_conflict(
             LOT_ALLOCATION_CONFLICT,
             "The change would break the lot allocations of later operations.",
             operation_ids=error.operation_ids,
+        ),
+        status_code=HTTPStatus.CONFLICT,
+    )
+
+
+async def opening_exists(_request: Request, _error: OpeningExists) -> JSONResponse:
+    return JSONResponse(
+        envelope(
+            OPENING_EXISTS,
+            "The account already has an opening for this asset. Adopt an earlier"
+            " one with adopt_as_opening, or correct it with supersedes_id.",
         ),
         status_code=HTTPStatus.CONFLICT,
     )
