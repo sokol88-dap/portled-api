@@ -8,15 +8,29 @@ is active depends on the others.
 """
 
 from collections import defaultdict
-from collections.abc import Iterable
-from dataclasses import dataclass
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 from decimal import Decimal, localcontext
+from operator import attrgetter
 from typing import Literal, Protocol
 from uuid import UUID
 
 from src.common.decimals import LEDGER_CONTEXT
-from src.common.errors import NOT_BEFORE_OPENING, InvalidField
+from src.common.errors import (
+    ACCOUNT_NOT_OPENED,
+    ALREADY_SUPERSEDED,
+    BELOW_ZERO,
+    BREAKDOWN_MISMATCH,
+    IN_TRANSIT_AT_ACCOUNT,
+    MISSING,
+    NOT_BEFORE_OPENING,
+    OPENING_EXISTS,
+    InvalidField,
+    InvalidFields,
+    NotFound,
+)
+from src.ledger.core.commands import RecordSnapshot
 from src.ledger.core.movements import BUCKETS, Bucket
 
 type HistoryStatus = Literal["anchored", "unanchored", "before_first_anchor"]
@@ -40,8 +54,37 @@ class BucketedQuantity(DatedQuantity, Protocol):
 
 
 @dataclass(frozen=True, slots=True)
+class StatedParts:
+    """The parts of a holding a source states, each None when it doesn't."""
+
+    available: Decimal | None = None
+    blocked: Decimal | None = None
+    restricted: Decimal | None = None
+    in_transit: Decimal | None = None
+
+    def completed(self, quantity: Decimal) -> StatedParts:
+        """The parts with the one left out, if only one is, as the rest of
+        ``quantity``: the others say it too."""
+        parts = {
+            "available": self.available,
+            "blocked": self.blocked,
+            "restricted": self.restricted,
+            "in_transit": self.in_transit,
+        }
+        missing = [name for name, part in parts.items() if part is None]
+        if len(missing) != 1:
+            return self
+        with localcontext(LEDGER_CONTEXT):
+            rest = quantity - sum(
+                (part for part in parts.values() if part is not None), Decimal(0)
+            )
+        return replace(self, **{missing[0]: rest})
+
+
+@dataclass(frozen=True, slots=True)
 class Snapshot:
-    """An observed end-of-day quantity, never changed once recorded."""
+    """An observed end-of-day quantity, never changed once recorded, with the part
+    of it its source says is blocked, if it says (``StatedParts.completed``)."""
 
     id: UUID
     observed_on: date
@@ -49,11 +92,13 @@ class Snapshot:
     purpose: Literal["opening", "statement"]
     recorded_at: datetime
     supersedes_id: UUID | None = None
+    blocked: Decimal | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class Anchor:
-    """The quantity at the end of ``on``, which a ledger-mode balance starts from.
+    """The quantity at the end of ``on``, which a ledger-mode balance starts from,
+    and the part of it its opening states is blocked, if it does.
 
     ``on`` is ``None`` for a zero before every day: that of an account opened on
     the calendar's first day, which has no day before it.
@@ -61,6 +106,7 @@ class Anchor:
 
     on: date | None
     quantity: Decimal
+    blocked: Decimal | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,6 +150,13 @@ class ConflictingOpenings(Exception):
         self.opening_ids = opening_ids
 
 
+class OpeningExists(Exception):
+    """An opening that would stand beside the active one, without adopting it."""
+
+    def __init__(self) -> None:
+        super().__init__(OPENING_EXISTS)
+
+
 def select_anchor(
     snapshots: Iterable[Snapshot], opened_on: date | None
 ) -> Anchor | None:
@@ -116,7 +169,7 @@ def select_anchor(
     """
     opening = _active_opening(snapshots)
     if opening is not None:
-        return Anchor(opening.observed_on, opening.quantity)
+        return Anchor(opening.observed_on, opening.quantity, opening.blocked)
     if opened_on is not None:
         day_before = None if opened_on == date.min else opened_on - timedelta(days=1)
         return Anchor(day_before, Decimal(0))
@@ -128,26 +181,19 @@ def bucket_anchor(
 ) -> Anchor | None:
     """The part of the whole holding's ``anchor`` that one bucket starts from.
 
-    An opening doesn't say how much of the holding was blocked, but the ledger's
-    restrictions up to its date do: those units stay blocked, and the rest is
-    available. ``movements`` are the (account, asset)'s, of every bucket and date.
+    An opening that states how much of the holding was blocked sets it, and the
+    rest is available. Without that, the ledger's restrictions up to its date
+    say: those units stay blocked. ``movements`` are the (account, asset)'s, of
+    every bucket and date.
     """
     if anchor is None:
         return None
     with localcontext(LEDGER_CONTEXT):
-        restricted = sum(
-            (
-                movement.quantity
-                for movement in movements
-                if movement.bucket == "blocked"
-                and _holds(anchor, movement.effective_on)
-            ),
-            Decimal(0),
+        blocked = (
+            _blocked_by_restrictions(anchor, movements)
+            if anchor.blocked is None
+            else anchor.blocked
         )
-        # History before an opening can be incomplete, such as a restrict whose
-        # release was never entered, so it never blocks more than the opening holds,
-        # or less than nothing.
-        blocked = max(Decimal(0), min(restricted, anchor.quantity))
         parts = {"available": anchor.quantity - blocked, "blocked": blocked}
     return Anchor(anchor.on, parts.get(bucket, Decimal(0)))
 
@@ -169,6 +215,28 @@ def balance_as_of(
             start,
         )
     return Balance(quantity, "unanchored" if anchor is None else "anchored")
+
+
+def balances_on(
+    anchor: Anchor | None, movements: Iterable[DatedQuantity], days: Iterable[date]
+) -> dict[date, Balance]:
+    """The balance at the end of each of ``days``, as ``balance_as_of`` gives it,
+    from one pass over the movements."""
+    start, counted = _counted(anchor, movements)
+    counted.sort(key=attrgetter("effective_on"))
+    status: HistoryStatus = "unanchored" if anchor is None else "anchored"
+    balances: dict[date, Balance] = {}
+    total, taken = start, 0
+    with localcontext(LEDGER_CONTEXT):
+        for day in sorted(set(days)):
+            if anchor is not None and anchor.on is not None and day < anchor.on:
+                balances[day] = Balance(None, "before_first_anchor")
+                continue
+            while taken < len(counted) and counted[taken].effective_on <= day:
+                total += counted[taken].quantity
+                taken += 1
+            balances[day] = Balance(total, status)
+    return balances
 
 
 def bucket_balances_as_of(
@@ -220,7 +288,26 @@ def reconcile_checkpoint(
     A statement's quantity is the whole holding, so ``anchor`` is the whole holding's
     and ``movements`` are those of every bucket.
     """
-    calculated = balance_as_of(anchor, movements, checkpoint.observed_on)
+    return reconcile_checkpoints([checkpoint], anchor, movements)[checkpoint.id]
+
+
+def reconcile_checkpoints(
+    checkpoints: Sequence[Snapshot],
+    anchor: Anchor | None,
+    movements: Iterable[DatedQuantity],
+) -> dict[UUID, Reconciliation]:
+    """Each of one holding's checkpoints compared with the ledger on its date, from
+    one pass over the movements (``reconcile_checkpoint``)."""
+    calculated = balances_on(
+        anchor, movements, (checkpoint.observed_on for checkpoint in checkpoints)
+    )
+    return {
+        checkpoint.id: _reconciled(checkpoint, calculated[checkpoint.observed_on])
+        for checkpoint in checkpoints
+    }
+
+
+def _reconciled(checkpoint: Snapshot, calculated: Balance) -> Reconciliation:
     if calculated.quantity is None:
         return Reconciliation(
             None, checkpoint.quantity, None, calculated.history_status
@@ -241,11 +328,13 @@ def snapshot_mode_balance(
     observations is never income (docs/accounting.md#snapshot-mode).
     """
     observed = [
-        snapshot for snapshot in _active(snapshots) if snapshot.observed_on <= as_of
+        snapshot
+        for snapshot in active_snapshots(snapshots)
+        if snapshot.observed_on <= as_of
     ]
-    # Of two observations of one day, the later recorded counts. Rows recorded in one
-    # transaction share recorded_at, and then the ID settles it (ADR-0003), so the
-    # answer never depends on the order they were read in.
+    # Of two observations of one day, the later recorded counts. Two rows can share
+    # recorded_at, as a demoted opening's copy shares the opening's, and then the ID
+    # settles it (ADR-0003), so the answer never depends on the order they are read.
     return max(
         observed,
         key=lambda snapshot: (snapshot.observed_on, snapshot.recorded_at, snapshot.id),
@@ -269,6 +358,132 @@ def adopt_earlier_opening(
     return Demotion(supersedes_id=current.id)
 
 
+def admit_snapshot(
+    snapshots: Iterable[Snapshot], record: RecordSnapshot, *, opened_on: date | None
+) -> Demotion | None:
+    """Check a new snapshot against its account's opening day and the others of its
+    account and asset, and name the opening it demotes, if it adopts an earlier one.
+
+    The account held nothing before it opened. The end of the day before is its
+    starting point, which a statement's balance at the start of its first day is
+    dated on (docs/accounting.md#statement-checkpoints), so no snapshot is earlier.
+    A correction supersedes one of their active snapshots. An opening never stands
+    beside another active one: it corrects that one, or adopts an earlier date and
+    turns it into a checkpoint, or it is refused
+    (docs/accounting.md#adopting-an-earlier-opening-backfill).
+    """
+    _refuse_correction_fields(record)
+    _refuse_breakdown(record)
+    if opened_on is not None and (opened_on - record.observed_on).days > 1:
+        raise InvalidField("observed_on", ACCOUNT_NOT_OPENED)
+    snapshots = list(snapshots)
+    if record.supersedes_id is not None:
+        _refuse_supersedes(snapshots, record.supersedes_id)
+    if record.purpose != "opening":
+        return None
+    current = _active_opening(snapshots)
+    if current is None or current.id == record.supersedes_id:
+        return None
+    if not record.adopt_as_opening:
+        raise OpeningExists
+    return adopt_earlier_opening(snapshots, record.observed_on)
+
+
+def refuse_transit_opening(record: RecordSnapshot, *, tracking_mode: str) -> None:
+    """Refuse an opening at a ledger-mode account that states units in transit, or
+    whose breakdown leaves them as the one part it leaves out.
+
+    A ledger account's units in transit are held by their transfer's transit
+    holder, so its buckets have none to start from: counted at the account, they
+    would be counted twice, or spent. A statement is only reported, and a
+    snapshot-mode position takes its units in transit from its observation.
+    """
+    if record.purpose != "opening" or tracking_mode != "ledger":
+        return
+    stated = StatedParts(
+        record.available, record.blocked, record.restricted, record.in_transit
+    )
+    in_transit = stated.completed(record.quantity).in_transit
+    if in_transit is not None and in_transit != 0:
+        raise InvalidField("in_transit", IN_TRANSIT_AT_ACCOUNT)
+
+
+def active_snapshots(snapshots: Iterable[Snapshot]) -> list[Snapshot]:
+    """A snapshot is active until another one supersedes it."""
+    snapshots = list(snapshots)
+    superseded = {snapshot.supersedes_id for snapshot in snapshots}
+    return [snapshot for snapshot in snapshots if snapshot.id not in superseded]
+
+
+def _refuse_correction_fields(record: RecordSnapshot) -> None:
+    """A correction names the snapshot it supersedes and says why: one without the
+    other is no correction."""
+    if record.supersedes_id is not None and record.reason is None:
+        raise InvalidField("reason", MISSING)
+    if record.supersedes_id is None and record.reason is not None:
+        raise InvalidField("supersedes_id", MISSING)
+
+
+def _refuse_breakdown(record: RecordSnapshot) -> None:
+    """The parts of the holding a source states fit in it.
+
+    Units blocked, restricted or in transit are never below zero. An overdraft's
+    available part may be, so while it isn't stated it can take any remainder.
+    Once it is, the parts stated add up to no more than the holding: those that
+    aren't can only add to them. With every part stated, nothing is left to hold
+    a difference, so they add up to the holding exactly.
+    """
+    held_apart = {
+        "blocked": record.blocked,
+        "restricted": record.restricted,
+        "in_transit": record.in_transit,
+    }
+    below = [
+        (path, BELOW_ZERO)
+        for path, part in held_apart.items()
+        if part is not None and part < 0
+    ]
+    if below:
+        raise InvalidFields(*below)
+    if record.available is None:
+        return
+    stated = [part for part in held_apart.values() if part is not None]
+    complete = len(stated) == len(held_apart)
+    with localcontext(LEDGER_CONTEXT):
+        total = sum(stated, record.available)
+    if total > record.quantity or (complete and total != record.quantity):
+        raise InvalidField("", BREAKDOWN_MISMATCH)
+
+
+def _refuse_supersedes(snapshots: list[Snapshot], supersedes_id: UUID) -> None:
+    """A snapshot is superseded once, and only by one of its account and asset."""
+    if supersedes_id not in {snapshot.id for snapshot in snapshots}:
+        raise NotFound
+    if supersedes_id in {snapshot.supersedes_id for snapshot in snapshots}:
+        raise InvalidField("supersedes_id", ALREADY_SUPERSEDED)
+
+
+def _blocked_by_restrictions(
+    anchor: Anchor, movements: Iterable[BucketedQuantity]
+) -> Decimal:
+    """What the restrictions up to the anchor's day left blocked.
+
+    When the legs up to then add up to the anchor, the history there is whole,
+    and their split stands: at an overdraft account more can be blocked than the
+    holding nets. Otherwise history before an opening is incomplete, such as a
+    restrict whose release was never entered, so it never blocks more than the
+    opening holds, or less than nothing.
+    """
+    held = [movement for movement in movements if _holds(anchor, movement.effective_on)]
+    restricted = sum(
+        (movement.quantity for movement in held if movement.bucket == "blocked"),
+        Decimal(0),
+    )
+    if sum((movement.quantity for movement in held), Decimal(0)) == anchor.quantity:
+        return restricted
+    return max(Decimal(0), min(restricted, anchor.quantity))
+
+
 def _counted(
     anchor: Anchor | None, movements: Iterable[DatedQuantity]
 ) -> tuple[Decimal, list[DatedQuantity]]:
@@ -290,16 +505,11 @@ def _holds(anchor: Anchor, day: date) -> bool:
     return anchor.on is not None and day <= anchor.on
 
 
-def _active(snapshots: Iterable[Snapshot]) -> list[Snapshot]:
-    """A snapshot is active until another one supersedes it."""
-    snapshots = list(snapshots)
-    superseded = {snapshot.supersedes_id for snapshot in snapshots}
-    return [snapshot for snapshot in snapshots if snapshot.id not in superseded]
-
-
 def _active_opening(snapshots: Iterable[Snapshot]) -> Snapshot | None:
     openings = [
-        snapshot for snapshot in _active(snapshots) if snapshot.purpose == "opening"
+        snapshot
+        for snapshot in active_snapshots(snapshots)
+        if snapshot.purpose == "opening"
     ]
     # At most one opening is active: choosing between two would guess the anchor.
     if len(openings) > 1:

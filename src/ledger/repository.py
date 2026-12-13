@@ -1,9 +1,9 @@
 """Queries on the ledger tables, in the session owner's context."""
 
 from collections import defaultdict
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from itertools import groupby
 from operator import attrgetter
@@ -11,15 +11,19 @@ from typing import Any, Literal
 from uuid import UUID
 
 from sqlalchemy import (
+    ARRAY,
     ColumnElement,
     Date,
     Row,
     Select,
     Uuid,
+    and_,
     case,
+    column,
     func,
     insert,
     literal,
+    or_,
     select,
     tuple_,
     union_all,
@@ -28,9 +32,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.catalog.tables import accounts, assets
 from src.common.ids import OwnerId, new_id
-from src.ledger.core.commands import LotPortion
+from src.ledger.core.balances import Snapshot, StatedParts
+from src.ledger.core.commands import LotPortion, RecordSnapshot
 from src.ledger.core.invariants import DailyNet
-from src.ledger.core.lots import HeldLeg, measures_holdings
+from src.ledger.core.lots import HeldLeg, HeldThrough, measures_holdings
 from src.ledger.core.movements import (
     BETWEEN_BUCKETS,
     Bucket,
@@ -41,6 +46,7 @@ from src.ledger.core.movements import (
 )
 from src.ledger.core.posting import OpenedLot, named_lot
 from src.ledger.tables import (
+    balance_snapshots,
     lot_allocations,
     lots,
     movements,
@@ -155,6 +161,30 @@ class AccountMovement:
     bucket: Bucket
     effective_on: date
     quantity: Decimal
+
+
+@dataclass(frozen=True, slots=True)
+class StoredSnapshot:
+    """A balance snapshot as recorded: the observation the core reads, and what its
+    source states besides."""
+
+    snapshot: Snapshot
+    account_id: UUID
+    asset_id: UUID
+    available: Decimal | None
+    blocked: Decimal | None
+    restricted: Decimal | None
+    in_transit: Decimal | None
+    document_date: date | None
+    source: str
+    reason: str | None
+
+    @property
+    def stated(self) -> StatedParts:
+        """The breakdown its source gives, each part None when it gives none."""
+        return StatedParts(
+            self.available, self.blocked, self.restricted, self.in_transit
+        )
 
 
 _OPERATIONS = select(
@@ -304,6 +334,145 @@ async def insert_lots(
     )
 
 
+async def insert_snapshot(
+    session: AsyncSession,
+    owner: OwnerId,
+    snapshot_id: UUID,
+    record: RecordSnapshot,
+    *,
+    recorded_at: datetime | None = None,
+) -> None:
+    """Write the snapshot, recorded at ``recorded_at`` or else as it is written.
+
+    The clock is read at the write, which comes under its account's lock, so of
+    two observations of one day the one written later ranks later, whichever
+    transaction began first. ``now()`` is the start of the transaction.
+    """
+    await session.execute(
+        insert(balance_snapshots).values(
+            owner_id=owner,
+            id=snapshot_id,
+            account_id=record.account_id,
+            asset_id=record.asset_id,
+            observed_on=record.observed_on,
+            quantity=record.quantity,
+            available=record.available,
+            blocked=record.blocked,
+            restricted=record.restricted,
+            in_transit=record.in_transit,
+            purpose=record.purpose,
+            document_date=record.document_date,
+            source=record.source,
+            supersedes_id=record.supersedes_id,
+            reason=record.reason,
+            recorded_at=func.clock_timestamp() if recorded_at is None else recorded_at,
+        )
+    )
+
+
+async def snapshots(
+    session: AsyncSession, *, account_id: UUID | None, asset_id: UUID | None
+) -> list[StoredSnapshot]:
+    """Every balance snapshot of the account and the asset, superseded ones too, by
+    account, asset, day and ID. A filter left out matches every account or asset."""
+    query = select(balance_snapshots)
+    if account_id is not None:
+        query = query.where(balance_snapshots.c.account_id == account_id)
+    if asset_id is not None:
+        query = query.where(balance_snapshots.c.asset_id == asset_id)
+    return await _stored(session, query)
+
+
+async def snapshots_around(
+    session: AsyncSession, account_id: UUID, asset_id: UUID, ids: Collection[UUID]
+) -> list[StoredSnapshot]:
+    """The account's active openings of the asset, its snapshots of ``ids``, and
+    those that supersede them: all that checking or describing those snapshots
+    needs, without the rest of the history. By day and ID."""
+    around = [_active_opening()]
+    if ids:
+        around.extend(
+            [
+                balance_snapshots.c.id.in_(ids),
+                balance_snapshots.c.supersedes_id.in_(ids),
+            ]
+        )
+    return await _stored(
+        session,
+        select(balance_snapshots).where(
+            balance_snapshots.c.account_id == account_id,
+            balance_snapshots.c.asset_id == asset_id,
+            or_(*around),
+        ),
+    )
+
+
+async def active_openings(
+    session: AsyncSession, account_id: UUID, asset_id: UUID
+) -> list[Snapshot]:
+    """The account's active openings of the asset: at most one, as recording a
+    snapshot keeps it. Superseded rows and statements are left out."""
+    rows = await session.execute(
+        select(balance_snapshots).where(
+            balance_snapshots.c.account_id == account_id,
+            balance_snapshots.c.asset_id == asset_id,
+            _active_opening(),
+        )
+    )
+    return [_snapshot(row) for row in rows]
+
+
+def _active_opening() -> ColumnElement[bool]:
+    """An opening no other snapshot supersedes."""
+    superseding = balance_snapshots.alias("superseding")
+    return and_(
+        balance_snapshots.c.purpose == "opening",
+        ~select(superseding.c.id)
+        .where(superseding.c.supersedes_id == balance_snapshots.c.id)
+        .exists(),
+    )
+
+
+async def _stored(session: AsyncSession, query: Select[Any]) -> list[StoredSnapshot]:
+    rows = await session.execute(
+        query.order_by(
+            balance_snapshots.c.account_id,
+            balance_snapshots.c.asset_id,
+            balance_snapshots.c.observed_on,
+            balance_snapshots.c.id,
+        )
+    )
+    return [
+        StoredSnapshot(
+            _snapshot(row),
+            row.account_id,
+            row.asset_id,
+            row.available,
+            row.blocked,
+            row.restricted,
+            row.in_transit,
+            row.document_date,
+            row.source,
+            row.reason,
+        )
+        for row in rows
+    ]
+
+
+def _snapshot(row: Row[*tuple[Any, ...]]) -> Snapshot:
+    """The observation the core reads, its blocked part as the breakdown says it."""
+    stated = StatedParts(row.available, row.blocked, row.restricted, row.in_transit)
+    return Snapshot(
+        row.id,
+        row.observed_on,
+        row.quantity,
+        row.purpose,
+        row.recorded_at,
+        row.supersedes_id,
+        stated.completed(row.quantity).blocked,
+    )
+
+
 async def posting_accounts(
     session: AsyncSession, account_ids: Collection[UUID]
 ) -> dict[UUID, PostingAccount]:
@@ -373,11 +542,127 @@ async def daily_nets(
     return [DailyNet(row.bucket, row.day, row.quantity) for row in rows]
 
 
+async def held_through(
+    session: AsyncSession, asset_id: UUID, days: Mapping[UUID, date]
+) -> dict[UUID, HeldThrough]:
+    """What each account's current legs of the asset bring up to the end of its day
+    in ``days``, summed in one query. Moves between buckets are left out, as for
+    lots. The accounts and days go as two arrays, however many there are."""
+    if not days:
+        return {}
+    accounts_and_days = (
+        func.unnest(
+            literal(list(days), ARRAY(Uuid)), literal(list(days.values()), ARRAY(Date))
+        )
+        .table_valued(column("account_id", Uuid), column("day", Date))
+        .render_derived(name="anchors")
+    )
+    rows = await session.execute(
+        select(
+            accounts_and_days.c.account_id,
+            func.sum(movements.c.quantity).label("quantity"),
+        )
+        .join_from(
+            accounts_and_days,
+            movements,
+            and_(
+                movements.c.account_id == accounts_and_days.c.account_id,
+                movements.c.effective_on <= accounts_and_days.c.day,
+            ),
+        )
+        .where(
+            movements.c.is_current,
+            movements.c.asset_id == asset_id,
+            movements.c.role.not_in(BETWEEN_BUCKETS),
+        )
+        .group_by(accounts_and_days.c.account_id)
+    )
+    summed = {row.account_id: row.quantity for row in rows}
+    return {
+        account_id: HeldThrough(day, summed.get(account_id, Decimal(0)))
+        for account_id, day in days.items()
+    }
+
+
+async def holding_nets(
+    session: AsyncSession,
+    holdings: Collection[tuple[UUID, UUID]],
+    *,
+    through: date,
+) -> list[AccountMovement]:
+    """Each bucket's net per day of the current legs of each (account, asset) of
+    ``holdings`` up to the end of ``through``, by account, asset and day.
+
+    The pairs go as two arrays, so any number of them takes the same parameters.
+    """
+    if not holdings:
+        return []
+    pairs = list(holdings)
+    asked = (
+        func.unnest(
+            literal([account_id for account_id, _ in pairs], ARRAY(Uuid)),
+            literal([asset_id for _, asset_id in pairs], ARRAY(Uuid)),
+        )
+        .table_valued(column("account_id", Uuid), column("asset_id", Uuid))
+        .render_derived(name="asked")
+    )
+    rows = await session.execute(
+        select(
+            movements.c.account_id,
+            movements.c.asset_id,
+            movements.c.bucket,
+            movements.c.effective_on,
+            func.sum(movements.c.quantity).label("quantity"),
+        )
+        .join_from(
+            asked,
+            movements,
+            and_(
+                movements.c.account_id == asked.c.account_id,
+                movements.c.asset_id == asked.c.asset_id,
+            ),
+        )
+        .where(movements.c.is_current, movements.c.effective_on <= through)
+        .group_by(
+            movements.c.account_id,
+            movements.c.asset_id,
+            movements.c.bucket,
+            movements.c.effective_on,
+        )
+        .order_by(
+            movements.c.account_id,
+            movements.c.asset_id,
+            movements.c.effective_on,
+            movements.c.bucket,
+        )
+    )
+    return [
+        AccountMovement(
+            row.account_id, row.asset_id, row.bucket, row.effective_on, row.quantity
+        )
+        for row in rows
+    ]
+
+
 async def first_leg_on(session: AsyncSession, account_id: UUID) -> date | None:
     """The day of the account's earliest current leg, if it has one."""
     first: date | None = await session.scalar(
         select(func.min(movements.c.effective_on)).where(
             movements.c.is_current, movements.c.account_id == account_id
+        )
+    )
+    return first
+
+
+async def first_snapshot_on(session: AsyncSession, account_id: UUID) -> date | None:
+    """The day of the account's earliest active balance snapshot, if it has one."""
+    superseding = balance_snapshots.alias("superseding")
+    first: date | None = await session.scalar(
+        select(func.min(balance_snapshots.c.observed_on)).where(
+            balance_snapshots.c.account_id == account_id,
+            ~select(superseding.c.id)
+            .where(superseding.c.supersedes_id == balance_snapshots.c.id)
+            .exists(),
         )
     )
     return first

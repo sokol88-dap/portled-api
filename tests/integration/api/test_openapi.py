@@ -33,6 +33,8 @@ ERROR_STATUSES = {
     "POST /api/v1/operations": ["401", "403", "404", "409", "422", "503"],
     "GET /api/v1/operations": AUTHENTICATED,
     "GET /api/v1/operations/{operation_id}": ABOUT_A_RECORD,
+    "POST /api/v1/balance-snapshots": ["401", "403", "404", "409", "422", "503"],
+    "GET /api/v1/balance-snapshots": AUTHENTICATED,
     "GET /api/v1/positions": AUTHENTICATED,
     "GET /api/v1/lots": AUTHENTICATED,
 }

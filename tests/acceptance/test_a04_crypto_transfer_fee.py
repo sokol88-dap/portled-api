@@ -1,8 +1,4 @@
-"""A04 (spec §8): a crypto transfer with a network fee, then a rename.
-
-Wallet A gets its 1 ETH from a ``cash_in`` on its opening day, because openings
-are recorded from step 2.8 on.
-"""
+"""A04 (spec §8): a crypto transfer with a network fee, then a rename."""
 
 from dataclasses import dataclass
 from decimal import Decimal
@@ -19,6 +15,7 @@ ACCOUNTS = "/api/v1/accounts"
 ASSETS = "/api/v1/assets"
 OPERATIONS = "/api/v1/operations"
 POSITIONS = "/api/v1/positions"
+SNAPSHOTS = "/api/v1/balance-snapshots"
 OPENED_ON = "2026-11-02"
 SENT_ON = "2026-11-03"
 
@@ -57,14 +54,15 @@ def scenario(client: TestClient, alice: dict[str, str]) -> Scenario:
     wallet_b = created(client.post(ACCOUNTS, json=wallet("Wallet B"), headers=alice))
     ether = {"class": "crypto", "name": "Ether"}
     eth = str(created(client.post(ASSETS, json=ether, headers=alice))["id"])
-    funding = {
-        "type": "cash_in",
+    opening = {
         "account_id": wallet_a["id"],
         "asset_id": eth,
+        "observed_on": OPENED_ON,
         "quantity": "1",
-        "booked_on": OPENED_ON,
+        "purpose": "opening",
+        "source": "Wallet A on the day it opened",
     }
-    created(client.post(OPERATIONS, json=funding, headers=alice))
+    created(client.post(SNAPSHOTS, json=opening, headers=alice))
     transfer = {
         "type": "transfer",
         "from_account_id": wallet_a["id"],

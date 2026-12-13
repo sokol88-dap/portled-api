@@ -395,6 +395,7 @@ def attribute_draws[H: Hashable](
     plan: PostingPlan,
     held: Mapping[LotDraw, Sequence[HeldLeg[H]]],
     unmeasured: Collection[UUID] = (),
+    uncertain: Collection[LotDraw] = (),
 ) -> PostingPlan:
     """The plan with the lots each draw in ``held`` comes from, on its legs.
 
@@ -404,8 +405,9 @@ def attribute_draws[H: Hashable](
     brings in, such as a buy's new lot. The lots named
     come first, then the single candidate. Units no lot accounts for leave the
     draw's legs ``unresolved``. A draw from an ``unmeasured`` account, whose legs
-    never say what it holds, takes only the lots named. A draw left out of
-    ``held``, such as one of cash, keeps its legs as they are.
+    never say what it holds, takes only the lots named, as does one in
+    ``uncertain``, dated where its source's history is incomplete. A draw left out
+    of ``held``, such as one of cash, keeps its legs as they are.
     """
     legs = list(plan.movements)
     # By day, so a fee booked before its transfer draws first; then in leg order.
@@ -417,7 +419,7 @@ def attribute_draws[H: Hashable](
     for draw in draws:
         pending.difference_update(draw.legs)
         source: list[HeldLeg[UUID]] = []
-        if draw.account_id not in unmeasured:
+        if draw.account_id not in unmeasured and draw not in uncertain:
             before = [
                 HeldLeg(
                     draw.account_id,

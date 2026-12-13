@@ -16,8 +16,10 @@ from src.api.schemas import (
     Holder,
     RequestModel,
     Text,
+    TotalStr,
 )
 from src.ledger.core import commands
+from src.ledger.core.balances import HistoryStatus
 from src.ledger.core.commands import OperationType
 from src.ledger.core.movements import Bucket, ComponentKind, LotBasis, LotStatus, Role
 
@@ -425,3 +427,97 @@ class Operation(BaseModel):
     revision: int
     occurred_on: Date
     movements: list[Leg]
+
+
+type SnapshotPurpose = Literal["opening", "statement"]
+
+
+class SnapshotRequest(RequestModel):
+    """An end-of-day balance of one account's asset, as ``source`` states it.
+
+    ``quantity`` is the whole holding, with the breakdown the source gives, if any.
+    An ``opening`` anchors the balance, and a ``statement`` is a checkpoint
+    against it. A correction names the snapshot it supersedes and gives a
+    ``reason``. ``adopt_as_opening`` makes an opening earlier than the current one
+    the anchor, and the current one a checkpoint."""
+
+    account_id: UUID
+    asset_id: UUID
+    observed_on: Date
+    quantity: DecimalStr
+    available: DecimalStr | None = None
+    blocked: DecimalStr | None = None
+    restricted: DecimalStr | None = None
+    in_transit: DecimalStr | None = None
+    purpose: SnapshotPurpose
+    document_date: Date | None = None
+    source: Text
+    supersedes_id: UUID | None = None
+    reason: Text | None = None
+    adopt_as_opening: bool = False
+
+    def record(self) -> commands.RecordSnapshot:
+        return commands.RecordSnapshot(
+            self.account_id,
+            self.asset_id,
+            self.observed_on,
+            self.quantity,
+            self.purpose,
+            self.source,
+            available=self.available,
+            blocked=self.blocked,
+            restricted=self.restricted,
+            in_transit=self.in_transit,
+            document_date=self.document_date,
+            supersedes_id=self.supersedes_id,
+            reason=self.reason,
+            adopt_as_opening=self.adopt_as_opening,
+        )
+
+
+class SnapshotFilters(RequestModel):
+    """The query string of the snapshot list. A filter left out matches every
+    snapshot; ``date`` matches the day a snapshot was observed on."""
+
+    account_id: UUID | None = None
+    asset_id: UUID | None = None
+    date: Date | None = None
+    purpose: SnapshotPurpose | None = None
+
+
+class Reconciliation(BaseModel):
+    """A checkpoint against the ledger's balance on its day, reported and never
+    enforced: ``difference = stated − calculated``. Both are ``null`` before the
+    holding's history starts."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    calculated: TotalStr | None
+    stated: DecimalStr
+    difference: TotalStr | None
+    history_status: HistoryStatus
+
+
+class BalanceSnapshot(BaseModel):
+    """An observation as it was recorded. It is ``active`` until another one
+    supersedes it. An active statement at a ledger-mode account carries its
+    ``reconciliation``; every other snapshot has none."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    account_id: UUID
+    asset_id: UUID
+    observed_on: Date
+    quantity: DecimalStr
+    available: DecimalStr | None
+    blocked: DecimalStr | None
+    restricted: DecimalStr | None
+    in_transit: DecimalStr | None
+    purpose: SnapshotPurpose
+    document_date: Date | None
+    source: str
+    supersedes_id: UUID | None
+    reason: str | None
+    active: bool
+    reconciliation: Reconciliation | None

@@ -79,7 +79,7 @@ Every error uses the same envelope. FastAPI's default `422` body is replaced wit
 | 409 | `stale_revision` | `expected_revision` is behind the current revision. |
 | 409 | `insufficient_quantity` | The change would make an end-of-day balance negative. |
 | 409 | `lot_not_available` | A lot allocation is more than the lot's portion at that holder, or than the holder could still hold of it after units left with no lot named. |
-| 409 | `lot_allocation_conflict` | A change would break later allocations: a correction or void, or a posting dated on or before a later draw that it would leave short of its lot, or whose single candidate it would unsettle. `operation_ids` names them. |
+| 409 | `lot_allocation_conflict` | A change would break later allocations: a correction or void, or a posting dated on or before a later draw that it would leave short of its lot, or whose single candidate it would unsettle, or a balance snapshot that moves an anchor and does either. `operation_ids` names them. |
 | 409 | `opening_exists` | A second opening was sent without `adopt_as_opening`. |
 | 409 | `asset_identifier_exists` | An identifier sent is already another asset's. The error's `asset_id` names that asset. |
 | 409 | `import_not_in_review` | A review or commit action was sent while the import is in another stage. |
@@ -87,7 +87,7 @@ Every error uses the same envelope. FastAPI's default `422` body is replaced wit
 | 409 | `import_already_committed` | The import was already committed. This applies even with a new idempotency key. |
 | 409 | `candidate_already_linked` | Two items try to link the same target. |
 | 413 | `file_too_large` | The upload is larger than `PORTLED_MAX_UPLOAD_BYTES`. |
-| 422 | `validation_error` | Wraps field-level reasons: `missing`, `extra_forbidden`, `invalid_decimal`, `scale_exceeded`, `invalid_date`, `invalid_timestamp`, `invalid_cursor`, `unknown_currency`, `unknown_country`, `invalid_isin`, `closed_before_opened`, `institution_change_forbidden`, `not_a_term_deposit`, `received_before_sent`, `settled_before_traded`, `not_positive`, `duplicate_lot`, `lots_exceed_quantity`, `not_before_opening`, `owner_override_forbidden`, `account_closed`, `empty_file`, `invalid_variant`, `ambiguous_asset`, `account_not_opened`, `legs_before_opening`, `same_account`, `fiat_asset`. |
+| 422 | `validation_error` | Wraps field-level reasons: `missing`, `extra_forbidden`, `invalid_decimal`, `scale_exceeded`, `invalid_date`, `invalid_timestamp`, `invalid_cursor`, `unknown_currency`, `unknown_country`, `invalid_isin`, `closed_before_opened`, `institution_change_forbidden`, `not_a_term_deposit`, `received_before_sent`, `settled_before_traded`, `not_positive`, `duplicate_lot`, `lots_exceed_quantity`, `not_before_opening`, `owner_override_forbidden`, `account_closed`, `empty_file`, `invalid_variant`, `ambiguous_asset`, `account_not_opened`, `legs_before_opening`, `snapshots_before_opening`, `same_account`, `fiat_asset`, `already_superseded`, `below_zero`, `breakdown_mismatch`, `in_transit_at_account`. |
 | 500 | `internal_server_error` | An exception that nothing handled. |
 | 503 | `identity_provider_unavailable` | No trusted signing key can decide the access token, because the identity provider can't be reached. The response includes `Retry-After` ([security.md](security.md#signing-keys)). |
 | 503 | — | `/health/ready` while startup is incomplete. The body is `{"status":"starting"}`. |
@@ -132,7 +132,7 @@ Signing in, signing out, and issuing, refreshing and revoking tokens happen at t
 - **Codes.** `country`, `custody_country` and each currency are upper-case ISO codes, in a body and in the `country` filter. A code of the right form that the reference list doesn't hold gets `422 unknown_country` or `unknown_currency`. An unknown currency is named by its place in the list, such as `currencies.1`.
 - **Changes.** A `PATCH` sets only the fields it sends. `null` is refused (`422`): no field can be cleared, and a closed account isn't reopened. Renaming an account keeps its ID.
   - `closed_on` before the account's `opened_on` gets `422 closed_before_opened`.
-  - `opened_on` corrects the day the account opened. A day after its `closed_on` gets `422 closed_before_opened`, and a day after the account's earliest current leg gets `422 legs_before_opening`, both at `opened_on`. An earlier day is always accepted, so older history can then be posted ([accounting.md](accounting.md#opening-day)).
+  - `opened_on` corrects the day the account opened. A day after its `closed_on` gets `422 closed_before_opened`, a day after the account's earliest current leg gets `422 legs_before_opening`, and a day more than one after its earliest active balance snapshot gets `422 snapshots_before_opening`, all at `opened_on`. An earlier day is always accepted, so older history can then be posted ([accounting.md](accounting.md#opening-day)).
   - `institution_id` records a pension account's provider when the account has none. Any other change of institution gets `422 institution_change_forbidden`. Sending the institution the account already has changes nothing.
 - **Other owners.** Another owner's institution, account or asset gets `404`, as a missing one does. So does a command that refers to one, such as an account at Alice's institution created by Boris: the composite foreign key refuses it ([data-model.md](data-model.md#conventions)).
 
@@ -187,8 +187,8 @@ One security or cryptoasset has one asset in an owner's catalog, whichever broke
 | `GET /operations` | B | Filters: `account_id`, `asset_id`, `lot_id`, `type`, `from_date`, `to_date`. Chronological. Includes transfers sent or received by the selected account. |
 | `GET /operations/{id}` | B | Movements, fees, withholding components, lot allocations, revisions, and evidence links that include a file locator and an excerpt. |
 | `POST /operations/{id}/corrections` | B, Idem. | Body `{expected_revision, reason, replace: {…full operation…}}` or `{expected_revision, reason, void: true}`. Returns the new revision, the history, and the affected balances before and after. |
-| `GET /balance-snapshots` | B | Filters: `account_id`, `asset_id`, `date`, `purpose`. Each snapshot comes with its evidence and its checkpoint reconciliation. |
-| `POST /balance-snapshots` | B | Body `{account_id, asset_id, observed_on, quantity, available?, blocked?, restricted?, in_transit?, purpose, document_date?, source, supersedes_id?, reason?, adopt_as_opening?}`. |
+| `GET /balance-snapshots` | B | Filters: `account_id`, `asset_id`, `date`, `purpose`. Each snapshot comes with whether it is active and its checkpoint reconciliation. Its evidence comes with step 3.9. |
+| `POST /balance-snapshots` | B | Body `{account_id, asset_id, observed_on, quantity, available?, blocked?, restricted?, in_transit?, purpose, document_date?, source, supersedes_id?, reason?, adopt_as_opening?}`. Returns `201` with the snapshot as `GET /balance-snapshots` lists it. |
 | `GET /positions` | B | Requires `as_of`. Optional `account_id` and `asset_id`. Returns native quantities by holder, with the availability breakdown and the history status. |
 | `GET /lots` | B | Requires `as_of` and `asset_id`. Optional `account_id`. Paginated. Returns open lot portions, the attributable cost, the currency, and the original purchase, and the units no lot accounts for, with a reason. |
 | `GET /portfolio/summary` | B | Requires `as_of`. Optional `currency` and `group_by` (`account_kind` \| `institution` \| `country` \| `currency`). |
@@ -218,15 +218,31 @@ One security or cryptoasset has one asset in an owner's catalog, whichever broke
   - `from_date` and `to_date` bound `occurred_on`, and both count.
   - A filter that names another owner's record matches nothing. A filter isn't a reference, so the answer is an empty list, not `404`.
 - **Restrictions.** `restrict` and `release` take `{account_id, asset_id, quantity, on, evidence}` ([accounting.md](accounting.md#operation-variants)). `evidence` is required text: what blocks or releases the units, such as the statement that reports it. A `restrict` of more than is available, or a `release` of more than is blocked, gets `409 insufficient_quantity` with that `bucket` in its `shortfall`. Blocked units can't be moved out either: a debit that needs them gets the same answer for `available`. Two holdings are exempt, as [accounting.md](accounting.md#invariants) sets out: an `allow_negative` account's available fiat may go below zero, though its blocked fiat may not, and a snapshot-mode account's legs are never checked.
-- **Positions.** `GET /positions` returns `{as_of, positions}`: one entry per account and asset with a leg by the end of `as_of`, and one per transfer and asset with units in transit then ([example](#positions)).
-  - Only accounts in ledger mode are listed. A snapshot-mode balance comes from its observations, never from its legs ([accounting.md](accounting.md#snapshot-mode)), and `POST /balance-snapshots` records them from step 2.8 on.
-  - An entry is `{holder, asset_id, quantity, availability, history_status}`. An account with nothing left is still listed, with a quantity of zero.
+- **Balance snapshots.** A snapshot is an end-of-day balance of one account's asset, as `source` states it ([accounting.md](accounting.md#balances)).
+  - `quantity` is the whole holding. `available`, `blocked`, `restricted` and `in_transit` are the breakdown the source gives, each `null` when it gives none. They are stored and returned as stated. An opening's `blocked` sets how much of it is blocked, without creating a `restrict` ([accounting.md](accounting.md#ledger-mode)). A breakdown that leaves out only one part states that one as the rest of `quantity`. An opening at a ledger-mode account that states units `in_transit`, or whose breakdown leaves them as its one missing part, gets `422 in_transit_at_account` at `in_transit`: they are their transfer's, held by its transit holder. A snapshot-mode position takes its breakdown from the observation it reports.
+  - A part blocked, restricted or in transit below zero gets `422 below_zero` at that field. `available` may be below zero, as an overdraft's is. When `available` is stated, the parts stated add up to no more than `quantity`, and with all four stated, to exactly `quantity`. Otherwise the body gets `422 breakdown_mismatch` (an empty path).
+  - `observed_on` is no earlier than the day before the account's `opened_on`, when that day is known: the account held nothing before it opened, and the end of the day before is its starting point, where a balance at the start of the opening day is dated. An earlier one gets `422 account_not_opened` at `observed_on` ([opening day](accounting.md#opening-day)).
+  - `source` is required text: where the figure comes from, such as the statement that reports it. `document_date` is the date of that document.
+  - `purpose` is `opening`, an anchor, or `statement`, a checkpoint. An account and asset has at most one active opening.
+  - A second opening gets `409 opening_exists`, unless it is sent with `adopt_as_opening: true` and an earlier `observed_on` than the current one. A later or equal date gets `422 not_before_opening` at `observed_on`. `adopt_as_opening` on a statement changes nothing ([adopting an earlier opening](accounting.md#adopting-an-earlier-opening-backfill)).
+  - A correction sends `supersedes_id` and `reason`, each with the other. Without a reason it gets `422 missing` at `reason`, and a reason without `supersedes_id` gets `422 missing` at `supersedes_id`. A snapshot is superseded once, so a second correction of it gets `422 already_superseded` at `supersedes_id`. A snapshot of another account, asset or owner gets `404`, as a missing one does. A correction of the active opening replaces it, whatever its date.
+  - An account or asset of another owner gets `404`.
+  - A snapshot that moves the anchor, such as an opening recorded, corrected or adopted, gets `409 insufficient_quantity` if a checked bucket would then end a day below zero, and lower than it did: the opening's own day, or a later one ([invariants](accounting.md#invariants)). It gets `409 lot_allocation_conflict` if it breaks a later lot draw there, naming the operations: a draw beyond what its lot could still hold, or a single candidate the opening's units of no lot rule out. Either way nothing is recorded.
+  - `GET /balance-snapshots` is not paginated. It lists every snapshot that matches the filters, superseded ones too, ordered by account, asset, `observed_on` and ID. `date` matches `observed_on`. Only the statements listed are reconciled, each holding's in one pass over its legs, and only their holdings' legs are read, as each bucket's net per day.
+  - An entry is `{id, account_id, asset_id, observed_on, quantity, available, blocked, restricted, in_transit, purpose, document_date, source, supersedes_id, reason, active, reconciliation}`. A snapshot is `active` until another one supersedes it.
+  - `reconciliation` is `{calculated, stated, difference, history_status}` on an active statement at a ledger-mode account, and `null` on every other snapshot. `difference` is `stated − calculated`. `calculated` and `difference` are `null`, with `history_status: "before_first_anchor"`, before the holding's history starts. The whole holding is reconciled. The stated breakdown is not.
+- **Positions.** `GET /positions` returns `{as_of, positions}`: one entry per account and asset known by the end of `as_of`, and one per transfer and asset with units in transit then ([example](#positions)).
+  - A ledger-mode account and asset is known from its first leg, or from its first active snapshot, by the end of `as_of`. Its balance starts from its active opening ([accounting.md](accounting.md#ledger-mode)). A statement is a checkpoint, never an anchor, but it shows the holding: before the anchor it is listed with its history unknown, and after it with what the ledger holds.
+  - A snapshot-mode account and asset is known from any active observation, whatever its date, and from each currency the account declares in `currencies`, so a pension created in RUB is listed before its first statement is entered. It is listed from the day its account opens, when that day is known, or from the day before with the balance at the start of that day. Its balance is its latest observation on or before `as_of`, never its legs ([accounting.md](accounting.md#snapshot-mode)). Before its first observation, it is listed with `quantity` and `availability` `null` and `history_status: "before_first_anchor"`. Its availability is the observation's: the units it states are blocked or in transit stay so. When the observation says what is available or restricted, the units it doesn't call available are restricted, `pension_restricted` at a pension account and `contractually_restricted` at any other. When it says both, each stays as stated, and the units it calls neither, nor places elsewhere, are `blocked`. Otherwise the rest is available, restricted as its account's kind says, so a pension's is `pension_restricted`. When what the account's kind and terms restrict on `as_of` differs from what they restricted on the observation's day, they decide the rest instead ([accounting.md](accounting.md#snapshot-mode)).
+  - An entry is `{holder, asset_id, quantity, availability, history_status, observation}`. An account with nothing left is still listed, with a quantity of zero.
+  - `observation` is `{id, observed_on, document_date, source}`: the snapshot a snapshot-mode position reports. It is `null` at a ledger-mode account, in transit, and before the first observation.
   - `availability` is `{available, blocked, contractually_restricted, pension_restricted, in_transit}`. The parts add up to `quantity`. Only `available`, `blocked` and `in_transit` are stored. The contractual and pension parts are derived from the account's kind and the [deposit terms](#deposit-terms) in effect on `as_of` ([accounting.md](accounting.md#availability)).
-  - A transit holder is `{"kind": "transit", "operation_id", "from_account_id", "to_account_id", "sent_on"}`, where `operation_id` is the transfer's. It is listed from `sent_on` until the units are received, and while a transfer with no `received_on` stays pending. Its whole quantity is `in_transit`, and its `history_status` is `anchored`: it starts from nothing when the transfer sends the units.
+  - A transit holder is `{"kind": "transit", "operation_id", "from_account_id", "to_account_id", "sent_on"}`, where `operation_id` is the transfer's. It is listed from `sent_on` until the units are received, and while a transfer with no `received_on` stays pending. A transfer a snapshot-mode account sent has none listed when the account's latest observation counts its units: one taken before they left, or one taken since that states units in transit ([accounting.md](accounting.md#snapshot-mode)). Its whole quantity is `in_transit`, and its `history_status` is `anchored`: it starts from nothing when the transfer sends the units.
   - Legs at accounts and in transit are read in one statement, so they see the same committed postings. A transfer committed between two reads would count its units twice: still at its sender, and already in transit.
+  - The snapshots are read in a statement of their own, in the same `REPEATABLE READ` transaction, so both reads see one committed state ([concurrency](accounting.md#concurrency-and-locking)). Under `READ COMMITTED`, an opening corrected and a credit posted between them would pair the old legs with the new opening: a balance that never was.
   - The order is by holder, then by asset. A transit holder's place is its transfer's ID. `account_id` leaves transit holders out, as in `GET /lots`, and `asset_id` keeps those of the asset.
   - `quantity` and `availability` are `null`, with `history_status: "before_first_anchor"`, before the account's history starts ([accounting.md](accounting.md#ledger-mode)).
-- **Lot holdings.** `GET /lots` returns a [page](#pagination) of the asset's units at each holder at the end of `as_of`. Cash is in no lot, so a fiat asset has none. At a snapshot-mode account, whose balance never comes from its legs, no units with no lot are listed: only its lots' portions and the units that moved in or out of it unresolved. An asset the owner doesn't have has none either: a filter isn't a reference.
+- **Lot holdings.** `GET /lots` returns a [page](#pagination) of the asset's units at each holder at the end of `as_of`. Cash is in no lot, so a fiat asset has none. At a ledger-mode account with an opening by then, the units the opening holds beyond what the legs up to its day say are listed as `no_lot`, and fewer as `unresolved_attribution` ([lots](accounting.md#lots-and-cost-lineage)). The legs and the snapshots are read in one `REPEATABLE READ` transaction. At a snapshot-mode account, whose balance never comes from its legs, no units with no lot are listed: only its lots' portions and the units that moved in or out of it unresolved. An asset the owner doesn't have has none either: a filter isn't a reference.
   - An entry is `{holder, lot, quantity, attributable_cost, reason}`. `holder` has a leg's shape: units in transit are at their transfer's transit holder. `account_id` leaves transit holders out.
   - A lot's portion has `lot: {id, origin_operation_id, acquired_on, original_quantity, cost_amount, cost_currency, fee_amount, cost_status}`, where `origin_operation_id` is the buy. `attributable_cost` is in `cost_currency`, written out in full (`TotalStr`), and `null` when the cost is unknown. `reason` is `null`.
   - Totals and lots' portions are read in one statement, so they see the same committed postings.
@@ -295,21 +311,24 @@ Idempotency-Key: example-broker-c-broker-d-04
       "asset_id": "…-share",
       "quantity": "0",
       "availability": {"available": "0", "blocked": "0", "contractually_restricted": "0", "pension_restricted": "0", "in_transit": "0"},
-      "history_status": "anchored"
+      "history_status": "anchored",
+      "observation": null
     },
     {
       "holder": {"kind": "account", "account_id": "…-broker-c"},
       "asset_id": "…-share",
       "quantity": "6",
       "availability": {"available": "4", "blocked": "2", "contractually_restricted": "0", "pension_restricted": "0", "in_transit": "0"},
-      "history_status": "anchored"
+      "history_status": "anchored",
+      "observation": null
     },
     {
       "holder": {"kind": "account", "account_id": "…-broker-d"},
       "asset_id": "…-share",
       "quantity": "4",
       "availability": {"available": "4", "blocked": "0", "contractually_restricted": "0", "pension_restricted": "0", "in_transit": "0"},
-      "history_status": "anchored"
+      "history_status": "anchored",
+      "observation": null
     }
   ]
 }
@@ -323,7 +342,8 @@ At the end of 2024-06-12, T2's 4 shares are in transit:
   "asset_id": "…-share",
   "quantity": "4",
   "availability": {"available": "0", "blocked": "0", "contractually_restricted": "0", "pension_restricted": "0", "in_transit": "4"},
-  "history_status": "anchored"
+  "history_status": "anchored",
+  "observation": null
 }
 ```
 
@@ -354,6 +374,33 @@ At the end of 2024-06-12, T2's 4 shares are in transit:
 ```
 
 Units no lot accounts for appear as `{"holder": …, "lot": null, "quantity": "4", "attributable_cost": null, "reason": "unresolved_attribution"}`.
+
+### Balance snapshot
+
+`GET /api/v1/balance-snapshots?account_id=…-current&date=2026-10-01` (A05, after the earlier opening was adopted and a statement of 125 GEL recorded, quantities shortened)
+
+```json
+[
+  {
+    "id": "…-statement",
+    "account_id": "…-current",
+    "asset_id": "…-gel",
+    "observed_on": "2026-10-01",
+    "quantity": "125",
+    "available": null,
+    "blocked": null,
+    "restricted": null,
+    "in_transit": null,
+    "purpose": "statement",
+    "document_date": "2026-10-03",
+    "source": "Bank A statement for October",
+    "supersedes_id": null,
+    "reason": null,
+    "active": true,
+    "reconciliation": {"calculated": "120", "stated": "125", "difference": "5", "history_status": "anchored"}
+  }
+]
+```
 
 ### Portfolio summary (A06, `currency=USD`)
 

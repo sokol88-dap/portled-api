@@ -149,6 +149,8 @@ Spec §7 (DRY) requires manual entries and confirmed imports to share one postin
 
 `post_operation` plans the command, locks its accounts ([accounting.md](accounting.md#concurrency-and-locking)) and checks its legs against their opening days ([accounting.md](accounting.md#opening-day)) first, so a command they refuse writes nothing. It then writes the operation, its original revision with the command as the payload, and the legs with their components. Last, it checks the [invariants](accounting.md#invariants) against what the transaction now holds. It returns the operation's ID. It takes no `source` yet: every revision is the owner's own until step 3.9 adds the columns that record one ([data-model.md](data-model.md#ledger)).
 
+`record_snapshot` locks the snapshot's account in the same way, checks the snapshot against the others of its account and asset, and writes it, together with the checkpoint an adopted opening leaves behind. If the anchor moved, it checks the holding's balances again from the new anchor on. It returns the snapshot's ID ([accounting.md](accounting.md#recording-snapshots)). A snapshot's `source` text is one of its own facts. The import that recorded a snapshot is recorded from step 3.9 on.
+
 ## Tracing one transfer
 
 The spec asks reviewers to trace a transfer from its HTTP handler to its journal entry and its test. The path is:

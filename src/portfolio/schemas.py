@@ -56,10 +56,23 @@ class Availability(BaseModel):
     in_transit: TotalStr
 
 
+class Observation(BaseModel):
+    """The balance snapshot a snapshot-mode position reports, and its source."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    observed_on: Date
+    document_date: Date | None
+    source: str
+
+
 class Position(BaseModel):
     """A native quantity of one asset at one holder: an account, or a transfer's
     transit holder while it holds units it sent. ``quantity`` and ``availability``
-    are ``null`` before the account's history starts."""
+    are ``null`` before the account's history starts. At a snapshot-mode account
+    the position is its latest ``observation`` on or before ``as_of``; elsewhere
+    ``observation`` is ``null``."""
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -68,6 +81,7 @@ class Position(BaseModel):
     quantity: TotalStr | None
     availability: Availability | None
     history_status: HistoryStatus
+    observation: Observation | None
 
 
 class Positions(BaseModel):

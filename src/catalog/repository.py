@@ -395,6 +395,33 @@ async def find_accounts(
     return {account.id: account for account in found}
 
 
+async def snapshot_mode_currencies(
+    session: AsyncSession, *, account_id: UUID | None, asset_id: UUID | None
+) -> set[tuple[UUID, UUID]]:
+    """Each snapshot-mode account's declared currencies, as (account, fiat asset)
+    pairs: what it holds, observed yet or not. A filter left out matches every
+    account or asset."""
+    query = (
+        select(account_currencies.c.account_id, assets.c.id)
+        .join_from(
+            account_currencies,
+            accounts,
+            accounts.c.id == account_currencies.c.account_id,
+        )
+        .join_from(
+            account_currencies,
+            assets,
+            assets.c.fiat_code == account_currencies.c.currency_code,
+        )
+        .where(accounts.c.tracking_mode == "snapshot")
+    )
+    if account_id is not None:
+        query = query.where(account_currencies.c.account_id == account_id)
+    if asset_id is not None:
+        query = query.where(assets.c.id == asset_id)
+    return {(row.account_id, row.id) for row in await session.execute(query)}
+
+
 async def list_accounts(
     session: AsyncSession, institution_id: UUID | None, kind: str | None
 ) -> list[Account]:

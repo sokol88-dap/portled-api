@@ -4,8 +4,13 @@ A command that names another owner's account or asset breaks a composite foreign
 key, as one that names a missing record does, so both are ``NotFound``.
 """
 
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from datetime import date
+from decimal import Decimal
 from http import HTTPStatus
+from itertools import groupby
+from operator import attrgetter
 from uuid import UUID
 
 from sqlalchemy.exc import IntegrityError
@@ -27,10 +32,16 @@ from src.db.errors import (
     violated_constraint,
 )
 from src.db.uow import UnitOfWork
-from src.ledger import idempotency, repository, schemas
+from src.ledger import idempotency, posting_handler, repository, schemas
+from src.ledger.core.balances import (
+    Reconciliation,
+    active_snapshots,
+    reconcile_checkpoints,
+    select_anchor,
+)
 from src.ledger.core.commands import Command, FiatAsset
 from src.ledger.idempotency import KeyedRequest, Reply
-from src.ledger.posting_handler import post_operation
+from src.ledger.repository import AccountMovement, PostingAccount, StoredSnapshot
 
 # The status a posted operation is answered with. Its idempotency key keeps it.
 POSTED = HTTPStatus.CREATED
@@ -46,8 +57,32 @@ _SENT_REFERENCES = frozenset(
         "fk_lots_owner_id_asset_id_assets",
         # A lot of another asset is as unknown here as a missing one.
         "fk_lot_allocations_owner_id_lot_id_asset_id_lots",
+        "fk_balance_snapshots_owner_id_asset_id_assets",
     }
 )
+
+
+@dataclass(frozen=True, slots=True)
+class SnapshotEntry:
+    """A recorded snapshot, whether it is active, and, for an active statement at a
+    ledger-mode account, how it reconciles with the ledger."""
+
+    id: UUID
+    account_id: UUID
+    asset_id: UUID
+    observed_on: date
+    quantity: Decimal
+    available: Decimal | None
+    blocked: Decimal | None
+    restricted: Decimal | None
+    in_transit: Decimal | None
+    purpose: str
+    document_date: date | None
+    source: str
+    supersedes_id: UUID | None
+    reason: str | None
+    active: bool
+    reconciliation: Reconciliation | None
 
 
 async def create_operation(
@@ -71,7 +106,7 @@ async def create_operation(
         if replayed is not None:
             return replayed
         command = await _command(session, owner, request)
-        operation_id = await post_operation(session, owner, command)
+        operation_id = await posting_handler.post_operation(session, owner, command)
         posted = _found(await repository.find_operation(session, operation_id))
         # As FastAPI would write it: by alias, so a replay matches the documented body.
         operation = schemas.Operation.model_validate(posted).model_dump(
@@ -108,6 +143,161 @@ async def get_operation(
 ) -> repository.Operation:
     async with uow.owner_transaction(owner) as session:
         return _found(await repository.find_operation(session, operation_id))
+
+
+async def record_snapshot(
+    uow: UnitOfWork, owner: OwnerId, request: schemas.SnapshotRequest
+) -> SnapshotEntry:
+    """Record the snapshot, and return it as the snapshot list shows it."""
+    record = request.record()
+    async with refused_writes(_refusal), uow.owner_transaction(owner) as session:
+        snapshot_id = await posting_handler.record_snapshot(session, owner, record)
+        # The account's lock keeps its snapshots and legs as they are until commit.
+        around = await repository.snapshots_around(
+            session, record.account_id, record.asset_id, {snapshot_id}
+        )
+        [entry] = await _snapshot_entries(
+            session, around, shown=lambda stored: stored.snapshot.id == snapshot_id
+        )
+    return entry
+
+
+async def list_snapshots(
+    uow: UnitOfWork, owner: OwnerId, filters: schemas.SnapshotFilters
+) -> list[SnapshotEntry]:
+    def shown(stored: StoredSnapshot) -> bool:
+        snapshot = stored.snapshot
+        return filters.date in (None, snapshot.observed_on) and filters.purpose in (
+            None,
+            snapshot.purpose,
+        )
+
+    # The snapshots and the legs take two statements, which must see one state.
+    async with uow.owner_transaction(owner, isolation="REPEATABLE READ") as session:
+        stored = await repository.snapshots(
+            session, account_id=filters.account_id, asset_id=filters.asset_id
+        )
+        return await _snapshot_entries(session, stored, shown=shown)
+
+
+async def _snapshot_entries(
+    session: AsyncSession,
+    stored: Sequence[StoredSnapshot],
+    *,
+    shown: Callable[[StoredSnapshot], bool],
+) -> list[SnapshotEntry]:
+    """The snapshots of ``stored`` that ``shown`` picks, by account, asset, day and
+    ID.
+
+    Whether one is active, and the anchor a statement is reconciled against,
+    depend on the other snapshots of its account and asset: ``stored`` holds
+    all those that do. Only the statements shown are reconciled, and only their
+    holdings' legs are read, as each bucket's net per day.
+    """
+    holdings = [
+        holding
+        for holding in (
+            list(group)
+            for _, group in groupby(stored, attrgetter("account_id", "asset_id"))
+        )
+        if any(map(shown, holding))
+    ]
+    if not holdings:
+        return []
+    accounts = await repository.posting_accounts(
+        session, {holding[0].account_id for holding in holdings}
+    )
+    checkpoints = {
+        (entry.account_id, entry.asset_id, entry.snapshot.observed_on)
+        for holding in holdings
+        for entry in _checkpoints(holding, accounts[holding[0].account_id])
+        if shown(entry)
+    }
+    held: dict[tuple[UUID, UUID], list[AccountMovement]] = {}
+    if checkpoints:
+        nets = await repository.holding_nets(
+            session,
+            {(account, asset) for account, asset, _ in checkpoints},
+            through=max(day for _, _, day in checkpoints),
+        )
+        held = {
+            holding: list(holding_nets)
+            for holding, holding_nets in groupby(
+                nets, attrgetter("account_id", "asset_id")
+            )
+        }
+    entries: list[SnapshotEntry] = []
+    for holding in holdings:
+        first = holding[0]
+        entries.extend(
+            _described(
+                holding,
+                accounts[first.account_id],
+                held.get((first.account_id, first.asset_id), []),
+                shown,
+            )
+        )
+    return entries
+
+
+def _checkpoints(
+    holding: Sequence[StoredSnapshot], account: PostingAccount
+) -> list[StoredSnapshot]:
+    """One holding's active statements, if its account is in ledger mode: a
+    snapshot-mode balance never comes from its legs, so nothing there is reconciled
+    (docs/accounting.md#snapshot-mode)."""
+    if account.tracking_mode != "ledger":
+        return []
+    active = {
+        snapshot.id
+        for snapshot in active_snapshots(entry.snapshot for entry in holding)
+    }
+    return [
+        entry
+        for entry in holding
+        if entry.snapshot.id in active and entry.snapshot.purpose == "statement"
+    ]
+
+
+def _described(
+    holding: Sequence[StoredSnapshot],
+    account: PostingAccount,
+    legs: Sequence[AccountMovement],
+    shown: Callable[[StoredSnapshot], bool],
+) -> list[SnapshotEntry]:
+    """One holding's snapshots ``shown``, each active statement reconciled with its
+    legs, all of them in one pass."""
+    snapshots = [entry.snapshot for entry in holding]
+    active = {snapshot.id for snapshot in active_snapshots(snapshots)}
+    checkpoints = [
+        entry.snapshot for entry in _checkpoints(holding, account) if shown(entry)
+    ]
+    reconciled: dict[UUID, Reconciliation] = {}
+    if checkpoints:
+        anchor = select_anchor(snapshots, account.opened_on)
+        reconciled = reconcile_checkpoints(checkpoints, anchor, legs)
+    return [
+        SnapshotEntry(
+            entry.snapshot.id,
+            entry.account_id,
+            entry.asset_id,
+            entry.snapshot.observed_on,
+            entry.snapshot.quantity,
+            entry.available,
+            entry.blocked,
+            entry.restricted,
+            entry.in_transit,
+            entry.snapshot.purpose,
+            entry.document_date,
+            entry.source,
+            entry.snapshot.supersedes_id,
+            entry.reason,
+            entry.snapshot.id in active,
+            reconciled.get(entry.snapshot.id),
+        )
+        for entry in holding
+        if shown(entry)
+    ]
 
 
 async def _command(

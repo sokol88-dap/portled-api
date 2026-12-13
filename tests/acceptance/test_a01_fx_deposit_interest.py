@@ -1,8 +1,7 @@
 """A01 (spec §8): Bank A, an FX conversion, a term deposit and its interest.
 
 Covers the balances and what the ledger holds. The known total comes with step
-2.10. The current account gets its 1,000 USD from a ``cash_in`` on its opening
-day, because openings are recorded from step 2.8 on.
+2.10.
 """
 
 from dataclasses import dataclass
@@ -21,6 +20,7 @@ ACCOUNTS = "/api/v1/accounts"
 ASSETS = "/api/v1/assets"
 OPERATIONS = "/api/v1/operations"
 POSITIONS = "/api/v1/positions"
+SNAPSHOTS = "/api/v1/balance-snapshots"
 AS_OF = "2026-10-31"
 
 
@@ -94,14 +94,17 @@ def bank_a(client: TestClient, alice: dict[str, str]) -> BankA:
     )
     assert changed.status_code == 200, changed.text
     usd, gel = fiat("USD"), fiat("GEL")
-    operations: list[dict[str, object]] = [
-        {
-            "type": "cash_in",
+    for asset_id, quantity in ((usd, "1000"), (gel, "0")):
+        opening: dict[str, object] = {
             "account_id": current,
-            "currency": "USD",
-            "quantity": "1000",
-            "booked_on": "2026-09-30",
-        },
+            "asset_id": asset_id,
+            "observed_on": "2026-09-30",
+            "quantity": quantity,
+            "purpose": "opening",
+            "source": "Bank A statement for September",
+        }
+        post(SNAPSHOTS, opening)
+    operations: list[dict[str, object]] = [
         {
             "type": "fx",
             "debit": {
@@ -161,9 +164,7 @@ def test_0_usd_and_700_gel_stay_current_and_2020_gel_are_on_deposit(
 def test_the_ledger_holds_one_conversion_one_transfer_and_20_gel_of_income(
     client: TestClient, alice: dict[str, str], bank_a: BankA
 ) -> None:
-    after_funding = {"from_date": "2026-10-01"}
-
-    listed = client.get(OPERATIONS, params=after_funding, headers=alice).json()
+    listed = client.get(OPERATIONS, headers=alice).json()
 
     operations = listed["items"]
     assert [operation["type"] for operation in operations] == [

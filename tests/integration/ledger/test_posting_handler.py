@@ -1,5 +1,6 @@
 """The shared posting path writes in its caller's transaction and never commits."""
 
+from collections.abc import Sized
 from dataclasses import dataclass, field
 from datetime import date
 from decimal import Decimal
@@ -7,7 +8,8 @@ from typing import TYPE_CHECKING
 from uuid import UUID
 
 import pytest
-from sqlalchemy import func, insert, select
+from sqlalchemy import event, func, insert, select
+from sqlalchemy.ext.asyncio import AsyncEngine
 
 from src.catalog.repository import ensure_fiat_assets
 from src.catalog.tables import accounts, assets
@@ -24,9 +26,10 @@ from src.ledger.core.commands import (
     Transfer,
 )
 from src.ledger.core.invariants import DailyNet
+from src.ledger.core.lots import HeldThrough
 from src.ledger.core.posting import plan_operation
 from src.ledger.posting_handler import post_operation
-from src.ledger.tables import operation_revisions, operations
+from src.ledger.tables import balance_snapshots, operation_revisions, operations
 
 if TYPE_CHECKING:
     from conftest import MakeUser
@@ -239,6 +242,205 @@ async def test_a_holdings_legs_are_read_as_daily_nets_with_its_history_folded(
         DailyNet("available", date(2026, 11, 5), Decimal(12)),
         DailyNet("available", date(2026, 11, 6), Decimal(48)),
     ]
+
+
+async def test_only_the_holdings_asked_for_are_read_for_their_checkpoints(
+    api_uow: UnitOfWork, alice: Wallets
+) -> None:
+    """Each bucket's net per day, up to the day asked: Wallet A's legs and those
+    after 3 November are left out."""
+    async with api_uow.owner_transaction(alice.owner) as session:
+        await post_operation(session, alice.owner, alice.funding())
+        await post_operation(session, alice.owner, alice.transfer())
+        await post_operation(
+            session,
+            alice.owner,
+            Transfer(
+                alice.wallet_a,
+                alice.wallet_b,
+                alice.coin,
+                Decimal("0.1"),
+                date(2026, 11, 4),
+                date(2026, 11, 4),
+            ),
+        )
+
+    async with api_uow.owner_transaction(alice.owner) as session:
+        nets = await repository.holding_nets(
+            session, {(alice.wallet_b, alice.coin)}, through=SENT_ON
+        )
+
+    assert nets == [
+        repository.AccountMovement(
+            alice.wallet_b, alice.coin, "available", SENT_ON, Decimal("0.400")
+        )
+    ]
+
+
+async def test_any_number_of_holdings_is_read_with_the_same_parameters(
+    api_engine: AsyncEngine, api_uow: UnitOfWork, alice: Wallets
+) -> None:
+    """The pairs go as two arrays, so even more holdings than a statement can take
+    parameters for are read in one statement."""
+    sent: list[int] = []
+
+    def count(*args: object) -> None:
+        parameters = args[3]
+        if isinstance(parameters, Sized):
+            sent.append(len(parameters))
+
+    pairs = {(new_id(), new_id()) for _ in range(200)}
+    event.listen(api_engine.sync_engine, "before_cursor_execute", count)
+    try:
+        async with api_uow.owner_transaction(alice.owner) as session:
+            await repository.holding_nets(session, pairs, through=SENT_ON)
+    finally:
+        event.remove(api_engine.sync_engine, "before_cursor_execute", count)
+
+    # The owner context is set first, with its own two parameters.
+    assert sent[1:] == [3]
+
+
+async def test_what_accounts_legs_bring_through_their_days_is_summed_at_once(
+    api_uow: UnitOfWork, alice: Wallets
+) -> None:
+    """Wallet A's credit of 1, less the 0.400 sent and the 0.005 fee, through
+    3 November; Wallet B's 0.400 through 2 November is nothing yet. Neither counts
+    what came after."""
+    async with api_uow.owner_transaction(alice.owner) as session:
+        await post_operation(session, alice.owner, alice.funding())
+        await post_operation(session, alice.owner, alice.transfer())
+        await post_operation(
+            session,
+            alice.owner,
+            CashIn(alice.wallet_a, alice.coin, Decimal(5), date(2026, 11, 4)),
+        )
+
+    async with api_uow.owner_transaction(alice.owner) as session:
+        held = await repository.held_through(
+            session,
+            alice.coin,
+            {alice.wallet_a: SENT_ON, alice.wallet_b: date(2026, 11, 2)},
+        )
+
+    assert held == {
+        alice.wallet_a: HeldThrough(SENT_ON, Decimal("0.595")),
+        alice.wallet_b: HeldThrough(date(2026, 11, 2), Decimal(0)),
+    }
+
+
+async def test_a_posting_reads_each_holdings_opening_once(
+    api_engine: AsyncEngine, api_uow: UnitOfWork, alice: Wallets
+) -> None:
+    """A posting never moves an anchor, so the transfer's two holdings each read
+    theirs once, for attribution and every check after the writes alike."""
+    async with api_uow.owner_transaction(alice.owner) as session:
+        await post_operation(session, alice.owner, alice.funding())
+    reads: list[str] = []
+
+    def record(*args: object) -> None:
+        statement = args[2]
+        if isinstance(statement, str) and "portled.balance_snapshots" in statement:
+            reads.append(statement)
+
+    event.listen(api_engine.sync_engine, "before_cursor_execute", record)
+    try:
+        async with api_uow.owner_transaction(alice.owner) as session:
+            await post_operation(session, alice.owner, alice.transfer())
+    finally:
+        event.remove(api_engine.sync_engine, "before_cursor_execute", record)
+
+    assert len(reads) == 2
+    assert all("superseding" in read for read in reads)
+
+
+async def test_only_an_active_opening_is_read_as_the_anchor(
+    api_uow: UnitOfWork, alice: Wallets
+) -> None:
+    """Superseded openings and statements are left out."""
+    opening, corrected = new_id(), new_id()
+    # A multi-row insert takes its columns from the first row, so all name them.
+    row = {
+        "owner_id": alice.owner,
+        "account_id": alice.wallet_a,
+        "asset_id": alice.coin,
+        "observed_on": SENT_ON,
+        "source": "Wallet export",
+        "supersedes_id": None,
+        "reason": None,
+    }
+    async with api_uow.owner_transaction(alice.owner) as session:
+        await session.execute(
+            insert(balance_snapshots),
+            [
+                {**row, "id": opening, "quantity": Decimal(1), "purpose": "opening"},
+                {
+                    **row,
+                    "id": corrected,
+                    "quantity": Decimal(2),
+                    "purpose": "opening",
+                    "supersedes_id": opening,
+                    "reason": "Misread",
+                },
+                {**row, "id": new_id(), "quantity": Decimal(3), "purpose": "statement"},
+            ],
+        )
+
+    async with api_uow.owner_transaction(alice.owner) as session:
+        openings = await repository.active_openings(session, alice.wallet_a, alice.coin)
+
+    assert [(found.id, found.quantity) for found in openings] == [
+        (corrected, Decimal(2))
+    ]
+
+
+async def test_a_snapshot_is_checked_against_the_rows_it_needs_alone(
+    api_uow: UnitOfWork, alice: Wallets
+) -> None:
+    """The active opening, the statement named, and its correction: not the old
+    opening the active one corrects, nor an unrelated statement."""
+    old, opening, named, correction, other = (new_id() for _ in range(5))
+    # A multi-row insert takes its columns from the first row, so all name them.
+    row = {
+        "owner_id": alice.owner,
+        "account_id": alice.wallet_a,
+        "asset_id": alice.coin,
+        "observed_on": SENT_ON,
+        "quantity": Decimal(1),
+        "source": "Wallet export",
+        "supersedes_id": None,
+        "reason": None,
+    }
+    async with api_uow.owner_transaction(alice.owner) as session:
+        await session.execute(
+            insert(balance_snapshots),
+            [
+                {**row, "id": old, "purpose": "opening"},
+                {
+                    **row,
+                    "id": opening,
+                    "purpose": "opening",
+                    "supersedes_id": old,
+                    "reason": "Misread",
+                },
+                {**row, "id": named, "purpose": "statement"},
+                {
+                    **row,
+                    "id": correction,
+                    "purpose": "statement",
+                    "supersedes_id": named,
+                    "reason": "Misread",
+                },
+                {**row, "id": other, "purpose": "statement"},
+            ],
+        )
+
+    async with api_uow.owner_transaction(alice.owner) as session:
+        around = await repository.snapshots_around(
+            session, alice.wallet_a, alice.coin, {named}
+        )
+
+    assert {entry.snapshot.id for entry in around} == {opening, named, correction}
 
 
 async def test_legs_carrying_a_lot_not_yet_named_are_never_written(

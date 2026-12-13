@@ -1,28 +1,47 @@
 """Anchors, balances, checkpoints and backfill (docs/accounting.md#balances)."""
 
-from datetime import UTC, date, datetime
+from dataclasses import replace
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from typing import Literal
 
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 
-from src.common.errors import NOT_BEFORE_OPENING, InvalidFields
+from src.common.errors import (
+    ACCOUNT_NOT_OPENED,
+    ALREADY_SUPERSEDED,
+    BELOW_ZERO,
+    BREAKDOWN_MISMATCH,
+    IN_TRANSIT_AT_ACCOUNT,
+    NOT_BEFORE_OPENING,
+    InvalidFields,
+    NotFound,
+)
 from src.common.ids import new_id
 from src.ledger.core.balances import (
     Anchor,
     Balance,
     ConflictingOpenings,
     Demotion,
+    OpeningExists,
     Reconciliation,
     Snapshot,
+    StatedParts,
+    admit_snapshot,
     adopt_earlier_opening,
     balance_as_of,
+    balances_on,
     bucket_anchor,
     bucket_balances_as_of,
     reconcile_checkpoint,
+    reconcile_checkpoints,
+    refuse_transit_opening,
     select_anchor,
     snapshot_mode_balance,
 )
-from src.ledger.core.commands import CashIn, Release, Restrict
+from src.ledger.core.commands import CashIn, RecordSnapshot, Release, Restrict
 from src.ledger.core.movements import Bucket, Movement
 from src.ledger.core.posting import plan_cash_in, plan_release, plan_restrict
 
@@ -141,6 +160,48 @@ def test_units_restricted_by_the_anchor_date_stay_blocked(
     anchor = bucket_anchor(Anchor(SEPTEMBER_30, Decimal(100)), bucket, movements)
 
     assert anchor == Anchor(SEPTEMBER_30, expected)
+
+
+@pytest.mark.parametrize(
+    ("bucket", "expected"),
+    [("available", Decimal(92)), ("blocked", Decimal(8)), ("in_transit", Decimal(0))],
+    ids=["available", "blocked", "in-transit"],
+)
+def test_an_opening_that_states_its_blocked_part_sets_it(
+    bucket: Bucket, expected: Decimal
+) -> None:
+    """The opening says how much of it was blocked, so the restrictions before it
+    no longer decide."""
+    stated = Anchor(SEPTEMBER_30, Decimal(100), blocked=Decimal(8))
+
+    anchor = bucket_anchor(stated, bucket, restrict(20, date(2026, 9, 15)))
+
+    assert anchor == Anchor(SEPTEMBER_30, expected)
+
+
+@pytest.mark.parametrize(
+    ("bucket", "expected"),
+    [("available", Decimal(-30)), ("blocked", Decimal(70))],
+    ids=["available", "blocked"],
+)
+def test_an_opening_its_legs_add_up_to_keeps_their_split(
+    bucket: Bucket, expected: Decimal
+) -> None:
+    """At an overdraft account 70 can be blocked of a net 40. The legs up to the
+    opening say all of it, so nothing caps what they block."""
+    legs = [cash_in(40, date(2026, 9, 1)), *restrict(70, date(2026, 9, 15))]
+
+    anchor = bucket_anchor(Anchor(SEPTEMBER_30, Decimal(40)), bucket, legs)
+
+    assert anchor == Anchor(SEPTEMBER_30, expected)
+
+
+def test_the_active_opening_anchors_with_the_blocked_part_it_states() -> None:
+    stated = replace(opening(100, SEPTEMBER_30), blocked=Decimal(8))
+
+    anchor = select_anchor([stated], opened_on=None)
+
+    assert anchor == Anchor(SEPTEMBER_30, Decimal(100), blocked=Decimal(8))
 
 
 @pytest.mark.parametrize(
@@ -333,6 +394,293 @@ def test_a_superseded_observation_is_not_reported() -> None:
     assert snapshot_mode_balance([original, corrected], date(2026, 6, 30)) == corrected
 
 
+def record(
+    observed_on: date,
+    purpose: Literal["opening", "statement"] = "opening",
+    *,
+    supersedes: Snapshot | None = None,
+    adopt_as_opening: bool = False,
+) -> RecordSnapshot:
+    """A new snapshot of 100 GEL at the current account."""
+    return RecordSnapshot(
+        CURRENT,
+        GEL,
+        observed_on,
+        Decimal(100),
+        purpose,
+        "Statement 7",
+        supersedes_id=None if supersedes is None else supersedes.id,
+        reason=None if supersedes is None else "Typo",
+        adopt_as_opening=adopt_as_opening,
+    )
+
+
+@pytest.mark.parametrize(
+    "snapshots",
+    [[], [statement(125, OCTOBER_1)]],
+    ids=["first-snapshot", "beside-a-statement"],
+)
+def test_a_first_opening_demotes_nothing(snapshots: list[Snapshot]) -> None:
+    assert admit_snapshot(snapshots, record(SEPTEMBER_30), opened_on=None) is None
+
+
+def test_a_statement_is_admitted_beside_the_opening() -> None:
+    snapshots = [opening(100, SEPTEMBER_30)]
+
+    assert (
+        admit_snapshot(snapshots, record(OCTOBER_1, "statement"), opened_on=None)
+        is None
+    )
+
+
+def test_a_second_opening_is_refused_unless_it_is_adopted() -> None:
+    snapshots = [opening(100, SEPTEMBER_30)]
+
+    with pytest.raises(OpeningExists):
+        admit_snapshot(snapshots, record(date(2026, 8, 31)), opened_on=None)
+
+
+def test_an_earlier_opening_adopted_demotes_the_current_one() -> None:
+    current = opening(100, SEPTEMBER_30)
+
+    demotion = admit_snapshot(
+        [current], record(date(2026, 8, 31), adopt_as_opening=True), opened_on=None
+    )
+
+    assert demotion == Demotion(supersedes_id=current.id)
+
+
+@pytest.mark.parametrize(
+    "opening_on", [SEPTEMBER_30, OCTOBER_1], ids=["same-day", "later"]
+)
+def test_an_opening_adopted_on_or_after_the_current_one_is_refused(
+    opening_on: date,
+) -> None:
+    snapshots = [opening(100, SEPTEMBER_30)]
+
+    with pytest.raises(InvalidFields) as refused:
+        admit_snapshot(
+            snapshots, record(opening_on, adopt_as_opening=True), opened_on=None
+        )
+
+    assert refused.value.fields == (("observed_on", NOT_BEFORE_OPENING),)
+
+
+@pytest.mark.parametrize(
+    "observed_on", [date(2026, 8, 31), OCTOBER_1], ids=["earlier", "later"]
+)
+def test_a_corrected_opening_replaces_the_current_one_on_any_day(
+    observed_on: date,
+) -> None:
+    current = opening(100, SEPTEMBER_30)
+
+    assert (
+        admit_snapshot(
+            [current], record(observed_on, supersedes=current), opened_on=None
+        )
+        is None
+    )
+
+
+def test_correcting_the_latest_of_a_chain_of_openings_revives_none_of_them() -> None:
+    first = opening(100, SEPTEMBER_30)
+    second = superseding(first, 110)
+
+    assert (
+        admit_snapshot(
+            [first, second], record(OCTOBER_1, supersedes=second), opened_on=None
+        )
+        is None
+    )
+
+
+def test_an_opening_that_corrects_a_statement_adopts_beside_the_opening() -> None:
+    current = opening(100, SEPTEMBER_30)
+    checkpoint = statement(125, date(2026, 8, 31))
+
+    demotion = admit_snapshot(
+        [current, checkpoint],
+        record(date(2026, 8, 31), supersedes=checkpoint, adopt_as_opening=True),
+        opened_on=None,
+    )
+
+    assert demotion == Demotion(supersedes_id=current.id)
+
+
+def test_parts_held_apart_are_never_below_zero() -> None:
+    snapshot = replace(
+        record(OCTOBER_1, "statement"),
+        blocked=Decimal(-1),
+        restricted=Decimal(-2),
+        in_transit=Decimal(-3),
+    )
+
+    with pytest.raises(InvalidFields) as refused:
+        admit_snapshot([], snapshot, opened_on=None)
+
+    assert refused.value.fields == (
+        ("blocked", BELOW_ZERO),
+        ("restricted", BELOW_ZERO),
+        ("in_transit", BELOW_ZERO),
+    )
+
+
+def test_an_overdrafts_available_part_may_be_below_zero() -> None:
+    overdraft = replace(
+        record(OCTOBER_1, "statement"),
+        quantity=Decimal(-50),
+        available=Decimal(-60),
+        blocked=Decimal(10),
+    )
+
+    assert admit_snapshot([], overdraft, opened_on=None) is None
+
+
+def stated(available: int | None, blocked: int | None) -> RecordSnapshot:
+    """A statement of 100 GEL, with the parts given."""
+    return replace(
+        record(OCTOBER_1, "statement"),
+        available=None if available is None else Decimal(available),
+        blocked=None if blocked is None else Decimal(blocked),
+    )
+
+
+@pytest.mark.parametrize(
+    ("available", "blocked"),
+    [(80, 20), (70, None), (None, 120)],
+    ids=["all-of-it", "some-of-it", "available-unstated"],
+)
+def test_parts_that_fit_in_the_holding_are_admitted(
+    available: int | None, blocked: int | None
+) -> None:
+    """While the available part isn't stated, it may be an overdraft's."""
+    assert admit_snapshot([], stated(available, blocked), opened_on=None) is None
+
+
+@pytest.mark.parametrize(
+    ("available", "blocked"),
+    [(90, 20), (101, None)],
+    ids=["more-than-all", "one-part-too-many"],
+)
+def test_parts_that_add_up_to_more_than_the_holding_are_refused(
+    available: int | None, blocked: int | None
+) -> None:
+    with pytest.raises(InvalidFields) as refused:
+        admit_snapshot([], stated(available, blocked), opened_on=None)
+
+    assert refused.value.fields == (("", BREAKDOWN_MISMATCH),)
+
+
+def test_a_complete_breakdown_that_falls_short_of_the_holding_is_refused() -> None:
+    """Every part is stated, so none can hold the 20 units missing."""
+    snapshot = replace(stated(80, 0), restricted=Decimal(0), in_transit=Decimal(0))
+
+    with pytest.raises(InvalidFields) as refused:
+        admit_snapshot([], snapshot, opened_on=None)
+
+    assert refused.value.fields == (("", BREAKDOWN_MISMATCH),)
+
+
+def test_a_complete_breakdown_that_adds_up_to_the_holding_is_admitted() -> None:
+    snapshot = replace(stated(80, 15), restricted=Decimal(0), in_transit=Decimal(5))
+
+    assert admit_snapshot([], snapshot, opened_on=None) is None
+
+
+def test_a_ledger_opening_that_states_units_in_transit_is_refused() -> None:
+    """Units in transit are their transfer's, held by its transit holder: an
+    opening at the account would count them twice, or let them be spent."""
+    opening_in_transit = replace(
+        record(OCTOBER_1), available=Decimal(60), in_transit=Decimal(40)
+    )
+
+    with pytest.raises(InvalidFields) as refused:
+        refuse_transit_opening(opening_in_transit, tracking_mode="ledger")
+
+    assert refused.value.fields == (("in_transit", IN_TRANSIT_AT_ACCOUNT),)
+
+
+def test_a_ledger_opening_whose_breakdown_leaves_units_in_transit_is_refused() -> None:
+    """60 available, nothing blocked or restricted: the 40 left out must be in
+    transit, though the opening doesn't say so."""
+    implied = replace(
+        record(OCTOBER_1),
+        available=Decimal(60),
+        blocked=Decimal(0),
+        restricted=Decimal(0),
+    )
+
+    with pytest.raises(InvalidFields) as refused:
+        refuse_transit_opening(implied, tracking_mode="ledger")
+
+    assert refused.value.fields == (("in_transit", IN_TRANSIT_AT_ACCOUNT),)
+
+
+@pytest.mark.parametrize(
+    ("purpose", "in_transit", "tracking_mode"),
+    [
+        ("statement", 40, "ledger"),
+        ("opening", 0, "ledger"),
+        ("opening", 40, "snapshot"),
+    ],
+    ids=["a-statement", "none-in-transit", "snapshot-mode"],
+)
+def test_units_in_transit_are_stated_freely_where_nothing_starts_from_them(
+    purpose: Literal["opening", "statement"], in_transit: int, tracking_mode: str
+) -> None:
+    """A statement is reported, never a balance, and a snapshot-mode position
+    takes its units in transit from its observation."""
+    snapshot = replace(record(OCTOBER_1, purpose), in_transit=Decimal(in_transit))
+
+    refuse_transit_opening(snapshot, tracking_mode=tracking_mode)
+
+
+def test_a_snapshot_before_its_account_opens_is_refused() -> None:
+    """The account held nothing then, as no leg there can say otherwise."""
+    snapshot = record(date(2026, 9, 29), "statement")
+
+    with pytest.raises(InvalidFields) as refused:
+        admit_snapshot([], snapshot, opened_on=OCTOBER_1)
+
+    assert refused.value.fields == (("observed_on", ACCOUNT_NOT_OPENED),)
+
+
+@pytest.mark.parametrize(
+    "observed_on", [SEPTEMBER_30, OCTOBER_1], ids=["the-day-before", "the-day"]
+)
+def test_a_snapshot_from_the_end_of_the_day_before_its_account_opens_is_admitted(
+    observed_on: date,
+) -> None:
+    """A statement's balance at the start of its first day is dated the day before
+    (docs/accounting.md#statement-checkpoints)."""
+    snapshot = record(observed_on, "statement")
+
+    assert admit_snapshot([], snapshot, opened_on=OCTOBER_1) is None
+
+
+def test_a_snapshot_already_superseded_is_not_superseded_again() -> None:
+    original = statement(125, OCTOBER_1)
+    corrected = superseding(original, 120)
+
+    with pytest.raises(InvalidFields) as refused:
+        admit_snapshot(
+            [original, corrected],
+            record(OCTOBER_1, "statement", supersedes=original),
+            opened_on=None,
+        )
+
+    assert refused.value.fields == (("supersedes_id", ALREADY_SUPERSEDED),)
+
+
+def test_a_snapshot_of_another_holding_is_not_found_to_supersede() -> None:
+    elsewhere = statement(125, OCTOBER_1)
+
+    with pytest.raises(NotFound):
+        admit_snapshot(
+            [], record(OCTOBER_1, "statement", supersedes=elsewhere), opened_on=None
+        )
+
+
 # A03: a pension account in snapshot mode
 # (docs/accounting.md#a03--pension-snapshot-mode).
 PENSION_MARCH = statement(75000, date(2026, 3, 31))
@@ -439,3 +787,64 @@ def test_a05_a_statement_of_125_is_5_more_than_calculated() -> None:
         difference=Decimal(5),
         history_status="anchored",
     )
+
+
+def test_checkpoints_reconciled_together_match_each_reconciled_alone() -> None:
+    snapshots = [*adopt_s2(), statement(125, OCTOBER_1)]
+    checkpoints = [snapshots[2], snapshots[3]]
+    anchor = select_anchor(snapshots, opened_on=None)
+
+    together = reconcile_checkpoints(checkpoints, anchor, A05_MOVEMENTS)
+
+    assert together == {
+        checkpoint.id: reconcile_checkpoint(checkpoint, anchor, A05_MOVEMENTS)
+        for checkpoint in checkpoints
+    }
+
+
+days_in_october = st.integers(0, 10).map(lambda day: OCTOBER_1 + timedelta(day))
+credits_in_october = st.lists(
+    st.builds(cash_in, st.integers(1, 100), days_in_october), max_size=8
+)
+anchors_in_october = st.none() | st.builds(
+    Anchor, st.none() | days_in_october, st.integers(0, 100).map(Decimal)
+)
+
+
+@given(
+    anchor=anchors_in_october,
+    movements=credits_in_october,
+    days=st.lists(days_in_october, max_size=6),
+)
+def test_balances_on_many_days_match_each_days_balance(
+    anchor: Anchor | None, movements: list[Movement], days: list[date]
+) -> None:
+    assert balances_on(anchor, movements, days) == {
+        day: balance_as_of(anchor, movements, day) for day in days
+    }
+
+
+def test_a_breakdown_missing_one_part_says_that_part_too() -> None:
+    """The holding is 100: 60 available, nothing restricted or in transit, so the
+    40 left are blocked."""
+    stated = StatedParts(
+        available=Decimal(60), restricted=Decimal(0), in_transit=Decimal(0)
+    )
+
+    assert stated.completed(Decimal(100)) == StatedParts(
+        Decimal(60), Decimal(40), Decimal(0), Decimal(0)
+    )
+
+
+@pytest.mark.parametrize(
+    "stated",
+    [
+        StatedParts(available=Decimal(60), in_transit=Decimal(0)),
+        StatedParts(Decimal(60), Decimal(30), Decimal(10), Decimal(0)),
+    ],
+    ids=["two-missing", "none-missing"],
+)
+def test_a_breakdown_missing_more_or_less_than_one_part_stays_as_stated(
+    stated: StatedParts,
+) -> None:
+    assert stated.completed(Decimal(100)) == stated

@@ -21,6 +21,7 @@ OPERATIONS = "/api/v1/operations"
 ACCOUNTS = "/api/v1/accounts"
 ASSETS = "/api/v1/assets"
 INSTITUTIONS = "/api/v1/institutions"
+SNAPSHOTS = "/api/v1/balance-snapshots"
 
 type Json = dict[str, Any]
 
@@ -102,6 +103,7 @@ def position(
         "quantity": f"{Decimal(quantity):.18f}",
         "availability": availability or breakdown(available=quantity),
         "history_status": history_status,
+        "observation": None,
     }
 
 
@@ -202,6 +204,240 @@ def test_a_snapshot_mode_account_is_not_valued_from_its_legs(
     assert positions(client, alice, as_of="2026-11-02")["positions"] == [
         position(account, asset, "10")
     ]
+
+
+def snapshot(
+    client: TestClient,
+    headers: dict[str, str],
+    account_id: str,
+    asset_id: str,
+    observed_on: str,
+    quantity: str,
+    purpose: str = "opening",
+    **fields: str,
+) -> Json:
+    body = {
+        "account_id": account_id,
+        "asset_id": asset_id,
+        "observed_on": observed_on,
+        "quantity": quantity,
+        "purpose": purpose,
+        "source": "Statement 7",
+        **fields,
+    }
+    response = client.post(SNAPSHOTS, json=body, headers=headers)
+    assert response.status_code == 201, response.text
+    recorded: Json = response.json()
+    return recorded
+
+
+def unknown(account_id: str, asset_id: str) -> Json:
+    """A position before its account's history starts."""
+    return {
+        **position(account_id, asset_id, "0", "before_first_anchor"),
+        "quantity": None,
+        "availability": None,
+    }
+
+
+def test_a_position_is_anchored_on_its_active_opening(
+    client: TestClient, alice: dict[str, str]
+) -> None:
+    """The legs on or before the opening's day are in it already."""
+    account, asset = wallet(client, alice, "2026-11-01"), coin(client, alice)
+    cash(client, alice, account, asset, "3", "2026-11-01")
+    snapshot(client, alice, account, asset, "2026-11-02", "10")
+    cash(client, alice, account, asset, "5", "2026-11-03")
+
+    assert positions(client, alice, as_of="2026-11-03")["positions"] == [
+        position(account, asset, "15")
+    ]
+    assert positions(client, alice, as_of="2026-11-01")["positions"] == [
+        unknown(account, asset)
+    ]
+
+
+def test_an_opening_with_no_legs_is_held_from_its_day(
+    client: TestClient, alice: dict[str, str]
+) -> None:
+    account, asset = wallet(client, alice), coin(client, alice)
+    snapshot(client, alice, account, asset, "2026-11-02", "7")
+
+    assert positions(client, alice, as_of="2026-11-01")["positions"] == []
+    assert positions(client, alice, as_of="2026-11-02")["positions"] == [
+        position(account, asset, "7")
+    ]
+
+
+def test_a_statement_shows_the_holding_at_the_ledgers_balance(
+    client: TestClient, alice: dict[str, str]
+) -> None:
+    """A statement is a checkpoint against the ledger, never its anchor: it shows
+    the holding exists, and the ledger says how much it holds."""
+    account, asset = wallet(client, alice), coin(client, alice)
+    snapshot(client, alice, account, asset, "2026-11-02", "7", "statement")
+
+    assert positions(client, alice, as_of="2026-11-01")["positions"] == []
+    # No leg is summed, so the zero has no stored precision.
+    assert positions(client, alice, as_of="2026-11-02")["positions"] == [
+        {**position(account, asset, "0", "unanchored"), "quantity": "0"}
+    ]
+
+
+def test_a_statement_before_the_opening_shows_the_history_is_unknown(
+    client: TestClient, alice: dict[str, str]
+) -> None:
+    """The September statement shows the holding then, but its balance comes from
+    the October opening on."""
+    account, asset = wallet(client, alice), coin(client, alice)
+    snapshot(client, alice, account, asset, "2026-09-30", "7", "statement")
+    snapshot(client, alice, account, asset, "2026-10-31", "10")
+
+    assert positions(client, alice, as_of="2026-09-30")["positions"] == [
+        unknown(account, asset)
+    ]
+
+
+def test_a_snapshot_mode_position_is_its_latest_observation(
+    client: TestClient, alice: dict[str, str]
+) -> None:
+    """Its legs never change it, and it is unknown before its first observation."""
+    paper = {"kind": "wallet", "label": "Paper wallet", "tracking_mode": "snapshot"}
+    account = created_id(client.post(ACCOUNTS, json=paper, headers=alice))
+    asset = coin(client, alice)
+    cash(client, alice, account, asset, "100", "2026-11-02")
+    observed = snapshot(
+        client,
+        alice,
+        account,
+        asset,
+        "2026-11-03",
+        "40",
+        "statement",
+        document_date="2026-11-04",
+    )
+
+    assert positions(client, alice, as_of="2026-11-02")["positions"] == [
+        unknown(account, asset)
+    ]
+    assert positions(client, alice, as_of="2026-11-05")["positions"] == [
+        {
+            **position(account, asset, "40"),
+            "observation": {
+                "id": observed["id"],
+                "observed_on": "2026-11-03",
+                "document_date": "2026-11-04",
+                "source": "Statement 7",
+            },
+        }
+    ]
+
+
+@pytest.mark.parametrize(
+    ("kind", "availability"),
+    [
+        ("wallet", breakdown(available="50", blocked="40", in_transit="10")),
+        ("pension", breakdown(pension_restricted="50", blocked="40", in_transit="10")),
+    ],
+    ids=["wallet", "pension"],
+)
+def test_a_snapshot_mode_position_reports_the_breakdown_its_observation_states(
+    client: TestClient,
+    alice: dict[str, str],
+    kind: str,
+    availability: dict[str, Decimal],
+) -> None:
+    """The units the statement reports blocked or in transit stay so. The rest is
+    available, unless the account's kind restricts it."""
+    account = created_id(
+        client.post(
+            ACCOUNTS,
+            json={"kind": kind, "label": "Saved", "tracking_mode": "snapshot"},
+            headers=alice,
+        )
+    )
+    asset = coin(client, alice)
+    snapshot(
+        client,
+        alice,
+        account,
+        asset,
+        "2026-11-03",
+        "100",
+        "statement",
+        blocked="40",
+        in_transit="10",
+    )
+
+    [position] = positions(client, alice, as_of="2026-11-03")["positions"]
+
+    assert position["availability"] == availability
+
+
+def test_a_snapshot_mode_position_keeps_the_restricted_part_its_observation_states(
+    client: TestClient, alice: dict[str, str]
+) -> None:
+    paper = {"kind": "wallet", "label": "Staked", "tracking_mode": "snapshot"}
+    account = created_id(client.post(ACCOUNTS, json=paper, headers=alice))
+    asset = coin(client, alice)
+    snapshot(
+        client,
+        alice,
+        account,
+        asset,
+        "2026-11-03",
+        "100",
+        "statement",
+        available="60",
+        restricted="40",
+        blocked="0",
+        in_transit="0",
+    )
+
+    [position] = positions(client, alice, as_of="2026-11-03")["positions"]
+
+    assert position["availability"] == breakdown(
+        available="60", contractually_restricted="40"
+    )
+
+
+def test_a_snapshot_mode_holding_is_not_listed_before_its_account_opens(
+    client: TestClient, alice: dict[str, str]
+) -> None:
+    paper = {
+        "kind": "wallet",
+        "label": "Paper wallet",
+        "tracking_mode": "snapshot",
+        "opened_on": "2026-11-02",
+    }
+    account = created_id(client.post(ACCOUNTS, json=paper, headers=alice))
+    asset = coin(client, alice)
+    snapshot(client, alice, account, asset, "2026-11-03", "40", "statement")
+
+    assert positions(client, alice, as_of="2026-11-01")["positions"] == []
+    assert positions(client, alice, as_of="2026-11-02")["positions"] == [
+        unknown(account, asset)
+    ]
+
+
+def test_a_balance_at_the_start_of_the_opening_day_is_shown_on_its_own_day(
+    client: TestClient, alice: dict[str, str]
+) -> None:
+    """It is dated the day before the account opens, the end of which is its
+    starting point."""
+    paper = {
+        "kind": "wallet",
+        "label": "Paper wallet",
+        "tracking_mode": "snapshot",
+        "opened_on": "2026-11-02",
+    }
+    account = created_id(client.post(ACCOUNTS, json=paper, headers=alice))
+    asset = coin(client, alice)
+    observed = snapshot(client, alice, account, asset, "2026-11-01", "0", "statement")
+
+    assert positions(client, alice, as_of="2026-10-31")["positions"] == []
+    [position] = positions(client, alice, as_of="2026-11-01")["positions"]
+    assert position["observation"]["id"] == observed["id"]
 
 
 def test_positions_filter_by_account_and_asset(
@@ -391,6 +627,44 @@ def test_a_deposit_that_cannot_be_withdrawn_early_is_restricted_until_it_matures
     ]
 
 
+def test_terms_that_restrict_a_snapshot_mode_deposit_after_its_statement_apply(
+    client: TestClient, alice: dict[str, str]
+) -> None:
+    """The statement of 1 October says all 2000 are available. The terms in effect
+    from 2 October rule out withdrawal until the deposit matures on 2 December."""
+    bank = {"name": "Bank A", "type": "bank", "country": "GE"}
+    institution = created_id(client.post(INSTITUTIONS, json=bank, headers=alice))
+    account = {
+        "kind": "term_deposit",
+        "label": "Deposit 42",
+        "tracking_mode": "snapshot",
+        "institution_id": institution,
+        "currencies": ["GEL"],
+    }
+    deposit = created_id(client.post(ACCOUNTS, json=account, headers=alice))
+    terms = {
+        "effective_on": "2026-10-02",
+        "maturity_on": "2026-12-02",
+        "rate": "4",
+        "rate_unit": "percent_per_year",
+        "early_withdrawal": "not_allowed",
+    }
+    changed = client.patch(
+        f"{ACCOUNTS}/{deposit}", json={"terms": terms}, headers=alice
+    )
+    assert changed.status_code == 200, changed.text
+    gel = lari(client, alice)
+    snapshot(
+        client, alice, deposit, gel, "2026-10-01", "2000", "statement", available="2000"
+    )
+
+    [restricted] = positions(client, alice, as_of="2026-11-01")["positions"]
+    [matured] = positions(client, alice, as_of="2026-12-02")["positions"]
+
+    assert restricted["availability"] == breakdown(contractually_restricted="2000")
+    assert matured["availability"] == breakdown(available="2000")
+
+
 def send(
     client: TestClient,
     headers: dict[str, str],
@@ -433,6 +707,7 @@ def in_transit(
         "quantity": f"{Decimal(4):.18f}",
         "availability": breakdown(in_transit="4"),
         "history_status": "anchored",
+        "observation": None,
     }
 
 
@@ -455,6 +730,64 @@ def test_units_in_transit_are_listed_under_their_transfer_until_received(
         position(sender, asset, "6"),
         position(receiver, asset, "4"),
     ]
+
+
+def test_units_a_snapshot_mode_account_sends_are_counted_once(
+    client: TestClient, alice: dict[str, str]
+) -> None:
+    """Its statement counts the 4 in transit. Its transfer is a record of them,
+    not a second holding."""
+    paper = {"kind": "wallet", "label": "Paper wallet", "tracking_mode": "snapshot"}
+    sender = created_id(client.post(ACCOUNTS, json=paper, headers=alice))
+    receiver, asset = wallet(client, alice), coin(client, alice)
+    snapshot(
+        client, alice, sender, asset, "2026-11-03", "10", "statement", in_transit="4"
+    )
+    send(client, alice, sender, receiver, asset, "2026-11-03")
+
+    [held] = positions(client, alice, as_of="2026-11-04")["positions"]
+
+    assert held["holder"] == {"kind": "account", "account_id": sender}
+    assert held["availability"] == breakdown(available="6", in_transit="4")
+
+
+def paper_wallet(client: TestClient, headers: dict[str, str]) -> str:
+    paper = {"kind": "wallet", "label": "Paper wallet", "tracking_mode": "snapshot"}
+    return created_id(client.post(ACCOUNTS, json=paper, headers=headers))
+
+
+def test_units_sent_after_a_snapshot_mode_observation_are_in_it(
+    client: TestClient, alice: dict[str, str]
+) -> None:
+    """The statement of 2 November was taken before the 4 left: its 10 count them."""
+    sender = paper_wallet(client, alice)
+    receiver, asset = wallet(client, alice), coin(client, alice)
+    snapshot(client, alice, sender, asset, "2026-11-02", "10", "statement")
+    send(client, alice, sender, receiver, asset, "2026-11-03")
+
+    held = positions(client, alice, as_of="2026-11-04")["positions"]
+
+    assert [entry["holder"]["kind"] for entry in held] == ["account"]
+
+
+def test_units_in_transit_an_observation_leaves_out_stay_in_transit(
+    client: TestClient, alice: dict[str, str]
+) -> None:
+    """The statement of 4 November counts the 6 left and nothing in transit, so the
+    4 sent the day before are counted under their transfer."""
+    sender = paper_wallet(client, alice)
+    receiver, asset = wallet(client, alice), coin(client, alice)
+    transfer = send(client, alice, sender, receiver, asset, "2026-11-03")
+    snapshot(
+        client, alice, sender, asset, "2026-11-04", "6", "statement", in_transit="0"
+    )
+
+    held = positions(client, alice, as_of="2026-11-05")["positions"]
+
+    assert [
+        (entry["holder"].get("operation_id"), Decimal(entry["quantity"]))
+        for entry in held
+    ] == [(None, Decimal(6)), (transfer, Decimal(4))]
 
 
 def test_a_transfer_with_no_receipt_stays_in_transit(

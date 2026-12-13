@@ -1,6 +1,7 @@
 """The ledger tables (docs/data-model.md#ledger)."""
 
 from sqlalchemy import (
+    TIMESTAMP,
     Boolean,
     Column,
     Date,
@@ -128,8 +129,16 @@ balance_snapshots = Table(
     Column("asset_id", Uuid, nullable=False),
     Column("observed_on", Date, nullable=False),
     Column("quantity", Quantity, nullable=False),
+    Column("available", Quantity),
+    Column("blocked", Quantity),
+    Column("restricted", Quantity),
+    Column("in_transit", Quantity),
     Column("purpose", Text, nullable=False),
+    Column("document_date", Date),
+    Column("source", Text, nullable=False),
     Column("supersedes_id", Uuid),
+    Column("reason", Text),
+    Column("recorded_at", TIMESTAMP(timezone=True), nullable=False),
 )
 
 idempotency_keys = Table(

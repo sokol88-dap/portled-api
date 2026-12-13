@@ -39,6 +39,7 @@ from src.common.errors import (
 from src.config import ApiSettings, OidcSettings
 from src.db.engine import create_database_engine
 from src.db.uow import UnitOfWork
+from src.ledger.core.balances import OpeningExists
 from src.ledger.core.invariants import (
     InsufficientQuantity,
     LotAllocationConflict,
@@ -92,6 +93,7 @@ def create_app(
             InsufficientQuantity: errors.insufficient_quantity,
             LotNotAvailable: errors.lot_not_available,
             LotAllocationConflict: errors.lot_allocation_conflict,
+            OpeningExists: errors.opening_exists,
         },
     )
     app.include_router(readiness_router(engine))

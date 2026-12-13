@@ -176,6 +176,7 @@ async def change_account(
                 changes.opened_on,
                 changed.closed_on,
                 await ledger.first_leg_on(session, account_id),
+                await ledger.first_snapshot_on(session, account_id),
             )
             if refusal is not None:
                 raise InvalidField("opened_on", refusal)

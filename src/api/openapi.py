@@ -11,6 +11,7 @@ from src.common.errors import (
     INSUFFICIENT_QUANTITY,
     LOT_ALLOCATION_CONFLICT,
     LOT_NOT_AVAILABLE,
+    OPENING_EXISTS,
 )
 
 ACCESS_TOKEN: dict[str, object] = {"security": [{"oidc": []}, {"bearerToken": []}]}
@@ -57,6 +58,10 @@ _CONFLICT_DESCRIPTIONS = {
     LOT_ALLOCATION_CONFLICT: (
         "lot_allocation_conflict: the change would break the lot allocations of"
         " later operations. operation_ids lists them."
+    ),
+    OPENING_EXISTS: (
+        "opening_exists: the account already has an opening for this asset, and"
+        " adopt_as_opening wasn't sent."
     ),
 }
 _ERROR_ENVELOPE_REF = {"$ref": f"#/components/schemas/{ErrorEnvelope.__name__}"}

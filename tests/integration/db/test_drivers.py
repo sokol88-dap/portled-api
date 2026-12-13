@@ -100,6 +100,28 @@ async def test_a_transaction_reads_committed_whatever_the_server_default(
     assert isolation == "read committed"
 
 
+async def test_a_repeatable_read_leaves_its_pooled_connection_reading_committed(
+    driver: DatabaseDriver, worker_database: WorkerDatabase, make_user: MakeUser
+) -> None:
+    """A read that takes several statements sees one state, and the next
+    transaction on its connection is back to READ COMMITTED."""
+    owner = await make_user("alice")
+    engine = create_database_engine(
+        on(driver, worker_database.settings_for("portled_api")), pool_size=1
+    )
+    uow = UnitOfWork(engine)
+    show = text("SHOW transaction_isolation")
+    try:
+        async with uow.owner_transaction(owner, isolation="REPEATABLE READ") as session:
+            repeatable = await session.scalar(show)
+        async with uow.owner_transaction(owner) as session:
+            committed = await session.scalar(show)
+    finally:
+        await engine.dispose()
+
+    assert (repeatable, committed) == ("repeatable read", "read committed")
+
+
 async def test_an_institution_the_owner_lacks_is_not_found(
     uow: UnitOfWork, make_user: MakeUser
 ) -> None:

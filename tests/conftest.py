@@ -526,6 +526,7 @@ class Ledger:
                     observed_on=SENT_ON,
                     quantity=Decimal(4),
                     purpose="statement",
+                    source="Statement 1",
                 )
             )
             await session.execute(

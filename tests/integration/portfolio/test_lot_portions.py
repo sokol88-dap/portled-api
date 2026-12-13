@@ -23,6 +23,7 @@ ACCOUNTS = "/api/v1/accounts"
 ASSETS = "/api/v1/assets"
 OPERATIONS = "/api/v1/operations"
 LOTS = "/api/v1/lots"
+SNAPSHOTS = "/api/v1/balance-snapshots"
 DAY = "2024-06-03"
 LATER = "2024-06-30"
 
@@ -74,6 +75,23 @@ class Holdings:
                 "booked_on": DAY,
             }
         )
+
+    def record_opening(
+        self, quantity: str, observed_on: str = "2024-06-02"
+    ) -> httpx2.Response:
+        """An opening of shares at Broker B, by default the day before the purchase."""
+        body = {
+            "account_id": self.broker_b,
+            "asset_id": self.share,
+            "observed_on": observed_on,
+            "quantity": quantity,
+            "purpose": "opening",
+            "source": "Broker B statement",
+        }
+        return self.client.post(SNAPSHOTS, json=body, headers=self.headers)
+
+    def open_with(self, quantity: str, observed_on: str = "2024-06-02") -> None:
+        created(self.record_opening(quantity, observed_on))
 
     def send(self, quantity: str, received_on: str | None = DAY) -> Json:
         return self.post(
@@ -203,6 +221,152 @@ def test_unresolved_units_are_listed_where_they_went_and_owed_where_they_left(
         (at(alice.broker_b), None, Decimal(-4), "unresolved_attribution"),
         (at(alice.broker_c), None, Decimal(4), "unresolved_attribution"),
     ]
+
+
+def test_units_an_opening_holds_are_listed_with_no_lot(alice: Holdings) -> None:
+    """The opening states what the account held, so its units add up with the
+    lots to the account's position."""
+    alice.open_with("10")
+    lot = alice.buy()
+
+    assert alice.portions() == [
+        (at(alice.broker_b), lot, Decimal(10), None),
+        (at(alice.broker_b), None, Decimal(10), "no_lot"),
+    ]
+
+
+def test_units_drawn_from_an_opened_holding_have_no_single_candidate(
+    alice: Holdings,
+) -> None:
+    """They may be the opening's units, which no lot accounts for."""
+    alice.open_with("10")
+    lot = alice.buy()
+
+    sent = alice.send("4")
+
+    assert sent["movements"][0]["lots"] == []
+    assert alice.portions() == [
+        (at(alice.broker_b), lot, Decimal(10), None),
+        (at(alice.broker_b), None, Decimal(10), "no_lot"),
+        (at(alice.broker_b), None, Decimal(-4), "unresolved_attribution"),
+        (at(alice.broker_c), None, Decimal(4), "unresolved_attribution"),
+    ]
+
+
+def test_a_lot_is_drawn_by_name_after_units_leave_an_opened_holding_unnamed(
+    alice: Holdings,
+) -> None:
+    """10 opened and 10 bought, then 12 sent with no lot named: 8 remain, and the
+    lot may still be any of them."""
+    alice.open_with("10")
+    lot = alice.buy()
+    alice.send("12")
+
+    named = alice.client.post(
+        OPERATIONS,
+        json={
+            "type": "transfer",
+            "from_account_id": alice.broker_b,
+            "to_account_id": alice.broker_c,
+            "asset_id": alice.share,
+            "quantity": "1",
+            "sent_on": "2024-06-04",
+            "received_on": "2024-06-04",
+            "lots": [{"lot_id": lot, "quantity": "1"}],
+        },
+        headers=alice.headers,
+    )
+
+    assert named.status_code == 201, named.text
+
+
+def test_units_bought_before_an_opening_are_in_it_once(alice: Holdings) -> None:
+    """The opening of 10 the day after the purchase is the same 10 shares."""
+    lot = alice.buy()
+    alice.open_with("10", "2024-06-04")
+
+    assert alice.portions() == [(at(alice.broker_b), lot, Decimal(10), None)]
+
+
+def test_a_draw_on_the_openings_day_has_no_single_candidate(alice: Holdings) -> None:
+    """The opening holds 10 at the end of the day the 4 left, so 4 came in that
+    day with no lot: the 4 that left may have been those."""
+    alice.buy()
+    alice.open_with("10", "2024-06-04")
+
+    sent = alice.post(
+        {
+            "type": "transfer",
+            "from_account_id": alice.broker_b,
+            "to_account_id": alice.broker_c,
+            "asset_id": alice.share,
+            "quantity": "4",
+            "sent_on": "2024-06-04",
+            "received_on": "2024-06-04",
+        }
+    )
+
+    assert sent["movements"][0]["lots"] == []
+    assert sent["movements"][0]["lot_status"] == "unresolved"
+
+
+def unnamed_transfer(alice: Holdings, sent_on: str) -> httpx2.Response:
+    """4 shares sent from Broker B with no lot named."""
+    body = {
+        "type": "transfer",
+        "from_account_id": alice.broker_b,
+        "to_account_id": alice.broker_c,
+        "asset_id": alice.share,
+        "quantity": "4",
+        "sent_on": sent_on,
+        "received_on": sent_on,
+    }
+    return alice.client.post(OPERATIONS, json=body, headers=alice.headers)
+
+
+def test_a_draw_backfilled_before_an_unexplained_opening_has_no_single_candidate(
+    alice: Holdings,
+) -> None:
+    """Once the transfer is posted, the opening of 10 on 10 June holds 4 units its
+    legs don't say, which may have been there on 4 June."""
+    alice.buy()
+    alice.open_with("10", "2024-06-10")
+
+    sent = created(unnamed_transfer(alice, "2024-06-04"))
+
+    assert sent["movements"][0]["lots"] == []
+    assert sent["movements"][0]["lot_status"] == "unresolved"
+
+
+def test_an_unexplained_opening_after_a_single_candidate_is_refused(
+    alice: Holdings,
+) -> None:
+    """The opening of 10 on 10 June holds 4 units its legs don't say. They may
+    have been there on 4 June, so the lot the transfer was given is no longer the
+    only one it could be."""
+    alice.buy()
+    sent = created(unnamed_transfer(alice, "2024-06-04"))
+
+    refused = alice.record_opening("10", "2024-06-10")
+
+    assert refused.status_code == 409
+    assert refused.json()["error"]["reason"] == "lot_allocation_conflict"
+    assert refused.json()["error"]["operation_ids"] == [sent["id"]]
+
+
+def test_an_opening_that_unsettles_a_single_candidate_is_refused(
+    alice: Holdings,
+) -> None:
+    """The lot was the only one the 4 units could be. An opening before it would
+    hold units of no lot that they could be instead."""
+    alice.buy()
+    sent = alice.send("4")
+
+    refused = alice.record_opening("15")
+
+    assert refused.status_code == 409
+    assert refused.json()["error"]["reason"] == "lot_allocation_conflict"
+    assert refused.json()["error"]["operation_ids"] == [sent["id"]]
 
 
 def test_a_pending_transfer_holds_its_units_in_transit(alice: Holdings) -> None:
