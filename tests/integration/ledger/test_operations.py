@@ -265,6 +265,12 @@ VARIANTS: dict[str, Callable[[Book], tuple[Json, list[Json]]]] = {
 }
 
 
+def without_revisions(operation: Json) -> Json:
+    """The operation as a posting's reply and the list give it: only
+    ``GET /operations/{id}`` adds its revisions."""
+    return {key: value for key, value in operation.items() if key != "revisions"}
+
+
 @pytest.mark.parametrize("kind", VARIANTS)
 def test_each_operation_type_posts_its_legs_and_reads_back_the_same(
     client: TestClient, alice: Book, kind: str
@@ -286,7 +292,7 @@ def test_each_operation_type_posts_its_legs_and_reads_back_the_same(
         "movements": legs,
     }
     read = client.get(f"{OPERATIONS}/{operation['id']}", headers=alice.headers)
-    assert read.json() == operation
+    assert without_revisions(read.json()) == operation
 
 
 def test_a_transfer_received_later_passes_through_its_transit_holder(
@@ -561,7 +567,9 @@ def test_the_list_items_are_the_operations_as_read_one_by_one(
     items = client.get(OPERATIONS, headers=alice.headers).json()["items"]
 
     assert items == [
-        client.get(f"{OPERATIONS}/{id_}", headers=alice.headers).json()
+        without_revisions(
+            client.get(f"{OPERATIONS}/{id_}", headers=alice.headers).json()
+        )
         for id_ in (funded, sent)
     ]
 

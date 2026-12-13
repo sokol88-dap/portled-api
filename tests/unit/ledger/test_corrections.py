@@ -1,4 +1,5 @@
-"""Where a correction's re-check starts (docs/accounting.md#corrections)."""
+"""Where a correction's re-check starts, and which revision it may correct
+(docs/accounting.md#corrections)."""
 
 from datetime import date
 from decimal import Decimal
@@ -7,7 +8,11 @@ import pytest
 
 from src.common.ids import new_id
 from src.ledger.core.commands import CashIn
-from src.ledger.core.corrections import earliest_changed_date
+from src.ledger.core.corrections import (
+    StaleRevision,
+    earliest_changed_date,
+    refuse_stale_revision,
+)
 from src.ledger.core.movements import Movement
 from src.ledger.core.posting import plan_cash_in
 
@@ -37,3 +42,15 @@ def test_the_earliest_of_the_old_and_new_dates(
 
 def test_voiding_a_voided_operation_changes_no_date() -> None:
     assert earliest_changed_date([], []) is None
+
+
+def test_the_current_revision_can_be_corrected() -> None:
+    refuse_stale_revision(expected=2, current=2)
+
+
+@pytest.mark.parametrize("expected", [1, 3], ids=["behind", "ahead"])
+def test_any_other_revision_is_stale_and_names_the_current_one(expected: int) -> None:
+    with pytest.raises(StaleRevision) as refusal:
+        refuse_stale_revision(expected=expected, current=2)
+
+    assert refusal.value.current_revision == 2

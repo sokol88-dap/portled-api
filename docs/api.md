@@ -62,6 +62,7 @@ Every error uses the same envelope. FastAPI's default `422` body is replaced wit
 - `409 asset_identifier_exists` adds `asset_id` to the error: the owner's asset that has the identifier. No other error has it.
 - `409 insufficient_quantity` adds `shortfall` to the error: `{holder, asset_id, bucket, on, quantity}`. The holder's bucket of that asset would end the day `on` with `quantity` units too few ([accounting.md](accounting.md#invariants)). `holder` has a leg's shape, `{"kind": "account", "account_id"}`, and `bucket` a leg's values. No other error has it. The ledger core raises it as `InsufficientQuantity` (`ledger/core/invariants.py`).
 - `409 lot_allocation_conflict` adds `operation_ids` to the error: the later operations whose lot allocations the change would break ([accounting.md](accounting.md#invariants)). No other error has it.
+- `409 stale_revision` adds `current_revision` to the error: the operation's current revision, which a correction must name as its `expected_revision`. No other error has it.
 - Errors include only details of objects the current owner can see.
 
 ### Reason codes
@@ -76,7 +77,7 @@ Every error uses the same envelope. FastAPI's default `422` body is replaced wit
 | 404 | `not_found` | The resource is missing or belongs to another owner, including references inside a command. Also an unknown route. |
 | 405 | `method_not_allowed` | The route exists, but not for this method. The `Allow` header lists the methods it takes. |
 | 409 | `idempotency_key_reused` | The same key was sent with a different body. |
-| 409 | `stale_revision` | `expected_revision` is behind the current revision. |
+| 409 | `stale_revision` | `expected_revision` isn't the operation's current revision, behind it or ahead of it. |
 | 409 | `insufficient_quantity` | The change would make an end-of-day balance negative. |
 | 409 | `lot_not_available` | A lot allocation is more than the lot's portion at that holder, or than the holder could still hold of it after units left with no lot named. |
 | 409 | `lot_allocation_conflict` | A change would break later allocations: a correction or void, or a posting dated on or before a later draw that it would leave short of its lot, or whose single candidate it would unsettle, or a balance snapshot that moves an anchor and does either. `operation_ids` names them. |
@@ -185,8 +186,8 @@ One security or cryptoasset has one asset in an owner's catalog, whichever broke
 |---|---|---|
 | `POST /operations` | B, Idem. | A discriminated union on `type`, with twelve variants ([accounting.md](accounting.md#operation-variants)). Returns `201 {id, revision, movements[]}`. |
 | `GET /operations` | B | Filters: `account_id`, `asset_id`, `lot_id`, `type`, `from_date`, `to_date`. Chronological. Includes transfers sent or received by the selected account. |
-| `GET /operations/{id}` | B | Movements, fees, withholding components, lot allocations, revisions, and evidence links that include a file locator and an excerpt. |
-| `POST /operations/{id}/corrections` | B, Idem. | Body `{expected_revision, reason, replace: {…full operation…}}` or `{expected_revision, reason, void: true}`. Returns the new revision, the history, and the affected balances before and after. |
+| `GET /operations/{id}` | B | Movements, fees, withholding components, lot allocations, revisions, and evidence links that include a file locator and an excerpt. The evidence links come with step 3.9. |
+| `POST /operations/{id}/corrections` | B, Idem. | Body `{expected_revision, reason, replace: {…full operation…}}` or `{expected_revision, reason, void: true}`. Returns `201 {operation, balances}`: the operation as `GET /operations/{id}` reads it, with the new revision and the history, and the affected balances before and after. |
 | `GET /balance-snapshots` | B | Filters: `account_id`, `asset_id`, `date`, `purpose`. Each snapshot comes with whether it is active and its checkpoint reconciliation. Its evidence comes with step 3.9. |
 | `POST /balance-snapshots` | B | Body `{account_id, asset_id, observed_on, quantity, available?, blocked?, restricted?, in_transit?, purpose, document_date?, source, supersedes_id?, reason?, adopt_as_opening?}`. Returns `201` with the snapshot as `GET /balance-snapshots` lists it. |
 | `GET /positions` | B | Requires `as_of`. Optional `account_id` and `asset_id`. Returns native quantities by holder, with the availability breakdown and the history status. |
@@ -202,7 +203,8 @@ One security or cryptoasset has one asset in an owner's catalog, whichever broke
   - `components` lists the parts an `interest` or `dividend` leg nets, each `{kind, asset_id, amount, account_id}`. Every other leg has none.
   - `lots` lists the lot portions a leg carries, each `{lot_id, quantity, basis}`, signed like the leg. `basis` is `explicit` for a lot the command named, and for a buy's new lot, or `single_candidate` ([accounting.md](accounting.md#lots-and-cost-lineage)).
   - `lot_status` is `unresolved` on a leg that carries non-fiat units no lot was named for: a leg taking them out of an account, and a transfer's legs carrying them on. Otherwise it is `null`.
-  - `POST /operations` returns the operation as `GET /operations/{id}` reads it, quantities at their stored precision included.
+  - `POST /operations` returns the operation as `GET /operations/{id}` reads it, quantities at their stored precision included, but without its revisions: a new operation has only its original. `GET /operations` lists operations without their revisions too.
+  - `GET /operations/{id}` adds `revisions`, the original first. A revision is `{revision, kind, type, reason, recorded_at, payload}`. `kind` is `original`, `replace` or `void`. `reason` is the correction's, and `null` on the original. `payload` holds the facts the revision recorded, with every reference resolved, such as a currency to its fiat asset, and a restriction's `evidence`. A void's is `{}`.
 - **Type.** An unknown `type` gets `422 invalid_variant` at `type`. A body without one gets `422 missing` there.
 - **Cash in a currency.** `cash_in` and `cash_out` take `asset_id`, or `currency` for the owner's fiat asset of that currency. A currency the owner hasn't used yet gets its fiat asset ([assets](#assets)).
   - Neither gets `422 missing` at `asset_id`, and both get `422 ambiguous_asset` at `asset_id`.
@@ -217,6 +219,14 @@ One security or cryptoasset has one asset in an owner's catalog, whichever broke
   - So an account finds the transfers it sent and those it received, each with all its legs, fees included. With `asset_id` as well, it finds only those with a leg of that asset at that account.
   - `from_date` and `to_date` bound `occurred_on`, and both count.
   - A filter that names another owner's record matches nothing. A filter isn't a reference, so the answer is an empty list, not `404`.
+- **Corrections.** `POST /operations/{id}/corrections` adds a revision that replaces the operation or voids it ([accounting.md](accounting.md#corrections)). Every earlier revision stays.
+  - `replace` is a whole operation, as `POST /operations` takes it. Its type may differ from the operation's. A field inside it is named as in `POST /operations`, such as `lots.0.quantity` or `type` ([errors](#errors)). `void` is `true` only.
+  - A body with neither gets `422 missing` at `replace`. A body with both gets `422 extra_forbidden` at `void`.
+  - `expected_revision` must be the operation's current revision. Any other gets `409 stale_revision` with `current_revision`, and nothing is written. An operation of another owner gets `404`.
+  - A void leaves the operation with no legs and `status: "voided"`. It keeps its `type` and `occurred_on`. A voided operation can be replaced, which makes it `active` again, or voided again.
+  - A pending transfer is completed by a replacement that adds `received_on` ([accounting.md](accounting.md#transfers-and-transit)).
+  - The checks of `POST /operations` apply to the replacement, and the balances and lots it affects are checked again from the earliest day either revision changes. A correction that would leave a balance short gets `409 insufficient_quantity`. One that leaves a later operation's lot draw short, or unsettles its single candidate, gets `409 lot_allocation_conflict`, naming those operations. A replaced `buy` opens a new lot, so a buy whose lot a later operation draws on can't be corrected until that operation names other lots or is voided.
+  - `balances` lists each account and asset in ledger mode that the old or new revision has a leg at, ordered by account and asset, as `{account_id, asset_id, before, after}`. `before` and `after` are `{quantity, history_status}`: the whole holding once every leg is counted. Units in transit and snapshot-mode accounts aren't listed.
 - **Restrictions.** `restrict` and `release` take `{account_id, asset_id, quantity, on, evidence}` ([accounting.md](accounting.md#operation-variants)). `evidence` is required text: what blocks or releases the units, such as the statement that reports it. A `restrict` of more than is available, or a `release` of more than is blocked, gets `409 insufficient_quantity` with that `bucket` in its `shortfall`. Blocked units can't be moved out either: a debit that needs them gets the same answer for `available`. Two holdings are exempt, as [accounting.md](accounting.md#invariants) sets out: an `allow_negative` account's available fiat may go below zero, though its blocked fiat may not, and a snapshot-mode account's legs are never checked.
 - **Balance snapshots.** A snapshot is an end-of-day balance of one account's asset, as `source` states it ([accounting.md](accounting.md#balances)).
   - `quantity` is the whole holding. `available`, `blocked`, `restricted` and `in_transit` are the breakdown the source gives, each `null` when it gives none. They are stored and returned as stated. An opening's `blocked` sets how much of it is blocked, without creating a `restrict` ([accounting.md](accounting.md#ledger-mode)). A breakdown that leaves out only one part states that one as the rest of `quantity`. An opening at a ledger-mode account that states units `in_transit`, or whose breakdown leaves them as its one missing part, gets `422 in_transit_at_account` at `in_transit`: they are their transfer's, held by its transit holder. A snapshot-mode position takes its breakdown from the observation it reports.

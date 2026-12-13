@@ -2,6 +2,7 @@
 
 from typing import TYPE_CHECKING, Any
 
+import pytest
 from fastapi.testclient import TestClient
 
 from src.config import ApiSettings
@@ -10,6 +11,7 @@ if TYPE_CHECKING:
     from conftest import IdentityProvider, OpenClient
 
 ACCESS_TOKEN: list[dict[str, list[str]]] = [{"oidc": []}, {"bearerToken": []}]
+CORRECTIONS = "POST /api/v1/operations/{operation_id}/corrections"
 
 
 AUTHENTICATED = ["401", "403", "422", "503"]
@@ -33,6 +35,7 @@ ERROR_STATUSES = {
     "POST /api/v1/operations": ["401", "403", "404", "409", "422", "503"],
     "GET /api/v1/operations": AUTHENTICATED,
     "GET /api/v1/operations/{operation_id}": ABOUT_A_RECORD,
+    CORRECTIONS: ["401", "403", "404", "409", "422", "503"],
     "POST /api/v1/balance-snapshots": ["401", "403", "404", "409", "422", "503"],
     "GET /api/v1/balance-snapshots": AUTHENTICATED,
     "GET /api/v1/positions": AUTHENTICATED,
@@ -153,7 +156,11 @@ def test_each_conflict_lists_only_the_reasons_its_route_gives(
 
     conflicts = {
         operation: operations[operation]["responses"]["409"]["description"]
-        for operation in ("POST /api/v1/assets", "POST /api/v1/operations")
+        for operation in (
+            "POST /api/v1/assets",
+            "POST /api/v1/operations",
+            CORRECTIONS,
+        )
     }
 
     assert "asset_identifier_exists" in conflicts["POST /api/v1/assets"]
@@ -162,10 +169,16 @@ def test_each_conflict_lists_only_the_reasons_its_route_gives(
     assert "insufficient_quantity" in conflicts["POST /api/v1/operations"]
     assert "lot_not_available" in conflicts["POST /api/v1/operations"]
     assert "asset_identifier_exists" not in conflicts["POST /api/v1/operations"]
+    assert "stale_revision" not in conflicts["POST /api/v1/operations"]
+    assert "stale_revision" in conflicts[CORRECTIONS]
+    assert "lot_allocation_conflict" in conflicts[CORRECTIONS]
 
 
-def test_a_posted_operation_declares_the_replay_header(client: TestClient) -> None:
-    created = api_operations(client)["POST /api/v1/operations"]["responses"]["201"]
+@pytest.mark.parametrize("operation", ["POST /api/v1/operations", CORRECTIONS])
+def test_a_posted_operation_declares_the_replay_header(
+    client: TestClient, operation: str
+) -> None:
+    created = api_operations(client)[operation]["responses"]["201"]
 
     assert created["headers"]["Idempotent-Replayed"]["schema"] == {
         "type": "string",

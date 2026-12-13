@@ -5,8 +5,11 @@ It writes in its caller's transaction and never commits, so an import commit can
 post many operations at once (docs/architecture.md#the-shared-posting-path).
 """
 
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import date
+from itertools import groupby
+from operator import attrgetter
 from typing import Any
 from uuid import UUID
 
@@ -18,13 +21,20 @@ from src.common.ids import OwnerId, new_id
 from src.ledger import repository
 from src.ledger.core.balances import (
     Anchor,
+    Balance,
     DatedQuantity,
     Demotion,
     admit_snapshot,
+    balance_as_of,
     refuse_transit_opening,
     select_anchor,
 )
 from src.ledger.core.commands import Command, RecordSnapshot
+from src.ledger.core.corrections import (
+    Correction,
+    earliest_changed_date,
+    refuse_stale_revision,
+)
 from src.ledger.core.invariants import (
     Holding,
     LotAllocationConflict,
@@ -37,8 +47,9 @@ from src.ledger.core.invariants import (
     unsettled_inferences,
 )
 from src.ledger.core.lots import HeldLeg, anchor_leg, measures_holdings
-from src.ledger.core.movements import BETWEEN_BUCKETS
+from src.ledger.core.movements import BETWEEN_BUCKETS, Movement
 from src.ledger.core.posting import (
+    OpenedLot,
     PostingPlan,
     attribute_draws,
     name_new_lots,
@@ -46,10 +57,33 @@ from src.ledger.core.posting import (
     refuse_before_opening,
     refuse_fiat_trade,
 )
-from src.ledger.locking import lock_for_posting
-from src.ledger.repository import PostingAccount, StoredSnapshot
+from src.ledger.locking import lock_for_posting, lock_operation
+from src.ledger.repository import NewRevision, PostingAccount, StoredSnapshot
 
 _COMMANDS: TypeAdapter[Command] = TypeAdapter(Command)
+
+
+@dataclass(frozen=True, slots=True)
+class _LockedState:
+    """What a writer reads once, under its accounts' locks: the owner's accounts it
+    has legs at, which of the legs' assets are fiat, and the anchor of each holding
+    whose legs say what it holds. No other writer can change them until it commits.
+    """
+
+    accounts: Mapping[UUID, PostingAccount]
+    fiat: Collection[UUID]
+    anchors: Mapping[tuple[UUID, UUID], Anchor | None]
+
+
+@dataclass(frozen=True, slots=True)
+class BalanceChange:
+    """An account's asset that a correction has legs at: its whole holding once
+    every leg is counted, before the correction and after it."""
+
+    account_id: UUID
+    asset_id: UUID
+    before: Balance
+    after: Balance
 
 
 async def post_operation(
@@ -64,41 +98,81 @@ async def post_operation(
     """
     plan = plan_operation(command)
     await lock_for_posting(session, plan.accounts)
-    accounts = await repository.posting_accounts(session, plan.accounts)
-    refuse_before_opening(
-        plan,
-        {
-            account_id: account.opened_on
-            for account_id, account in accounts.items()
-            if account.opened_on is not None
-        },
+    state = await _read_locked(session, plan.movements)
+    plan, opened = _admitted(plan, state)
+    plan = await _attribute(session, plan, state)
+    operation_id = new_id()
+    original = NewRevision(
+        new_id(), 1, "original", command.operation_type, _payload(command)
     )
-    # Cash is in no lot: a trade of it is refused, and a draw of it names none.
-    fiat = await repository.fiat_assets(
-        session, {leg.asset_id for leg in plan.movements}
-    )
-    refuse_fiat_trade(plan, fiat)
-    plan, opened = name_new_lots(plan, iter(new_id, None))
-    anchors = await _anchors(session, plan, accounts)
-    plan = await _attribute(session, plan, fiat, accounts, anchors)
-    operation_id, revision_id = new_id(), new_id()
     await repository.insert_operation(
-        session,
-        owner,
-        operation_id=operation_id,
-        revision_id=revision_id,
-        operation_type=command.operation_type,
-        occurred_on=plan.occurred_on,
-        payload=_payload(command),
+        session, owner, operation_id, original, occurred_on=plan.occurred_on
     )
-    if opened:
-        await repository.insert_lots(session, owner, operation_id, opened)
-    await repository.insert_movements(
-        session, owner, operation_id, revision_id, plan.movements
+    await _write_legs(session, owner, operation_id, original, plan, opened)
+    await _refuse_shortfall(
+        session, state, plan.movements, removed=(), since=plan.occurred_on
     )
-    await _refuse_shortfall(session, plan, accounts, fiat, anchors)
-    await _refuse_lot_conflicts(session, plan, fiat, anchors, operation_id)
+    await _refuse_lot_conflicts(session, state, plan.movements, operation_id)
     return operation_id
+
+
+async def correct_operation(
+    session: AsyncSession, owner: OwnerId, operation_id: UUID, correction: Correction
+) -> tuple[BalanceChange, ...]:
+    """Replace or void the operation as a new revision, and return the balances of
+    the holdings its old and new legs are at, before and after.
+
+    The steps of docs/accounting.md#corrections, in order: lock the operation and
+    check its revision; plan the replacement; lock the accounts and lots both
+    revisions touch; retire the old legs and write the new revision; check the
+    invariants again from the earliest day either revision changes.
+    """
+    locked = await lock_operation(session, operation_id)
+    if locked is None:
+        raise NotFound
+    refuse_stale_revision(
+        expected=correction.expected_revision, current=locked.current_revision
+    )
+    command = correction.replacement
+    plan = None if command is None else plan_operation(command)
+    old = await repository.current_movements(session, operation_id)
+    touched = [*old, *(() if plan is None else plan.movements)]
+    await lock_for_posting(session, _accounts_of(touched), _lots_of(touched))
+    state = await _read_locked(session, touched)
+    opened: tuple[OpenedLot, ...] = ()
+    if plan is not None:
+        plan, opened = _admitted(plan, state)
+    before = await _balances(session, state)
+    await repository.retire_movements(session, operation_id)
+    revision = NewRevision(
+        new_id(),
+        locked.current_revision + 1,
+        "void" if command is None else "replace",
+        locked.type if command is None else command.operation_type,
+        {} if command is None else _payload(command),
+        correction.reason,
+    )
+    await repository.insert_revision(session, owner, operation_id, revision)
+    new: tuple[Movement, ...] = ()
+    occurred_on = None
+    if plan is not None:
+        # Attributed once the old legs are retired, so the replacement never draws
+        # on units the operation itself moved before.
+        plan = await _attribute(session, plan, state)
+        await _write_legs(session, owner, operation_id, revision, plan, opened)
+        new, occurred_on = plan.movements, plan.occurred_on
+    await repository.advance_operation(
+        session, operation_id, revision, occurred_on=occurred_on
+    )
+    changed_from = earliest_changed_date(old, new)
+    if changed_from is not None:
+        await _refuse_shortfall(session, state, new, old, since=changed_from)
+        await _refuse_lot_conflicts(session, state, [*old, *new], operation_id)
+    after = await _balances(session, state)
+    return tuple(
+        BalanceChange(account_id, asset_id, before[account_id, asset_id], balance)
+        for (account_id, asset_id), balance in sorted(after.items())
+    )
 
 
 async def record_snapshot(
@@ -211,34 +285,99 @@ async def _anchor(
     return select_anchor(openings, account.opened_on)
 
 
-async def _anchors(
-    session: AsyncSession, plan: PostingPlan, accounts: Mapping[UUID, PostingAccount]
-) -> dict[tuple[UUID, UUID], Anchor | None]:
-    """The anchor of each holding the plan has a leg at, read once: a posting never
-    moves one, and the accounts' locks keep every other writer out.
+async def _read_locked(session: AsyncSession, legs: Sequence[Movement]) -> _LockedState:
+    """What the writer of ``legs`` reads under their accounts' locks.
 
-    Only accounts whose legs say what they hold have one here. Another owner's
-    account isn't among ``accounts``: its foreign key refuses the posting later.
+    An anchor is read once: neither a posting nor a correction moves one, and the
+    accounts' locks keep every other writer out. Another owner's account isn't
+    among the owner's accounts: its foreign key refuses the write later.
     """
-    held = {
-        (leg.holder, leg.asset_id) for leg in plan.movements if leg.holder != "transit"
-    }
+    accounts = await repository.posting_accounts(session, _accounts_of(legs))
+    fiat = await repository.fiat_assets(session, {leg.asset_id for leg in legs})
     anchors: dict[tuple[UUID, UUID], Anchor | None] = {}
-    for account_id, asset_id in sorted(held):
+    for account_id, asset_id in sorted(_held(legs)):
         account = accounts.get(account_id)
         if account is not None and measures_holdings(account.tracking_mode):
             anchors[account_id, asset_id] = await _anchor(
                 session, account_id, asset_id, account
             )
-    return anchors
+    return _LockedState(accounts, fiat, anchors)
+
+
+def _admitted(
+    plan: PostingPlan, state: _LockedState
+) -> tuple[PostingPlan, tuple[OpenedLot, ...]]:
+    """The plan with the lots it opens named, once its legs are dated on or after
+    their accounts' opening days and it trades no cash: cash is in no lot."""
+    refuse_before_opening(
+        plan,
+        {
+            account_id: account.opened_on
+            for account_id, account in state.accounts.items()
+            if account.opened_on is not None
+        },
+    )
+    refuse_fiat_trade(plan, state.fiat)
+    return name_new_lots(plan, iter(new_id, None))
+
+
+async def _write_legs(
+    session: AsyncSession,
+    owner: OwnerId,
+    operation_id: UUID,
+    revision: NewRevision,
+    plan: PostingPlan,
+    opened: Sequence[OpenedLot],
+) -> None:
+    """The lots the plan opens, with the operation as their origin, then its legs.
+
+    A replaced buy opens a new lot: the old one stays, carried by no current leg.
+    """
+    if opened:
+        await repository.insert_lots(session, owner, operation_id, opened)
+    await repository.insert_movements(
+        session, owner, operation_id, revision.id, plan.movements
+    )
+
+
+async def _balances(
+    session: AsyncSession, state: _LockedState
+) -> dict[tuple[UUID, UUID], Balance]:
+    """The whole of each holding with an anchor, once every leg of it is counted."""
+    nets = await repository.holding_nets(session, state.anchors, through=date.max)
+    legs = {
+        holding: list(held)
+        for holding, held in groupby(nets, attrgetter("account_id", "asset_id"))
+    }
+    return {
+        holding: balance_as_of(anchor, legs.get(holding, []), date.max)
+        for holding, anchor in state.anchors.items()
+    }
+
+
+def _accounts_of(legs: Iterable[Movement]) -> frozenset[UUID]:
+    """The accounts the legs are at. A transit holder is none of them."""
+    return frozenset(leg.holder for leg in legs if leg.holder != "transit")
+
+
+def _held(legs: Iterable[Movement]) -> set[tuple[UUID, UUID]]:
+    """Each (account, asset) the legs are at."""
+    return {(leg.holder, leg.asset_id) for leg in legs if leg.holder != "transit"}
+
+
+def _lots_of(legs: Iterable[Movement]) -> frozenset[UUID]:
+    """The lots the legs carry, or their command names. A lot a buy opens has no
+    ID until it is written, so no other writer can hold it."""
+    return frozenset(
+        allocation.lot
+        for leg in legs
+        for allocation in leg.lots
+        if isinstance(allocation.lot, UUID)
+    )
 
 
 async def _attribute(
-    session: AsyncSession,
-    plan: PostingPlan,
-    fiat: Collection[UUID],
-    accounts: Mapping[UUID, PostingAccount],
-    anchors: Mapping[tuple[UUID, UUID], Anchor | None],
+    session: AsyncSession, plan: PostingPlan, state: _LockedState
 ) -> PostingPlan:
     """Name the lots each of the plan's draws comes from, from those at its source.
 
@@ -247,12 +386,13 @@ async def _attribute(
     none. Nor does one from another owner's account, which holds nothing the owner
     can see: its foreign key refuses the posting later.
     """
+    accounts = state.accounts
     unmeasured = {
         account_id
         for account_id, account in accounts.items()
         if not measures_holdings(account.tracking_mode)
     }
-    draws = [draw for draw in plan.draws if draw.asset_id not in fiat]
+    draws = [draw for draw in plan.draws if draw.asset_id not in state.fiat]
     read_through: dict[tuple[UUID, UUID], date] = {}
     for draw in draws:
         if (
@@ -265,7 +405,7 @@ async def _attribute(
     history: dict[tuple[UUID, UUID], list[HeldLeg[UUID]]] = {}
     unknown: dict[tuple[UUID, UUID], date | None] = {}
     for (account_id, asset_id), through in sorted(read_through.items()):
-        anchor = anchors.get((account_id, asset_id))
+        anchor = state.anchors.get((account_id, asset_id))
         planned = [
             leg
             for leg in plan.movements
@@ -331,24 +471,24 @@ async def _unknown_through(
 
 async def _refuse_lot_conflicts(
     session: AsyncSession,
-    plan: PostingPlan,
-    fiat: Collection[UUID],
-    anchors: Mapping[tuple[UUID, UUID], Anchor | None],
+    state: _LockedState,
+    legs: Sequence[Movement],
     operation_id: UUID,
 ) -> None:
-    """Refuse a posting that leaves a lot at an account unable to cover a draw, or
-    a later draw's single candidate no longer the only lot it could be.
+    """Refuse a write of ``legs``, posted or replaced, that leaves a lot at an
+    account unable to cover a draw, or a later draw's single candidate no longer
+    the only lot it could be.
 
-    Checked after the writes, from the posting's earliest leg at each account and
+    Checked after the writes, from the earliest of ``legs`` at each account and
     asset. A transit holder's portion comes only from its own transfer, which never
     delivers more than it sent.
     """
     since: dict[tuple[UUID, UUID], date] = {}
-    for leg in plan.movements:
+    for leg in legs:
         # A move between buckets changes no lot's bound and no single candidate.
         if (
             leg.holder == "transit"
-            or leg.asset_id in fiat
+            or leg.asset_id in state.fiat
             or leg.role in BETWEEN_BUCKETS
         ):
             continue
@@ -356,29 +496,21 @@ async def _refuse_lot_conflicts(
         since[holding] = min(leg.effective_on, since.get(holding, leg.effective_on))
     dependent: dict[UUID, None] = {}
     for (account_id, asset_id), checked_from in sorted(since.items()):
-        # The posting's legs are written, so they are among those read.
-        legs = await _lot_history(
-            session,
-            account_id,
-            asset_id,
-            anchors.get((account_id, asset_id)),
-            through=date.max,
-            planned=(),
+        anchor = state.anchors.get((account_id, asset_id))
+        # The operation's legs are written, so they are among those read.
+        held = await _lot_history(
+            session, account_id, asset_id, anchor, through=date.max, planned=()
         )
-        for overdraft in lot_overdrafts(legs, checked_from):
+        for overdraft in lot_overdrafts(held, checked_from):
             if operation_id in overdraft.operation_ids:
                 raise LotNotAvailable
             dependent.update(dict.fromkeys(overdraft.operation_ids))
         unknown = await _unknown_through(
-            session,
-            account_id,
-            asset_id,
-            anchors.get((account_id, asset_id)),
-            planned=(),
+            session, account_id, asset_id, anchor, planned=()
         )
         dependent.update(
             dict.fromkeys(
-                unsettled_inferences(legs, checked_from, operation_id, unknown)
+                unsettled_inferences(held, checked_from, operation_id, unknown)
             )
         )
     if dependent:
@@ -387,38 +519,36 @@ async def _refuse_lot_conflicts(
 
 async def _refuse_shortfall(
     session: AsyncSession,
-    plan: PostingPlan,
-    accounts: Mapping[UUID, PostingAccount],
-    fiat: Collection[UUID],
-    anchors: Mapping[tuple[UUID, UUID], Anchor | None],
+    state: _LockedState,
+    posted: Sequence[Movement],
+    removed: Sequence[Movement],
+    *,
+    since: date,
 ) -> None:
-    """Check the buckets of each holding the plan has a leg at that may not go below
-    zero.
+    """Check, from ``since`` on, the buckets that may not go below zero of each
+    holding the ``posted`` legs, or a correction's ``removed`` ones, are at.
 
     The legs are written, so every account is the owner's: another owner's would
-    have broken a foreign key. ``fiat`` holds the plan's assets that are fiat.
+    have broken a foreign key.
     """
-    held = {
-        (leg.holder, leg.asset_id) for leg in plan.movements if leg.holder != "transit"
-    }
     holdings: list[Holding] = []
-    for account_id, asset_id in held:
-        account = accounts[account_id]
+    for account_id, asset_id in _held([*posted, *removed]):
+        account = state.accounts[account_id]
         checked = checked_buckets(
-            account.tracking_mode, account.allow_negative, asset_id in fiat
+            account.tracking_mode, account.allow_negative, asset_id in state.fiat
         )
         if not checked:
             continue
-        anchor = anchors[account_id, asset_id]
+        anchor = state.anchors[account_id, asset_id]
         legs = await repository.daily_nets(
             session,
             account_id,
             asset_id,
             anchor_on=None if anchor is None else anchor.on,
-            since=plan.occurred_on,
+            since=since,
         )
         holdings.append(Holding(account_id, asset_id, anchor, tuple(legs), checked))
-    refuse_shortfall(holdings, plan.movements)
+    refuse_shortfall(holdings, posted, removed)
 
 
 def _payload(command: Command) -> dict[str, Any]:

@@ -12,6 +12,7 @@ from src.common.errors import (
     LOT_ALLOCATION_CONFLICT,
     LOT_NOT_AVAILABLE,
     OPENING_EXISTS,
+    STALE_REVISION,
 )
 
 ACCESS_TOKEN: dict[str, object] = {"security": [{"oidc": []}, {"bearerToken": []}]}
@@ -62,6 +63,10 @@ _CONFLICT_DESCRIPTIONS = {
     OPENING_EXISTS: (
         "opening_exists: the account already has an opening for this asset, and"
         " adopt_as_opening wasn't sent."
+    ),
+    STALE_REVISION: (
+        "stale_revision: expected_revision isn't the operation's current revision."
+        " current_revision names it."
     ),
 }
 _ERROR_ENVELOPE_REF = {"$ref": f"#/components/schemas/{ErrorEnvelope.__name__}"}

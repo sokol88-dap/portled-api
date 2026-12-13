@@ -17,6 +17,7 @@ INSUFFICIENT_QUANTITY: Final = "insufficient_quantity"
 LOT_NOT_AVAILABLE: Final = "lot_not_available"
 LOT_ALLOCATION_CONFLICT: Final = "lot_allocation_conflict"
 OPENING_EXISTS: Final = "opening_exists"
+STALE_REVISION: Final = "stale_revision"
 
 MISSING: Final = "missing"
 EXTRA_FORBIDDEN: Final = "extra_forbidden"
