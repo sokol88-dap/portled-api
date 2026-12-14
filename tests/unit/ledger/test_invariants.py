@@ -182,10 +182,12 @@ def holding(
 
 
 def shortfall_refused(
-    holdings: list[Holding], posted: list[Movement]
+    holdings: list[Holding],
+    posted: list[Movement],
+    removed: tuple[Movement, ...] = (),
 ) -> HoldingShortfall:
     with pytest.raises(InsufficientQuantity) as refusal:
-        refuse_shortfall(holdings, posted)
+        refuse_shortfall(holdings, posted, removed)
     return refusal.value.shortfall
 
 
@@ -328,6 +330,37 @@ def test_the_holding_starts_from_its_anchor() -> None:
     debit = cash(Decimal(-15), june(3))
 
     refuse_shortfall([holding(debit, anchor=Anchor(june(1), Decimal(20)))], [debit])
+
+
+def test_voiding_a_credit_a_later_debit_needs_is_refused() -> None:
+    voided = cash(Decimal(10), june(2))
+
+    refused = shortfall_refused([holding(cash(Decimal(-8), june(5)))], [], (voided,))
+
+    assert refused == HoldingShortfall(ACCOUNT, GEL, "available", june(5), Decimal(8))
+
+
+def test_moving_a_credit_after_the_debit_that_needs_it_is_refused() -> None:
+    old, new = cash(Decimal(10), june(2)), cash(Decimal(10), june(6))
+
+    refused = shortfall_refused(
+        [holding(cash(Decimal(-8), june(5)), new)], [new], (old,)
+    )
+
+    assert (refused.on, refused.quantity) == (june(5), Decimal(8))
+
+
+def test_voiding_a_debit_of_a_holding_already_short_is_not_refused() -> None:
+    voided = cash(Decimal(-5), june(3))
+
+    refuse_shortfall([holding(cash(Decimal(-20), june(6)))], [], [voided])
+
+
+def test_a_correction_that_leaves_a_short_day_as_it_was_is_not_refused() -> None:
+    """The credit moves by a day, and 6 June ends as short as it did."""
+    old, new = cash(Decimal(5), june(3)), cash(Decimal(5), june(4))
+
+    refuse_shortfall([holding(cash(Decimal(-20), june(6)), new)], [new], [old])
 
 
 def test_each_bucket_of_a_holding_is_checked_on_its_own() -> None:

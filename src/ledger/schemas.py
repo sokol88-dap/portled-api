@@ -3,10 +3,11 @@
 Each request variant turns into the core command of its ``type``.
 """
 
+from datetime import datetime
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
 from src.api.pagination import DEFAULT_LIMIT, MAX_LIMIT
 from src.api.schemas import (
@@ -21,6 +22,7 @@ from src.api.schemas import (
 from src.ledger.core import commands
 from src.ledger.core.balances import HistoryStatus
 from src.ledger.core.commands import OperationType
+from src.ledger.core.corrections import RevisionKind
 from src.ledger.core.movements import Bucket, ComponentKind, LotBasis, LotStatus, Role
 
 
@@ -427,6 +429,70 @@ class Operation(BaseModel):
     revision: int
     occurred_on: Date
     movements: list[Leg]
+
+
+class Revision(BaseModel):
+    """One version of the operation's facts, never changed once recorded. The
+    original states them first. Each correction states them anew, or voids them,
+    and says why in ``reason``. ``payload`` holds the facts as they were recorded,
+    with every reference resolved, such as a currency to its fiat asset. A void's
+    is empty."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    revision: int
+    kind: RevisionKind
+    type: OperationType
+    reason: str | None
+    recorded_at: datetime
+    payload: dict[str, JsonValue]
+
+
+class OperationDetail(Operation):
+    """An operation as its current revision states it, and every revision it has
+    had, the original first."""
+
+    revisions: list[Revision]
+
+
+class CorrectionRequest(RequestModel):
+    """A new revision of an operation, written against ``expected_revision``, its
+    current one. ``replace`` is the whole operation as it should be, or ``void:
+    true`` voids it. ``reason`` says why."""
+
+    expected_revision: int = Field(ge=1)
+    reason: Text
+    replace: OperationRequest | None = None
+    void: Literal[True] | None = None
+
+
+class Balance(BaseModel):
+    """``quantity`` is ``null`` before the holding's history starts."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    quantity: TotalStr | None
+    history_status: HistoryStatus
+
+
+class BalanceChange(BaseModel):
+    """An account's asset that the old or the new revision has legs at: its whole
+    holding once every leg is counted, before the correction and after it."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    account_id: UUID
+    asset_id: UUID
+    before: Balance
+    after: Balance
+
+
+class Correction(BaseModel):
+    """The operation as corrected, with its revisions, and the balances the
+    correction changes at ledger-mode accounts."""
+
+    operation: OperationDetail
+    balances: list[BalanceChange]
 
 
 type SnapshotPurpose = Literal["opening", "statement"]

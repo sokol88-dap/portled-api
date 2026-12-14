@@ -3,7 +3,7 @@
 from collections.abc import Callable, Coroutine
 from datetime import date
 from http import HTTPStatus
-from typing import Annotated, Any
+from typing import Annotated, Any, ClassVar
 from uuid import UUID
 
 from fastapi import APIRouter, Body, Depends, Header, Query, Request, Response
@@ -25,6 +25,7 @@ from src.common.errors import (
     LOT_NOT_AVAILABLE,
     MISSING,
     OPENING_EXISTS,
+    STALE_REVISION,
 )
 from src.db.uow import UnitOfWork
 from src.ledger import schemas, service
@@ -40,6 +41,12 @@ _ABOUT_A_RECORD = error_responses(
 )
 _REPLAYED_HEADER = "Idempotent-Replayed"
 _REPLAYED = {_REPLAYED_HEADER: "true"}
+_REPLAY_HEADERS = {
+    _REPLAYED_HEADER: {
+        "description": "Sent only when an Idempotency-Key replays the first response.",
+        "schema": {"type": "string", "enum": ["true"]},
+    }
+}
 _POSTED: dict[int | str, dict[str, object]] = {
     **_ABOUT_A_RECORD,
     **conflict_responses(
@@ -50,13 +57,22 @@ _POSTED: dict[int | str, dict[str, object]] = {
     ),
     service.POSTED.value: {
         "description": "The operation as it was posted, or as it was first posted.",
-        "headers": {
-            _REPLAYED_HEADER: {
-                "description": "Sent only when an Idempotency-Key replays the first"
-                " response.",
-                "schema": {"type": "string", "enum": ["true"]},
-            }
-        },
+        "headers": _REPLAY_HEADERS,
+    },
+}
+_CORRECTED: dict[int | str, dict[str, object]] = {
+    **_ABOUT_A_RECORD,
+    **conflict_responses(
+        IDEMPOTENCY_KEY_REUSED,
+        STALE_REVISION,
+        INSUFFICIENT_QUANTITY,
+        LOT_NOT_AVAILABLE,
+        LOT_ALLOCATION_CONFLICT,
+    ),
+    service.POSTED.value: {
+        "description": "The operation as it was corrected, or as it was first"
+        " corrected, with the balances the correction changes.",
+        "headers": _REPLAY_HEADERS,
     },
 }
 
@@ -74,8 +90,11 @@ class OperationRoute(APIRoute):
 
     Pydantic puts the variant's ``type`` in each location, as in
     ``transfer.fees.0.quantity``, and the core says ``fees.0.quantity``
-    (docs/api.md#errors).
+    (docs/api.md#errors). The operation is the body itself, or at
+    ``operation_at`` inside it.
     """
+
+    operation_at: ClassVar[tuple[str, ...]] = ("body",)
 
     def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
         handle = super().get_route_handler()
@@ -85,20 +104,34 @@ class OperationRoute(APIRoute):
                 return await handle(request)
             except RequestValidationError as invalid:
                 raise RequestValidationError(
-                    [_in_the_operation(error) for error in invalid.errors()],
+                    [
+                        _in_the_operation(error, self.operation_at)
+                        for error in invalid.errors()
+                    ],
                     body=invalid.body,
                 ) from None
 
         return handle_naming_fields_in_the_operation
 
 
-def _in_the_operation(error: dict[str, Any]) -> dict[str, Any]:
-    match error["type"], tuple(error["loc"]):
-        case "union_tag_invalid", ("body",):
-            return {**error, "type": INVALID_VARIANT, "loc": ("body", "type")}
-        case "union_tag_not_found", ("body",):
-            return {**error, "type": MISSING, "loc": ("body", "type")}
-        case _, ("body", str(), *inside):
+class CorrectionRoute(OperationRoute):
+    """Names the fields of a correction's ``replace`` as those of the operation:
+    a field has the same path whichever check refuses it."""
+
+    operation_at = ("body", "replace")
+
+
+def _in_the_operation(
+    error: dict[str, Any], operation_at: tuple[str, ...]
+) -> dict[str, Any]:
+    location = tuple(error["loc"])
+    if location == operation_at and error["type"] == "union_tag_invalid":
+        return {**error, "type": INVALID_VARIANT, "loc": ("body", "type")}
+    if location == operation_at and error["type"] == "union_tag_not_found":
+        return {**error, "type": MISSING, "loc": ("body", "type")}
+    match location[len(operation_at) :]:
+        # Inside the operation, the first step is the variant's tag.
+        case (str(), *inside) if location[: len(operation_at)] == operation_at:
             return {**error, "loc": ("body", *inside)}
         case _:
             return error
@@ -106,8 +139,9 @@ def _in_the_operation(error: dict[str, Any]) -> dict[str, Any]:
 
 def ledger_router(current_user: CurrentUserDependency, uow: UnitOfWork) -> APIRouter:
     router = APIRouter(prefix="/api/v1", tags=["ledger"])
-    # Only a body that is one operation has its paths renamed.
+    # Only a body that is or holds one operation has its paths renamed.
     operation_bodies = APIRouter(tags=["ledger"], route_class=OperationRoute)
+    correction_bodies = APIRouter(tags=["ledger"], route_class=CorrectionRoute)
     caller = Depends(current_user)
     pagination = CursorPagination(TypeAdapter(tuple[date, UUID]))
 
@@ -130,6 +164,37 @@ def ledger_router(current_user: CurrentUserDependency, uow: UnitOfWork) -> APIRo
         body gets the first response again, with ``Idempotent-Replayed: true``."""
         reply = await service.create_operation(
             uow, user.owner_id, operation, idempotency_key
+        )
+        return JSONResponse(
+            reply.body,
+            status_code=reply.status_code,
+            headers=_REPLAYED if reply.replayed else None,
+        )
+
+    @correction_bodies.post(
+        "/operations/{operation_id}/corrections",
+        status_code=service.POSTED,
+        response_model=schemas.Correction,
+        openapi_extra=ACCESS_TOKEN,
+        responses=_CORRECTED,
+    )
+    async def correct_operation(
+        user: Annotated[CurrentUser, caller],
+        operation_id: UUID,
+        correction: Annotated[schemas.CorrectionRequest, Body()],
+        idempotency_key: Annotated[
+            IdempotencyKey | None, Header(alias="Idempotency-Key")
+        ] = None,
+    ) -> JSONResponse:
+        """Replace the operation with ``replace``, the whole operation as it should
+        be, or void it with ``void: true``, as a new revision. ``expected_revision``
+        must be its current revision, and ``reason`` says why. Every earlier
+        revision stays. The response lists the balances of the accounts the old and
+        new legs are at, before and after. A retry with the same
+        ``Idempotency-Key`` and body gets the first response again, with
+        ``Idempotent-Replayed: true``."""
+        reply = await service.correct_operation(
+            uow, user.owner_id, operation_id, correction, idempotency_key
         )
         return JSONResponse(
             reply.body,
@@ -163,9 +228,11 @@ def ledger_router(current_user: CurrentUserDependency, uow: UnitOfWork) -> APIRo
     )
     async def get_operation(
         user: Annotated[CurrentUser, caller], operation_id: UUID
-    ) -> schemas.Operation:
+    ) -> schemas.OperationDetail:
+        """The operation as its current revision states it, with every revision
+        it has had, the original first."""
         operation = await service.get_operation(uow, user.owner_id, operation_id)
-        return schemas.Operation.model_validate(operation)
+        return schemas.OperationDetail.model_validate(operation)
 
     @router.post(
         "/balance-snapshots",
@@ -198,4 +265,5 @@ def ledger_router(current_user: CurrentUserDependency, uow: UnitOfWork) -> APIRo
         return [schemas.BalanceSnapshot.model_validate(entry) for entry in found]
 
     router.include_router(operation_bodies)
+    router.include_router(correction_bodies)
     return router

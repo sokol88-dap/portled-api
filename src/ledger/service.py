@@ -13,12 +13,14 @@ from itertools import groupby
 from operator import attrgetter
 from uuid import UUID
 
+from pydantic import BaseModel
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.catalog import repository as catalog
 from src.common.errors import (
     AMBIGUOUS_ASSET,
+    EXTRA_FORBIDDEN,
     MISSING,
     UNKNOWN_CURRENCY,
     InvalidField,
@@ -40,10 +42,12 @@ from src.ledger.core.balances import (
     select_anchor,
 )
 from src.ledger.core.commands import Command, FiatAsset
+from src.ledger.core.corrections import Correction
 from src.ledger.idempotency import KeyedRequest, Reply
 from src.ledger.repository import AccountMovement, PostingAccount, StoredSnapshot
 
-# The status a posted operation is answered with. Its idempotency key keeps it.
+# The status a posted operation or correction is answered with. Its idempotency
+# key keeps it.
 POSTED = HTTPStatus.CREATED
 
 # The references a command sends: each one is the caller's own record or none.
@@ -95,12 +99,7 @@ async def create_operation(
 
     The key, the operation and the reply commit together (ADR-0013).
     """
-    keyed = None
-    if idempotency_key is not None:
-        body = request.model_dump(mode="json")
-        keyed = KeyedRequest(
-            "POST", "/operations", idempotency_key, idempotency.fingerprint(body)
-        )
+    keyed = _keyed("/operations", idempotency_key, request)
     async with refused_writes(_refusal), uow.owner_transaction(owner) as session:
         replayed = await idempotency.claim(session, owner, keyed)
         if replayed is not None:
@@ -113,6 +112,38 @@ async def create_operation(
             mode="json", by_alias=True
         )
         reply = Reply(POSTED, operation)
+        await idempotency.record(session, owner, keyed, reply)
+        return reply
+
+
+async def correct_operation(
+    uow: UnitOfWork,
+    owner: OwnerId,
+    operation_id: UUID,
+    request: schemas.CorrectionRequest,
+    idempotency_key: str | None = None,
+) -> Reply:
+    """Replace or void the operation as a new revision, or replay the reply its key
+    already has. The key, the revision and the reply commit together (ADR-0013)."""
+    replacement = _replacement(request)
+    path = f"/operations/{operation_id}/corrections"
+    keyed = _keyed(path, idempotency_key, request)
+    async with refused_writes(_refusal), uow.owner_transaction(owner) as session:
+        replayed = await idempotency.claim(session, owner, keyed)
+        if replayed is not None:
+            return replayed
+        command = None
+        if replacement is not None:
+            command = await _command(session, owner, replacement)
+        correction = Correction(request.expected_revision, request.reason, command)
+        changes = await posting_handler.correct_operation(
+            session, owner, operation_id, correction
+        )
+        corrected = _found(await repository.find_operation(session, operation_id))
+        body = schemas.Correction.model_validate(
+            {"operation": corrected, "balances": changes}, from_attributes=True
+        ).model_dump(mode="json", by_alias=True)
+        reply = Reply(POSTED, body)
         await idempotency.record(session, owner, keyed, reply)
         return reply
 
@@ -140,7 +171,7 @@ async def list_operations(
 
 async def get_operation(
     uow: UnitOfWork, owner: OwnerId, operation_id: UUID
-) -> repository.Operation:
+) -> repository.OperationDetail:
     async with uow.owner_transaction(owner) as session:
         return _found(await repository.find_operation(session, operation_id))
 
@@ -346,7 +377,35 @@ async def _fiat_asset(
     return fiat[currency]
 
 
-def _found(operation: repository.Operation | None) -> repository.Operation:
+def _keyed(
+    path: str, idempotency_key: str | None, request: BaseModel
+) -> KeyedRequest | None:
+    """The request ``POST`` to ``path`` under its key, fingerprinted as validated."""
+    if idempotency_key is None:
+        return None
+    body = request.model_dump(mode="json")
+    return KeyedRequest("POST", path, idempotency_key, idempotency.fingerprint(body))
+
+
+def _replacement(
+    request: schemas.CorrectionRequest,
+) -> schemas.OperationRequest | None:
+    """The operation a correction states anew, or None when it voids it: one of the
+    two, never both."""
+    match request.replace, request.void:
+        case None, None:
+            raise InvalidField("replace", MISSING)
+        case None, True:
+            return None
+        case replacement, None:
+            return replacement
+        case _:
+            raise InvalidField("void", EXTRA_FORBIDDEN)
+
+
+def _found(
+    operation: repository.OperationDetail | None,
+) -> repository.OperationDetail:
     if operation is None:
         raise NotFound()
     return operation

@@ -216,19 +216,21 @@ Pension savings use snapshot mode (`snapshot_mode_balance`):
 
 ## Corrections
 
-`POST /operations/{id}/corrections` takes `expected_revision`, `reason`, and either `replace` (the full replacement payload) or `void`.
+`POST /operations/{id}/corrections` takes `expected_revision`, `reason`, and either `replace` (the full replacement payload) or `void`. `posting_handler.correct_operation` takes these steps, in order:
 
-1. Lock the operation row. If `expected_revision ≠ current_revision`, return `409 stale_revision` with the current revision.
+1. Lock the operation row (`locking.py::lock_operation`). If `expected_revision ≠ current_revision`, return `409 stale_revision` with the current revision (`corrections.py::refuse_stale_revision`). A revision ahead of the current one is as stale as one behind it.
 2. Plan the new movements from the replacement. The type may change. A `void` plans none.
-3. Lock the accounts and lots that the old and new revisions touch, in [lock order](#concurrency-and-locking).
-4. Set `is_current = false` on the old revision's movements. Insert the new revision and its movements.
+3. Lock the accounts and lots that the old and new revisions touch, in [lock order](#concurrency-and-locking): the accounts of both revisions' legs, then the lots the old legs carry and those the replacement names. A lot the replacement opens has no ID yet, so no other writer can hold it. The replacement is then checked as a posting is: its legs against their accounts' [opening days](#opening-day), and no trade of cash.
+4. Set `is_current = false` on the old revision's movements. Insert the new revision, with its `reason`, and its movements.
+   - The replacement's draws are [attributed](#lots-and-cost-lineage) after the old movements are retired, so it never draws on units the operation itself moved before.
+   - The operation row follows the new revision ([data-model.md](data-model.md#ledger)). A void has no movement, so the operation keeps its `type` and `occurred_on`, and its place in history. A void's payload is empty.
+   - A replaced `buy` opens a new lot. The old lot stays, carried by no current leg. So a correction of a buy whose lot a later operation draws on gets `409 lot_allocation_conflict`, even when it changes only the cost.
 5. Find the earliest changed date, the minimum of the old and new effective dates (`earliest_changed_date`). Re-run the [invariants](#invariants) from that date onwards. When neither revision has a movement, as in voiding a voided operation, no balance changes and nothing is checked again.
-6. Respond with:
-   - the new revision
-   - the revision history
-   - the affected balances, before and after
+   - Balances: each checked bucket the old or new legs are at is compared with what it was before the correction (`refuse_shortfall`, with the old legs as `removed`). A day that ends below zero and lower than it did gets `409 insufficient_quantity`.
+   - Lots: from each account and asset's earliest old or new leg on, as for a posting (`lot_overdrafts`, `unsettled_inferences`). A draw of the replacement beyond what its lot could still hold gets `409 lot_not_available`. A later operation's draw that the correction leaves short, or whose single candidate it unsettles, gets `409 lot_allocation_conflict`, naming those operations.
+6. Respond with the operation as `GET /operations/{id}` reads it, which holds the new revision and the revision history, and the affected balances, before and after. An affected balance is each account and asset in ledger mode that the old or new revision has a leg at: its whole holding once every leg is counted. A snapshot-mode balance never comes from its legs, so no correction changes it.
 
-Since balances are derived, **restating** a balance just means checking it again. The original revision, its reason, its source and its evidence links stay attached and visible.
+Since balances are derived, **restating** a balance just means checking it again. The original revision and its reason stay attached and visible, as does any `evidence` in its payload. A revision's source and evidence links are recorded from step 3.9 on ([data-model.md](data-model.md#ledger)).
 
 ## Invariants
 
@@ -273,7 +275,8 @@ An overdraft names the operations that draw on the lot (a negative allocation) o
   `import_jobs → operations (by id) → accounts (by id) → lots (by id)`
 
 - Locks use `SELECT … ORDER BY id FOR NO KEY UPDATE`. This does not conflict with the `KEY SHARE` locks that foreign-key checks take.
-- `ledger/locking.py::lock_for_posting` owns the order. `post_operation` calls it with the plan's accounts as soon as it has planned the command, before it reads them or writes anything.
+- `ledger/locking.py` owns the order. `post_operation` calls `lock_for_posting` with the plan's accounts as soon as it has planned the command, before it reads them or writes anything. `correct_operation` first locks the operation with `lock_operation`, then calls `lock_for_posting` with the accounts and lots both revisions touch ([corrections](#corrections)).
+- Two corrections of one operation take turns on its lock. The second then reads the revision the first committed, so it gets `409 stale_revision`.
 - An `Idempotency-Key` is claimed before any lock is taken ([idempotency](#idempotency)). A duplicate request waits on the key and holds no lock meanwhile.
 - Two writers that touch the same account are serialised on that account's lock. The second writer re-reads the committed state before it checks invariants. Of two debits that together exceed the available units, one succeeds and the other gets `409` (A09).
 - An import commit computes up front the union of everything it will touch, and locks it all in the same order. That rules out deadlocks between an import commit and manual posting.
@@ -447,9 +450,9 @@ The ledger holds exactly one FX conversion, one internal transfer and 20 GEL of 
 | `ledger/core/posting.py` | `plan_cash_in`, `plan_cash_out`, `plan_transfer`, `plan_fx`, `plan_buy`, `plan_sell`, `plan_interest`, `plan_dividend`, `plan_fee`, `plan_tax_withheld`, `plan_restrict`, `plan_release`, `refuse_before_opening`, `refuse_fiat_trade`, `name_new_lots`, `attribute_draws` | `posting_handler.post_operation` |
 | `ledger/core/balances.py` | `select_anchor`, `bucket_anchor`, `balance_as_of`, `balances_on`, `bucket_balances_as_of`, `end_of_day_balances`, `reconcile_checkpoint`, `reconcile_checkpoints`, `snapshot_mode_balance`, `admit_snapshot`, `adopt_earlier_opening`, `active_snapshots` | positions, snapshots, import checks, invariants |
 | `ledger/core/lots.py` | `attribute_lots`, `attributable_cost`, `lot_portions_as_of`, `anchor_leg`, `measures_holdings` | posting, `GET /lots` |
-| `ledger/core/invariants.py` | `refuse_shortfall`, `checked_buckets`, `lot_overdrafts`, `unsettled_inferences` | posting |
-| `ledger/core/invariants.py` | `refuse_anchor_shortfall`, `anchor_lot_conflicts`, `first_negative_end_of_day`, `anchor_shortfall`, `lot_overdrafts`, `unsettled_inferences` | snapshots, corrections |
-| `ledger/core/corrections.py` | `earliest_changed_date` | corrections |
+| `ledger/core/invariants.py` | `refuse_shortfall`, `checked_buckets`, `lot_overdrafts`, `unsettled_inferences` | posting, corrections |
+| `ledger/core/invariants.py` | `refuse_anchor_shortfall`, `anchor_lot_conflicts`, `first_negative_end_of_day`, `anchor_shortfall`, `lot_overdrafts`, `unsettled_inferences` | snapshots |
+| `ledger/core/corrections.py` | `refuse_stale_revision`, `earliest_changed_date` | corrections |
 | `portfolio/core/availability.py` | `derived_restriction`, `availability_breakdown` | `GET /positions`, summary |
 | `portfolio/core/valuation.py` | `value_positions`, `select_quote`, `fx_factor` | `GET /portfolio/summary` |
 | `portfolio/core/grouping.py` | `group_valuations` | `group_by` |

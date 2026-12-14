@@ -37,6 +37,8 @@ operation_revisions = Table(
     Column("kind", Text, nullable=False),
     Column("type", Text, nullable=False),
     Column("payload", JSONB, nullable=False),
+    Column("reason", Text),
+    Column("recorded_at", TIMESTAMP(timezone=True), nullable=False),
 )
 
 movements = Table(

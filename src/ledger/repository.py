@@ -27,19 +27,22 @@ from sqlalchemy import (
     select,
     tuple_,
     union_all,
+    update,
 )
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.catalog.tables import accounts, assets
 from src.common.ids import OwnerId, new_id
 from src.ledger.core.balances import Snapshot, StatedParts
-from src.ledger.core.commands import LotPortion, RecordSnapshot
+from src.ledger.core.commands import LotPortion, OperationType, RecordSnapshot
+from src.ledger.core.corrections import RevisionKind
 from src.ledger.core.invariants import DailyNet
 from src.ledger.core.lots import HeldLeg, HeldThrough, measures_holdings
 from src.ledger.core.movements import (
     BETWEEN_BUCKETS,
     Bucket,
     Component,
+    LotAllocation,
     LotBasis,
     LotStatus,
     Movement,
@@ -144,6 +147,38 @@ class Operation:
 
 
 @dataclass(frozen=True, slots=True)
+class Revision:
+    """One version of an operation's facts, as it was recorded. It never changes."""
+
+    revision: int
+    kind: RevisionKind
+    type: OperationType
+    reason: str | None
+    recorded_at: datetime
+    payload: dict[str, object]
+
+
+@dataclass(frozen=True, slots=True)
+class OperationDetail(Operation):
+    """An operation as its current revision states it, and every revision it has
+    had, in order."""
+
+    revisions: tuple[Revision, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class NewRevision:
+    """A revision about to be written. A correction gives its ``reason``."""
+
+    id: UUID
+    revision: int
+    kind: RevisionKind
+    type: OperationType
+    payload: dict[str, Any]
+    reason: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class PostingAccount:
     """What a posting checks about an account it writes legs at."""
 
@@ -211,34 +246,101 @@ _LEGS = select(
 async def insert_operation(
     session: AsyncSession,
     owner: OwnerId,
-    *,
     operation_id: UUID,
-    revision_id: UUID,
-    operation_type: str,
+    original: NewRevision,
+    *,
     occurred_on: date,
-    payload: dict[str, Any],
 ) -> None:
     """A new operation and its original revision, which states its facts."""
     await session.execute(
         insert(operations).values(
             owner_id=owner,
             id=operation_id,
-            type=operation_type,
-            current_revision=1,
+            type=original.type,
+            current_revision=original.revision,
             status="active",
             occurred_on=occurred_on,
         )
     )
+    await insert_revision(session, owner, operation_id, original)
+
+
+async def insert_revision(
+    session: AsyncSession, owner: OwnerId, operation_id: UUID, revision: NewRevision
+) -> None:
     await session.execute(
         insert(operation_revisions).values(
             owner_id=owner,
-            id=revision_id,
+            id=revision.id,
             operation_id=operation_id,
-            revision=1,
-            kind="original",
-            type=operation_type,
-            payload=payload,
+            revision=revision.revision,
+            kind=revision.kind,
+            type=revision.type,
+            payload=revision.payload,
+            reason=revision.reason,
         )
+    )
+
+
+async def advance_operation(
+    session: AsyncSession,
+    operation_id: UUID,
+    revision: NewRevision,
+    *,
+    occurred_on: date | None,
+) -> None:
+    """Make ``revision`` the operation's current one. The row follows it: its type,
+    its status and ``occurred_on``, the day of its earliest leg. A void has no leg
+    and keeps the type it voids, so the operation keeps its place in history."""
+    changes: dict[str, object] = {
+        "current_revision": revision.revision,
+        "type": revision.type,
+        "status": "voided" if revision.kind == "void" else "active",
+    }
+    if occurred_on is not None:
+        changes["occurred_on"] = occurred_on
+    await session.execute(
+        update(operations).where(operations.c.id == operation_id).values(changes)
+    )
+
+
+async def current_movements(
+    session: AsyncSession, operation_id: UUID
+) -> list[Movement]:
+    """The operation's current legs in order, each with the lots it carries: the
+    legs a correction replaces."""
+    legs = (
+        await session.execute(
+            _LEGS.where(movements.c.operation_id == operation_id).order_by(
+                movements.c.leg_no
+            )
+        )
+    ).all()
+    carried = await _leg_lots(session, [leg.id for leg in legs])
+    return [
+        Movement(
+            "transit" if leg.account_id is None else leg.account_id,
+            leg.asset_id,
+            leg.quantity,
+            leg.effective_on,
+            leg.role,
+            leg.bucket,
+            lots=tuple(
+                LotAllocation(lot.lot_id, lot.quantity, lot.basis)
+                for lot in carried.get(leg.id, ())
+            ),
+            lot_status=leg.lot_status,
+        )
+        for leg in legs
+    ]
+
+
+async def retire_movements(session: AsyncSession, operation_id: UUID) -> None:
+    """Make the operation's current legs history: a correction replaces them."""
+    await session.execute(
+        update(movements)
+        .where(movements.c.operation_id == operation_id, movements.c.is_current)
+        .values(is_current=False)
     )
 
 
@@ -668,11 +770,36 @@ async def first_snapshot_on(session: AsyncSession, account_id: UUID) -> date | N
     return first
 
 
-async def find_operation(session: AsyncSession, operation_id: UUID) -> Operation | None:
+async def find_operation(
+    session: AsyncSession, operation_id: UUID
+) -> OperationDetail | None:
     found = await _operations(
         session, _OPERATIONS.where(operations.c.id == operation_id)
     )
-    return found[0] if found else None
+    if not found:
+        return None
+    [operation] = found
+    rows = await session.execute(
+        select(
+            operation_revisions.c.revision,
+            operation_revisions.c.kind,
+            operation_revisions.c.type,
+            operation_revisions.c.reason,
+            operation_revisions.c.recorded_at,
+            operation_revisions.c.payload,
+        )
+        .where(operation_revisions.c.operation_id == operation_id)
+        .order_by(operation_revisions.c.revision)
+    )
+    return OperationDetail(
+        id=operation.id,
+        type=operation.type,
+        status=operation.status,
+        revision=operation.revision,
+        occurred_on=operation.occurred_on,
+        movements=operation.movements,
+        revisions=tuple(Revision(*row) for row in rows),
+    )
 
 
 async def list_operations(

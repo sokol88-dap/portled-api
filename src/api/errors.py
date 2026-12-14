@@ -24,6 +24,7 @@ from src.common.errors import (
     LOT_NOT_AVAILABLE,
     OPENING_EXISTS,
     OWNER_OVERRIDE_FORBIDDEN,
+    STALE_REVISION,
     VALIDATION_ERROR,
     AssetIdentifierExists,
     IdempotencyKeyReused,
@@ -31,6 +32,7 @@ from src.common.errors import (
     NotFound,
 )
 from src.ledger.core.balances import OpeningExists
+from src.ledger.core.corrections import StaleRevision
 from src.ledger.core.invariants import (
     InsufficientQuantity,
     LotAllocationConflict,
@@ -69,6 +71,7 @@ class ErrorDetail(BaseModel):
     asset_id: UUID | None = None
     shortfall: Shortfall | None = None
     operation_ids: list[UUID] | None = None
+    current_revision: int | None = None
 
 
 class ErrorEnvelope(BaseModel):
@@ -84,6 +87,7 @@ def envelope(
     asset_id: UUID | None = None,
     shortfall: Shortfall | None = None,
     operation_ids: Sequence[UUID] | None = None,
+    current_revision: int | None = None,
 ) -> dict[str, object]:
     detail = ErrorDetail(
         reason=reason,
@@ -92,6 +96,7 @@ def envelope(
         asset_id=asset_id,
         shortfall=shortfall,
         operation_ids=None if operation_ids is None else list(operation_ids),
+        current_revision=current_revision,
     )
     return ErrorEnvelope(error=detail).model_dump(mode="json", exclude_none=True)
 
@@ -186,6 +191,17 @@ async def lot_allocation_conflict(
             LOT_ALLOCATION_CONFLICT,
             "The change would break the lot allocations of later operations.",
             operation_ids=error.operation_ids,
+        ),
+        status_code=HTTPStatus.CONFLICT,
+    )
+
+
+async def stale_revision(_request: Request, error: StaleRevision) -> JSONResponse:
+    return JSONResponse(
+        envelope(
+            STALE_REVISION,
+            "The operation's current revision isn't expected_revision.",
+            current_revision=error.current_revision,
         ),
         status_code=HTTPStatus.CONFLICT,
     )

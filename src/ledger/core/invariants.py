@@ -133,27 +133,36 @@ def checked_buckets(
     return frozenset(BUCKETS)
 
 
-def refuse_shortfall(holdings: Iterable[Holding], posted: Iterable[Movement]) -> None:
+def refuse_shortfall(
+    holdings: Iterable[Holding],
+    posted: Iterable[Movement],
+    removed: Iterable[Movement] = (),
+) -> None:
     """Refuse a posting that leaves a holding's bucket below zero at the end of a day,
     and lower than it would be without the posting.
 
     ``holdings`` are the checked ones the posted legs are at, with those legs among
-    their own. A day the posting doesn't lower is never refused, so a holding that
+    their own. A correction's ``removed`` legs, those of the revision it replaces,
+    are no longer among them: the change is compared with the holding as it was
+    with them. A day the change doesn't lower is never refused, so a holding that
     is already short can still take a credit. A restriction or release dated on or
     before the anchor changes how the anchor splits among the buckets, so the days
     after the anchor are compared with that split undone too. Of several short
     buckets, the first by account, asset and bucket is named.
     """
-    series = _posted_by_bucket(posted)
+    added = _by_bucket(posted)
+    taken = _by_bucket(removed)
     for holding in sorted(holdings, key=attrgetter("account_id", "asset_id")):
-        buckets = series.get((holding.account_id, holding.asset_id), {})
+        key = holding.account_id, holding.asset_id
+        new, old = added.get(key, {}), taken.get(key, {})
         undone = [
             DailyNet(leg.bucket, leg.effective_on, leg.quantity.copy_negate())
-            for legs in buckets.values()
+            for legs in new.values()
             for leg in legs
         ]
-        without = [*holding.legs, *undone]
-        for bucket in sorted(buckets):
+        restored = [leg for legs in old.values() for leg in legs]
+        without = [*holding.legs, *undone, *restored]
+        for bucket in sorted(new.keys() | old.keys()):
             if bucket not in holding.checked:
                 continue
             shortfall = _first_deepened(
@@ -198,12 +207,12 @@ def _in_bucket(
     return [leg for leg in legs if leg.bucket == bucket]
 
 
-def _posted_by_bucket(
-    posted: Iterable[Movement],
+def _by_bucket(
+    legs: Iterable[Movement],
 ) -> dict[tuple[Holder, UUID], dict[Bucket, list[Movement]]]:
-    """The posted legs of each holder's asset, by bucket."""
+    """The legs of each holder's asset, by bucket."""
     grouped: dict[tuple[Holder, UUID], dict[Bucket, list[Movement]]] = {}
-    for leg in posted:
+    for leg in legs:
         grouped.setdefault((leg.holder, leg.asset_id), {}).setdefault(
             leg.bucket, []
         ).append(leg)
