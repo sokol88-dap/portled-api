@@ -88,7 +88,7 @@ Every error uses the same envelope. FastAPI's default `422` body is replaced wit
 | 409 | `import_already_committed` | The import was already committed. This applies even with a new idempotency key. |
 | 409 | `candidate_already_linked` | Two items try to link the same target. |
 | 413 | `file_too_large` | The upload is larger than `PORTLED_MAX_UPLOAD_BYTES`. |
-| 422 | `validation_error` | Wraps field-level reasons: `missing`, `extra_forbidden`, `invalid_decimal`, `scale_exceeded`, `invalid_date`, `invalid_timestamp`, `invalid_cursor`, `unknown_currency`, `unknown_country`, `invalid_isin`, `closed_before_opened`, `institution_change_forbidden`, `not_a_term_deposit`, `received_before_sent`, `settled_before_traded`, `not_positive`, `duplicate_lot`, `lots_exceed_quantity`, `not_before_opening`, `owner_override_forbidden`, `account_closed`, `empty_file`, `invalid_variant`, `ambiguous_asset`, `account_not_opened`, `legs_before_opening`, `snapshots_before_opening`, `same_account`, `fiat_asset`, `already_superseded`, `below_zero`, `breakdown_mismatch`, `in_transit_at_account`. |
+| 422 | `validation_error` | Wraps field-level reasons: `missing`, `extra_forbidden`, `invalid_decimal`, `scale_exceeded`, `invalid_date`, `invalid_timestamp`, `invalid_cursor`, `unknown_currency`, `unknown_country`, `invalid_isin`, `closed_before_opened`, `institution_change_forbidden`, `not_a_term_deposit`, `received_before_sent`, `settled_before_traded`, `not_positive`, `duplicate_lot`, `lots_exceed_quantity`, `not_before_opening`, `owner_override_forbidden`, `account_closed`, `empty_file`, `invalid_variant`, `ambiguous_asset`, `account_not_opened`, `legs_before_opening`, `snapshots_before_opening`, `same_account`, `fiat_asset`, `already_superseded`, `below_zero`, `breakdown_mismatch`, `in_transit_at_account`, `same_currency`. |
 | 500 | `internal_server_error` | An exception that nothing handled. |
 | 503 | `identity_provider_unavailable` | No trusted signing key can decide the access token, because the identity provider can't be reached. The response includes `Retry-After` ([security.md](security.md#signing-keys)). |
 | 503 | — | `/health/ready` while startup is incomplete. The body is `{"status":"starting"}`. |
@@ -192,9 +192,9 @@ One security or cryptoasset has one asset in an owner's catalog, whichever broke
 | `POST /balance-snapshots` | B | Body `{account_id, asset_id, observed_on, quantity, available?, blocked?, restricted?, in_transit?, purpose, document_date?, source, supersedes_id?, reason?, adopt_as_opening?}`. Returns `201` with the snapshot as `GET /balance-snapshots` lists it. |
 | `GET /positions` | B | Requires `as_of`. Optional `account_id` and `asset_id`. Returns native quantities by holder, with the availability breakdown and the history status. |
 | `GET /lots` | B | Requires `as_of` and `asset_id`. Optional `account_id`. Paginated. Returns open lot portions, the attributable cost, the currency, and the original purchase, and the units no lot accounts for, with a reason. |
-| `GET /portfolio/summary` | B | Requires `as_of`. Optional `currency` and `group_by` (`account_kind` \| `institution` \| `country` \| `currency`). |
+| `GET /portfolio/summary` | B | Requires `as_of`. Optional `currency` and `group_by` (`account_kind` \| `institution` \| `country` \| `currency`). Returns the holdings at the end of `as_of` valued in `currency`, by default the saved `display_currency` ([summary](#portfolio-summary-a06-currencyusd)). |
 | `GET /quotes` | B | Filters: `asset_id`, `quote_currency`, `from_date`, `to_date`. |
-| `POST /quotes` | B | Body `{asset_id, quote_currency, quoted_on, price, source}`. |
+| `POST /quotes` | B | Body `{asset_id, quote_currency, quoted_on, price, source}`. Returns `201` with the quote as `GET /quotes` lists it. |
 
 - **Operations.** An operation is `{id, type, status, revision, occurred_on, movements}`.
   - `status` is `active` or `voided`. `occurred_on` is the date of its earliest leg.
@@ -258,6 +258,16 @@ One security or cryptoasset has one asset in an owner's catalog, whichever broke
   - Totals and lots' portions are read in one statement, so they see the same committed postings.
   - Units no lot accounts for have `lot: null` and `attributable_cost: null`, one entry per `reason`: `unresolved_attribution` or `no_lot` ([accounting.md](accounting.md#lots-and-cost-lineage)). A holder's entries add up to its holding, so this entry is below zero where units left without their lots named.
   - The order is by holder, then by lot. Units outside every lot follow the holder's lots. A transit holder's place is its transfer's ID. A quantity of zero is left out.
+- **Quotes.** A quote is the price of one unit of `asset_id` in `quote_currency` on `quoted_on`, as `source` states it. An FX rate is a fiat asset's price in another currency: USD priced in GEL at 2.70 is 2.70 GEL per USD ([data-model.md](data-model.md#ledger)).
+  - An entry is `{id, asset_id, quote_currency, quoted_on, price, source, recorded_at}`. `recorded_at` is the start of the transaction that recorded it, and orders two quotes of one day ([valuation](accounting.md#valuation-and-report-currency)).
+  - `price` is above zero, or gets `422 not_positive` at `price`: an FX step can divide by it. A `quote_currency` the ISO 4217 list doesn't hold gets `422 unknown_currency` there, and a fiat asset priced in its own currency gets `422 same_currency` there: no valuation reads it, as cash in its own currency has a factor of one. These are refused at once. An asset of another owner gets `404`, as a missing one does.
+  - `GET /quotes` is not paginated. It lists every quote that matches the filters, ordered by asset, currency, `quoted_on`, `recorded_at` and ID. `from_date` and `to_date` bound `quoted_on`, and both count. A filter that names another owner's asset matches nothing.
+- **Portfolio summary.** `GET /portfolio/summary` values every position `GET /positions` lists for `as_of`, the units in transit included, with the quotes dated on or before it ([valuation](accounting.md#valuation-and-report-currency)).
+  - The response is `{as_of, currency, known_total, available_known_total, coverage, unvalued, quotes_used}`, and `groups` with `group_by` ([example](#portfolio-summary-a06-currencyusd)). The totals are rounded to the minor units of `currency`, or to 18 places where ISO 4217 states none.
+  - `currency` falls back to the owner's saved `display_currency`. A code the ISO 4217 list doesn't hold gets `422 unknown_currency` at `currency`.
+  - `unvalued` lists each position with no value, in the positions' order, as `{account_id, operation_id, asset_id, reason}`. `reason` is `unknown_quantity`, `missing_price` or `missing_fx_rate`. `account_id` is `null` for units in transit, which `operation_id` names by their transfer, and `operation_id` is `null` at an account.
+  - A group is `{key, known_total, available_known_total, coverage}`, ordered by key, the `null` key last ([groups](accounting.md#valuation-and-report-currency)).
+  - The positions, the catalog and the quotes are read in one `REPEATABLE READ` transaction, so they see one committed state.
 
 ### Documents and review
 
@@ -414,7 +424,7 @@ Units no lot accounts for appear as `{"holder": …, "lot": null, "quantity": "4
 
 ### Portfolio summary (A06, `currency=USD`)
 
-The response matches the [spec's example](../portfolio-ledger-spec-en.md#8-acceptance-criteria). Each entry in `quotes_used` adds `source`:
+The response matches the [spec's example](../portfolio-ledger-spec-en.md#8-acceptance-criteria) (the price shortened). Each entry in `unvalued` adds `operation_id` and `asset_id`, and each entry in `quotes_used` adds `source`:
 
 ```json
 {
@@ -423,7 +433,7 @@ The response matches the [spec's example](../portfolio-ledger-spec-en.md#8-accep
   "known_total": "200.00",
   "available_known_total": "200.00",
   "coverage": "partial",
-  "unvalued": [{"account_id": "…-pension", "reason": "unknown_quantity"}],
+  "unvalued": [{"account_id": "…-pension", "operation_id": null, "asset_id": "…-rub", "reason": "unknown_quantity"}],
   "quotes_used": [{"asset_id": "…-usd", "quote_currency": "GEL", "price": "2.70", "date": "2026-10-31", "source": "manual"}]
 }
 ```

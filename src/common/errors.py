@@ -49,6 +49,7 @@ ALREADY_SUPERSEDED: Final = "already_superseded"
 BELOW_ZERO: Final = "below_zero"
 BREAKDOWN_MISMATCH: Final = "breakdown_mismatch"
 IN_TRANSIT_AT_ACCOUNT: Final = "in_transit_at_account"
+SAME_CURRENCY: Final = "same_currency"
 
 
 class NotFound(Exception):

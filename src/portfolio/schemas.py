@@ -1,5 +1,6 @@
 """Wire models of the portfolio endpoints (docs/api.md#ledger-and-portfolio)."""
 
+from datetime import datetime
 from typing import Annotated, Literal
 from uuid import UUID
 
@@ -13,11 +14,14 @@ from src.api.schemas import (
     DecimalStr,
     Holder,
     RequestModel,
+    Text,
     TotalStr,
     TransitHolder,
 )
 from src.ledger.core.balances import HistoryStatus
 from src.ledger.core.lots import Unattributed
+from src.portfolio.core.grouping import GroupBy
+from src.portfolio.core.valuation import Coverage, UnvaluedReason
 
 
 class PositionQuery(RequestModel):
@@ -132,3 +136,101 @@ class LotHolding(BaseModel):
     quantity: TotalStr
     attributable_cost: TotalStr | None
     reason: Unattributed | None
+
+
+class QuoteRequest(RequestModel):
+    """The price of one unit of ``asset_id`` in ``quote_currency`` on
+    ``quoted_on``, as ``source`` states it. An FX rate is a fiat asset's price in
+    another currency: USD priced in GEL at 2.70 is 2.70 GEL per USD."""
+
+    asset_id: UUID
+    quote_currency: CurrencyCode
+    quoted_on: Date
+    price: DecimalStr
+    source: Text
+
+
+class QuoteFilters(RequestModel):
+    """The query string of the quote list. A filter left out matches every quote.
+    The dates bound ``quoted_on``, and both count."""
+
+    asset_id: UUID | None = None
+    quote_currency: CurrencyCode | None = None
+    from_date: Date | None = None
+    to_date: Date | None = None
+
+
+class Quote(BaseModel):
+    """A quote as it was recorded, and when."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    asset_id: UUID
+    quote_currency: CurrencyCode
+    quoted_on: Date
+    price: DecimalStr
+    source: str
+    recorded_at: datetime
+
+
+class SummaryQuery(RequestModel):
+    """The day whose end the holdings are valued at, the report currency, by
+    default the saved ``display_currency``, and what to group them by."""
+
+    as_of: Date
+    currency: CurrencyCode | None = None
+    group_by: GroupBy | None = None
+
+
+class Unvalued(BaseModel):
+    """A holding with no value, and why: its quantity, its price or the FX rate
+    into the report currency is unknown. ``account_id`` is ``null`` for units in
+    transit, which ``operation_id`` names by their transfer; it is ``null``
+    otherwise."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    account_id: UUID | None
+    operation_id: UUID | None
+    asset_id: UUID
+    reason: UnvaluedReason
+
+
+class QuoteUsed(BaseModel):
+    """A quote a value was found with: a price, or an FX step."""
+
+    asset_id: UUID
+    quote_currency: CurrencyCode
+    price: DecimalStr
+    date: Date
+    source: str
+
+
+class SummaryGroup(BaseModel):
+    """The holdings of one ``key``: ``null`` where they have none, as units in
+    transit have no account."""
+
+    key: str | None
+    known_total: TotalStr
+    available_known_total: TotalStr
+    coverage: Coverage
+
+
+class PortfolioSummary(BaseModel):
+    """The value of every holding at the end of ``as_of`` in ``currency``,
+    rounded to its minor units. ``known_total`` counts blocked, restricted and
+    in-transit units once each; ``available_known_total`` only what is available.
+    Coverage is ``partial`` while anything is ``unvalued``. ``groups`` come only
+    with ``group_by``."""
+
+    as_of: Date
+    currency: CurrencyCode
+    known_total: TotalStr
+    available_known_total: TotalStr
+    coverage: Coverage
+    unvalued: list[Unvalued]
+    quotes_used: list[QuoteUsed]
+    groups: list[SummaryGroup] | None = Field(
+        default=None, exclude_if=lambda groups: groups is None
+    )

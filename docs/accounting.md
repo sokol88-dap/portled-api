@@ -301,22 +301,38 @@ Keys are scoped by owner, because `owner_id` is part of the primary key. Alice a
 
 ## Valuation and report currency
 
-The valuation logic lives in `portfolio/core/valuation.py`. For each position `(holder, asset, quantity)` and a report currency `R`:
+The valuation logic lives in `portfolio/core/valuation.py`. The quotes are indexed once per report (`index_market`): each asset's latest quote on or before `as_of`, and each currency's latest FX quote into `R` then, read in one pass. For each position `(holder, asset, quantity)` and a report currency `R`, `value_holding` takes these steps in order:
 
 1. If the quantity is `null`, add the position to `unvalued` with `unknown_quantity`.
-2. If the quantity is `0`, its value is `0`. No price is needed.
+2. If the quantity is `0`, and so is its available part (`holds_nothing`), its value is `0`. No price is needed. An `allow_negative` account can net a quantity of `0` from available units below zero and blocked ones above it: those still need a price.
 3. If the asset is the fiat currency `R`, the factor is `1`.
-4. Otherwise, take the latest quote for the asset with `quoted_on ≤ as_of`. A quote in `R` is preferred. On ties, the latest `recorded_at` wins. If no quote exists, add the position to `unvalued` with `missing_price`.
-5. If that quote is in currency `C ≠ R`, convert `C → R` using the latest dated FX quote on or before `as_of`. Either a direct quote (fiat `C` priced in `R`) or an inverse one (fiat `R` priced in `C`) works. If neither exists, add the position to `unvalued` with `missing_fx_rate`.
+4. A fiat asset in another currency `C` is its own price: one unit of `C`. Any other asset takes its latest quote with `quoted_on ≤ as_of`. Of the quotes of that day, one in `R` is preferred, then the latest `recorded_at`, then the greatest ID. If no quote exists, add the position to `unvalued` with `missing_price`.
+5. If that price is in currency `C ≠ R`, convert `C → R` using the latest dated FX quote on or before `as_of`. Either a direct quote (fiat `C` priced in `R`) or an inverse one (fiat `R` priced in `C`) works. Of two on one day, the later `recorded_at` wins, then the greater ID. If neither exists, add the position to `unvalued` with `missing_fx_rate`. The latest quote stands: an earlier one in a currency that converts never replaces it.
 
-   v1 has one FX step at most and no multi-hop triangulation.
+   v1 has one FX step at most and no multi-hop triangulation. Cash in `C` is never converted through a third currency, so a quote of GEL in EUR never values GEL in USD.
+
+A value stays exact until a total is rounded: each position's value, and the totals (`total_valuations`), are `fractions.Fraction`s, which the stored `Decimal` quantities and prices convert to exactly. An inverse rate divides, and no decimal precision holds every quotient: rounding each one would make a total depend on how its holdings are split between accounts, and the quotients of several rates could sum past a half-cent that their exact values reach.
+
+A later quote never changes an earlier report: a quote dated after `as_of` is never read. `portfolio/repository.py::latest_quotes` reads the latest quote on or before `as_of` of each asset in each currency, which is all a valuation on that day can choose from.
 
 The response contains:
-- `known_total`: the sum of every valued position, including blocked, restricted and in-transit value.
+- `known_total`: the sum of every valued position, including blocked, restricted and in-transit value (`total_valuations`).
 - `available_known_total`: the value of the `available` portion only.
 - `coverage`: `complete` when `unvalued` is empty, otherwise `partial`.
-- `quotes_used`: each quote applied, deduplicated, as `{asset_id, quote_currency, price, date, source}`. This includes any FX step from a security's quote currency.
-- Rounding to the minor units of `R` (`ROUND_HALF_EVEN`) happens only when the response is built.
+- `unvalued`: each position with no value, `{account_id, operation_id, asset_id, reason}`. Units in transit have no account: `account_id` is `null` and `operation_id` names their transfer.
+- `quotes_used`: each quote applied, deduplicated, as `{asset_id, quote_currency, price, date, source}`, by asset, currency and date (`quotes_used`). This includes any FX step from a security's quote currency.
+- Rounding to the minor units of `R` (`ROUND_HALF_EVEN`) happens only when the response is built (`round_to_minor_units`), for the totals and for each group's. A currency whose minor units ISO 4217 doesn't state, such as gold (`XAU`), is rounded to 18 places, the scale a quantity is stored at. The exact total is rounded to a whole number of minor units, so a total of any size rounds, and one that rounds to zero is `0`, never `-0`.
+
+**Groups.** `group_by` adds the totals of each group (`portfolio/core/grouping.py`). `group_key` places each position:
+
+| `group_by` | Key |
+|---|---|
+| `account_kind` | The account's `kind` |
+| `institution` | The account's `institution_id` |
+| `country` | The account's `custody_country`, or else its institution's `country` |
+| `currency` | The currency the position is priced in before any FX step: a fiat asset's own, or its latest quote's, whether its quantity is known or not. A position of unknown quantity then makes its currency's group `partial`. `null` for any other asset that no quote prices. |
+
+Units in transit are at no account, so every key but `currency` is `null` for them. An account without an institution has the `null` institution key, and the `null` country key unless it states a `custody_country`, as a self-custody wallet may. A position of nothing, with nothing available (`holds_nothing`, step 2), joins no group: it adds nothing to a total, and needs no price to have a currency. `group_valuations` totals each key's positions as above, with its own `coverage`, ordered by key, `null` last.
 
 **Report currency.**
 - `?currency=XXX` overrides the default for one request. Otherwise the owner's saved `display_currency` is used.
@@ -454,5 +470,5 @@ The ledger holds exactly one FX conversion, one internal transfer and 20 GEL of 
 | `ledger/core/invariants.py` | `refuse_anchor_shortfall`, `anchor_lot_conflicts`, `first_negative_end_of_day`, `anchor_shortfall`, `lot_overdrafts`, `unsettled_inferences` | snapshots |
 | `ledger/core/corrections.py` | `refuse_stale_revision`, `earliest_changed_date` | corrections |
 | `portfolio/core/availability.py` | `derived_restriction`, `availability_breakdown` | `GET /positions`, summary |
-| `portfolio/core/valuation.py` | `value_positions`, `select_quote`, `fx_factor` | `GET /portfolio/summary` |
-| `portfolio/core/grouping.py` | `group_valuations` | `group_by` |
+| `portfolio/core/valuation.py` | `index_market`, `value_holding`, `holds_nothing`, `total_valuations`, `quotes_used`, `round_to_minor_units` | `GET /portfolio/summary` |
+| `portfolio/core/grouping.py` | `group_key`, `group_valuations` | `group_by` |
