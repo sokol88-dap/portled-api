@@ -26,6 +26,8 @@ VALUED = Valuation(Fraction(100), Fraction(100), "USD")
         ("country", "GE"),
         ("currency", "USD"),
     ],
+    # Named by what they group by: each xdist worker generates its own BANK_A.
+    ids=["account_kind", "institution", "country", "currency"],
 )
 def test_a_holding_at_an_account_is_grouped_by_what_its_account_says(
     by: GroupBy, key: str
