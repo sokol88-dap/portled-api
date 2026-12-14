@@ -3,7 +3,8 @@
 import socket
 from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import asynccontextmanager
-from datetime import date
+from datetime import UTC, date
+from decimal import Decimal
 from typing import TYPE_CHECKING, cast
 from uuid import UUID, uuid4
 
@@ -15,11 +16,14 @@ from sqlalchemy import select, text
 from src.api.health import PACKAGED_MIGRATIONS, schema_versions
 from src.auth.service import IdentityTaken, ListingNotAllowed, link_identity, list_users
 from src.auth.tables import users
+from src.catalog import repository as catalog
 from src.catalog import schemas, service
 from src.common.errors import CLOSED_BEFORE_OPENED, InvalidFields, NotFound
+from src.common.ids import new_id
 from src.config import DatabaseDriver, DatabaseSettings
 from src.db.engine import create_database_engine
 from src.db.uow import UnitOfWork
+from src.portfolio import repository as portfolio
 
 if TYPE_CHECKING:
     from conftest import MakeUser, WorkerDatabase
@@ -197,6 +201,34 @@ async def test_a_date_reads_the_same_whichever_driver_wrote_it(
         read = await service.get_account(reading, owner, account.id, TODAY)
 
     assert read.opened_on == day
+
+
+async def test_a_quote_is_recorded_in_utc_whatever_the_sessions_time_zone(
+    uow: UnitOfWork, make_user: MakeUser
+) -> None:
+    """psycopg reads a timestamp in the session's zone, where two times of the
+    autumn fold compare by their wall clocks: a quote's ranks by UTC."""
+    owner = await make_user("alice")
+    share = catalog.Asset(new_id(), "security", "Share S", None, ())
+    async with uow.owner_transaction(owner) as session:
+        await session.execute(text("SET LOCAL TimeZone = 'America/New_York'"))
+        await catalog.insert_asset(session, owner, share)
+        new = portfolio.NewQuote(share.id, "USD", TODAY, Decimal(20), "manual")
+        recorded = await portfolio.insert_quote(session, owner, new)
+        [listed] = await portfolio.list_quotes(
+            session,
+            asset_id=share.id,
+            quote_currency=None,
+            from_date=None,
+            to_date=None,
+        )
+        [latest] = await portfolio.latest_quotes(session, TODAY)
+
+    assert [quote.recorded_at.tzinfo for quote in (recorded, listed, latest)] == [
+        UTC,
+        UTC,
+        UTC,
+    ]
 
 
 async def test_listing_users_as_the_api_is_refused(uow: UnitOfWork) -> None:

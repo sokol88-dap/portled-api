@@ -194,7 +194,7 @@ Readers are chosen by format, through a small registry. They are plain functions
 - **Handlers stay short.** A route parses, calls one service function and builds the response.
 - **Comments explain why.** A complex rule, such as how the opening anchor is chosen, gets a comment that explains the reason and links to the matching section in [accounting.md](accounting.md).
 - **Money is `Decimal` everywhere.**
-  - Arithmetic runs in `common.decimals.LEDGER_CONTEXT` (precision 50, `ROUND_HALF_EVEN`).
+  - Arithmetic runs in `common.decimals.LEDGER_CONTEXT` (precision 50, `ROUND_HALF_EVEN`). A valuation keeps its values as exact `fractions.Fraction`s until its total is rounded, since an inverse FX rate divides ([accounting.md](accounting.md#valuation-and-report-currency)).
   - Rounding for display happens only when the response is built.
   - Python `float` is not allowed in core modules. The architecture test rejects float literals and `float(...)` calls in `core/`.
 - **Operation variants are explicit.** There is one frozen dataclass and one plan function per type. `posting.PLANS` maps each command class to its function, in place of a `match` on the type. Complex rules are split into named steps.

@@ -1,8 +1,4 @@
-"""A01 (spec §8): Bank A, an FX conversion, a term deposit and its interest.
-
-Covers the balances and what the ledger holds. The known total comes with step
-2.10.
-"""
+"""A01 (spec §8): Bank A, an FX conversion, a term deposit and its interest."""
 
 from dataclasses import dataclass
 from decimal import Decimal
@@ -20,6 +16,7 @@ ACCOUNTS = "/api/v1/accounts"
 ASSETS = "/api/v1/assets"
 OPERATIONS = "/api/v1/operations"
 POSITIONS = "/api/v1/positions"
+SUMMARY = "/api/v1/portfolio/summary"
 SNAPSHOTS = "/api/v1/balance-snapshots"
 AS_OF = "2026-10-31"
 
@@ -193,4 +190,23 @@ def test_the_80_gel_expected_is_kept_only_with_the_deposit_terms(
         abs(Decimal(leg["quantity"]))
         for operation in operations
         for leg in operation["movements"]
+    }
+
+
+def test_the_known_total_is_2720_gel_with_no_quote_needed(
+    client: TestClient, alice: dict[str, str], bank_a: BankA
+) -> None:
+    response = client.get(
+        SUMMARY, params={"as_of": AS_OF, "currency": "GEL"}, headers=alice
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json() == {
+        "as_of": AS_OF,
+        "currency": "GEL",
+        "known_total": "2720.00",
+        "available_known_total": "2720.00",
+        "coverage": "complete",
+        "unvalued": [],
+        "quotes_used": [],
     }

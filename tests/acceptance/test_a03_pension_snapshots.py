@@ -1,8 +1,4 @@
-"""A03 (spec §8): pension savings in snapshot mode.
-
-Covers the quantities, their sources and the income that is never created. The
-summary's coverage comes with step 2.10.
-"""
+"""A03 (spec §8): pension savings in snapshot mode."""
 
 from dataclasses import dataclass
 from decimal import Decimal
@@ -20,6 +16,7 @@ ASSETS = "/api/v1/assets"
 OPERATIONS = "/api/v1/operations"
 POSITIONS = "/api/v1/positions"
 SNAPSHOTS = "/api/v1/balance-snapshots"
+SUMMARY = "/api/v1/portfolio/summary"
 
 type Json = dict[str, Any]
 
@@ -169,3 +166,40 @@ def test_the_difference_between_the_statements_creates_no_income(
 
     assert listed.status_code == 200
     assert listed.json() == {"items": [], "next_cursor": None}
+
+
+def summary(client: TestClient, alice: dict[str, str], as_of: str) -> Json:
+    response = client.get(
+        SUMMARY, params={"as_of": as_of, "currency": "RUB"}, headers=alice
+    )
+    assert response.status_code == 200, response.text
+    found: Json = response.json()
+    return found
+
+
+def test_before_the_first_statement_the_summary_coverage_is_partial(
+    client: TestClient, alice: dict[str, str], pension: Pension
+) -> None:
+    found = summary(client, alice, "2026-02-28")
+
+    assert found["coverage"] == "partial"
+    assert found["known_total"] == "0.00"
+    assert found["unvalued"] == [
+        {
+            "account_id": pension.account_id,
+            "operation_id": None,
+            "asset_id": pension.rub,
+            "reason": "unknown_quantity",
+        }
+    ]
+
+
+def test_once_a_statement_is_in_the_pension_is_valued_but_none_of_it_is_available(
+    client: TestClient, alice: dict[str, str], pension: Pension
+) -> None:
+    found = summary(client, alice, "2026-06-30")
+
+    assert found["coverage"] == "complete"
+    assert found["unvalued"] == []
+    assert found["known_total"] == "75000.00"
+    assert found["available_known_total"] == "0.00"

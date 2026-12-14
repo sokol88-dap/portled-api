@@ -95,7 +95,7 @@ mypy runs with `strict = true` on `src`, the check the [spec](../portfolio-ledge
 
 ### Data, numbers and side effects
 
-- Money, quantities, prices and rates are `Decimal`, computed in `common.decimals.LEDGER_CONTEXT`. `float` is never used ([architecture.md](architecture.md#coding-conventions)).
+- Money, quantities, prices and rates are `Decimal`, computed in `common.decimals.LEDGER_CONTEXT`. A valuation keeps its values exact, as `fractions.Fraction`, until its total is rounded to a `Decimal` for the response ([accounting.md](accounting.md#valuation-and-report-currency)). `float` is never used ([architecture.md](architecture.md#coding-conventions)).
 - Prefer immutable values: `@dataclass(frozen=True, slots=True)`, tuples and `frozenset`.
 - Keep I/O at the edges. Core functions take values and return values. They never read the clock, the environment, files or the database. Pass in a `Clock` instead.
 - Dates are calendar dates. Timestamps are UTC-aware `datetime` objects. Never create a naive `datetime`.

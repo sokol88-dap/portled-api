@@ -86,6 +86,15 @@ class Account:
 
 
 @dataclass(frozen=True, slots=True)
+class Currency:
+    """An ISO 4217 currency. ``minor_units`` is None where the list says N.A., as
+    for gold."""
+
+    code: str
+    minor_units: int | None
+
+
+@dataclass(frozen=True, slots=True)
 class SettingsChanges:
     """``None`` keeps a setting as it is."""
 
@@ -295,6 +304,17 @@ async def known_currencies(session: AsyncSession, codes: Collection[str]) -> set
             )
         )
     )
+
+
+async def find_currency(session: AsyncSession, code: str) -> Currency | None:
+    row = (
+        await session.execute(
+            select(ref_currencies.c.code, ref_currencies.c.minor_units).where(
+                ref_currencies.c.code == code
+            )
+        )
+    ).one_or_none()
+    return None if row is None else Currency(row.code, row.minor_units)
 
 
 def _codes(codes: Collection[str]) -> BindParameter[Sequence[str]]:

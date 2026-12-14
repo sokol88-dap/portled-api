@@ -114,7 +114,7 @@ The full standard, with its reasons, is in `docs/engineering-practices.md`. In s
   - The `dev` group's `portfolio-ledger[asyncpg,psycopg]` has no pin. It is this project with both driver extras, not a dependency, and each driver's extra pins it.
 - **Pure core.** Code in `common/` and in `core/` packages imports only the stdlib, `common` and other `core` packages. `imports/core` may also use pydantic. `tests/unit/test_architecture.py` enforces this ([architecture.md](docs/architecture.md#layering-and-the-purity-rule)).
 - **Numbers.**
-  - Money, quantities, prices and rates are `Decimal`, computed in `common.decimals.LEDGER_CONTEXT`.
+  - Money, quantities, prices and rates are `Decimal`, computed in `common.decimals.LEDGER_CONTEXT`. A valuation keeps its values exact, as `fractions.Fraction`, until its total is rounded to a `Decimal` for the response: an inverse FX rate divides, and no decimal precision holds every quotient ([accounting.md](docs/accounting.md#valuation-and-report-currency)).
   - The database type is `NUMERIC(38,18)`, except for a rate, which is `NUMERIC(12,8)` with its `rate_unit` ([data-model.md](docs/data-model.md#conventions)).
   - The API uses decimal strings: `DecimalStr`, and `RateStr` for a rate. One that needs more digits than its column holds gets `422 scale_exceeded`.
   - A total the API derives for a response, such as a balance or a shortfall, is `TotalStr`: written out in full, never refused, and never taken from a request.

@@ -24,7 +24,7 @@ The full standard, with its reasons, is in `docs/engineering-practices.md`. This
   - `Protocol` only where implementations really vary
 
   Avoid `Any`. Use `cast` and `# type: ignore[code]` only with a comment that gives the reason.
-- **Numbers** are `Decimal`, computed in `common.decimals.LEDGER_CONTEXT`. Never use `float` or `float(...)`.
+- **Numbers** are `Decimal`, computed in `common.decimals.LEDGER_CONTEXT`. A valuation keeps its values as exact `Fraction`s until its total is rounded. Never use `float` or `float(...)`.
 - **Database.**
   - Database code is async: repositories, services and routes are `async def` ([ADR-0018](../../../docs/decisions/0018-async-sqlalchemy-with-asyncpg.md)). Run blocking work, such as a call over the network, with `run_in_threadpool` or `asyncio.to_thread`.
   - Get sessions only from `async with owner_transaction(owner_id)` or `async with system_transaction()`.

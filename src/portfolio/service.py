@@ -1,6 +1,6 @@
 """Portfolio use cases, each in the caller's owner transaction."""
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
@@ -12,6 +12,14 @@ from uuid import UUID
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.catalog import repository as catalog
+from src.common.errors import (
+    NOT_POSITIVE,
+    SAME_CURRENCY,
+    UNKNOWN_CURRENCY,
+    InvalidField,
+    InvalidFields,
+    NotFound,
+)
 from src.common.ids import OwnerId
 from src.db.uow import UnitOfWork
 from src.ledger import repository as ledger
@@ -42,13 +50,25 @@ from src.ledger.repository import (
     TransitHolding,
     TransitTransfer,
 )
-from src.portfolio import schemas
+from src.portfolio import repository, schemas
 from src.portfolio.core.availability import (
     Availability,
     DerivedRestrictions,
     availability_breakdown,
     derived_restriction,
     observed_availability,
+)
+from src.portfolio.core.grouping import Group, Location, group_key, group_valuations
+from src.portfolio.core.valuation import (
+    Holding,
+    Quote,
+    Totals,
+    UnvaluedReason,
+    holds_nothing,
+    index_market,
+    quotes_used,
+    total_valuations,
+    value_holding,
 )
 
 # The places after every lot ID: units outside every lot follow the holder's lots.
@@ -80,6 +100,43 @@ class Position:
 
 
 @dataclass(frozen=True, slots=True)
+class HoldingRecords:
+    """What positions are derived from: each account and asset's legs and
+    snapshots, every holding known, the units in transit, and the accounts they
+    are at or were sent from."""
+
+    legs: Mapping[tuple[UUID, UUID], list[AccountMovement]]
+    snapshots: Mapping[tuple[UUID, UUID], list[StoredSnapshot]]
+    holdings: Collection[tuple[UUID, UUID]]
+    in_transit: Sequence[TransitHolding]
+    accounts: Mapping[UUID, catalog.Account]
+
+
+@dataclass(frozen=True, slots=True)
+class UnvaluedHolding:
+    """``account_id`` is None for units in transit, which ``operation_id`` names by
+    their transfer."""
+
+    account_id: UUID | None
+    operation_id: UUID | None
+    asset_id: UUID
+    reason: UnvaluedReason
+
+
+@dataclass(frozen=True, slots=True)
+class Summary:
+    """Unrounded: totals are rounded to the currency's minor units only as the
+    response is built. ``groups`` is None without ``group_by``."""
+
+    as_of: date
+    currency: catalog.Currency
+    totals: Totals
+    unvalued: list[UnvaluedHolding]
+    quotes_used: list[Quote]
+    groups: list[Group] | None
+
+
+@dataclass(frozen=True, slots=True)
 class LotHolding:
     """``place`` is its place in the list, which the cursor names."""
 
@@ -95,6 +152,195 @@ async def positions(
     uow: UnitOfWork, owner: OwnerId, query: schemas.PositionQuery
 ) -> list[Position]:
     """Each transfer's units still in transit at the end of ``as_of``, and each
+    account and asset known by then, by holder, then asset (``_positions``)."""
+    # The legs and the snapshots take two statements, which must see one state.
+    async with uow.owner_transaction(owner, isolation="REPEATABLE READ") as session:
+        records = await _read_holdings(
+            session, query.as_of, account_id=query.account_id, asset_id=query.asset_id
+        )
+    return _positions(records, query.as_of)
+
+
+async def record_quote(
+    uow: UnitOfWork, owner: OwnerId, request: schemas.QuoteRequest
+) -> Quote:
+    """Refuse every field at once: a currency priced in itself, which no
+    valuation reads, an unknown currency, and a price that isn't above zero. An
+    asset of another owner is ``NotFound``, as a missing one is."""
+    async with uow.owner_transaction(owner) as session:
+        asset = await catalog.find_asset(session, request.asset_id)
+        if asset is None:
+            raise NotFound()
+        refused: list[tuple[str, str]] = []
+        if asset.fiat_code == request.quote_currency:
+            refused.append(("quote_currency", SAME_CURRENCY))
+        elif await catalog.find_currency(session, request.quote_currency) is None:
+            refused.append(("quote_currency", UNKNOWN_CURRENCY))
+        if request.price <= 0:
+            refused.append(("price", NOT_POSITIVE))
+        if refused:
+            raise InvalidFields(*refused)
+        return await repository.insert_quote(
+            session,
+            owner,
+            repository.NewQuote(
+                request.asset_id,
+                request.quote_currency,
+                request.quoted_on,
+                request.price,
+                request.source,
+            ),
+        )
+
+
+async def list_quotes(
+    uow: UnitOfWork, owner: OwnerId, filters: schemas.QuoteFilters
+) -> list[Quote]:
+    async with uow.owner_transaction(owner) as session:
+        return await repository.list_quotes(
+            session,
+            asset_id=filters.asset_id,
+            quote_currency=filters.quote_currency,
+            from_date=filters.from_date,
+            to_date=filters.to_date,
+        )
+
+
+async def summary(
+    uow: UnitOfWork, owner: OwnerId, query: schemas.SummaryQuery
+) -> Summary:
+    """Every position at the end of ``as_of`` valued in the report currency: the
+    one asked for, or else the saved display currency.
+
+    The positions, the quotes and the catalog are read in one ``REPEATABLE READ``
+    transaction, so they see one committed state.
+    """
+    async with uow.owner_transaction(owner, isolation="REPEATABLE READ") as session:
+        currency = await _report_currency(session, owner, query.currency)
+        records = await _read_holdings(
+            session, query.as_of, account_id=None, asset_id=None
+        )
+        fiat = await catalog.list_assets(session, "fiat", None, None)
+        quotes = await repository.latest_quotes(session, query.as_of)
+        countries: dict[UUID, str] = {}
+        if query.group_by == "country":
+            countries = {
+                institution.id: institution.country
+                for institution in await catalog.list_institutions(session, None, None)
+            }
+    held = _positions(records, query.as_of)
+    market = index_market(
+        currency.code,
+        query.as_of,
+        {asset.id: asset.fiat_code for asset in fiat if asset.fiat_code is not None},
+        quotes,
+    )
+    holdings = [_as_holding(position) for position in held]
+    valuations = [value_holding(holding, market) for holding in holdings]
+    groups = None
+    if query.group_by is not None:
+        # A holding of nothing adds nothing to any group, and has no currency.
+        groups = group_valuations(
+            (
+                group_key(
+                    query.group_by,
+                    _location(position, records.accounts, countries),
+                    valuation,
+                ),
+                valuation,
+            )
+            for position, holding, valuation in zip(
+                held, holdings, valuations, strict=True
+            )
+            if not holds_nothing(holding)
+        )
+    return Summary(
+        query.as_of,
+        currency,
+        total_valuations(valuations),
+        [
+            _unvalued(position, valuation.reason)
+            for position, valuation in zip(held, valuations, strict=True)
+            if valuation.reason is not None
+        ],
+        quotes_used(valuations),
+        groups,
+    )
+
+
+async def _report_currency(
+    session: AsyncSession, owner: OwnerId, requested: str | None
+) -> catalog.Currency:
+    """The currency asked for, or the saved display currency, which is always known."""
+    if requested is None:
+        requested = (await catalog.find_owner_settings(session, owner)).display_currency
+    currency = await catalog.find_currency(session, requested)
+    if currency is None:
+        raise InvalidField("currency", UNKNOWN_CURRENCY)
+    return currency
+
+
+def _as_holding(position: Position) -> Holding:
+    available = (
+        None if position.availability is None else position.availability.available
+    )
+    return Holding(position.asset_id, position.quantity, available)
+
+
+def _location(
+    position: Position,
+    accounts: Mapping[UUID, catalog.Account],
+    countries: Mapping[UUID, str],
+) -> Location | None:
+    """Units in transit are at no account."""
+    if not isinstance(position.holder, AccountHolder):
+        return None
+    account = accounts[position.holder.account_id]
+    institution = account.institution_id
+    return Location(
+        account.kind,
+        institution,
+        account.custody_country,
+        None if institution is None else countries.get(institution),
+    )
+
+
+def _unvalued(position: Position, reason: UnvaluedReason) -> UnvaluedHolding:
+    holder = position.holder
+    if isinstance(holder, AccountHolder):
+        return UnvaluedHolding(holder.account_id, None, position.asset_id, reason)
+    return UnvaluedHolding(None, holder.operation_id, position.asset_id, reason)
+
+
+async def _read_holdings(
+    session: AsyncSession,
+    as_of: date,
+    *,
+    account_id: UUID | None,
+    asset_id: UUID | None,
+) -> HoldingRecords:
+    """What the positions at the end of ``as_of`` are derived from. A filter left
+    out matches every account or asset."""
+    legs, in_transit = await ledger.holdings_as_of(
+        session, account_id=account_id, asset_id=asset_id, through=as_of
+    )
+    stored = await ledger.snapshots(session, account_id=account_id, asset_id=asset_id)
+    declared = await catalog.snapshot_mode_currencies(
+        session, account_id=account_id, asset_id=asset_id
+    )
+    held_legs = _by_holding(legs)
+    observed = _by_holding(stored)
+    holdings = held_legs.keys() | observed.keys() | declared
+    accounts = await catalog.find_accounts(
+        session,
+        {account for account, _ in holdings}
+        | {holding.holder.from_account_id for holding in in_transit},
+    )
+    return HoldingRecords(held_legs, observed, holdings, in_transit, accounts)
+
+
+def _positions(records: HoldingRecords, as_of: date) -> list[Position]:
+    """Each transfer's units still in transit at the end of ``as_of``, and each
     account and asset known by then, by holder, then asset.
 
     A ledger-mode holding is known from its first leg or snapshot. A
@@ -105,52 +351,32 @@ async def positions(
     whose units a snapshot-mode sender's observation counts isn't listed
     (``_counted_by_sender``).
     """
-    # The legs and the snapshots take two statements, which must see one state.
-    async with uow.owner_transaction(owner, isolation="REPEATABLE READ") as session:
-        legs, in_transit = await ledger.holdings_as_of(
-            session,
-            account_id=query.account_id,
-            asset_id=query.asset_id,
-            through=query.as_of,
-        )
-        stored = await ledger.snapshots(
-            session, account_id=query.account_id, asset_id=query.asset_id
-        )
-        declared = await catalog.snapshot_mode_currencies(
-            session, account_id=query.account_id, asset_id=query.asset_id
-        )
-        held_legs = _by_holding(legs)
-        observed = _by_holding(stored)
-        holdings = held_legs.keys() | observed.keys() | declared
-        accounts = await catalog.find_accounts(
-            session,
-            {account_id for account_id, _ in holdings}
-            | {holding.holder.from_account_id for holding in in_transit},
-        )
     held: list[Position] = []
-    for account_id, asset_id in holdings:
-        account = accounts[account_id]
-        snapshots = observed.get((account_id, asset_id), [])
+    for account_id, asset_id in records.holdings:
+        account = records.accounts[account_id]
+        snapshots = records.snapshots.get((account_id, asset_id), [])
         if account.tracking_mode == "snapshot":
-            position = _observed(account, asset_id, snapshots, query.as_of)
+            position = _observed(account, asset_id, snapshots, as_of)
         else:
             position = _at_account(
                 account,
                 asset_id,
-                held_legs.get((account_id, asset_id), []),
+                records.legs.get((account_id, asset_id), []),
                 snapshots,
-                query.as_of,
+                as_of,
             )
         if position is not None:
             held.append(position)
     held.extend(
         _in_transit(holding)
-        for holding in in_transit
+        for holding in records.in_transit
         if not _counted_by_sender(
             holding,
-            accounts[holding.holder.from_account_id],
-            observed.get((holding.holder.from_account_id, holding.asset_id), []),
-            query.as_of,
+            records.accounts[holding.holder.from_account_id],
+            records.snapshots.get(
+                (holding.holder.from_account_id, holding.asset_id), []
+            ),
+            as_of,
         )
     )
     return sorted(held, key=_position_place)

@@ -6,6 +6,7 @@ from sqlalchemy import (
     Column,
     Date,
     Numeric,
+    SmallInteger,
     String,
     Table,
     Text,
@@ -22,6 +23,7 @@ ref_currencies = Table(
     Base.metadata,
     Column("code", String(3), primary_key=True),
     Column("name", Text, nullable=False),
+    Column("minor_units", SmallInteger),
 )
 
 owner_settings = Table(

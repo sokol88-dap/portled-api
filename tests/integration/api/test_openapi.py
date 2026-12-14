@@ -40,6 +40,9 @@ ERROR_STATUSES = {
     "GET /api/v1/balance-snapshots": AUTHENTICATED,
     "GET /api/v1/positions": AUTHENTICATED,
     "GET /api/v1/lots": AUTHENTICATED,
+    "GET /api/v1/portfolio/summary": AUTHENTICATED,
+    "GET /api/v1/quotes": AUTHENTICATED,
+    "POST /api/v1/quotes": ABOUT_A_RECORD,
 }
 OPERATION_TYPES = {
     "cash_in",
