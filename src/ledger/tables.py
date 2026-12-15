@@ -79,6 +79,7 @@ operation_links = Table(
     Column("owner_id", Uuid, nullable=False),
     Column("id", Uuid, primary_key=True),
     Column("operation_id", Uuid, nullable=False),
+    Column("revision_id", Uuid, nullable=False),
     Column("related_operation_id", Uuid, nullable=False),
     Column("component_id", Uuid),
     Column("relation", Text, nullable=False),

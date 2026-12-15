@@ -6,6 +6,7 @@ from uuid import UUID
 import pytest
 
 from src.catalog.core.accounts import (
+    closing_day_refusal,
     has_deposit_terms,
     may_record_institution,
     opening_day_refusal,
@@ -13,7 +14,9 @@ from src.catalog.core.accounts import (
 )
 from src.common.errors import (
     CLOSED_BEFORE_OPENED,
+    LEGS_AFTER_CLOSING,
     LEGS_BEFORE_OPENING,
+    SNAPSHOTS_AFTER_CLOSING,
     SNAPSHOTS_BEFORE_OPENING,
 )
 from src.common.ids import new_id
@@ -117,3 +120,33 @@ def test_an_account_opens_by_its_first_leg_snapshot_and_its_closing_day(
         opening_day_refusal(opened_on, closed_on, first_leg_on, first_snapshot_on)
         == refusal
     )
+
+
+@pytest.mark.parametrize(
+    ("closed_on", "last_leg_on", "last_snapshot_on", "refusal"),
+    [
+        (OCT_5, None, None, None),
+        (OCT_5, OCT_5, None, None),
+        (OCT_4, OCT_5, None, LEGS_AFTER_CLOSING),
+        (OCT_5, None, OCT_5, None),
+        (OCT_4, None, OCT_5, SNAPSHOTS_AFTER_CLOSING),
+        (OCT_2, OCT_5, OCT_4, LEGS_AFTER_CLOSING),
+    ],
+    ids=[
+        "no-history",
+        "on-the-last-leg",
+        "before-a-leg",
+        "on-the-last-snapshot",
+        "before-a-snapshot",
+        "before-both",
+    ],
+)
+def test_an_account_closes_no_earlier_than_its_last_leg_and_snapshot(
+    closed_on: date,
+    last_leg_on: date | None,
+    last_snapshot_on: date | None,
+    refusal: str | None,
+) -> None:
+    """Nothing the account holds may fall after the day it closed
+    (docs/accounting.md#closing-day)."""
+    assert closing_day_refusal(closed_on, last_leg_on, last_snapshot_on) == refusal

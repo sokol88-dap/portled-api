@@ -1,10 +1,13 @@
 """A12 (spec §8): isolation through the API and the worker.
 
-Covers the catalog. The ledger (step 2.11), files (3.1) and imports (3.7, 3.9)
-are not covered yet.
+Covers the catalog and the ledger. Files (step 3.1) and imports (3.7, 3.9) are not
+covered yet.
 """
 
-from typing import TYPE_CHECKING
+from collections.abc import Callable
+from dataclasses import dataclass
+from decimal import Decimal
+from typing import TYPE_CHECKING, Any
 
 import httpx2
 import pytest
@@ -18,6 +21,13 @@ if TYPE_CHECKING:
 INSTITUTIONS = "/api/v1/institutions"
 ACCOUNTS = "/api/v1/accounts"
 ASSETS = "/api/v1/assets"
+OPERATIONS = "/api/v1/operations"
+SNAPSHOTS = "/api/v1/balance-snapshots"
+POSITIONS = "/api/v1/positions"
+LOTS = "/api/v1/lots"
+QUOTES = "/api/v1/quotes"
+SUMMARY = "/api/v1/portfolio/summary"
+AS_OF = "2026-10-31"
 BANK_A = {"name": "Bank A", "type": "bank", "country": "GE"}
 DEPOSIT = {"kind": "term_deposit", "label": "Deposit", "tracking_mode": "ledger"}
 PENSION = {"kind": "pension", "label": "Pension", "tracking_mode": "snapshot"}
@@ -252,3 +262,372 @@ def test_boris_cannot_add_a_record_to_alices_catalog_by_naming_her(
     assert refused_owner_override(response)
     assert client.get(path, headers=alice).json() == []
     assert client.get(path, headers=boris).json() == []
+
+
+type Json = dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class Ledger:
+    """One owner's current account in lari, funded from an opening, and the shares
+    it bought: one lot."""
+
+    headers: dict[str, str]
+    current: str
+    gel: str
+    share: str
+    opening: str
+    buy: str
+    lot: str
+
+
+def open_ledger(client: TestClient, headers: dict[str, str]) -> Ledger:
+    def post(path: str, body: Json) -> Json:
+        posted: Json = created(client.post(path, json=body, headers=headers))
+        return posted
+
+    bank = post(INSTITUTIONS, BANK_A)
+    current = post(
+        ACCOUNTS,
+        {
+            "kind": "bank",
+            "label": "Current",
+            "tracking_mode": "ledger",
+            "institution_id": bank["id"],
+            "currencies": ["GEL"],
+        },
+    )["id"]
+    gel = client.get(ASSETS, params={"identifier": "GEL"}, headers=headers).json()
+    share = post(ASSETS, SHARE)["id"]
+    opening = post(
+        SNAPSHOTS,
+        {
+            "account_id": current,
+            "asset_id": gel[0]["id"],
+            "observed_on": "2026-09-30",
+            "quantity": "1000",
+            "purpose": "opening",
+            "source": "Bank A statement for September",
+        },
+    )["id"]
+    buy = post(
+        OPERATIONS,
+        {
+            "type": "buy",
+            "custody_account_id": current,
+            "asset_id": share,
+            "units": "10",
+            "cash_account_id": current,
+            "trade_amount": "400",
+            "trade_currency": "GEL",
+            "trade_on": "2026-10-01",
+        },
+    )
+    [lot] = [lot["lot_id"] for leg in buy["movements"] for lot in leg["lots"]]
+    return Ledger(headers, current, gel[0]["id"], share, opening, buy["id"], lot)
+
+
+@pytest.fixture
+def alices_ledger(client: TestClient, alice: dict[str, str]) -> Ledger:
+    return open_ledger(client, alice)
+
+
+@pytest.fixture
+def boriss_ledger(client: TestClient, boris: dict[str, str]) -> Ledger:
+    return open_ledger(client, boris)
+
+
+def holdings(client: TestClient, ledger: Ledger) -> dict[tuple[str, str], Decimal]:
+    """Each account and asset's quantity at the end of 31 October."""
+    response = client.get(POSITIONS, params={"as_of": AS_OF}, headers=ledger.headers)
+    assert response.status_code == 200, response.text
+    return {
+        (position["holder"]["account_id"], position["asset_id"]): Decimal(
+            position["quantity"]
+        )
+        for position in response.json()["positions"]
+    }
+
+
+def operation_ids(client: TestClient, ledger: Ledger) -> list[str]:
+    listed = client.get(OPERATIONS, headers=ledger.headers).json()
+    return [operation["id"] for operation in listed["items"]]
+
+
+def deposit(ledger: Ledger) -> Json:
+    return {
+        "type": "cash_in",
+        "account_id": ledger.current,
+        "asset_id": ledger.gel,
+        "quantity": "50",
+        "booked_on": "2026-10-02",
+    }
+
+
+def test_the_same_command_key_from_alice_and_boris_posts_two_operations(
+    client: TestClient, alices_ledger: Ledger, boriss_ledger: Ledger
+) -> None:
+    replies = [
+        client.post(
+            OPERATIONS,
+            json=deposit(ledger),
+            headers={**ledger.headers, "Idempotency-Key": "deposit-1"},
+        )
+        for ledger in (alices_ledger, boriss_ledger)
+    ]
+
+    alices, boriss = (created(reply)["id"] for reply in replies)
+    assert [reply.headers.get("Idempotent-Replayed") for reply in replies] == [
+        None,
+        None,
+    ]
+    assert alices != boriss
+    assert operation_ids(client, alices_ledger)[-1] == alices
+    assert operation_ids(client, boriss_ledger)[-1] == boriss
+
+
+def test_boris_gets_for_alices_operation_the_404_of_one_that_does_not_exist(
+    client: TestClient, alices_ledger: Ledger, boriss_ledger: Ledger
+) -> None:
+    correction = {"expected_revision": 1, "reason": "Mine now", "void": True}
+
+    for operation_id in (alices_ledger.buy, str(new_id())):
+        found = client.get(
+            f"{OPERATIONS}/{operation_id}", headers=boriss_ledger.headers
+        )
+        corrected = client.post(
+            f"{OPERATIONS}/{operation_id}/corrections",
+            json=correction,
+            headers=boriss_ledger.headers,
+        )
+
+        assert (found.status_code, corrected.status_code) == (404, 404)
+        assert found.json() == corrected.json()
+    alices_buy = client.get(
+        f"{OPERATIONS}/{alices_ledger.buy}", headers=alices_ledger.headers
+    ).json()
+    assert alices_buy["status"] == "active"
+
+
+def test_each_ledger_query_holds_only_its_callers_records(
+    client: TestClient, alices_ledger: Ledger, boriss_ledger: Ledger
+) -> None:
+    def query(ledger: Ledger, path: str, **params: str) -> Any:
+        response = client.get(path, params=params, headers=ledger.headers)
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    def everything(ledger: Ledger) -> tuple[Any, ...]:
+        return (
+            [operation["id"] for operation in query(ledger, OPERATIONS)["items"]],
+            [snapshot["id"] for snapshot in query(ledger, SNAPSHOTS)],
+            {
+                position["holder"]["account_id"]
+                for position in query(ledger, POSITIONS, as_of=AS_OF)["positions"]
+            },
+            [
+                item["lot"]["id"]
+                for item in query(ledger, LOTS, as_of=AS_OF, asset_id=ledger.share)[
+                    "items"
+                ]
+            ],
+            query(ledger, SUMMARY, as_of=AS_OF, currency="GEL")["known_total"],
+        )
+
+    def through_alices_ids(ledger: Ledger) -> tuple[Any, ...]:
+        return (
+            query(ledger, OPERATIONS, account_id=alices_ledger.current)["items"],
+            query(ledger, OPERATIONS, lot_id=alices_ledger.lot)["items"],
+            query(ledger, SNAPSHOTS, account_id=alices_ledger.current),
+            query(ledger, POSITIONS, as_of=AS_OF, account_id=alices_ledger.current)[
+                "positions"
+            ],
+            query(ledger, LOTS, as_of=AS_OF, asset_id=alices_ledger.share)["items"],
+            query(ledger, QUOTES, asset_id=alices_ledger.share),
+        )
+
+    assert everything(alices_ledger) == (
+        [alices_ledger.buy],
+        [alices_ledger.opening],
+        {alices_ledger.current},
+        [alices_ledger.lot],
+        "600.00",
+    )
+    assert everything(boriss_ledger) == (
+        [boriss_ledger.buy],
+        [boriss_ledger.opening],
+        {boriss_ledger.current},
+        [boriss_ledger.lot],
+        "600.00",
+    )
+    assert through_alices_ids(boriss_ledger) == ([], [], [], [], [], [])
+
+
+# Boris's commands that name one of Alice's records, each where it can stand.
+ALICES_REFERENCES: dict[str, tuple[str, Callable[[Ledger, Ledger], Json]]] = {
+    "transfer-from-her-account": (
+        OPERATIONS,
+        lambda alices, boriss: {
+            "type": "transfer",
+            "from_account_id": alices.current,
+            "to_account_id": boriss.current,
+            "asset_id": boriss.gel,
+            "quantity": "100",
+            "sent_on": "2026-10-02",
+            "received_on": "2026-10-02",
+        },
+    ),
+    "transfer-to-her-account": (
+        OPERATIONS,
+        lambda alices, boriss: {
+            "type": "transfer",
+            "from_account_id": boriss.current,
+            "to_account_id": alices.current,
+            "asset_id": boriss.gel,
+            "quantity": "100",
+            "sent_on": "2026-10-02",
+            "received_on": "2026-10-02",
+        },
+    ),
+    "her-asset": (
+        OPERATIONS,
+        lambda alices, boriss: {**deposit(boriss), "asset_id": alices.gel},
+    ),
+    "her-lot": (
+        OPERATIONS,
+        lambda alices, boriss: {
+            "type": "sell",
+            "custody_account_id": boriss.current,
+            "asset_id": boriss.share,
+            "units": "4",
+            "cash_account_id": boriss.current,
+            "proceeds": "200",
+            "currency": "GEL",
+            "trade_on": "2026-10-02",
+            "lots": [{"lot_id": alices.lot, "quantity": "4"}],
+        },
+    ),
+    "her-asset-as-related": (
+        OPERATIONS,
+        lambda alices, boriss: {
+            "type": "dividend",
+            "account_id": boriss.current,
+            "asset_id": boriss.gel,
+            "net_amount": "5",
+            "booked_on": "2026-10-02",
+            "related_asset_id": alices.share,
+        },
+    ),
+    "her-operation-as-related": (
+        OPERATIONS,
+        lambda alices, boriss: {
+            "type": "fee",
+            "account_id": boriss.current,
+            "asset_id": boriss.gel,
+            "amount": "1",
+            "booked_on": "2026-10-02",
+            "related_operation_id": alices.buy,
+        },
+    ),
+    "snapshot-of-her-account": (
+        SNAPSHOTS,
+        lambda alices, boriss: {
+            "account_id": alices.current,
+            "asset_id": boriss.gel,
+            "observed_on": "2026-10-31",
+            "quantity": "0",
+            "purpose": "statement",
+            "source": "Bank A statement for October",
+        },
+    ),
+    "correction-of-her-snapshot": (
+        SNAPSHOTS,
+        lambda alices, boriss: {
+            "account_id": boriss.current,
+            "asset_id": boriss.gel,
+            "observed_on": "2026-09-30",
+            "quantity": "0",
+            "purpose": "opening",
+            "source": "Bank A statement for September",
+            "supersedes_id": alices.opening,
+            "reason": "Mine now",
+        },
+    ),
+    "quote-of-her-share": (
+        QUOTES,
+        lambda alices, boriss: {
+            "asset_id": alices.share,
+            "quote_currency": "GEL",
+            "quoted_on": "2026-10-31",
+            "price": "50",
+            "source": "Exchange close",
+        },
+    ),
+}
+
+
+@pytest.mark.parametrize("reference", ALICES_REFERENCES)
+def test_a_command_of_boris_naming_alices_record_gets_404_and_changes_neither_ledger(
+    client: TestClient,
+    alices_ledger: Ledger,
+    boriss_ledger: Ledger,
+    reference: str,
+) -> None:
+    path, body = ALICES_REFERENCES[reference]
+    before = {
+        ledger.current: (holdings(client, ledger), operation_ids(client, ledger))
+        for ledger in (alices_ledger, boriss_ledger)
+    }
+
+    response = client.post(
+        path, json=body(alices_ledger, boriss_ledger), headers=boriss_ledger.headers
+    )
+
+    assert response.status_code == 404, response.text
+    assert response.json()["error"]["reason"] == "not_found"
+    assert {
+        ledger.current: (holdings(client, ledger), operation_ids(client, ledger))
+        for ledger in (alices_ledger, boriss_ledger)
+    } == before
+
+
+@pytest.mark.parametrize(
+    ("path", "params"),
+    [
+        (OPERATIONS, {}),
+        (POSITIONS, {"as_of": AS_OF}),
+        (LOTS, {"as_of": AS_OF}),
+        (SUMMARY, {"as_of": AS_OF}),
+    ],
+    ids=["operations", "positions", "lots", "summary"],
+)
+def test_boris_cannot_query_alices_ledger_by_naming_her(
+    client: TestClient,
+    alices_ledger: Ledger,
+    boriss_ledger: Ledger,
+    alice_id: str,
+    path: str,
+    params: dict[str, str],
+) -> None:
+    query = {**params, "owner_id": alice_id}
+    if path == LOTS:
+        query["asset_id"] = alices_ledger.share
+
+    response = client.get(path, params=query, headers=boriss_ledger.headers)
+
+    assert refused_owner_override(response)
+
+
+def test_boris_cannot_post_to_alices_ledger_by_naming_her(
+    client: TestClient,
+    alices_ledger: Ledger,
+    boriss_ledger: Ledger,
+    alice_id: str,
+) -> None:
+    body = {**deposit(boriss_ledger), "owner_id": alice_id}
+
+    response = client.post(OPERATIONS, json=body, headers=boriss_ledger.headers)
+
+    assert refused_owner_override(response)
+    assert operation_ids(client, alices_ledger) == [alices_ledger.buy]
+    assert operation_ids(client, boriss_ledger) == [boriss_ledger.buy]

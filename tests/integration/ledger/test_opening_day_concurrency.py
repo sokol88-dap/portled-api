@@ -1,4 +1,5 @@
-"""A posting and a change of its account's opening day, interleaved exactly.
+"""A posting and a change of its account's opening or closing day, interleaved
+exactly.
 
 One transaction pauses while it holds the account, until the other waits for it.
 The tests' day is 1 December 2026.
@@ -20,7 +21,13 @@ from sqlalchemy.util import await_
 from src.catalog import schemas as catalog_schemas
 from src.catalog import service as catalog
 from src.catalog.repository import Account
-from src.common.errors import ACCOUNT_NOT_OPENED, LEGS_BEFORE_OPENING, InvalidFields
+from src.common.errors import (
+    ACCOUNT_CLOSED,
+    ACCOUNT_NOT_OPENED,
+    LEGS_AFTER_CLOSING,
+    LEGS_BEFORE_OPENING,
+    InvalidFields,
+)
 from src.common.ids import OwnerId
 from src.db.uow import UnitOfWork
 from src.ledger import schemas
@@ -34,6 +41,9 @@ TODAY = date(2026, 12, 1)
 BOOKED_ON = date(2026, 10, 5)
 LATER_OPENING = catalog_schemas.AccountChanges.model_validate(
     {"opened_on": "2026-10-10"}
+)
+EARLIER_CLOSING = catalog_schemas.AccountChanges.model_validate(
+    {"closed_on": "2026-10-04"}
 )
 WAITING_FOR_A_LOCK = text(
     "SELECT count(*) FROM pg_stat_activity"
@@ -178,3 +188,57 @@ async def test_an_opening_day_move_that_waits_for_a_posting_sees_its_leg(
     legs = schemas.Operation.model_validate(posted.body).movements
     assert [leg.effective_on for leg in legs] == [BOOKED_ON]
     assert refusal.value.fields == (("opened_on", LEGS_BEFORE_OPENING),)
+
+
+async def test_a_posting_that_waits_for_its_account_to_close_is_checked_against_it(
+    api_engine: AsyncEngine, api_uow: UnitOfWork, make_user: MakeUser
+) -> None:
+    """The account closes before the leg's day while the posting waits to read it."""
+    owner = await make_user("alice")
+    wallet, coin = await open_wallet(api_uow, owner)
+    postings: list[asyncio.Task[Reply]] = []
+
+    async def post_while_the_account_closes() -> None:
+        postings.append(
+            asyncio.create_task(
+                ledger.create_operation(api_uow, owner, cash_in(wallet, coin))
+            )
+        )
+        await until_a_transaction_waits_for_a_lock(api_engine)
+
+    with after_the_first(
+        api_engine, locking_the_account, post_while_the_account_closes
+    ):
+        closed = await catalog.change_account(
+            api_uow, owner, wallet, EARLIER_CLOSING, TODAY
+        )
+
+    with pytest.raises(InvalidFields) as refusal:
+        await postings[0]
+    assert closed.closed_on == date(2026, 10, 4)
+    assert refusal.value.fields == (("booked_on", ACCOUNT_CLOSED),)
+
+
+async def test_a_closing_that_waits_for_a_posting_sees_its_leg(
+    api_engine: AsyncEngine, api_uow: UnitOfWork, make_user: MakeUser
+) -> None:
+    owner = await make_user("alice")
+    wallet, coin = await open_wallet(api_uow, owner)
+    closings: list[asyncio.Task[Account]] = []
+
+    async def close_the_account_while_posting() -> None:
+        closings.append(
+            asyncio.create_task(
+                catalog.change_account(api_uow, owner, wallet, EARLIER_CLOSING, TODAY)
+            )
+        )
+        await until_a_transaction_waits_for_a_lock(api_engine)
+
+    with after_the_first(api_engine, writing_the_legs, close_the_account_while_posting):
+        posted = await ledger.create_operation(api_uow, owner, cash_in(wallet, coin))
+
+    with pytest.raises(InvalidFields) as refusal:
+        await closings[0]
+    legs = schemas.Operation.model_validate(posted.body).movements
+    assert [leg.effective_on for leg in legs] == [BOOKED_ON]
+    assert refusal.value.fields == (("closed_on", LEGS_AFTER_CLOSING),)

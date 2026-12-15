@@ -657,53 +657,99 @@ def opened_wallet(client: TestClient, book: Book, opened_on: str) -> str:
     return created_id(client.post(ACCOUNTS, json=body, headers=book.headers))
 
 
-OPENS_LATER: dict[str, tuple[Callable[[Book, str], Json], list[Json]]] = {
-    "cash_in": (
-        lambda book, late: cash_in(book, account_id=late),
-        [{"path": "booked_on", "reason": "account_not_opened"}],
+def closed_wallet(client: TestClient, book: Book, closed_on: str) -> str:
+    body = {"kind": "wallet", "label": "Old wallet", "tracking_mode": "ledger"}
+    wallet = created_id(client.post(ACCOUNTS, json=body, headers=book.headers))
+    closed = client.patch(
+        f"{ACCOUNTS}/{wallet}", json={"closed_on": closed_on}, headers=book.headers
+    )
+    assert closed.status_code == 200, closed.text
+    return wallet
+
+
+# A command with a leg on DAY at the account given, and the field that dates it.
+LEG_AT: dict[str, tuple[Callable[[Book, str], Json], str]] = {
+    "cash_in": (lambda book, account: cash_in(book, account_id=account), "booked_on"),
+    "sender": (
+        lambda book, account: transfer(book, from_account_id=account, fees=[]),
+        "sent_on",
     ),
     "receiver": (
-        lambda book, late: transfer(book, to_account_id=late, fees=[]),
-        [{"path": "received_on", "reason": "account_not_opened"}],
+        lambda book, account: transfer(book, to_account_id=account, fees=[]),
+        "received_on",
     ),
     "fee_account": (
-        lambda book, late: transfer(
+        lambda book, account: transfer(
             book,
             fees=[
                 {
-                    "account_id": late,
+                    "account_id": account,
                     "asset_id": book.coin,
                     "quantity": "0.005",
                     "booked_on": DAY,
                 }
             ],
         ),
-        [{"path": "fees.0.booked_on", "reason": "account_not_opened"}],
+        "fees.0.booked_on",
     ),
     "fx_credit": (
-        lambda book, late: {
+        lambda book, account: {
             **fx_case(book)[0],
-            "credit": {**fx_case(book)[0]["credit"], "account_id": late},
+            "credit": {**fx_case(book)[0]["credit"], "account_id": account},
         },
-        [{"path": "credit.booked_on", "reason": "account_not_opened"}],
+        "credit.booked_on",
     ),
 }
 
 
-@pytest.mark.parametrize("leg", OPENS_LATER)
+@pytest.mark.parametrize("leg", LEG_AT)
 def test_a_leg_dated_before_its_account_opens_is_refused_and_posts_nothing(
     client: TestClient, alice: Book, leg: str
 ) -> None:
     """A leg before the opening day would fall before the implicit zero anchor,
     which no balance counts past (docs/accounting.md#ledger-mode)."""
     late = opened_wallet(client, alice, "2026-11-04")
-    body, fields = OPENS_LATER[leg]
+    body, field = LEG_AT[leg]
 
     response = client.post(OPERATIONS, json=body(alice, late), headers=alice.headers)
 
     assert response.status_code == 422
-    assert response.json()["error"]["fields"] == fields
+    assert response.json()["error"]["fields"] == [
+        {"path": field, "reason": "account_not_opened"}
+    ]
     assert listed(client, alice) == []
+
+
+@pytest.mark.parametrize("leg", LEG_AT)
+def test_a_leg_dated_after_its_account_closes_is_refused_and_posts_nothing(
+    client: TestClient, alice: Book, leg: str
+) -> None:
+    closed = closed_wallet(client, alice, "2026-11-01")
+    body, field = LEG_AT[leg]
+
+    response = client.post(OPERATIONS, json=body(alice, closed), headers=alice.headers)
+
+    assert response.status_code == 422
+    assert response.json()["error"]["fields"] == [
+        {"path": field, "reason": "account_closed"}
+    ]
+    assert listed(client, alice) == []
+
+
+@pytest.mark.parametrize("booked_on", ["2026-10-15", DAY], ids=["before", "the-day"])
+def test_a_leg_up_to_its_accounts_closing_day_is_posted(
+    client: TestClient, alice: Book, booked_on: str
+) -> None:
+    """A closed account's history can still be added (spec §1)."""
+    closed = closed_wallet(client, alice, DAY)
+
+    response = client.post(
+        OPERATIONS,
+        json=cash_in(alice, booked_on, account_id=closed),
+        headers=alice.headers,
+    )
+
+    assert response.status_code == 201, response.text
 
 
 def test_a_leg_on_its_accounts_opening_day_is_posted(

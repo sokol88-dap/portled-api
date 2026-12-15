@@ -9,6 +9,7 @@ from typing import get_args
 import pytest
 
 from src.common.errors import (
+    ACCOUNT_CLOSED,
     ACCOUNT_NOT_OPENED,
     DUPLICATE_LOT,
     FIAT_ASSET,
@@ -48,8 +49,8 @@ from src.ledger.core.posting import (
     PLANS,
     PostingPlan,
     plan_operation,
-    refuse_before_opening,
     refuse_fiat_trade,
+    refuse_outside_open_days,
 )
 
 BROKER_C = new_id()
@@ -624,6 +625,7 @@ def test_a_repeated_lot_does_not_hide_an_excess() -> None:
     )
 
 
+JUNE_2 = date(2024, 6, 2)
 JUNE_4 = date(2024, 6, 4)
 
 
@@ -709,8 +711,8 @@ def test_legs_dated_before_their_account_opens_are_refused_at_their_fields() -> 
     )
 
     with pytest.raises(InvalidFields) as refusal:
-        refuse_before_opening(
-            plan_operation(transfer), {BROKER_C: JUNE_4, BROKER_D: JUNE_11}
+        refuse_outside_open_days(
+            plan_operation(transfer), {BROKER_C: JUNE_4, BROKER_D: JUNE_11}, {}
         )
 
     assert refusal.value.fields == (
@@ -722,7 +724,50 @@ def test_legs_dated_before_their_account_opens_are_refused_at_their_fields() -> 
 def test_legs_from_the_opening_day_on_and_at_unknown_openings_pass() -> None:
     transfer = Transfer(BROKER_C, BROKER_D, SHARE, Decimal(4), JUNE_3, JUNE_5)
 
-    refuse_before_opening(plan_operation(transfer), {BROKER_D: JUNE_5})
+    refuse_outside_open_days(plan_operation(transfer), {BROKER_D: JUNE_5}, {})
+
+
+def test_legs_dated_after_their_account_closes_are_refused_at_their_fields() -> None:
+    """The fee is booked on sent_on too, so sent_on is named once."""
+    transfer = Transfer(
+        BROKER_C,
+        BROKER_D,
+        SHARE,
+        Decimal(4),
+        JUNE_3,
+        JUNE_5,
+        fees=(ItemisedFee(BROKER_C, RUB, Decimal(1)),),
+    )
+
+    with pytest.raises(InvalidFields) as refusal:
+        refuse_outside_open_days(
+            plan_operation(transfer), {}, {BROKER_C: JUNE_2, BROKER_D: JUNE_4}
+        )
+
+    assert refusal.value.fields == (
+        ("sent_on", ACCOUNT_CLOSED),
+        ("received_on", ACCOUNT_CLOSED),
+    )
+
+
+def test_legs_up_to_and_on_the_closing_day_and_at_open_accounts_pass() -> None:
+    transfer = Transfer(BROKER_C, BROKER_D, SHARE, Decimal(4), JUNE_3, JUNE_5)
+
+    refuse_outside_open_days(plan_operation(transfer), {}, {BROKER_D: JUNE_5})
+
+
+def test_a_leg_before_opening_and_one_after_closing_are_refused_together() -> None:
+    transfer = Transfer(BROKER_C, BROKER_D, SHARE, Decimal(4), JUNE_3, JUNE_5)
+
+    with pytest.raises(InvalidFields) as refusal:
+        refuse_outside_open_days(
+            plan_operation(transfer), {BROKER_C: JUNE_4}, {BROKER_D: JUNE_4}
+        )
+
+    assert refusal.value.fields == (
+        ("sent_on", ACCOUNT_NOT_OPENED),
+        ("received_on", ACCOUNT_CLOSED),
+    )
 
 
 def test_a_plan_names_the_accounts_its_legs_are_at() -> None:

@@ -26,24 +26,27 @@ class LockedOperation:
     type: OperationType
 
 
-async def lock_operation(
-    session: AsyncSession, operation_id: UUID
-) -> LockedOperation | None:
-    """Lock the operation a correction replaces until the transaction ends, and read
-    it. None for one the owner doesn't have.
+async def lock_operations(
+    session: AsyncSession, operation_ids: Collection[UUID]
+) -> dict[UUID, LockedOperation]:
+    """Lock the operations until the transaction ends, in ID order, and read each one
+    the owner has: the one a correction replaces, and the one a charge relates to.
 
-    A second correction of it waits here, then reads the revision the first one
-    committed.
+    A second correction of an operation waits here, then reads the revision the
+    first one committed. A charge and its related operation's correction take turns
+    too, so a charge books a component of the current revision, and two charges
+    never book one component.
     """
-    row = (
-        await session.execute(
-            select(operations.c.current_revision, operations.c.type)
-            .where(operations.c.id == operation_id)
-            # SQLAlchemy's name for FOR NO KEY UPDATE.
-            .with_for_update(key_share=True)
-        )
-    ).one_or_none()
-    return None if row is None else LockedOperation(row.current_revision, row.type)
+    if not operation_ids:
+        return {}
+    rows = await session.execute(
+        select(operations.c.id, operations.c.current_revision, operations.c.type)
+        .where(operations.c.id.in_(operation_ids))
+        .order_by(operations.c.id)
+        # SQLAlchemy's name for FOR NO KEY UPDATE.
+        .with_for_update(key_share=True)
+    )
+    return {row.id: LockedOperation(row.current_revision, row.type) for row in rows}
 
 
 async def lock_for_posting(

@@ -35,7 +35,7 @@ The `type` in `POST /operations` selects one of twelve variants ([spec: operatio
 | `buy` | `custody_account_id`, `asset_id`, `units`, `cash_account_id`, `trade_amount`, `trade_currency`, `trade_on`, `settle_on` (optional), `fees[]` | `+units` at custody on `trade_on`, which **opens a lot**. `−trade_amount` at the cash account, and by default `−fee` for each itemised fee, on `settle_on`, or on `trade_on` when there is none. |
 | `sell` | `custody_account_id`, `asset_id`, `units`, `cash_account_id`, `proceeds`, `currency`, `trade_on`, `settle_on` (optional), `lots[]` (optional), `fees[]` | `−units` at custody on `trade_on`, with negative lot allocations. `+proceeds` at the cash account, and by default `−fee` legs, on `settle_on`, or on `trade_on` when there is none. |
 | `interest`, `dividend` | `account_id`, `asset_id` of the credit, `net_amount`, `booked_on`, `related_asset_id` (optional), `components {gross, withholding[], fees[]}` | One `+net` leg. Components are stored and linked to the leg. The net amount is posted **once**. |
-| `fee`, `tax_withheld` | `account_id`, `asset_id`, `amount`, `booked_on`, `related_operation_id` (optional) | One `−amount` leg. If `related_operation_id` is given, an `operation_links` row is written. Its `component_id` names the related operation's matching component, which stays as it was written. |
+| `fee`, `tax_withheld` | `account_id`, `asset_id`, `amount`, `booked_on`, `related_operation_id` (optional) | One `−amount` leg. If `related_operation_id` is given, an `operation_links` row is written. Its `component_id` names the related operation's matching component, which stays as it was written ([related operations](#related-operations)). |
 | `restrict` | `account_id`, `asset_id`, `quantity`, `on`, `evidence` | `−q` available and `+q` blocked at the same account. Total units do not change. `evidence` is the owner's text of what blocks the units, such as the statement that reports it. The revision keeps it in its payload. |
 | `release` | same as `restrict` | `−q` blocked and `+q` available |
 
@@ -61,12 +61,22 @@ The `type` in `POST /operations` selects one of twelve variants ([spec: operatio
 ### Opening day
 
 A leg at an account is dated on or after the account's `opened_on`, when that day is known. The account held nothing the day before it opened, and a balance counts only the legs after that implicit anchor ([ledger mode](#ledger-mode)), so no balance would ever count an earlier leg.
-- `posting.py::refuse_before_opening` refuses each such leg with `account_not_opened`. It names the field that dates the leg, which the plan records as the leg's `dated_by`: `sent_on` for a transfer's sending leg, `received_on` for its receiving leg, `fees.N.booked_on` for a fee with its own date.
+- `posting.py::refuse_outside_open_days` refuses each such leg with `account_not_opened`. It names the field that dates the leg, which the plan records as the leg's `dated_by`: `sent_on` for a transfer's sending leg, `received_on` for its receiving leg, `fees.N.booked_on` for a fee with its own date.
 - A field that dates several legs, such as `sent_on` for a transfer and its fees, is named once.
 - `posting_handler.post_operation` reads the opening days of the plan's accounts under the owner's row policy and runs the check before it writes anything. Another owner's account has no opening day there, so its foreign key refuses it later (`404`).
 - Before that read, `ledger/locking.py::lock_for_posting` locks those accounts `FOR NO KEY UPDATE` until the posting commits, whether their day is known or not ([lock order](#concurrency-and-locking)). A change of an opening day locks its account `FOR UPDATE`, which conflicts with it, so a posting and that change take turns. The one that waits sees what the other committed: the posting checks the new day, or the change sees the new leg. Two postings at one account take turns too.
 - A balance snapshot is dated no earlier than the day before `opened_on`. The end of that day is the account's starting point, the implicit zero's own day, where a statement's balance at the start of its first day is dated ([statement checkpoints](#statement-checkpoints)). An earlier one gets `account_not_opened` at `observed_on` (`balances.py::admit_snapshot`).
 - A mistaken opening day is corrected with `PATCH /accounts/{id}` ([api.md](api.md#catalog-and-settings)). It can move earlier at any time. It can move later only up to the account's earliest current leg (`legs_before_opening`), and to the day after its earliest active balance snapshot (`snapshots_before_opening`), so no posted leg or observation ever falls before it (`catalog/core/accounts.py::opening_day_refusal`). A superseded snapshot is no longer a fact of the account, so it doesn't count.
+
+### Closing day
+
+A leg at a closed account is dated on or before the account's `closed_on`. The account's history up to and including that day can still be added at any time, older statements and [backfill](#adopting-an-earlier-opening-backfill) included, but nothing happens at the account after it closed ([spec §1](../portfolio-ledger-spec-en.md#1-assignment-for-the-coding-agent)).
+- `posting.py::refuse_outside_open_days` refuses each later leg with `account_closed`, at the field that dates it, in the same pass as the [opening day](#opening-day). A command with a leg before one account opened and another after one closed gets both refusals.
+- The check reads `closed_on` with the opening day, under the same `FOR NO KEY UPDATE` lock. Closing an account locks it `FOR UPDATE`, so a posting and a closing take turns: the posting checks the new day, or the closing sees the new leg.
+- A correction's replacement is checked the same way ([corrections](#corrections)). A void adds no leg, so an operation at a closed account can always be voided.
+- A balance snapshot is dated no later than `closed_on`, the end of the account's last day. A later one gets `account_closed` at `observed_on` (`balances.py::admit_snapshot`).
+- A closing day is corrected with `PATCH /accounts/{id}` ([api.md](api.md#catalog-and-settings)). It can move later at any time. It can move earlier only down to the account's latest current leg (`legs_after_closing`) and its latest active balance snapshot (`snapshots_after_closing`), so no posted leg or observation ever falls after it (`catalog/core/accounts.py::closing_day_refusal`). A superseded snapshot doesn't count. A closing before the opening day is refused first, as `closed_before_opened`, by the table's CHECK: every leg falls on or after the opening day.
+- Every query reads a closed account as any other: `GET /operations`, `GET /operations/{id}`, `GET /balance-snapshots`, `GET /positions`, `GET /lots`, `GET /portfolio/summary` and `GET /accounts/{id}` with `as_of`.
 
 **Itemised fees.** Each entry of `fees[]` has `account_id`, `asset_id`, `quantity`, an optional `booked_on`, the date its statement books it, and an optional `lots[]`, the lots a fee in a security or a coin is paid from. A fee's `lots[]` is refused as a transfer's is, at `fees.N.lots`. A fee without one is booked on its row's default date above. The spec preserves each leg's own booking date, fees included ([spec §3](../portfolio-ledger-spec-en.md#3-data-model)).
 
@@ -88,6 +98,17 @@ Every leg has a `role`, which says what it does in its operation:
 | `sell` | `sale` (the units), `proceeds` (the cash) |
 | `restrict`, `release` | the type itself, on both legs |
 | `fee`, and each itemised fee of a `transfer`, `fx`, `buy` or `sell` | `fee`, after the other legs |
+
+### Related operations
+
+Income can name the asset it is paid on, and a charge booked on its own can name the operation it belongs to ([spec §4](../portfolio-ledger-spec-en.md#operation-types)). Neither posts a leg.
+- **`related_asset_id`** on an `interest` or `dividend`, such as a dividend's share. The revision's payload keeps it. No foreign key checks it there, so `posting_handler` reads it under the owner's row policy first: an asset the owner doesn't have gets `404`, as a missing one does.
+- **`related_operation_id`** on a `fee` or `tax_withheld`: the operation that disclosed it, such as the dividend whose withholding the broker books on a later line. The revision's payload keeps it, and `posting_handler` writes an `operation_links` row for that revision, with `relation` `booked_separately`.
+  - Its `component_id` is the component the charge books (`links.py::booked_component`): of the related operation's current revision, the first written of the charge's kind (a `fee` books a `fee`, a `tax_withheld` a `withholding`), in its asset and of its amount, that no other charge's current revision books. When none matches, `component_id` is `NULL` and the charge is still linked to the operation. The component itself is never rewritten ([data-model.md](data-model.md#ledger)).
+  - Each revision that names a related operation has its own link. A link counts while its revision is its charge's current one, as a leg does. A replacement links its new revision again, and a void links nothing, so a voided charge's component can be booked by another charge.
+  - A correction of the related operation writes new components. An earlier link keeps naming the component it booked, of the revision it read.
+  - An operation of another owner breaks the link's foreign key, so the command gets `404`, as for a missing one.
+  - The related operation is locked before the accounts, in [lock order](#concurrency-and-locking) (`locking.py::lock_operations`). Two charges that match one component take turns, and the second sees the first's link. A correction of the related operation waits too, so a charge books a component of the current revision.
 
 ## Transfers and transit
 
@@ -196,10 +217,10 @@ After this the old opening is a checkpoint and the new one is the anchor. If `ad
 
 `posting_handler.record_snapshot` records every snapshot, for manual entry and, from step 3.9, import commit:
 1. Lock the account `FOR NO KEY UPDATE`, as a posting does (`lock_for_posting`). The writers of an account's snapshots and of its legs then take turns, and each one reads what the one before committed. That keeps at most one opening active per account and asset. A partial unique index can't, because a row is active only while no other row supersedes it.
-2. Read the account's snapshots of the asset, and check the new one against its account's opening day and them (`admit_snapshot`):
+2. Read the account's snapshots of the asset, and check the new one against its account's opening and closing days and them (`admit_snapshot`):
    - A correction names one of them in `supersedes_id`, with a `reason`. Either one without the other gets `missing` at the absent field. A snapshot of another account or asset gets `404`, and one already superseded gets `already_superseded`.
    - The breakdown fits the holding. Parts blocked, restricted or in transit are never below zero (`below_zero`). Once `available` is stated, the parts stated add up to no more than `quantity`, and with every part stated, to exactly `quantity` (`breakdown_mismatch`). Until then, `available` may take any remainder, as an overdraft's may be below zero.
-   - It is dated no earlier than the day before the account's `opened_on` (`account_not_opened`).
+   - It is dated no earlier than the day before the account's `opened_on` (`account_not_opened`), and no later than its `closed_on` (`account_closed`).
    - An opening corrects the active opening, or adopts an earlier date, or gets `opening_exists`.
 3. Insert the snapshot, and, when it adopts an earlier date, the statement that repeats the displaced opening.
 4. If the anchor moved, check the holding's balances from the new anchor on (`refuse_anchor_shortfall`), and its lots from the earlier of the two anchors' days (`anchor_lot_conflicts`, [invariants](#invariants)). The anchor moves when an opening is recorded, corrected or adopted, or when a statement supersedes the opening.
@@ -218,9 +239,9 @@ Pension savings use snapshot mode (`snapshot_mode_balance`):
 
 `POST /operations/{id}/corrections` takes `expected_revision`, `reason`, and either `replace` (the full replacement payload) or `void`. `posting_handler.correct_operation` takes these steps, in order:
 
-1. Lock the operation row (`locking.py::lock_operation`). If `expected_revision ≠ current_revision`, return `409 stale_revision` with the current revision (`corrections.py::refuse_stale_revision`). A revision ahead of the current one is as stale as one behind it.
+1. Lock the operation row, and the operation its replacement relates to, if any, in ID order (`locking.py::lock_operations`). If `expected_revision ≠ current_revision`, return `409 stale_revision` with the current revision (`corrections.py::refuse_stale_revision`). A revision ahead of the current one is as stale as one behind it.
 2. Plan the new movements from the replacement. The type may change. A `void` plans none.
-3. Lock the accounts and lots that the old and new revisions touch, in [lock order](#concurrency-and-locking): the accounts of both revisions' legs, then the lots the old legs carry and those the replacement names. A lot the replacement opens has no ID yet, so no other writer can hold it. The replacement is then checked as a posting is: its legs against their accounts' [opening days](#opening-day), and no trade of cash.
+3. Lock the accounts and lots that the old and new revisions touch, in [lock order](#concurrency-and-locking): the accounts of both revisions' legs, then the lots the old legs carry and those the replacement names. A lot the replacement opens has no ID yet, so no other writer can hold it. The replacement is then checked as a posting is: its legs against their accounts' [opening](#opening-day) and [closing](#closing-day) days, and no trade of cash.
 4. Set `is_current = false` on the old revision's movements. Insert the new revision, with its `reason`, and its movements.
    - The replacement's draws are [attributed](#lots-and-cost-lineage) after the old movements are retired, so it never draws on units the operation itself moved before.
    - The operation row follows the new revision ([data-model.md](data-model.md#ledger)). A void has no movement, so the operation keeps its `type` and `occurred_on`, and its place in history. A void's payload is empty.
@@ -275,7 +296,7 @@ An overdraft names the operations that draw on the lot (a negative allocation) o
   `import_jobs → operations (by id) → accounts (by id) → lots (by id)`
 
 - Locks use `SELECT … ORDER BY id FOR NO KEY UPDATE`. This does not conflict with the `KEY SHARE` locks that foreign-key checks take.
-- `ledger/locking.py` owns the order. `post_operation` calls `lock_for_posting` with the plan's accounts as soon as it has planned the command, before it reads them or writes anything. `correct_operation` first locks the operation with `lock_operation`, then calls `lock_for_posting` with the accounts and lots both revisions touch ([corrections](#corrections)).
+- `ledger/locking.py` owns the order. `post_operation` calls `lock_for_posting` with the plan's accounts as soon as it has planned the command, before it reads them or writes anything. A charge that names a [related operation](#related-operations) locks that operation first, with `lock_operations`. `correct_operation` first locks the operation, and the one its replacement relates to, with `lock_operations`, then calls `lock_for_posting` with the accounts and lots both revisions touch ([corrections](#corrections)).
 - Two corrections of one operation take turns on its lock. The second then reads the revision the first committed, so it gets `409 stale_revision`.
 - An `Idempotency-Key` is claimed before any lock is taken ([idempotency](#idempotency)). A duplicate request waits on the key and holds no lock meanwhile.
 - Two writers that touch the same account are serialised on that account's lock. The second writer re-reads the committed state before it checks invariants. Of two debits that together exceed the available units, one succeeds and the other gets `409` (A09).
@@ -463,12 +484,13 @@ The ledger holds exactly one FX conversion, one internal transfer and 20 GEL of 
 
 | Module | Function | Used by |
 |---|---|---|
-| `ledger/core/posting.py` | `plan_cash_in`, `plan_cash_out`, `plan_transfer`, `plan_fx`, `plan_buy`, `plan_sell`, `plan_interest`, `plan_dividend`, `plan_fee`, `plan_tax_withheld`, `plan_restrict`, `plan_release`, `refuse_before_opening`, `refuse_fiat_trade`, `name_new_lots`, `attribute_draws` | `posting_handler.post_operation` |
+| `ledger/core/posting.py` | `plan_cash_in`, `plan_cash_out`, `plan_transfer`, `plan_fx`, `plan_buy`, `plan_sell`, `plan_interest`, `plan_dividend`, `plan_fee`, `plan_tax_withheld`, `plan_restrict`, `plan_release`, `refuse_outside_open_days`, `refuse_fiat_trade`, `name_new_lots`, `attribute_draws` | `posting_handler.post_operation` |
 | `ledger/core/balances.py` | `select_anchor`, `bucket_anchor`, `balance_as_of`, `balances_on`, `bucket_balances_as_of`, `end_of_day_balances`, `reconcile_checkpoint`, `reconcile_checkpoints`, `snapshot_mode_balance`, `admit_snapshot`, `adopt_earlier_opening`, `active_snapshots` | positions, snapshots, import checks, invariants |
 | `ledger/core/lots.py` | `attribute_lots`, `attributable_cost`, `lot_portions_as_of`, `anchor_leg`, `measures_holdings` | posting, `GET /lots` |
 | `ledger/core/invariants.py` | `refuse_shortfall`, `checked_buckets`, `lot_overdrafts`, `unsettled_inferences` | posting, corrections |
 | `ledger/core/invariants.py` | `refuse_anchor_shortfall`, `anchor_lot_conflicts`, `first_negative_end_of_day`, `anchor_shortfall`, `lot_overdrafts`, `unsettled_inferences` | snapshots |
 | `ledger/core/corrections.py` | `refuse_stale_revision`, `earliest_changed_date` | corrections |
+| `ledger/core/links.py` | `booked_component` | posting, corrections |
 | `portfolio/core/availability.py` | `derived_restriction`, `availability_breakdown` | `GET /positions`, summary |
 | `portfolio/core/valuation.py` | `index_market`, `value_holding`, `holds_nothing`, `total_valuations`, `quotes_used`, `round_to_minor_units` | `GET /portfolio/summary` |
 | `portfolio/core/grouping.py` | `group_key`, `group_valuations` | `group_by` |

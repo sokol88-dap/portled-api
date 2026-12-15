@@ -21,6 +21,7 @@ from uuid import UUID
 
 from src.common.decimals import LEDGER_CONTEXT, is_storable
 from src.common.errors import (
+    ACCOUNT_CLOSED,
     ACCOUNT_NOT_OPENED,
     DUPLICATE_LOT,
     FIAT_ASSET,
@@ -448,13 +449,20 @@ def refuse_fiat_trade(plan: PostingPlan, fiat: Collection[UUID]) -> None:
         raise InvalidField("asset_id", FIAT_ASSET)
 
 
-def refuse_before_opening(plan: PostingPlan, opened_on: Mapping[UUID, date]) -> None:
-    """Refuse a leg dated before its account opened, at the field that dates it.
+def refuse_outside_open_days(
+    plan: PostingPlan,
+    opened_on: Mapping[UUID, date],
+    closed_on: Mapping[UUID, date],
+) -> None:
+    """Refuse a leg dated before its account opened, or after it closed, at the
+    field that dates it.
 
     The account held nothing the day before it opened, and a balance counts only
     the legs after that implicit anchor (docs/accounting.md#ledger-mode), so no
-    balance would ever count such a leg. ``opened_on`` holds the accounts whose
-    opening day is known.
+    balance would ever count an earlier leg. A closed account takes history up to
+    and including its closing day, and nothing later
+    (docs/accounting.md#closing-day). ``opened_on`` and ``closed_on`` hold the
+    accounts whose day is known.
     """
     # A dict, so a field that dates several legs, as sent_on does a transfer's
     # sending leg and its fees, is named once.
@@ -462,9 +470,11 @@ def refuse_before_opening(plan: PostingPlan, opened_on: Mapping[UUID, date]) -> 
     for leg in plan.movements:
         if leg.holder == "transit":
             continue
-        opened = opened_on.get(leg.holder)
+        opened, closed = opened_on.get(leg.holder), closed_on.get(leg.holder)
         if opened is not None and leg.effective_on < opened:
             refused[leg.dated_by, ACCOUNT_NOT_OPENED] = None
+        elif closed is not None and leg.effective_on > closed:
+            refused[leg.dated_by, ACCOUNT_CLOSED] = None
     _refuse(refused)
 
 

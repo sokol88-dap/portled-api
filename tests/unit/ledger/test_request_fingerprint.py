@@ -2,8 +2,13 @@
 
 from collections.abc import Mapping
 
+import pytest
+from pydantic import TypeAdapter
+
 from src.ledger.idempotency import fingerprint
-from src.ledger.schemas import TransferRequest
+from src.ledger.schemas import OperationRequest, TransferRequest
+
+OPERATIONS: TypeAdapter[OperationRequest] = TypeAdapter(OperationRequest)
 
 
 def test_the_order_of_keys_never_changes_the_fingerprint() -> None:
@@ -62,3 +67,49 @@ def test_a_fee_without_lots_keeps_its_fingerprint_from_before_lots() -> None:
     }
 
     assert fingerprint(validated(body)) == fingerprint(before_lots)
+
+
+RELATED: dict[str, tuple[dict[str, object], str]] = {
+    "interest": (
+        {
+            "type": "interest",
+            "account_id": "0193a6c1-0000-7000-8000-00000000000b",
+            "asset_id": "0193a6c1-0000-7000-8000-0000000000a1",
+            "net_amount": "20",
+            "booked_on": "2026-10-31",
+        },
+        "related_asset_id",
+    ),
+    "fee": (
+        {
+            "type": "fee",
+            "account_id": "0193a6c1-0000-7000-8000-00000000000b",
+            "asset_id": "0193a6c1-0000-7000-8000-0000000000a1",
+            "amount": "2",
+            "booked_on": "2026-10-31",
+        },
+        "related_operation_id",
+    ),
+}
+
+
+@pytest.mark.parametrize("kind", RELATED)
+def test_an_operation_naming_no_related_record_keeps_its_fingerprint(
+    kind: str,
+) -> None:
+    """A key stored before the related fields existed still replays its operation."""
+    body, field = RELATED[kind]
+
+    dumped = OPERATIONS.validate_python(body).model_dump(mode="json")
+
+    assert field not in dumped
+
+
+@pytest.mark.parametrize("kind", RELATED)
+def test_a_related_record_changes_the_fingerprint(kind: str) -> None:
+    body, field = RELATED[kind]
+    related = {**body, field: "0193a6c1-0000-7000-8000-0000000000f1"}
+
+    assert fingerprint(
+        OPERATIONS.validate_python(related).model_dump(mode="json")
+    ) != fingerprint(OPERATIONS.validate_python(body).model_dump(mode="json"))

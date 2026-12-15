@@ -3,7 +3,7 @@
 This is the ordered build plan for the Portfolio Ledger service. The behaviour it implements is defined in the [specification](../portfolio-ledger-spec-en.md). The design decisions behind each step are in the other documents in this folder.
 
 - **Spec version:** 1.3, 4 December 2026
-- **Plan status:** in progress. Stages 0 and 1 are done, with authentication rebuilt on Keycloak ([ADR-0017](decisions/0017-keycloak-oidc-local-authorization.md)). Steps 2.1–2.10 are done.
+- **Plan status:** in progress. Stages 0 and 1 are done, with authentication rebuilt on Keycloak ([ADR-0017](decisions/0017-keycloak-oidc-local-authorization.md)). Steps 2.1–2.11 are done.
 
 ## How to use this plan
 
@@ -821,15 +821,36 @@ curl -sS -X PATCH -H @"$TOKENS/auth-header" -H 'Content-Type: application/json' 
 ```
 
 ### Stage 2 demo
-Continue from the Stage 1 demo and enter A01 by hand:
-1. Add opening snapshots (USD 1000 and GEL 0).
-2. Post an `fx` operation.
-3. Post a same-day `transfer` to the deposit.
-4. Post an `interest` credit of 20 GEL.
+Its automated twin is `tests/acceptance/test_stage2_manual_accounting.py`.
+
+Continue from the Stage 1 demo as alice, and enter A01 by hand. A01 also needs her current account at Bank A, in USD and GEL:
+
+```bash
+H=(-sS -H @"$TOKENS/auth-header" -H 'Content-Type: application/json')
+curl "${H[@]}" -d '{"kind":"bank","label":"Current","tracking_mode":"ledger","institution_id":"<id>","currencies":["USD","GEL"]}' \
+  "$API/accounts"
+curl "${H[@]}" "$API/assets?identifier=USD"   # and GEL: the IDs of her fiat assets
+# 1. Opening snapshots of USD 1000 and GEL 0, at the end of 30 September:
+curl "${H[@]}" -d '{"account_id":"<current-id>","asset_id":"<usd-id>","observed_on":"2026-09-30","quantity":"1000","purpose":"opening","source":"Bank A statement for September"}' \
+  "$API/balance-snapshots"
+curl "${H[@]}" -d '{"account_id":"<current-id>","asset_id":"<gel-id>","observed_on":"2026-09-30","quantity":"0","purpose":"opening","source":"Bank A statement for September"}' \
+  "$API/balance-snapshots"
+# 2. The conversion of 1000 USD into 2700 GEL:
+curl "${H[@]}" -d '{"type":"fx","debit":{"account_id":"<current-id>","asset_id":"<usd-id>","amount":"1000","booked_on":"2026-10-01"},"credit":{"account_id":"<current-id>","asset_id":"<gel-id>","amount":"2700","booked_on":"2026-10-01"}}' \
+  "$API/operations"
+# 3. The same-day transfer of 2000 GEL to the deposit:
+curl "${H[@]}" -d '{"type":"transfer","from_account_id":"<current-id>","to_account_id":"<deposit-id>","asset_id":"<gel-id>","quantity":"2000","sent_on":"2026-10-02","received_on":"2026-10-02"}' \
+  "$API/operations"
+# 4. The interest credit of 20 GEL:
+curl "${H[@]}" -d '{"type":"interest","account_id":"<deposit-id>","asset_id":"<gel-id>","net_amount":"20","booked_on":"2026-10-31"}' \
+  "$API/operations"
+```
 
 Then:
-- `GET /positions?as_of=2026-10-31` shows 0 USD, 700 GEL and 2,020 GEL.
+- `GET /positions?as_of=2026-10-31` shows 0 USD, 700 GEL and 2,020 GEL. The deposit's `history_status` is `unanchored`, because its opening day is unknown.
 - `GET /portfolio/summary?as_of=2026-10-31&currency=GEL` shows a `known_total` of `2720.00`.
+- After `PATCH /accounts/<current-id> {"closed_on":"2026-11-30"}`, a `cash_in` there dated 2026-11-30 is posted, and one dated 2026-12-01 gets `422 account_closed` at `booked_on`. `GET /operations?account_id=<current-id>` still lists its history.
+- As boris, `GET /positions?as_of=2026-10-31` is empty, and alice's account gets `404`.
 
 ### Stage 3 demo
 1. Get an access token, and enable cloud processing with `PATCH /settings {"allow_cloud_processing": true}`.

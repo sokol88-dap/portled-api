@@ -355,6 +355,7 @@ class Ledger:
     transfer: UUID = field(default_factory=new_id)
     fee: UUID = field(default_factory=new_id)
     revision: UUID = field(default_factory=new_id)
+    fee_revision: UUID = field(default_factory=new_id)
     sent: UUID = field(default_factory=new_id)
     received: UUID = field(default_factory=new_id)
     component: UUID = field(default_factory=new_id)
@@ -434,6 +435,11 @@ class Ledger:
                 )
             )
             kinds = ((self.buy, "buy"), (self.transfer, "transfer"), (self.fee, "fee"))
+            revisions = {
+                self.buy: new_id(),
+                self.transfer: self.revision,
+                self.fee: self.fee_revision,
+            }
             await session.execute(
                 insert(operations),
                 [
@@ -453,7 +459,7 @@ class Ledger:
                 [
                     {
                         **owner,
-                        "id": self.revision if operation == self.transfer else new_id(),
+                        "id": revisions[operation],
                         "operation_id": operation,
                         "revision": 1,
                         "kind": "original",
@@ -484,9 +490,10 @@ class Ledger:
                     **owner,
                     id=new_id(),
                     operation_id=self.fee,
+                    revision_id=self.fee_revision,
                     related_operation_id=self.transfer,
                     component_id=self.component,
-                    relation="fee",
+                    relation="booked_separately",
                 )
             )
             await session.execute(

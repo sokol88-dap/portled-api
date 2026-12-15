@@ -18,6 +18,7 @@ from uuid import UUID
 
 from src.common.decimals import LEDGER_CONTEXT
 from src.common.errors import (
+    ACCOUNT_CLOSED,
     ACCOUNT_NOT_OPENED,
     ALREADY_SUPERSEDED,
     BELOW_ZERO,
@@ -359,23 +360,30 @@ def adopt_earlier_opening(
 
 
 def admit_snapshot(
-    snapshots: Iterable[Snapshot], record: RecordSnapshot, *, opened_on: date | None
+    snapshots: Iterable[Snapshot],
+    record: RecordSnapshot,
+    *,
+    opened_on: date | None,
+    closed_on: date | None,
 ) -> Demotion | None:
-    """Check a new snapshot against its account's opening day and the others of its
+    """Check a new snapshot against its account's open days and the others of its
     account and asset, and name the opening it demotes, if it adopts an earlier one.
 
     The account held nothing before it opened. The end of the day before is its
     starting point, which a statement's balance at the start of its first day is
     dated on (docs/accounting.md#statement-checkpoints), so no snapshot is earlier.
-    A correction supersedes one of their active snapshots. An opening never stands
-    beside another active one: it corrects that one, or adopts an earlier date and
-    turns it into a checkpoint, or it is refused
+    Nor is one later than the day the account closed
+    (docs/accounting.md#closing-day). A correction supersedes one of their active
+    snapshots. An opening never stands beside another active one: it corrects that
+    one, or adopts an earlier date and turns it into a checkpoint, or it is refused
     (docs/accounting.md#adopting-an-earlier-opening-backfill).
     """
     _refuse_correction_fields(record)
     _refuse_breakdown(record)
     if opened_on is not None and (opened_on - record.observed_on).days > 1:
         raise InvalidField("observed_on", ACCOUNT_NOT_OPENED)
+    if closed_on is not None and record.observed_on > closed_on:
+        raise InvalidField("observed_on", ACCOUNT_CLOSED)
     snapshots = list(snapshots)
     if record.supersedes_id is not None:
         _refuse_supersedes(snapshots, record.supersedes_id)

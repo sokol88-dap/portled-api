@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 from uuid import UUID
 
 from pydantic import TypeAdapter
+from sqlalchemy import select
 
 from src.catalog import schemas as catalog_schemas
 from src.catalog import service as catalog
@@ -20,6 +21,7 @@ from src.db.uow import UnitOfWork
 from src.ledger import schemas
 from src.ledger import service as ledger
 from src.ledger.idempotency import Reply
+from src.ledger.tables import operation_links
 from src.portfolio import schemas as portfolio_schemas
 from src.portfolio import service as portfolio
 
@@ -110,3 +112,67 @@ async def test_transfers_in_opposite_directions_at_once_both_post(
 
         assert [reply.status_code for reply in posted] == [201, 201], f"race {race}"
         assert await quantities(api_uow, owner) == [Decimal(10)] * 2, f"race {race}"
+
+
+def withheld(wallet: UUID, coin: UUID, dividend: str) -> schemas.OperationRequest:
+    """One coin of tax withheld from the dividend, booked on its own."""
+    return OPERATIONS.validate_python(
+        {
+            "type": "tax_withheld",
+            "account_id": str(wallet),
+            "asset_id": str(coin),
+            "amount": "1",
+            "booked_on": SENT_ON,
+            "related_operation_id": dividend,
+        }
+    )
+
+
+async def post_twice_at_once(
+    uow: UnitOfWork, owner: OwnerId, request: schemas.OperationRequest
+) -> tuple[Reply, Reply]:
+    barrier = asyncio.Barrier(2)
+
+    async def post() -> Reply:
+        await barrier.wait()
+        return await ledger.create_operation(uow, owner, request)
+
+    return await asyncio.gather(post(), post())
+
+
+async def test_two_charges_that_match_one_component_at_once_book_it_once(
+    api_uow: UnitOfWork, make_user: MakeUser
+) -> None:
+    """Each locks the related operation first, so the second reads the first's link."""
+    for race in range(RACES):
+        owner = await make_user(f"charger-{race}")
+        coin = catalog_schemas.NewAsset.model_validate(
+            {"class": "crypto", "name": "Coin C"}
+        )
+        coin_id = (await catalog.create_asset(api_uow, owner, coin)).id
+        wallet = await open_wallet(api_uow, owner, coin_id)
+        dividend = await ledger.create_operation(
+            api_uow,
+            owner,
+            OPERATIONS.validate_python(
+                {
+                    "type": "dividend",
+                    "account_id": str(wallet),
+                    "asset_id": str(coin_id),
+                    "net_amount": "10",
+                    "booked_on": SENT_ON,
+                    "components": {
+                        "withholding": [{"asset_id": str(coin_id), "amount": "1"}]
+                    },
+                }
+            ),
+        )
+        charge = withheld(wallet, coin_id, str(dividend.body["id"]))
+
+        posted = await post_twice_at_once(api_uow, owner, charge)
+
+        async with api_uow.owner_transaction(owner) as session:
+            booked = list(await session.scalars(select(operation_links.c.component_id)))
+        assert [reply.status_code for reply in posted] == [201, 201], f"race {race}"
+        assert len(booked) == 2, f"race {race}"
+        assert booked.count(None) == 1, f"race {race}"

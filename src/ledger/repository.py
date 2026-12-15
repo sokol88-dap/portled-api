@@ -37,6 +37,7 @@ from src.ledger.core.balances import Snapshot, StatedParts
 from src.ledger.core.commands import LotPortion, OperationType, RecordSnapshot
 from src.ledger.core.corrections import RevisionKind
 from src.ledger.core.invariants import DailyNet
+from src.ledger.core.links import RelatedComponent
 from src.ledger.core.lots import HeldLeg, HeldThrough, measures_holdings
 from src.ledger.core.movements import (
     BETWEEN_BUCKETS,
@@ -54,9 +55,13 @@ from src.ledger.tables import (
     lots,
     movements,
     operation_components,
+    operation_links,
     operation_revisions,
     operations,
 )
+
+# How a charge booked on its own relates to its operation: so far the only way.
+BOOKED_SEPARATELY = "booked_separately"
 
 
 @dataclass(frozen=True, slots=True)
@@ -183,6 +188,7 @@ class PostingAccount:
     """What a posting checks about an account it writes legs at."""
 
     opened_on: date | None
+    closed_on: date | None
     tracking_mode: str
     allow_negative: bool
 
@@ -409,6 +415,84 @@ async def insert_movements(
         await session.execute(insert(operation_components), components)
 
 
+async def has_asset(session: AsyncSession, asset_id: UUID) -> bool:
+    """Whether the owner has the asset. Another owner's is invisible."""
+    found = await session.scalar(select(assets.c.id).where(assets.c.id == asset_id))
+    return found is not None
+
+
+async def related_components(
+    session: AsyncSession, related_operation_id: UUID, *, charge_id: UUID
+) -> list[RelatedComponent]:
+    """The components of the related operation's current revision, in the order
+    they were written, each with whether a charge other than ``charge_id`` books it
+    in that charge's current revision. Another owner's operation has none."""
+    charges = operations.alias("charges")
+    charge_revisions = operation_revisions.alias("charge_revisions")
+    booked = (
+        select(operation_links.c.id)
+        .join(charge_revisions, charge_revisions.c.id == operation_links.c.revision_id)
+        .join(
+            charges,
+            and_(
+                charges.c.id == charge_revisions.c.operation_id,
+                charges.c.current_revision == charge_revisions.c.revision,
+            ),
+        )
+        .where(
+            operation_links.c.component_id == operation_components.c.id,
+            operation_links.c.operation_id != charge_id,
+        )
+        .exists()
+    )
+    rows = await session.execute(
+        select(
+            operation_components.c.id,
+            operation_components.c.component,
+            operation_components.c.asset_id,
+            operation_components.c.amount,
+            booked,
+        )
+        .join(
+            operation_revisions,
+            operation_revisions.c.id == operation_components.c.revision_id,
+        )
+        .join(
+            operations,
+            and_(
+                operations.c.id == operation_revisions.c.operation_id,
+                operations.c.current_revision == operation_revisions.c.revision,
+            ),
+        )
+        .where(operations.c.id == related_operation_id)
+        .order_by(operation_components.c.id)
+    )
+    return [RelatedComponent(*row) for row in rows]
+
+
+async def insert_link(
+    session: AsyncSession,
+    owner: OwnerId,
+    charge_id: UUID,
+    revision_id: UUID,
+    related_operation_id: UUID,
+    component_id: UUID | None,
+) -> None:
+    """Link a charge's revision to its related operation, and to the component it
+    books, if any. Another owner's operation breaks the link's foreign key."""
+    await session.execute(
+        insert(operation_links).values(
+            owner_id=owner,
+            id=new_id(),
+            operation_id=charge_id,
+            revision_id=revision_id,
+            related_operation_id=related_operation_id,
+            component_id=component_id,
+            relation=BOOKED_SEPARATELY,
+        )
+    )
+
+
 async def insert_lots(
     session: AsyncSession,
     owner: OwnerId,
@@ -583,12 +667,15 @@ async def posting_accounts(
         select(
             accounts.c.id,
             accounts.c.opened_on,
+            accounts.c.closed_on,
             accounts.c.tracking_mode,
             accounts.c.allow_negative,
         ).where(accounts.c.id.in_(account_ids))
     )
     return {
-        row.id: PostingAccount(row.opened_on, row.tracking_mode, row.allow_negative)
+        row.id: PostingAccount(
+            row.opened_on, row.closed_on, row.tracking_mode, row.allow_negative
+        )
         for row in rows
     }
 
@@ -746,28 +833,40 @@ async def holding_nets(
     ]
 
 
-async def first_leg_on(session: AsyncSession, account_id: UUID) -> date | None:
-    """The day of the account's earliest current leg, if it has one."""
-    first: date | None = await session.scalar(
-        select(func.min(movements.c.effective_on)).where(
-            movements.c.is_current, movements.c.account_id == account_id
+async def leg_days(
+    session: AsyncSession, account_id: UUID
+) -> tuple[date | None, date | None]:
+    """The days of the account's earliest and latest current legs, if it has any."""
+    first, last = (
+        await session.execute(
+            select(
+                func.min(movements.c.effective_on), func.max(movements.c.effective_on)
+            ).where(movements.c.is_current, movements.c.account_id == account_id)
         )
-    )
-    return first
+    ).one()
+    return first, last
 
 
-async def first_snapshot_on(session: AsyncSession, account_id: UUID) -> date | None:
-    """The day of the account's earliest active balance snapshot, if it has one."""
+async def snapshot_days(
+    session: AsyncSession, account_id: UUID
+) -> tuple[date | None, date | None]:
+    """The days of the account's earliest and latest active balance snapshots, if
+    it has any. A superseded snapshot is no longer a fact of the account."""
     superseding = balance_snapshots.alias("superseding")
-    first: date | None = await session.scalar(
-        select(func.min(balance_snapshots.c.observed_on)).where(
-            balance_snapshots.c.account_id == account_id,
-            ~select(superseding.c.id)
-            .where(superseding.c.supersedes_id == balance_snapshots.c.id)
-            .exists(),
+    first, last = (
+        await session.execute(
+            select(
+                func.min(balance_snapshots.c.observed_on),
+                func.max(balance_snapshots.c.observed_on),
+            ).where(
+                balance_snapshots.c.account_id == account_id,
+                ~select(superseding.c.id)
+                .where(superseding.c.supersedes_id == balance_snapshots.c.id)
+                .exists(),
+            )
         )
-    )
-    return first
+    ).one()
+    return first, last
 
 
 async def find_operation(

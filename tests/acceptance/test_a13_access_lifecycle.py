@@ -1,4 +1,8 @@
-"""A13 (spec §8): the access lifecycle, with access tokens from the identity provider."""
+"""A13 (spec §8): the access lifecycle, with access tokens from the identity provider.
+
+Each person queries positions with their access token. The token checks are also
+run against ``GET /auth/me``, which provisions the user.
+"""
 
 from typing import TYPE_CHECKING
 from uuid import UUID
@@ -19,6 +23,12 @@ if TYPE_CHECKING:
     from conftest import IdentityProvider
 
 ME = "/api/v1/auth/me"
+ACCOUNTS = "/api/v1/accounts"
+OPERATIONS = "/api/v1/operations"
+POSITIONS = "/api/v1/positions?as_of=2026-12-01"
+PROTECTED = pytest.mark.parametrize(
+    "resource", [ME, POSITIONS], ids=["me", "positions"]
+)
 
 
 def reason(response: httpx2.Response) -> tuple[int, str]:
@@ -38,6 +48,37 @@ def owner_of(client: TestClient, token: str) -> OwnerId:
 async def is_provisioned(uow: UnitOfWork, issuer: str, subject: str) -> bool:
     async with uow.system_transaction() as session:
         return await repository.find_user(session, issuer, subject) is not None
+
+
+def deposit_cash(client: TestClient, token: str) -> str:
+    """A wallet of the token's owner, holding 100 dollars. Returns its ID."""
+    wallet = client.post(
+        ACCOUNTS,
+        json={"kind": "wallet", "label": "Wallet", "tracking_mode": "ledger"},
+        headers=with_token(token),
+    )
+    assert wallet.status_code == 201, wallet.text
+    cash = {
+        "type": "cash_in",
+        "account_id": wallet.json()["id"],
+        "currency": "USD",
+        "quantity": "100",
+        "booked_on": "2026-11-02",
+    }
+    posted = client.post(OPERATIONS, json=cash, headers=with_token(token))
+    assert posted.status_code == 201, posted.text
+    account_id: str = wallet.json()["id"]
+    return account_id
+
+
+def positions(client: TestClient, token: str) -> list[tuple[str, str]]:
+    """Each account and quantity the token's owner holds today."""
+    response = client.get(POSITIONS, headers=with_token(token))
+    assert response.status_code == 200, response.text
+    return [
+        (position["holder"]["account_id"], position["quantity"])
+        for position in response.json()["positions"]
+    ]
 
 
 @pytest.fixture
@@ -67,6 +108,22 @@ async def test_each_token_reaches_only_its_owners_user_and_rows(
     assert seen == {alice: ([alice], [alice]), boris: ([boris], [boris])}
 
 
+def test_each_token_queries_only_its_owners_positions(
+    client: TestClient,
+    identity_provider: IdentityProvider,
+    alices_token: str,
+    boris_token: str,
+) -> None:
+    alices_wallet = deposit_cash(client, alices_token)
+    boriss_wallet = deposit_cash(client, boris_token)
+    later_token = identity_provider.access_token("alice-subject")
+
+    held = "100.000000000000000000"
+    assert positions(client, alices_token) == [(alices_wallet, held)]
+    assert positions(client, later_token) == [(alices_wallet, held)]
+    assert positions(client, boris_token) == [(boriss_wallet, held)]
+
+
 def test_a_second_token_of_the_same_identity_reaches_the_same_user(
     client: TestClient, identity_provider: IdentityProvider, alices_token: str
 ) -> None:
@@ -75,20 +132,25 @@ def test_a_second_token_of_the_same_identity_reaches_the_same_user(
     assert owner_of(client, later_token) == owner_of(client, alices_token)
 
 
-def test_a_request_without_credentials_gets_401(client: TestClient) -> None:
-    assert reason(client.get(ME)) == (401, "not_authenticated")
+@PROTECTED
+def test_a_request_without_credentials_gets_401(
+    client: TestClient, resource: str
+) -> None:
+    assert reason(client.get(resource)) == (401, "not_authenticated")
 
 
+@PROTECTED
 async def test_a_tampered_token_gets_401_and_creates_no_user(
     client: TestClient,
     api_uow: UnitOfWork,
     identity_provider: IdentityProvider,
     alices_token: str,
+    resource: str,
 ) -> None:
     header, payload, signature = alices_token.split(".")
     tampered = ".".join([header, payload, signature[:-4] + "AAAA"])
 
-    response = client.get(ME, headers=with_token(tampered))
+    response = client.get(resource, headers=with_token(tampered))
 
     assert reason(response) == (401, "invalid_token")
     assert not await is_provisioned(api_uow, identity_provider.issuer, "alice-subject")
@@ -103,29 +165,35 @@ async def test_a_tampered_token_gets_401_and_creates_no_user(
     ],
     ids=["expired", "another-audience", "id-token"],
 )
+@PROTECTED
 async def test_a_token_not_valid_for_portled_gets_401_and_creates_no_user(
     client: TestClient,
     api_uow: UnitOfWork,
     identity_provider: IdentityProvider,
     headers: dict[str, object] | None,
     claims: dict[str, object],
+    resource: str,
 ) -> None:
     token = identity_provider.access_token(
         "alice-subject", headers=headers, claims=claims
     )
 
-    response = client.get(ME, headers=with_token(token))
+    response = client.get(resource, headers=with_token(token))
 
     assert reason(response) == (401, "invalid_token")
     assert not await is_provisioned(api_uow, identity_provider.issuer, "alice-subject")
 
 
+@PROTECTED
 async def test_an_identity_without_the_portled_role_gets_403_and_creates_no_user(
-    client: TestClient, api_uow: UnitOfWork, identity_provider: IdentityProvider
+    client: TestClient,
+    api_uow: UnitOfWork,
+    identity_provider: IdentityProvider,
+    resource: str,
 ) -> None:
     headers = identity_provider.bearer("carol-subject", roles=["admin"])
 
-    response = client.get(ME, headers=headers)
+    response = client.get(resource, headers=headers)
 
     assert reason(response) == (403, "access_denied")
     assert not await is_provisioned(api_uow, identity_provider.issuer, "carol-subject")
@@ -138,13 +206,16 @@ async def test_disabling_alice_ends_her_access_and_leaves_boris_his(
     alices_token: str,
     boris_token: str,
 ) -> None:
-    owner_of(client, alices_token)
+    deposit_cash(client, alices_token)
+    boriss_wallet = deposit_cash(client, boris_token)
     boris = owner_of(client, boris_token)
 
     await disable_user(api_uow, identity_provider.issuer, "alice-subject")
 
-    assert reason(client.get(ME, headers=with_token(alices_token))) == (
-        403,
-        "account_disabled",
-    )
+    for resource in (ME, POSITIONS):
+        assert reason(client.get(resource, headers=with_token(alices_token))) == (
+            403,
+            "account_disabled",
+        )
     assert owner_of(client, boris_token) == boris
+    assert positions(client, boris_token) == [(boriss_wallet, "100.000000000000000000")]
