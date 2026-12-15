@@ -30,7 +30,7 @@ How each principle maps onto the [layers](architecture.md#layering-and-the-purit
 | **Single responsibility** | `routes.py` parses, calls one service and responds. `service.py` owns the transaction. `repository.py` owns the SQL. `core/` owns the rules. A module that needs "and" to describe it is two modules. |
 | **Open/closed** | Each operation variant is one frozen dataclass and one plan function. A new variant adds a pair and changes no existing variant. Readers are chosen through a small registry. |
 | **Liskov substitution** | Every implementation of an interface honours its full contract. `FixedClock` behaves like `SystemClock` with time frozen, and tests rely on that. |
-| **Interface segregation** | A `Protocol` lists only what its callers use. `OriginalFileStore`, the extraction model and `Clock` are the only interfaces, because only they vary ([extension points](architecture.md#extension-points)). |
+| **Interface segregation** | A `Protocol` lists only what its callers use. `OriginalStore` and `Clock` are the only interfaces, because only they vary. The extraction service is behind a contract, not a `Protocol` ([extension points](architecture.md#extension-points)). |
 | **Dependency inversion** | The core depends on nothing outside itself. Services depend on the core and on protocols. Adapters (FastAPI, SQLAlchemy, Docling, the model) sit at the edges. `tests/unit/test_architecture.py` enforces the core's side. |
 
 ### KISS
@@ -61,7 +61,7 @@ How each principle maps onto the [layers](architecture.md#layering-and-the-purit
 | Kind | Style | Example |
 |---|---|---|
 | Module, package, function, variable | `snake_case` | `posting_handler`, `balance_as_of` |
-| Class, `Protocol`, `Enum`, type alias | `CapWords` | `PostingPlan`, `OriginalFileStore` |
+| Class, `Protocol`, `Enum`, type alias | `CapWords` | `PostingPlan`, `OriginalStore` |
 | Constant | `UPPER_SNAKE_CASE` | `LEDGER_CONTEXT` |
 | Private to a module | leading underscore | `_print_version` |
 
@@ -104,8 +104,8 @@ mypy runs with `strict = true` on `src`, the check the [spec](../portfolio-ledge
 
 - Use SQLAlchemy constructs or bound parameters. Never build SQL with f-strings or `%`.
 - Compare secrets with `hmac.compare_digest`.
-- Never log secrets, document text or model output ([security.md](security.md#logging-and-secrets)).
-- Never take an owner ID from the client ([security.md](security.md#owner-override)).
+- Never log secrets, lease tokens, presigned URLs, document text or model output ([security.md](security.md#logging-and-secrets)).
+- Never take an owner ID from the client, including the extraction service ([security.md](security.md#owner-override)).
 
 ## Tests
 
@@ -126,6 +126,7 @@ Tests are written first and run against real PostgreSQL wherever the database ma
 | Modern syntax for Python 3.14 | `ruff check`: `UP` |
 | Complete and consistent annotations | `mypy` and `pyright` (strict, on `src` and `tests`) |
 | Pure core, no `float` in core | `tests/unit/test_architecture.py` |
+| The internal API matches its contract | `tests/contract/` (from step 3.3) |
 | Settings of one concern form a group ([ADR-0016](decisions/0016-settings-groups.md)) | `tests/unit/test_config.py` |
 | Behaviour | `pytest` |
 | Domain names, SOLID, KISS, DRY, YAGNI, comments, docstrings | Review, with the `reviewing-code` skill |

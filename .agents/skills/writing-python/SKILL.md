@@ -29,10 +29,12 @@ The full standard, with its reasons, is in `docs/engineering-practices.md`. This
   - Database code is async: repositories, services and routes are `async def` ([ADR-0018](../../../docs/decisions/0018-async-sqlalchemy-with-asyncpg.md)). Run blocking work, such as a call over the network, with `run_in_threadpool` or `asyncio.to_thread`.
   - Get sessions only from `async with owner_transaction(owner_id)` or `async with system_transaction()`.
   - Never import `asyncpg` or `psycopg` outside `src/db`. Read what PostgreSQL refused with `db/errors.py`: `sqlstate(error)` and `violated_constraint(error)`.
-  - The owner ID comes from the `CurrentUser` of a validated access token, or from the job record, never from the client.
-- **Identity.** An endpoint gets its caller only from `current_user_dependency`. Business code takes an `owner_id`, never a token or claims. Keycloak keeps every credential: never write password, session or token-issuing code ([ADR-0017](../../../docs/decisions/0017-keycloak-oidc-local-authorization.md)).
+  - The owner ID comes from the `CurrentUser` of a validated access token, or at `/internal/v1` from the job row that the request's lease names, never from the client or the extractor.
+- **Identity.** An `/api/v1` endpoint gets its caller only from `current_user_dependency`, and an `/internal/v1` endpoint only from `service_caller_dependency`. Business code takes an `owner_id`, never a token or claims. Keycloak keeps every credential: never write password, session or token-issuing code ([ADR-0017](../../../docs/decisions/0017-keycloak-oidc-local-authorization.md)).
   - Use bound parameters only.
 - **Postings** go only through `ledger/posting_handler.py`.
+- **Object storage.** Only `imports/object_store.py` imports `boto3` or `botocore`. Never send original bytes over the internal API, and never store or log a presigned URL or a lease token.
+- **The extractor** is another repository. Never import it or share a package with it. Its wire models live here, in `imports/core/results.py` and `imports/internal_schemas.py`, and follow `docs/contracts/document-extraction-v1.yaml`.
 - **Settings.** Before adding a field to a settings class in `config.py`, look for its siblings. Two or more settings of one concern form a group, a `<Concern>Settings` model read from `PORTLED_<GROUP>__<FIELD>`, and the docs table names them that way. A setting with no siblings stays flat ([ADR-0016](../../../docs/decisions/0016-settings-groups.md)).
 - **Errors.** Raise the project's own error types, with a reason code. Only `api/` builds HTTP responses. Never swallow an exception.
 - **Comments** explain why and link to the doc section that owns the rule. Leave no commented-out code.

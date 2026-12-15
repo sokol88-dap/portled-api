@@ -1,6 +1,6 @@
 # Security
 
-This document describes how the service implements [Owner accounts and access](../portfolio-ledger-spec-en.md#owner-accounts-and-access) and the owner isolation required throughout the spec. The database side of isolation is covered in [data-model.md](data-model.md#row-level-security). The decision behind the design is [ADR-0017](decisions/0017-keycloak-oidc-local-authorization.md).
+This document describes how the service implements [Owner accounts and access](../portfolio-ledger-spec-en.md#owner-accounts-and-access) and the owner isolation required throughout the spec. The database side of isolation is covered in [data-model.md](data-model.md#row-level-security). The decisions behind the design are [ADR-0017](decisions/0017-keycloak-oidc-local-authorization.md) for people and [ADR-0022](decisions/0022-service-authentication-for-internal-endpoints.md) for the extraction service.
 
 ## Threat model
 
@@ -10,9 +10,11 @@ This document describes how the service implements [Owner accounts and access](.
 | Credentials (passwords, MFA, sessions, refresh tokens) | Theft, guessing, phishing, leaking into logs | Kept only by Keycloak: hashing, password policy, brute-force protection, MFA, refresh-token rotation. Portled stores none and never sees a password. |
 | Access tokens | Forgery, replay for another API, an ID token used as an access token, leaking into logs | Asymmetric signatures checked against the provider's keys; exact issuer; `portled-api` audience; `typ` `at+jwt`; five-minute lifetime; log redaction; tokens never in URLs |
 | The provider's signing keys | A forged discovery document or JWKS, a flood of unknown key IDs | Discovery and JWKS only from configured URLs; the document must name the configured issuer; at most one refresh per 30 seconds; bounded staleness |
-| Original statements | Downloaded by someone else; reached through a path trick | Storage namespaced by owner; RLS checked before any bytes are served; file IDs instead of client-supplied paths |
-| The extraction model | Prompt injection in document text, or leaking data to the provider | Read-only tools that cannot leave the job; the application owns every write; Python validation; cloud processing only if the owner opts in |
-| Database roles | Compromise of a runtime role | No superuser, no `BYPASSRLS`, no table ownership; narrow definer functions; separate migration role; Keycloak's role reaches only its own database |
+| Original statements | Downloaded by someone else; reached through a key trick; read by the extractor beyond its job | A private bucket with no public access; keys built from owner and file IDs only; RLS checked before any bytes are served; the extractor gets one object, through a URL that expires with its lease ([Presigned URLs](#presigned-urls)) |
+| The internal job API | A person or a stolen token drives jobs; a stale extractor changes a job; an extractor names an owner | A service client and role; the two client lists never overlap; hashed lease tokens with fencing; the owner taken from the job row; `owner_id` refused ([Service access](#service-access)) |
+| Presigned URLs | A URL leaks through a log, a database or plain HTTP | Short-lived, never past the lease; never stored or logged; HTTPS between PCs |
+| The extraction model | Prompt injection in document text, or leaking data to the provider | Read-only tools that cannot leave the job; the extractor has no write path to the ledger; the API checks every value again; cloud processing only if the owner opts in, checked at every claim, heartbeat and chunk |
+| Database roles | Compromise of a runtime role | No superuser, no `BYPASSRLS`, no table ownership; narrow definer functions; separate migration role; the retired worker role can't sign in; the extractor has no database access; Keycloak's role reaches only its own database |
 
 ## Identity and access
 
@@ -40,9 +42,10 @@ The responsibilities are split:
 | Who a person is: passwords, MFA, recovery, email verification, brute-force protection | Which local user an identity is, and whether that user is active |
 | Sessions, access and refresh tokens, rotation and revocation | The owner context of every transaction, and so every row a request reaches |
 | Whether an identity may use Portled at all: the realm role `portled-user` | Which clients act for a person, `PORTLED_OIDC__USER_CLIENTS`, and so which tokens can reach a user at all |
-| Service accounts and client credentials | Ownership of portfolios, accounts, assets, operations, files and settings, and anything about data, including shared access if it ever comes |
+| Service accounts and client credentials, and whether a service may process extraction jobs: the realm role `portled-extractor` | Which clients are extractors, `PORTLED_EXTRACTOR__CLIENT_IDS`, and which owner each job belongs to |
+| — | Ownership of portfolios, accounts, assets, operations, files and settings, and anything about data, including shared access if it ever comes |
 
-- `auth/dependencies.py::current_user_dependency` is the one way an endpoint learns its caller. It returns a `CurrentUser`: the local `owner_id` and the `AuthenticatedIdentity` (issuer, subject and roles). Nothing outside `src/auth` sees a token or a claim.
+- `auth/dependencies.py::current_user_dependency` is the one way an `/api/v1` endpoint learns its caller. `/internal/v1` has its own, for services only ([Service access](#service-access)). It returns a `CurrentUser`: the local `owner_id` and the `AuthenticatedIdentity` (issuer, subject and roles). Nothing outside `src/auth` sees a token or a claim.
 - Only `Authorization: Bearer <token>` can succeed. The scheme is matched without regard to case. An empty header, another scheme such as `Basic`, or a missing token gets `401 invalid_token`.
 - A `401` names the scheme that could succeed (RFC 6750): `WWW-Authenticate: Bearer` without a header, and `Bearer error="invalid_token"` for a token that fails. A `403 access_denied` carries `Bearer error="insufficient_scope"`.
 - A `401` never says why the token failed. The reason, such as `expired` or `wrong_audience`, goes to the log as `auth.token_rejected`. A `403 access_denied` logs `auth.access_denied`, with `not_a_user_client` or `missing_role`, and a `403 account_disabled` logs it with `account_disabled` ([troubleshooting](operations.md#troubleshooting-sign-in)).
@@ -116,6 +119,57 @@ Access tokens are validated locally, so **a token stays valid until it expires**
 - Refresh tokens rotate on every use, and a reused one is refused (`revokeRefreshToken`, `refreshTokenMaxReuse: 0`). Keycloak then ends the session.
 - Operations that may later need immediate revocation, or proof of a recent sign-in, can call Keycloak's token introspection endpoint, or check the `auth_time` and `acr` claims for a step-up. No such operation exists yet; adding one is a new decision.
 
+## Service access
+
+The extraction service, portled-doc-extractor, is the one service that calls the API. It reaches only `/internal/v1`, and nothing else reaches that path ([ADR-0022](decisions/0022-service-authentication-for-internal-endpoints.md)).
+
+```mermaid
+sequenceDiagram
+    participant X as portled-doc-extractor
+    participant K as Keycloak
+    participant A as portled-api
+    participant PG as PostgreSQL
+    participant S as Object store
+    X->>K: client credentials (portled-doc-extractor + secret)
+    K-->>X: access token: at+jwt, aud portled-api,<br/>client_id portled-doc-extractor, roles [portled-extractor]
+    X->>A: POST /internal/v1/jobs/claim (Bearer)
+    A->>A: validate locally, then the client in<br/>PORTLED_EXTRACTOR__CLIENT_IDS, then the role
+    A->>PG: claim_extraction_job (definer), then owner_transaction(job's owner)
+    A-->>X: job, Lease-Token, presigned URL (≤ lease)
+    X->>S: GET presigned URL (no Authorization header)
+    X->>A: PUT chunk (Bearer + Lease-Token)
+    A->>PG: job_lease_for_token, then owner_transaction(job's owner)
+    Note over X,A: A person's token gets 403 here.<br/>The service token gets 403 at /api/v1.
+```
+
+- **The client.** `portled-doc-extractor` is a confidential client with the client credentials grant only and a service account. Its access tokens carry the `portled-api` audience, `typ` `at+jwt`, its `client_id`, and the realm role `portled-extractor`, which the realm import grants to its service account ([operations.md](operations.md#the-extractors-client)).
+- **The dependency.** `auth/dependencies.py::service_caller_dependency` validates the token with the same validator and keys as for people, then requires the client in `PORTLED_EXTRACTOR__CLIENT_IDS` and the role in `PORTLED_EXTRACTOR__REQUIRED_ROLE`. It returns a `ServiceCaller(client_id, subject, roles)`. It never finds or provisions a user. Every `/internal/v1` route depends on it, and no other route does.
+
+  | Refusal | Status | Log |
+  |---|---|---|
+  | No token, or an invalid one | `401 not_authenticated` or `401 invalid_token` | `auth.token_rejected` |
+  | Keys can't be trusted | `503 identity_provider_unavailable` | `oidc.signing_keys_unavailable` |
+  | A client that isn't an extractor, such as a person's | `403 access_denied` | `auth.access_denied` with `not_a_service_client` |
+  | No `portled-extractor` role | `403 access_denied` | `auth.access_denied` with `missing_role` |
+
+- **The lists never overlap.** `ApiSettings` refuses to start if a client is both in `PORTLED_OIDC__USER_CLIENTS` and in `PORTLED_EXTRACTOR__CLIENT_IDS`. So a person never reaches `/internal/v1`, and the service never reaches a user, whatever roles either holds.
+- **The owner comes from the job.** No internal request takes an owner, an account or a user to act on. `job_lease_for_token` finds the job of a lease token, and the API works in `owner_transaction` with that job's owner. Internal request models derive from `RequestModel`, so an `owner_id` key gets `422 owner_override_forbidden` ([Owner override](#owner-override)).
+- **Lease tokens** are a second credential, per job. A claim returns 256 random bits once, and the API keeps only their SHA-256. A request with another lease's token, or after expiry, gets `409 lease_lost` and changes nothing ([import-pipeline.md](import-pipeline.md#jobs-leases-and-retries)).
+- **Token renewal.** The extractor caches its access token and fetches a new one shortly before it expires, or once after a `401`. Client credentials issue no refresh token.
+- **Secrets.** The client secret lives in Keycloak and in the extractor's environment or secret store, never in this repository, the API or an image. It is rotated with Keycloak's client secret rotation ([operations.md](operations.md#rotating-the-extractors-secret)). Disabling the client, or removing its role, stops new tokens at once, and issued ones expire within five minutes.
+- **Transport.** On separate PCs every hop is HTTPS, with certificates verified: the API, Keycloak's token endpoint and the object store. On one PC the traffic stays on the host's Docker network ([Local HTTP mode](#local-http-mode)).
+
+## Presigned URLs
+
+A presigned URL lets whoever holds it read one original until it expires. It carries the API's access key ID and a signature, never the secret.
+
+- The API makes one only at a claim or a URL renewal, for the one object of the job, while the lease is valid, and after the [consent check](import-pipeline.md#cloud-processing-consent).
+- It expires at the earlier of `PORTLED_OBJECT_STORE__PRESIGN_SECONDS` (default 300) and the lease's expiry.
+- It is never stored in the database, never logged, and never returned by any other endpoint. The redaction filter removes `url` fields from job events, and the access log never sees one, because it travels in a response body.
+- The extractor sends no `Authorization` header with it, checks the bytes' size and SHA-256, and keeps the URL out of its own logs ([extractor-requirements.md](extractor-requirements.md#security-and-privacy)).
+- Between PCs it travels only over HTTPS.
+- Owners never get one. They download through `GET /imports/{id}/file` ([File privacy](#file-privacy)).
+
 ## Browser clients
 
 The API serves no browser application. Its only pages are `/docs` and `/docs/oauth2-redirect`.
@@ -129,7 +183,8 @@ The API serves no browser application. Its only pages are `/docs` and `/docs/oau
 Plain HTTP is allowed only when `PORTLED_PUBLIC_URL` is an `http://` loopback URL (`localhost`, `127.0.0.1` or `[::1]`). In that mode:
 - Responses carry no `Strict-Transport-Security`.
 - Requests whose whole `Host` header is not a loopback name, with an optional numeric port, get `400 invalid_host`. Userinfo, a path or a port that isn't a number is refused too.
-- Compose publishes the API and Keycloak only on `127.0.0.1`.
+- Compose publishes the API, Keycloak and the object store only on `127.0.0.1`.
+- `PORTLED_LOCAL_HOST_ALIASES` (default empty) adds host names that the mode also accepts, so the extractor can reach the API by name on the shared Docker network. Compose sets `["portled-api"]`. Each alias must be one DNS label, with no dot, so no name a browser could be sent to from a public domain can be added, and traffic to it stays on the host ([ADR-0022](decisions/0022-service-authentication-for-internal-endpoints.md)).
 
 The same rule applies to `PORTLED_OIDC__ISSUER`: it must be `https://`, or `http://` on loopback, because browsers use it and every token names it. If either URL is not loopback and not `https`, startup fails. In production both are `https://` ([operations.md](operations.md#keycloak-in-production)).
 
@@ -143,6 +198,7 @@ The owner is always taken from the local user of the validated token. A client t
 - Either way the response is `422`, with `fields: [{"path": "owner_id", "reason": "owner_override_forbidden"}]`. A nested key has its full path, such as `lots.0.owner_id`.
 - **Order.** Each `/api/v1` route authenticates its caller before the guard runs and before the query string and the body are validated, so a request without a token gets `401` even when it names an owner. FastAPI reads and decodes a body before any dependency, though: a body that isn't valid JSON gets `422 json_invalid`, and a malformed form `400`, even without a token.
 - A request model has no field that takes arbitrary JSON. A body that passes validation isn't searched, so such a field would need a check of its own.
+- `/internal/v1` follows the same rules: its request models derive from `RequestModel`, so the extractor can't name an owner either.
 - `tests/integration/api/test_owner_override.py` covers each case.
 
 ## Status-code semantics
@@ -150,7 +206,7 @@ The owner is always taken from the local user of the validated token. A client t
 | Status | When |
 |---|---|
 | `401` | The access token is missing or invalid: expired, forged, for another audience or issuer, or an ID token. |
-| `403` | The token is valid, but the identity lacks the `portled-user` role (`access_denied`), or its local user is disabled (`account_disabled`). |
+| `403` | The token is valid, but the identity lacks the `portled-user` role (`access_denied`), or its local user is disabled (`account_disabled`). At `/internal/v1`: the token isn't an extractor client's, or lacks `portled-extractor` (`access_denied`). |
 | `404` | The resource is missing **or belongs to another owner**. This includes a reference inside an otherwise valid command, such as Alice's account used in Boris's transfer. The two cases cannot be told apart. |
 | `422` | A field or value is invalid, including an `owner_id` override. |
 | `503` | No trusted signing key can decide the token (`identity_provider_unavailable`), with `Retry-After`. |
@@ -161,34 +217,36 @@ Error bodies contain only details about objects the current owner can see.
 
 - Logs are JSON, one line per event. They contain the request ID, the route template (never the raw query string), the status, the duration, `owner_id` once authenticated, and reason codes.
 - A redaction filter (`redact` in `logging.py`) writes `[redacted]` in place of:
-  - the `Authorization`, `Cookie`, `Set-Cookie` and `X-CSRF-Token` headers
-  - fields named `password`, `token`, `access_token`, `refresh_token`, `id_token`, `secret`, `client_secret`, `_csrf` or `api_key`
+  - the `Authorization`, `Cookie`, `Set-Cookie`, `X-CSRF-Token` and, from step 3.3, `Lease-Token` headers
+  - fields named `password`, `token`, `access_token`, `refresh_token`, `id_token`, `secret`, `client_secret`, `_csrf` or `api_key`, and from step 3.3 `lease_token` and `url`
   - any value wrapped in `DocumentContent`, also when it is formatted into the message
 - Names match whole and without regard to case, at any depth of nested dicts and lists, including fields passed through `extra=`. They are not matched as substrings, because that would also hide `usage.input_tokens`. `tests/unit/test_logging_redaction.py` checks each one ([development-plan.md](development-plan.md#02-configuration-and-redacting-logs)).
 - A rejected token is logged as `auth.token_rejected` with its reason only. The key cache logs `oidc.signing_keys_fetched` and `oidc.signing_keys_unavailable` with a reason. A new user is logged as `auth.user_provisioned` with its `owner_id`. None of them carries a token or a claim value.
 - Tokens travel only in headers, never in URLs. The authorization code of `/docs` comes back in the URL's fragment, so the API's access log never sees it ([Browser clients](#browser-clients)).
 - The CLI's tracebacks never show local variables (`pretty_exceptions_show_locals=False` in `cli/main.py`), so a crash can't print the database password. `tests/unit/test_cli.py` runs a failing command and checks that its output doesn't contain it.
-- The worker logs import IDs, stages, timings, reason codes and token usage. It **never** logs document text or model outputs ([spec §6](../portfolio-ledger-spec-en.md#failure-recovery-revisions-and-privacy)).
+- The job events log job, attempt and lease IDs, stages, timings, reason codes and token usage. They **never** log document text, model output, fragments, presigned URLs or lease tokens ([spec §6](../portfolio-ledger-spec-en.md#failure-recovery-revisions-and-privacy)). The extractor follows the same rules in its own logs ([extractor-requirements.md](extractor-requirements.md#security-and-privacy)).
+- A failure report carries a reason code and a short `detail_code`, never a message, so no document text can reach the API's logs through it.
 - Keycloak keeps its own login and admin events, for 30 days (`eventsExpiration`), without the request details of admin events.
 
 ## File privacy
 
-- Originals are stored at `<PORTLED_FILES_DIR>/owners/<owner_id>/originals/<file_id>`. Paths are built only from server-generated UUIDs. The client's filename is stored as metadata and never becomes part of a path.
-- `GET /imports/{id}/file` first loads the import under the owner's RLS context. A missing or foreign ID gets `404` before any file I/O. The response includes:
-  - `Content-Type` from the format detected at intake
+- Originals are stored in one private bucket at `owners/<owner_id>/originals/<file_id>` ([ADR-0020](decisions/0020-originals-in-s3-object-storage.md)). Keys are built only from server-generated UUIDs. The client's filename is stored as metadata, never becomes part of a key, and is never sent to the extractor.
+- The bucket has no public access, no anonymous policy and no CORS rules. Only the API holds credentials for it, limited to that bucket. Use the store's encryption at rest where it has one, or the disk's.
+- `GET /imports/{id}/file` first loads the import under the owner's RLS context. A missing or foreign ID gets `404` before any storage call. It then streams the object through the API. The response includes:
+  - `Content-Type` from the format the extractor detected, or `application/octet-stream` before that
   - `Content-Disposition: attachment`
   - `X-Content-Type-Options: nosniff`
   - `Cache-Control: private, no-store`
-- The worker reads originals only for jobs it has claimed, and only under the owner taken from the trusted job record.
-- Volume permissions: the directory is owned by the container user (uid 10001) with mode `0700`.
+- The extractor reads an original only through a [presigned URL](#presigned-urls), only for a job it holds a lease on.
+- The API spools an upload to a temporary file in the container, readable only by its user, and deletes it when the request ends.
 
 ## LLM data handling and prompt injection
 
-- **Consent.** Document fragments are sent to an external model provider only when the owner has set `allow_cloud_processing = true`. Otherwise the job fails with `cloud_processing_disabled`. The owner can enable the setting and retry.
+- **Consent.** Document fragments are sent to an external model provider only when the owner has set `allow_cloud_processing = true`. The API checks the current setting at every claim, heartbeat, URL renewal and chunk of an extractor whose model is external. Without it, the job fails with `cloud_processing_disabled`, and at claim time no URL is even issued. A job queued long ago follows the owner's current choice ([import-pipeline.md](import-pipeline.md#cloud-processing-consent)). The owner can enable the setting and upload again.
 - **Minimum necessary content.** Each request carries only the chunk being processed and the fragments the model asks for through its tools. No other owners' data and no ledger records are sent. Catalog search results are limited to the owner's own institutions, accounts and assets.
-- **Document text is data.** Instructions wrap the document content in clear delimiters and say that it is untrusted input. The model has **no write tools**. Its tools can read only fragments of the current job and the owner's catalog snapshot.
-- **The application owns every write.** Model output is a `DocumentDraft`. Python validates every value against its cited source. The owner reviews the result, and only a commit by the owner posts to the ledger.
-- **Credentials.** `ANTHROPIC_API_KEY`, or another provider's key, is passed in through the environment. It is never baked into the image and never logged.
+- **Document text is data.** The extractor's instructions wrap the document content in clear delimiters and say that it is untrusted input. The model has **no write tools**. Its tools can read only fragments of the current job and the owner's catalog snapshot, which the extractor gets from `GET /internal/v1/jobs/{id}/context`.
+- **The API owns every write.** Model output is a `DocumentDraft`. The extractor checks it against its source, then the API checks every value again on the stored excerpts. The owner reviews the result, and only a commit by the owner posts to the ledger. The extractor has no path to the ledger at all.
+- **Credentials.** The model provider's key lives in the extractor's environment. It is never baked into an image and never logged. This repository holds no model credential.
 
 ## HTTP security headers
 
@@ -222,8 +280,13 @@ Over HTTPS, responses also carry `Strict-Transport-Security: max-age=31536000`. 
 | One user per identity, under concurrency; no linking by email | `tests/integration/auth/test_provisioning.py` |
 | Access lifecycle | A13: `tests/acceptance/test_a13_access_lifecycle.py` |
 | The real Keycloak: PKCE sign-in with the code in the fragment, ID tokens, other realms, roles, service accounts with and without `portled-user`, refresh rotation | `tests/smoke/test_oidc_end_to_end.py` |
-| Cross-owner access through the API and the worker | A12: `tests/acceptance/test_a12_api_worker_isolation.py` |
+| Cross-owner access through the API and the extraction service | A12: `tests/acceptance/test_a12_api_worker_isolation.py` |
+| Service tokens at user endpoints, people's tokens at internal endpoints, invalid service credentials | A13, and `tests/integration/auth/test_service_caller.py` (step 3.3) |
+| Leases: fencing, expiry, takeover, stale writes, repeated requests | `tests/integration/imports/test_leases.py`, `test_chunks.py` (steps 3.4, 3.5) |
+| Presigned URLs: only with a lease, expiry, one object, never logged | `tests/integration/imports/test_download_urls.py` (step 3.4) |
+| Consent at claim and after a withdrawal | `tests/integration/imports/test_cloud_consent.py` (steps 3.3, 3.4) |
+| The extraction service offline | A16: `tests/acceptance/test_a16_extractor_offline.py` |
 | Closed accounts and access to original files | A11: `tests/acceptance/test_a11_closed_account_access.py` |
-| RLS, composite FKs, pooled connections, worker role, the Keycloak database | A14: `tests/acceptance/test_a14_postgres_isolation.py`, plus `tests/integration/db/*` |
+| RLS, composite FKs, pooled connections, consecutive jobs of two owners, the retired worker role, the Keycloak database | A14: `tests/acceptance/test_a14_postgres_isolation.py`, plus `tests/integration/db/*` |
 | Log redaction | `tests/unit/test_logging_redaction.py` |
 | Owner override in a body, the query string or a form | `tests/integration/api/test_owner_override.py` |

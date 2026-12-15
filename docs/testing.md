@@ -6,19 +6,21 @@ This document explains how the checks in [spec §7](../portfolio-ledger-spec-en.
 
 | Layer | Directory | Runs against | Purpose |
 |---|---|---|---|
-| Unit | `tests/unit/` | No database and no network | Accounting rules on `Decimal` values, access-token validation and the signing keys' cache, readers on fixture files, checks, matching, rediff, logging redaction, architecture rules |
-| Integration | `tests/integration/` | Real PostgreSQL, under the runtime roles | Routes, RLS, grants, definer functions, leases, idempotency, concurrent transactions |
-| Acceptance | `tests/acceptance/` | The HTTP API (TestClient or `live_server`) plus an in-process worker | One file per scenario A01–A14, plus the stage demos |
-| Smoke | `tests/smoke/` | A running Compose stack built from the real image, with Keycloak | A15, sign-in through Keycloak end to end, and the PDF/OCR readers inside the image |
+| Unit | `tests/unit/` | No database and no network | Accounting rules on `Decimal` values, access-token validation and the signing keys' cache, stages, checkpoint keys, checks, matching, rediff, logging redaction, architecture rules |
+| Integration | `tests/integration/` | Real PostgreSQL under the runtime roles, and from step 3.2 a real S3-compatible store | Routes, RLS, grants, definer functions, uploads and downloads, the internal job API, leases, idempotency, concurrent transactions |
+| Contract | `tests/contract/` | The YAML contract and the API's models, no network | That the internal API and [its contract](contracts/document-extraction-v1.yaml) agree ([Contract tests](#contract-tests)) |
+| Acceptance | `tests/acceptance/` | The HTTP API (TestClient or `live_server`) plus the [controlled extractor](#controlled-extractor) | One file per scenario A01–A14 and A16, plus the stage demos |
+| Smoke | `tests/smoke/` | A running Compose stack built from the real image, with Keycloak, the object store, and from step 4.2 the extractor's pinned image | A15, sign-in through Keycloak end to end, and extraction end to end |
 
-Fast tests cover the accounting rules. Routes, RLS and concurrency always use real PostgreSQL. **They never use SQLite or mocks.** Tokens come from a stand-in OpenID Connect provider that serves real HTTP ([Identity provider](#identity-provider)), and the smoke tests sign in at the real Keycloak.
+Fast tests cover the accounting rules. Routes, RLS and concurrency always use real PostgreSQL, and originals a real S3-compatible store. **They never use SQLite or mocks.** Tokens come from a stand-in OpenID Connect provider that serves real HTTP ([Identity provider](#identity-provider)), and the smoke tests sign in at the real Keycloak. Extraction results come from the controlled extractor, which drives the real internal API. Nothing in this repository calls a model.
 
 ## Markers
 
 | Marker | Meaning | Default |
 |---|---|---|
-| `ocr` | Needs Tesseract and the Docling models | Skipped locally when Tesseract is missing. In CI, `PORTLED_REQUIRE_OCR_TESTS=1` turns a skip into a failure. |
 | `smoke` | Needs `PORTLED_SMOKE_BASE_URL` pointing at a running stack, and for the Keycloak tests `PORTLED_SMOKE_KEYCLOAK_URL` and `PORTLED_SMOKE_KEYCLOAK_ADMIN_PASSWORD` | Excluded by `addopts = "-m 'not smoke'"`. The CI `image` job runs these. |
+
+`pyproject.toml` also declares `ocr`, which no test uses. Step 3.1 removes it: the OCR tests belong to the extractor's repository.
 
 ## Database fixtures
 
@@ -43,7 +45,7 @@ Fast tests cover the accounting rules. Routes, RLS and concurrency always use re
 3. **Database per xdist worker.** It creates `portled_test_<worker>`, or `portled_test_master` without `-n`. The database gets the same owner and `CONNECT` grants that the bootstrap gives `portled`. Then the fixture runs `alembic upgrade head` on it as `portled_migrator`, in a subprocess, as the Compose `migrate` service does. The database is dropped when the session ends. A database left behind by a crashed run is dropped before the new one is created.
    - `unmigrated_database` gives one test a database of its own, as the bootstrap leaves `portled` before the first migration: no schema and no `alembic_version`. The test can migrate it with `migrate()`. The readiness test uses it to see `503` before migrations and `200` after.
    - `database_server` creates and drops these databases. It keeps the superuser engine to itself.
-4. **Engines per role.** It provides `api_engine` and `worker_engine`, each an `AsyncEngine` on the default driver, asyncpg. Application code under test always uses these runtime-role engines. The superuser URL is used only for setup and teardown, and no fixture exposes it.
+4. **Engines per role.** It provides `api_engine`, an `AsyncEngine` on the default driver, asyncpg. Until step 3.1 it also provided `worker_engine`, which signed in as the retired `portled_worker`. From then on, the role tests check that role with the superuser's catalog queries instead. Application code under test always uses these runtime-role engines. The superuser URL is used only for setup and teardown, and no fixture exposes it.
    - `api_uow` is a `UnitOfWork` on `api_engine`.
    - `single_connection_engine` signs in as `portled_api` with a pool of one connection, so consecutive transactions share one server session. The pool-reuse tests use it. It comes from `create_database_engine(..., pool_size=1)`, so it reads and writes as every other engine does.
 5. **Isolation by owner, not by truncation.** Every test creates fresh users for fresh identities. `await make_user("alice")` provisions the identity `alice-<random>` of `TEST_ISSUER` and returns its user's `OwnerId`. It calls `user_for` in `auth/service.py`, which provisions a user on an identity's first request, so test users are made as the API makes them. Row policies keep the users' data apart. xdist workers never collide, and tables are not truncated between tests.
@@ -52,7 +54,9 @@ Fast tests cover the accounting rules. Routes, RLS and concurrency always use re
    - **`client` and `open_client`.** A `TestClient` on `create_app(settings, clock)` at the settings' public URL, which doesn't follow redirects. Each app has a key cache of its own. `open_client(local_api_settings)` opens one in local HTTP mode.
    - **`live_server`.** Concurrency tests need real parallel connections, so this fixture starts uvicorn in a background thread on a free port, and returns the base URL.
    - The socket listens before the thread starts. A request sent at once waits in the backlog until uvicorn accepts it, so nothing polls for startup.
-7. **Worker in process.** `run_worker_until(stage, job_id)` runs the worker loop in a thread with the controlled model, until the job reaches the given stage.
+7. **Extraction.** From step 3.3, the [controlled extractor](#controlled-extractor) and `run_extractor_until(stage, job_id)` stand in for the extraction service. The [object store](#object-store) fixtures hold the originals.
+
+**`worker_id` and `worker_database` are pytest-xdist's.** They name the xdist process a test runs in, and have nothing to do with the retired document worker. Step 3.1 keeps them.
 
 ## Async tests
 
@@ -110,6 +114,48 @@ docker compose start
 
 The administrator's password works only until a permanent administrator replaces the temporary one ([operations.md](operations.md#first-administrator)). Never run these tests against production.
 
+## Object store
+
+From step 3.2, originals go to a real S3-compatible store in every integration and acceptance test, never to a mock or a temporary directory.
+
+- **`object_store_server`** (session) uses the store that `PORTLED_TEST_OBJECT_STORE__*` names, or starts the pinned store's image through testcontainers, as the database fixture does. Setting any of the variables selects the first mode, and the endpoint, key and secret are then required.
+- **`object_store`** gives each xdist worker a bucket of its own, `portled-test-<worker>`, emptied and removed at the end of the session.
+- The app's settings point `PORTLED_OBJECT_STORE__ENDPOINT_URL` and `__PRESIGN_ENDPOINT_URL` at the store's address as the test process sees it, so a presigned URL can be fetched from the test.
+- A test that needs the store to fail, such as an outage after the object is put, wraps the app's `OriginalStore` in a test double that raises on a named call. The bytes that do get through land in the real store.
+
+## Controlled extractor
+
+The API's tests never run the real extractor ([ADR-0023](decisions/0023-controlled-extractor-in-ci.md)). From step 3.3, `tests/support/controlled_extractor.py` drives the real internal API instead, over `TestClient` or `live_server`.
+
+- It signs in with `identity_provider.service_token(...)`, a token of the client `portled-doc-extractor` with the role `portled-extractor`, made as Keycloak makes them. Other arguments give a person's token, a token without the role, or a token of another client, for the refusal tests.
+- `claim()`, `heartbeat()`, `renew_url()`, `context()`, `put_chunk(n)`, `complete()`, `fail(reason)` and `release()` send the contract's requests, each with `Portled-Contract-Version` and the lease token.
+- `download()` fetches the presigned URL from the real store, with no `Authorization` header, and checks the size and SHA-256.
+- It sends recorded results from `tests/fixtures/extraction_results/<fixture>/`, or results a test builds.
+- It can stop after any request, forget its token, repeat a request, drop a response, or wait for its lease to expire on the `FixedClock`. That is how every recovery case is injected.
+
+`run_extractor_until(stage, job_id)` runs one controlled extractor until the job reaches the stage. It is the acceptance tests' replacement for the worker loop of the earlier plan.
+
+## Contract tests
+
+`tests/contract/` checks that the API and [`contracts/document-extraction-v1.yaml`](contracts/document-extraction-v1.yaml) agree. It arrives with step 3.3 and grows with each step that adds an endpoint.
+
+- **Routes.** Every path and method in the YAML file is routed under `/internal/v1`, and no other route is.
+- **Requests.** Every example in the YAML file, and every recorded result, validates against both the YAML schemas (with `jsonschema`) and the API's request models. A model that accepts something the contract forbids, or the reverse, fails.
+- **Responses.** The integration tests of the internal API validate each response body against the YAML schema of its status.
+- **Version.** `info.version` in the YAML file matches the version the API sends in `Portled-Contract-Version`.
+
+A contract change is additive within v1 ([ADR-0021](decisions/0021-internal-job-api-over-postgresql-queue.md)), so a change that breaks an existing example fails these tests.
+
+## End-to-end tests with the extractor
+
+From step 4.2, `tests/smoke/test_extractor_end_to_end.py` runs against the Compose stack with `deploy/docker/compose.extractor.yaml`, which adds the extractor's published image, pinned by digest, with its own controlled model.
+
+- It uploads synthetic statements while the extractor is stopped, checks readiness, the stage `queued` and the downloads, then runs the extractor in drain mode and waits for `review`.
+- It restarts the API during an extraction, and checks that the job still reaches `review`.
+- It checks that the extractor exits with status 0 once the queue is empty.
+
+It is this repository's proof that the two services work together. Run it on a throwaway Compose project, as the Keycloak tests are run.
+
 ## Running the tests
 
 ```bash
@@ -153,15 +199,16 @@ The steps that deliver each scenario are listed in [development-plan.md](develop
 | A04 | `tests/acceptance/test_a04_crypto_transfer_fee.py` | A = 0.595, B = 0.400, total 0.995. The fee can be traced. B keeps its ID after the rename. |
 | A05 | `tests/acceptance/test_a05_backfill_adoption.py` | 120 on 1 October. The old opening becomes a checkpoint. A 125 statement shows +5. Manual and import variants. |
 | A06 | `tests/acceptance/test_a06_display_currency.py` | 200.00 USD, then 540.00 GEL, then 200.00 USD with the override, then GEL by default again. Partial coverage. The later quote is excluded. Other preferences are unchanged. |
-| A07 | `tests/acceptance/test_a07_unfamiliar_layouts.py` (+ `tests/smoke/test_pdf_ocr_in_image.py`) | All five formats. No bank hint. Two accounts. Repeated headers. An ambiguous currency that can be reviewed. The opening balance persists. Unreadable files get a specific reason. |
+| A07 | `tests/acceptance/test_a07_unfamiliar_layouts.py` (+ `tests/smoke/test_extractor_end_to_end.py`) | All five formats, through their recorded results. No bank hint. Two accounts. Repeated headers. An ambiguous currency that can be reviewed. The opening balance persists. Unreadable files get a specific reason. The downloads carry the detected content type. The reading itself is tested in the extractor's repository. |
 | A08 | `tests/acceptance/test_a08_duplicates.py` | A reupload, an overlapping statement and the receiving leg each give one transfer with two pieces of evidence. A repeated commit is a no-op. Two genuine same-day entries stay separate. |
 | A09 | `tests/acceptance/test_a09_concurrency_rollback.py` | Same key and payload sent concurrently give one record. A changed payload gets `409`. Concurrent over-debits leave the units correct. A failure injected into a commit leads to a clean retry. |
-| A10 | `tests/acceptance/test_a10_corrections_recovery.py` | A correction or void keeps the original and its reason. A stale revision gets `409`. A worker killed after a chunk resumes without duplicates. |
+| A10 | `tests/acceptance/test_a10_corrections_recovery.py` | A correction or void keeps the original and its reason. A stale revision gets `409`. An extractor stopped after a chunk is taken over after its lease expires, and the job resumes from that chunk without duplicate chunks, evidence or items. |
 | A11 | `tests/acceptance/test_a11_closed_account_access.py` | The history of a closed account, on an earlier date and today. An older statement and backfilled history can be attached, and nothing dated after the closing day (`422 account_closed`). A request without credentials gets `401`. Another owner gets `404`. |
-| A12 | `tests/acceptance/test_a12_api_worker_isolation.py` | Identical bytes and identical keys from two owners are independent. Foreign IDs and references return `404`. An owner override returns `422`. Lists, candidates and summaries contain only the caller's records. |
-| A13 | `tests/acceptance/test_a13_access_lifecycle.py` (+ `tests/smoke/test_oidc_end_to_end.py`) | Alice and Boris reach only their own users and rows, every token of one identity reaches one user. No token, a tampered, expired or foreign-audience token and an ID token get `401`. A token without the role and a disabled user get `403`, and no refused request creates a user. Boris keeps his access when the administrator disables Alice. |
-| A14 | `tests/acceptance/test_a14_postgres_isolation.py` | A `SELECT` without `WHERE` returns only the owner's rows. A foreign reference is rejected. With no owner, there are zero rows and writes fail. A pooled connection is reused safely. The worker processes consecutive jobs for two owners. |
-| A15 | `tests/smoke/test_a15_compose_smoke.py` + `.github/workflows/ci.yml` | Every check passes. Migrations run before the API and the worker. Readiness, sign-in through Keycloak, a request with an access token, a statement reaching review, and persistence across a restart. |
+| A12 | `tests/acceptance/test_a12_api_worker_isolation.py` | Identical bytes and identical keys from two owners are independent. Foreign IDs and references return `404`. An owner override returns `422`, at `/internal/v1` too. Lists, candidates, extraction results and summaries contain only the caller's records. A job's context holds only its owner's catalog. |
+| A13 | `tests/acceptance/test_a13_access_lifecycle.py` (+ `tests/smoke/test_oidc_end_to_end.py`) | Alice and Boris reach only their own users and rows, every token of one identity reaches one user. No token, a tampered, expired or foreign-audience token and an ID token get `401`. A token without the role and a disabled user get `403`, and no refused request creates a user. Boris keeps his access when the administrator disables Alice. The extractor's token gets `403` at `/api/v1`, Alice's token `403` at `/internal/v1`, and invalid service credentials `401`. |
+| A14 | `tests/acceptance/test_a14_postgres_isolation.py` | A `SELECT` without `WHERE` returns only the owner's rows. A foreign reference is rejected. With no owner, there are zero rows and writes fail. A pooled connection is reused safely. Consecutive jobs of two owners are claimed and completed on one pooled connection under `portled_api`, without leaking context. The retired worker role can't sign in and holds no privilege. |
+| A15 | `tests/smoke/test_a15_compose_smoke.py` + `.github/workflows/ci.yml` | Every check passes. Migrations run before the API. Readiness, sign-in through Keycloak, a request with an access token, a statement reaching review with the extractor's pinned image, and persistence of the database and the object store across a restart. |
+| A16 | `tests/acceptance/test_a16_extractor_offline.py` (+ `tests/smoke/test_extractor_end_to_end.py`) | With no extractor for 180 days on the `FixedClock`: readiness `200`, accounting requests work, uploads get `202` and stay `queued` with no technical failure, originals download. Then two controlled extractors: every job reaches `review`, one lease per job at a time, a takeover after a stop, a stale instance refused, repeated chunks and completions without effect, no duplicate evidence or items. |
 
 ### Concurrency tests
 
@@ -176,23 +223,24 @@ A change committed in the middle of a read is placed exactly, not raced. `after_
 ### Failure injection
 
 - **Commit (A09).** A fixture monkeypatches `posting_handler.post_operation` so that it raises on the N-th call. The test checks that no movements, evidence links or idempotency rows exist afterwards, that the import is still in `review`, and that the next commit succeeds.
-- **Worker (A10).** A hook in the pipeline after chunk *k* is saved raises `SystemExit` in the worker thread. The test lets the lease expire using a `FixedClock`, starts a second worker, and checks:
-  - the chunk rows
-  - evidence counts equal to an uninterrupted run
+- **Extraction (A10, A16).** The controlled extractor stops after it saves chunk *k* and forgets its token. The test moves the `FixedClock` past the lease, lets a second controlled extractor claim, and checks:
+  - the checkpoint the claim returns: `next_chunk_no = k + 1` and the last `carry_out`
+  - `409 lease_lost` for any later request of the first extractor
+  - the chunk rows, and evidence counts equal to an uninterrupted run
   - no duplicate draft items
+- **Lost responses.** The controlled extractor drops the response of a chunk, of `complete` and of `fail`, then repeats the request. The test checks the replayed status, the `Idempotent-Replayed` header and the unchanged row counts.
+- **Storage.** An `OriginalStore` double that raises after `put`, or a transaction that fails after the object is stored, leaves a `pending` row. The test checks the retry and the sweep ([import-pipeline.md](import-pipeline.md#storage-recovery)).
 
 ## Fixtures
 
-- **Synthetic statements** live in `tests/fixtures/statements/`. They are **synthetic or anonymised only**, and are generated by `tests/fixtures/statements/generate.py`:
-  - the CSV and XLSX files are generated directly
-  - the text PDF is made with fpdf2
-  - the scanned PDF is a rasterised page made with Pillow and saved as a PDF
-  - the `.xls` file is committed once, with a note on how it was produced
+- **Synthetic statements** live in `tests/fixtures/statements/`. They are **synthetic or anonymised only**. The API never parses them, so until step 3.11 small CSV files written by the tests are enough. Step 3.11 copies the extractor's synthetic fixtures in every format (CSV, XLS, XLSX, a text PDF and a scanned PDF), with a note of the extractor commit that generated them.
 - **Institutions** in statements, fixtures and tests have fictional names made of a role and a letter: `Bank A` in A01, and `Broker B`, `Broker C` and `Broker D` in A02. A real bank, broker, exchange or pension fund is never named.
-- **Controlled model responses** live in `tests/fixtures/model_responses/<sha256>/<chunk>.json`. They are checked against `DocumentDraft` in a unit test, so a schema change cannot leave stale fixtures behind.
+- **Recorded extraction results** live in `tests/fixtures/extraction_results/<fixture>/chunk-<n>.json` and `complete.json`, each a request body of the contract. A contract test validates every one of them, so a contract change can't leave stale recordings behind ([ADR-0023](decisions/0023-controlled-extractor-in-ci.md)).
 - **Private real documents** are never committed. `tests/fixtures/private/` is git-ignored and excluded from Docker builds.
 
 ## Extraction quality evaluation
+
+The evaluation moved to the extraction service, which runs the model ([extractor-requirements.md](extractor-requirements.md#evaluation)). This repository keeps the evidence: at step 4.3 it commits the extractor's report under `docs/reports/`, with the extractor's commit and image digest, and the handoff says which checks used controlled responses. What follows is the method that report follows.
 
 The controlled model only proves that the pieces are wired together. Extraction quality is measured separately against a real model, as [spec §8](../portfolio-ledger-spec-en.md#8-acceptance-criteria) requires.
 
@@ -201,8 +249,8 @@ The controlled model only proves that the pieces are wired together. Extraction 
 - Layouts in this set are never used as examples in the model's instructions.
 - Each label records kind, type, account ref, dates, amount, currency and the evidence locator.
 
-**Procedure.** `scripts/evaluate_extraction.py`:
-1. Run the real pipeline (reading, extraction, checks) with the configured model, without committing.
+**Procedure.** In the extractor's repository:
+1. Run reading, extraction and the preliminary checks with the configured model, without the API.
 2. Match the extracted items to the labels on (kind, account, date, amount, currency).
 3. Compute the metrics below.
 

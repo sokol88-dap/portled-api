@@ -21,12 +21,13 @@ A test that passes on its first run proves nothing. Make it fail first. If the c
 | What you test | Layer | Where |
 |---|---|---|
 | Accounting rules, parsing, checks and matching, token validation, on plain values | Unit | `tests/unit/` |
-| Routes, RLS, grants, definer functions, the signing keys over HTTP, provisioning, leases, idempotency and concurrency | Integration, on real PostgreSQL under the runtime roles | `tests/integration/` |
-| A spec scenario A01–A15, over HTTP | Acceptance | `tests/acceptance/test_aNN_*.py` |
-| The built image with Keycloak, sign-in end to end, and OCR inside the image | Smoke (`-m smoke`) | `tests/smoke/` |
+| Routes, RLS, grants, definer functions, the signing keys over HTTP, provisioning, uploads and downloads, the internal job API, leases, idempotency and concurrency | Integration, on real PostgreSQL under the runtime roles and a real S3-compatible store | `tests/integration/` |
+| That the internal API and its YAML contract agree | Contract | `tests/contract/` |
+| A spec scenario A01–A16, over HTTP | Acceptance | `tests/acceptance/test_aNN_*.py` |
+| The built image with Keycloak, sign-in end to end, and extraction with the extractor's pinned image | Smoke (`-m smoke`) | `tests/smoke/` |
 
 - Never use SQLite or mocks for routes, RLS or concurrency.
-- Replace only what can't run in a test: the model provider (use the controlled model or `TestModel`), the clock (use `FixedClock`), and Keycloak, outside the smoke tests (use the stand-in `identity_provider`, which signs real tokens and serves real HTTP, [testing.md](../../../docs/testing.md#identity-provider)).
+- Replace only what can't run in a test: the extraction service (use the controlled extractor, which drives the real internal API, [testing.md](../../../docs/testing.md#controlled-extractor)), the clock (use `FixedClock`), and Keycloak, outside the smoke tests (use the stand-in `identity_provider`, which signs real tokens and serves real HTTP, [testing.md](../../../docs/testing.md#identity-provider)). Never mock the object store: use the fixture's real one.
 - A route test sends a token from `identity_provider.access_token(...)` or `identity_provider.bearer(...)`. Test each refusal through the API too: no token, an invalid token, a missing role, a disabled user.
 - Write each acceptance test at the step that first delivers its behaviour, and extend it in later steps.
 
@@ -40,7 +41,8 @@ A test that passes on its first run proves nothing. Make it fail first. If the c
 - **Async.** A test that touches the database is `async def`, and awaits `make_user` and the services. Never share an engine with an app under `TestClient`, which runs on a loop of its own ([testing.md](../../../docs/testing.md#async-tests)).
 - **Concurrency tests** race asyncio tasks released by an `asyncio.Barrier` on the role engines, or threads released by a `threading.Barrier` over HTTP. They repeat 20 times and assert on the end state. Never `sleep`.
 - **Fixtures** are synthetic or anonymised. Never commit real statements. `tests/fixtures/private/` is git-ignored. Institutions have fictional names such as `Bank A` and `Broker B`, never a real bank, broker or exchange.
-- **Markers:** `ocr` for tests that need Tesseract and Docling, `smoke` for tests that need a running stack. pytest runs in strict mode, so an unknown marker fails.
+- **Markers:** `smoke` for tests that need a running stack. pytest runs in strict mode, so an unknown marker fails. OCR tests belong to the extractor's repository.
+- **Leases** are tested by moving the `FixedClock` past `expires_at`, never by sleeping. A recovery test stops the controlled extractor, forgets its token or drops a response, then checks the end state.
 - **Annotations:** annotate test functions and fixtures, including `-> None`.
 
 ## Bugs

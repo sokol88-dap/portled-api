@@ -2,13 +2,14 @@
 
 These are the standing rules for every AI coding agent working in this repo: Claude Code, Codex, Cursor and any other tool that reads `AGENTS.md`. They apply to people too.
 
-This repo is the Portfolio Ledger service: a FastAPI API, a document-import worker and PostgreSQL 18 with row-level security. Keycloak, a separate service, signs people in.
+This repo is the Portfolio Ledger service, portled-api: a FastAPI API, PostgreSQL 18 with row-level security, private S3-compatible storage for original documents, and an internal job API. Keycloak, a separate service, signs people in. Document extraction runs in another separate service, **portled-doc-extractor**, with its own repository, which takes jobs through the internal job API ([ADR-0019](docs/decisions/0019-document-extraction-service.md)).
 
 - **Requirements:** `portfolio-ledger-spec-en.md` (the spec).
 - **Design:** `docs/`. Start with `docs/README.md`.
 - **How code is written here:** `docs/engineering-practices.md`.
 - **Build order:** `docs/development-plan.md`. The work is done one step at a time.
 - **Prompts for each step:** `docs/build-prompts.md`.
+- **The internal contract with portled-doc-extractor:** `docs/contracts/document-extraction-v1.yaml`. What that service must do: `docs/extractor-requirements.md`.
 
 ## Sources of truth
 
@@ -75,12 +76,12 @@ uv run --locked ruff format --check .
 uv run --locked mypy src
 uv run --locked mypy tests      # the tests too, as the editor's Mypy extension checks them
 uv run --locked pyright           # strict, on src and tests: the problems Pylance shows in the editor
-uv run --locked pytest            # integration tests need Docker, or PORTLED_TEST_DATABASE__* and psql
+uv run --locked pytest            # integration tests need Docker, or PORTLED_TEST_DATABASE__* and psql (and from step 3.2 PORTLED_TEST_OBJECT_STORE__*)
 ```
 
 Don't finish with a Pyright error, even in a test file. `pyproject.toml` (`[tool.pyright]`) configures both the command and Pylance, so a clean run means the editor shows no type problems either.
 
-From step 0.6 on, also run `hadolint deploy/docker/Dockerfile`. From step 0.7 on, also run `actionlint`. A change to sign-in, Keycloak or Compose also runs the smoke tests against a stack of its own ([testing.md](docs/testing.md#end-to-end-tests-with-keycloak)).
+From step 0.6 on, also run `hadolint deploy/docker/Dockerfile`. From step 0.7 on, also run `actionlint`. A change to sign-in, Keycloak or Compose also runs the smoke tests against a stack of its own ([testing.md](docs/testing.md#end-to-end-tests-with-keycloak)). From step 4.2, so does a change to the internal API ([testing.md](docs/testing.md#end-to-end-tests-with-the-extractor)).
 
 The pre-commit hook `.githooks/pre-commit` runs these checks before every commit, with `pytest tests/unit` in place of the full suite, so it needs no Docker.
 - Turn it on once per clone: `git config core.hooksPath .githooks`.
@@ -123,7 +124,7 @@ The full standard, with its reasons, is in `docs/engineering-practices.md`. In s
   - Keycloak is the identity provider. It keeps every credential: passwords, MFA, sessions, refresh tokens. Portled never stores, checks or issues one.
   - Integrate only through standard OpenID Connect and OAuth 2.0. Validate access tokens locally with the provider's public keys from discovery and its JWKS, through `auth/access_tokens.py` and `auth/signing_keys.py`. Never accept an ID token, and never call the provider per request.
   - A local user is found by its identity, the pair (issuer, subject). Never identify or link users by email or user name.
-  - Every endpoint gets its caller from `current_user_dependency`, as a `CurrentUser`. Code outside `src/auth` never sees a token or a claim.
+  - Every `/api/v1` endpoint gets its caller from `current_user_dependency`, as a `CurrentUser`. Every `/internal/v1` endpoint gets it from `service_caller_dependency`, as a `ServiceCaller`, and no other endpoint accepts a service token ([ADR-0022](docs/decisions/0022-service-authentication-for-internal-endpoints.md)). Code outside `src/auth` never sees a token or a claim.
   - Keycloak decides who may use Portled (the `portled-user` role). Portled decides everything about data: ownership is always enforced by the owner context and the row policies, and no role opens another owner's data. Only tokens of clients that act for a person (`PORTLED_OIDC__USER_CLIENTS`) reach a user; a service's client never does.
   - Never add a login form, password handling, sessions, personal tokens or another authentication mechanism without a new ADR that supersedes ADR-0017.
 - **Database drivers** ([ADR-0018](docs/decisions/0018-async-sqlalchemy-with-asyncpg.md)).
@@ -131,17 +132,25 @@ The full standard, with its reasons, is in `docs/engineering-practices.md`. In s
   - Only `src/db` may import a driver. Read what PostgreSQL refused through `db/errors.py`, never through a driver's exception classes.
 - **Owner context.** Every database session comes from `owner_transaction(owner_id)` or `system_transaction()`.
   - Never set `app.owner_id` any other way.
-  - Never take an owner ID from the client. It comes from the `CurrentUser` of a validated access token.
+  - Never take an owner ID from the client, including the extractor. It comes from the `CurrentUser` of a validated access token, or at `/internal/v1` from the job row that the request's lease names.
 - **Private tables.** Each one has `owner_id`, `UNIQUE (owner_id, id)` and composite foreign keys. Its migration calls `enable_owner_rls()` and `grant_runtime()`.
-- **Postings.** Every ledger posting goes through `ledger/posting_handler.py`.
+- **Postings.** Every ledger posting goes through `ledger/posting_handler.py`. The extractor never posts, approves or decides anything financial.
+- **The extractor** ([ADR-0019](docs/decisions/0019-document-extraction-service.md) to [ADR-0023](docs/decisions/0023-controlled-extractor-in-ci.md)).
+  - Share no code with portled-doc-extractor, and never import it. The contract file is the only shared artefact, and this repo owns it.
+  - Change the contract only additively within v1, with its minor version bumped and the contract tests first ([build-prompts.md](docs/build-prompts.md#change-the-internal-contract)). A breaking change is v2, with a new ADR.
+  - The API never sends original bytes over the internal API. Originals go through `imports/object_store.py` only, and a presigned URL is issued only with a valid lease.
+  - Every request about a job checks its lease token. A stale lease changes nothing.
+  - Readiness and every `/api/v1` endpoint work while the extractor is off. Nothing in this repo waits for it.
+  - The retired `portled_worker` role keeps no privilege. Never grant it one, and never edit revisions 0001 to 0015.
 - **IDs.** Use UUIDv7 (`common.ids.new_id`).
 - **Migrations.** Each schema change is one Alembic revision with a working downgrade. RLS, grants and functions are hand-written DDL.
 - **Tests.**
   - Routes, RLS and concurrency are tested against real PostgreSQL under the runtime roles. Never use SQLite or mocks for them.
   - Write each acceptance test, `tests/acceptance/test_aNN_*.py`, at the step that first delivers its behaviour.
-  - Tests never call a real model. Use the controlled model or `TestModel`.
+  - Tests never call a real model or run the real extractor. Use the controlled extractor (`tests/support/controlled_extractor.py`), with recorded results that the contract tests validate. Originals go to a real S3-compatible store in integration tests.
+  - `worker_id` and `worker_database` are pytest-xdist's fixtures. They have nothing to do with the retired document worker.
 - **Privacy.**
-  - Never log secrets, tokens, `Authorization` headers, document text or model output.
+  - Never log secrets, tokens, `Authorization` headers, lease tokens, presigned URLs, document text or model output.
   - Never commit real statements. `tests/fixtures/private/` is git-ignored.
   - Never name a real bank, broker, exchange or pension fund in code, tests, fixtures, examples or docs. Use fictional names made of a role and a letter, such as `Bank A` and `Broker B`.
 - **Versions.** Never write an action SHA or a version number from memory. Look it up, then record it in `docs/operations.md#pinned-tool-versions`.

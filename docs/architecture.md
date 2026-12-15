@@ -2,34 +2,125 @@
 
 This document describes how the service is put together: its processes, its modules, and the path a request takes through them. It implements [spec §2](../portfolio-ledger-spec-en.md#2-architecture-and-local-runtime) and the code-readability rules in [spec §7](../portfolio-ledger-spec-en.md#code-readability).
 
+## System overview
+
+Portled is five components ([ADR-0019](decisions/0019-document-extraction-service.md)). This repository is the first. The extractor is a separate project with its own repository, image, configuration, CI and releases. The two share no code: they agree on the [internal contract](contracts/document-extraction-v1.yaml), which this repository owns.
+
+| Component | Responsibility | Reaches |
+|---|---|---|
+| **portled-api** (this repository) | Identity mapping and authorization, the catalog, the ledger, valuation, uploads and downloads of originals, the job queue, extraction results, final validation, matching, review, commit, storage cleanup | PostgreSQL, the object store, Keycloak's discovery document and JWKS |
+| **portled-doc-extractor** | Downloading a claimed original, format detection, reading, OCR, chunking, the PydanticAI agent, evidence, preliminary checks, structured results ([extractor-requirements.md](extractor-requirements.md)) | The API's `/internal/v1`, one object at a time through presigned URLs, Keycloak's token endpoint, the model provider with the owner's consent |
+| **PostgreSQL 18** | Every durable state of the API: the ledger, imports and the job queue | — |
+| **Keycloak** | People, the extractor's service client, credentials and tokens ([ADR-0017](decisions/0017-keycloak-oidc-local-authorization.md)) | Its own database |
+| **S3-compatible object store** | Original documents, in one private bucket ([ADR-0020](decisions/0020-originals-in-s3-object-storage.md)) | — |
+
+```mermaid
+flowchart LR
+    B["Browser or API client"] -->|"OIDC sign-in: code flow + PKCE,<br/>device grant"| KC["Keycloak"]
+    B -->|"HTTPS (or loopback HTTP)<br/>Bearer token of a person"| API["portled-api<br/>/api/v1"]
+    X["portled-doc-extractor<br/>--drain or --daemon"] -->|"client credentials"| KC
+    X -->|"Bearer token of the service<br/>/internal/v1: claim, heartbeat,<br/>chunks, complete, fail"| API
+    API -.->|"discovery and JWKS,<br/>cached; never per request"| KC
+    KC -->|"keycloak role"| KDB[("database keycloak")]
+    API -->|"portled_api role"| DB[("PostgreSQL 18<br/>database portled<br/>ledger + job queue")]
+    API -->|"put, get, head, delete, list<br/>(the API's own key)"| S3[("object store<br/>private bucket")]
+    X -->|"presigned GET,<br/>one object, minutes"| S3
+    X -->|"fragments, with consent"| LLM["Model provider"]
+    M["migrate<br/>alembic upgrade head"] -->|"portled_migrator role"| DB
+```
+
+- The extractor starts every exchange and needs no incoming connection.
+- Original bytes go from the object store straight to the extractor, never over the internal API.
+- PostgreSQL holds every state the two services coordinate through: jobs, leases, attempts, checkpoints and drafts. Only the API reaches it, and there is no message broker ([ADR-0021](decisions/0021-internal-job-api-over-postgresql-queue.md)).
+- The API's readiness depends only on its database. It works fully while the extractor is off.
+- Keycloak's database lives on the same server, as a separate database with its own role, which the portled roles cannot reach ([data-model.md](data-model.md#roles-bootstrap-and-grants)).
+
 ## Runtime processes
 
-Every Portled process runs from **one Docker image**. They differ only in the command they start with. Keycloak, the identity provider, is a separate service with its own image and database ([ADR-0017](decisions/0017-keycloak-oidc-local-authorization.md)).
+This repository's processes run from **one Docker image**. They differ only in the command they start with. Keycloak, the object store and the extractor each run from their own image.
 
 | Process | Command | Database role | Responsibility |
 |---|---|---|---|
 | `migrate` (one-shot) | `alembic upgrade head` | `portled_migrator` | Creates and upgrades the schema, the row policies, the functions and the grants. |
-| `api` | `uvicorn src.api.app:create_app --factory --host 0.0.0.0 --port 8000 --no-proxy-headers` | `portled_api` | Serves the HTTP API, `/docs` and `/health/ready`. Validates access tokens locally and provisions local users. Accepts uploads, records review decisions, commits imports. |
-| `worker` | `document-import-worker` | `portled_worker` | Claims import jobs. Reads, extracts, checks and matches documents, then saves drafts. Never posts to the ledger. |
-| CLI | `portfolio-ledger …` | `portled_api`; `portled_migrator` for `users list` | Runs admin tasks: `users list`, `users disable`, `users link`, `files sweep-orphans` and `db check`. `users list` runs in the `migrate` service ([ADR-0015](decisions/0015-user-administration-lookups.md)). |
-| `keycloak` | `start --import-realm` | its own role `keycloak`, in database `keycloak` | Signs people in and issues tokens. Keeps every credential, session and token. Imports `deploy/keycloak/import/portled-realm.json` when the realm doesn't exist. |
+| `api` | `uvicorn src.api.app:create_app --factory --host 0.0.0.0 --port 8000 --no-proxy-headers` | `portled_api` | Serves `/api/v1`, `/internal/v1`, `/docs` and `/health/ready`. Validates access tokens locally, provisions local users, and lets services in only at `/internal/v1`. Accepts uploads, keeps the job queue, accepts extraction results, records review decisions, commits imports. |
+| CLI | `portfolio-ledger …` | `portled_api`; `portled_migrator` for `users list` and `storage …` | Runs admin tasks: `users list`, `users disable`, `users link`, `storage sweep`, `storage verify` and `db check`. `users list` and the `storage` commands run in the `migrate` service ([ADR-0015](decisions/0015-user-administration-lookups.md), [operations.md](operations.md#object-storage)). |
+| `keycloak` | `start --import-realm` | its own role `keycloak`, in database `keycloak` | Signs people and the extractor in, and issues tokens. Keeps every credential, session and token. Imports `deploy/keycloak/import/portled-realm.json` when the realm doesn't exist. |
+| `objectstore` | the store's own | — | Holds the originals ([operations.md](operations.md#local-object-store)). |
+| `objectstore-init` (one-shot) | a script | — | Creates the bucket and the API's key on a new store, and does nothing on an existing one. |
+| portled-doc-extractor | `--drain` or `--daemon` | none | Its own Compose project, image and settings ([operations.md](operations.md#the-extraction-service)). |
+
+Until step 3.1 the image also had a `document-import-worker` stub, run as a `worker` service that did nothing. Step 3.1 removes both ([ADR-0019](decisions/0019-document-extraction-service.md)).
+
+## Deployments
+
+The services are deployed independently. Moving the extractor to another PC changes only configuration: URLs, TLS and secrets. How the two PCs are connected is an [open decision](development-plan.md#open-decisions-and-additions-to-the-spec).
+
+### One PC
+
+Today both projects run on one PC with Docker. They are two Compose projects that share one Docker network, `portled-link`, which the API's project creates.
+
+```mermaid
+flowchart TB
+    subgraph PC["One PC (Docker)"]
+        subgraph P1["Compose project portled (this repository)"]
+            DB[("db<br/>postgres:18")]
+            KC["keycloak"]
+            OS[("objectstore")]
+            MIG["migrate (one-shot)"]
+            API["api"]
+        end
+        subgraph P2["Compose project portled-doc-extractor (its repository)"]
+            X["extractor --daemon"]
+        end
+        NET{{"network portled-link<br/>aliases: portled-api, portled-keycloak,<br/>portled-objectstore"}}
+    end
+    USER["Browser, curl"] -->|"127.0.0.1:8000"| API
+    USER -->|"localhost:8080"| KC
+    API --- NET
+    KC --- NET
+    OS --- NET
+    X --- NET
+    X -->|"http://portled-api:8000/internal/v1"| API
+    X -->|"http://portled-keycloak:8080 (token)"| KC
+    X -->|"http://portled-objectstore:3900 (presigned)"| OS
+```
+
+- The API and Keycloak are published on `127.0.0.1` only. The object store is published on `127.0.0.1` too, for maintenance. The extractor publishes nothing.
+- Traffic between the projects stays on the host's Docker network. The API runs in local HTTP mode, and `PORTLED_LOCAL_HOST_ALIASES=["portled-api"]` lets it answer to the extractor by that name ([ADR-0022](decisions/0022-service-authentication-for-internal-endpoints.md)).
+- The API signs presigned URLs for `http://portled-objectstore:3900`, the address the extractor uses.
+- Keycloak issues every token with the public issuer, `http://localhost:8080/realms/portled`, wherever it was fetched from, so the extractor's tokens validate.
+- Either project can be stopped, rebuilt or upgraded without the other. The API's project must be up once, to create the network.
+
+### Separate PCs
+
+Later the extractor can run on another PC, with no change to the architecture.
 
 ```mermaid
 flowchart LR
-    B["Browser or API client"] -->|"OIDC sign-in: code flow + PKCE,<br/>device grant"| KC["keycloak<br/>identity provider"]
-    B -->|"HTTPS (or loopback HTTP)<br/>Bearer access token"| API["api<br/>FastAPI"]
-    API -.->|"discovery and JWKS,<br/>cached; never per request"| KC
-    KC -->|"keycloak role"| KDB[("database keycloak")]
-    API -->|"portled_api role"| DB[("PostgreSQL 18<br/>database portled")]
-    API -->|"write and read originals"| FS[("originals volume")]
-    W["worker<br/>document-import-worker"] -->|"portled_worker role"| DB
-    W -->|"read originals"| FS
-    W -->|"fragments the owner authorized<br/>(cloud processing only)"| LLM["Model provider<br/>(Anthropic by default)"]
-    M["migrate<br/>alembic upgrade head"] -->|"portled_migrator role"| DB
-    ADM["Administrator"] -->|"docker compose exec api portfolio-ledger"| API
+    subgraph A["PC 1: portled-api's stack"]
+        PX["TLS reverse proxy"]
+        API["api"]
+        KC["keycloak"]
+        OS[("object store")]
+        DB[("PostgreSQL")]
+    end
+    subgraph B["PC 2"]
+        X["portled-doc-extractor"]
+    end
+    X -->|"HTTPS: /internal/v1"| PX
+    X -->|"HTTPS: token endpoint"| PX
+    X -->|"HTTPS: presigned GET"| PX
+    PX --> API
+    PX --> KC
+    PX --> OS
+    API --> DB
+    API --> OS
 ```
 
-PostgreSQL holds all of the state that the API and the worker coordinate through: jobs, leases, draft revisions and progress. There is no message broker. Keycloak's database lives on the same server but is a separate database with its own role, which the portled roles cannot reach ([data-model.md](data-model.md#roles-bootstrap-and-grants)).
+- Every hop is HTTPS. `PORTLED_PUBLIC_URL` and the issuer are `https://`, so local HTTP mode is off. `PORTLED_OBJECT_STORE__PRESIGN_ENDPOINT_URL` is the store's HTTPS address as PC 2 sees it.
+- The extractor verifies every certificate, with its own CA bundle for a private CA.
+- PC 2 needs only outgoing connections. PC 1 opens HTTPS to it for three hosts or paths, and the proxy may limit `/internal/` to PC 2's address.
+- Nothing else changes: the same images, the same contract, the same client. Signed-JWT client authentication can replace the client secret ([ADR-0022](decisions/0022-service-authentication-for-internal-endpoints.md)).
 
 ## Source layout
 
@@ -42,7 +133,7 @@ src/
   logging.py       JSON formatter + redaction filter
   db/              engine per role, unit of work (owner_transaction / system_transaction), declarative base, database errors read alike from either driver
   migrations/      Alembic env, versions, helpers (enable_owner_rls, grants)
-  auth/            access-token validation, signing keys (discovery + JWKS), the current-user dependency, local users
+  auth/            access-token validation, signing keys (discovery + JWKS), the current-user and service-caller dependencies, local users
   catalog/         institutions, accounts, assets, deposit terms, owner settings
     core/          PURE: owner settings, account rules, canonical asset identifiers, terms in effect, maturity
   ledger/          operations, movements, lots, balance snapshots, corrections, idempotency
@@ -50,12 +141,12 @@ src/
     posting_handler.py   the single posting path (manual entry and import commit)
   portfolio/       positions, quotes, valuation, summary
     core/          PURE: valuation, availability, grouping
-  imports/         intake, file store, jobs and leases, readers, extraction, checks, matching, review, commit
-    core/          PURE (pydantic allowed): DocumentDraft, checks, conventions, reconciliation, matching, rediff, stages, chunking
-    readers/       csv, xlsx, xls, pdf (Docling)
-    extraction/    PydanticAI agent, tools, versioned instructions, controlled model
+  imports/         intake, object store, downloads, the job queue and leases, the internal API, results, checks, matching, review, commit
+    core/          PURE (pydantic allowed): result wire models, stages, checkpoint keys, checks, conventions, reconciliation, matching, rediff
+    object_store.py      OriginalStore and its S3 implementation, the only module that imports the S3 library
+    jobs.py              claim, leases, heartbeats, retries: the only caller of the job definer functions
+    internal_routes.py   /internal/v1, behind the service caller dependency
   api/             app factory, error envelope, shared wire types, pagination, owner-override guard, OpenAPI and its sign-in, health
-  worker/          worker loop, signals, housekeeping
   cli/             Typer commands
 ```
 
@@ -69,6 +160,7 @@ Each feature package that has an HTTP surface contains the same set of files:
 | `service.py` | Use cases. Opens the owner transaction and calls core and the repository. | everything in the feature |
 | `schemas.py` | Pydantic wire models: requests, responses, discriminated unions | `api`, `common`, and the feature's `core` for a rule that validation applies, such as the canonical form of an identifier |
 | `routes.py` | HTTP handlers. They parse the request, call the service and build the response. Nothing else. A feature's routes come from a function such as `catalog_router(current_user, uow)`, which `api/app.py` calls. | `service`, `schemas`, `api`, and for the router's arguments `auth.identity` and `db.uow` |
+| `internal_routes.py` | The same, for `/internal/v1`, from `imports_internal_router(service_caller, uow, …)`. Only `imports` has one. | as `routes.py` |
 
 ## Layering and the purity rule
 
@@ -90,15 +182,18 @@ Spec §7 asks for balance and lot calculations that do not depend on FastAPI, SQ
 It checks every import statement, including those inside functions and `if TYPE_CHECKING:` blocks. Because it is an allow-list, it also rejects indirect routes such as importing `src.db`. It rejects these in particular:
 
 ```
-fastapi, starlette, sqlalchemy, asyncpg, psycopg, alembic, pydantic_ai, anthropic, docling, openpyxl, xlrd
+fastapi, starlette, sqlalchemy, asyncpg, psycopg, alembic, boto3, botocore, pydantic_ai, anthropic, docling, openpyxl, xlrd
 ```
 
 It also rejects float literals and `float(...)` calls ([coding conventions](#coding-conventions)).
 
-The same test enforces three more rules:
+Step 3.2 adds `boto3` and `botocore` to that list. The extractor's libraries stay on it, so nothing of theirs comes back by accident.
+
+The same test enforces more rules:
 - Only `db/uow.py` opens sessions or names `app.owner_id` ([data-model.md](data-model.md#owner-context-per-transaction)).
 - The pre-authentication lookup functions (`auth_find_identity`, `auth_list_users`) are referenced only in `auth/repository.py`.
-- The worker claim function `claim_import_job` is referenced only in `imports/jobs.py`.
+- The job functions `claim_extraction_job` and `job_lease_for_token` are referenced only in `imports/jobs.py` (from step 3.3).
+- Only `imports/object_store.py` imports `boto3` or `botocore` (from step 3.2).
 
 ## Request lifecycle
 
@@ -134,7 +229,8 @@ The rules this lifecycle follows:
   - Services open it.
   - `posting_handler` and the repositories receive an open session and never commit.
   - Because of this, an import commit can call the same handler many times inside one transaction.
-- **Owner IDs come only from the server.** They are taken from the identity, or from the trusted job record in the worker. A request that carries `owner_id` is rejected with `422` ([security.md](security.md#owner-override)).
+- **Owner IDs come only from the server.** They are taken from the identity, or, at `/internal/v1`, from the job row that the request's lease names. A request that carries `owner_id` is rejected with `422` ([security.md](security.md#owner-override)).
+- **Services use their own dependency.** Every `/internal/v1` route depends on `auth/dependencies.py::service_caller_dependency` and receives a `ServiceCaller`, never a `CurrentUser`. No other route accepts a service token ([security.md](security.md#service-access)).
 
 ## The shared posting path
 
@@ -181,12 +277,12 @@ Narrow interfaces exist only where the implementation really varies ([spec §7](
 
 | Interface | Module | Implementations |
 |---|---|---|
-| `OriginalFileStore` | `imports/files.py` | `LocalFileStore` (a volume namespaced by owner). An object store can be added later. |
-| Extraction model | `imports/extraction/agent.py` | Any PydanticAI model string from `PORTLED_EXTRACTION__MODEL` (default `anthropic:claude-opus-5-5`), or `controlled` for CI ([ADR-0012](decisions/0012-controlled-model-in-ci.md)). |
-| `Clock` | `common/clock.py` | `SystemClock`, and `FixedClock` for tests (the signing keys' cache, leases). |
+| `OriginalStore` | `imports/object_store.py` | `S3OriginalStore`, for any S3-compatible store ([ADR-0020](decisions/0020-originals-in-s3-object-storage.md)). |
+| Document extraction | the [internal contract](contracts/document-extraction-v1.yaml) | portled-doc-extractor, and in tests the controlled extractor ([ADR-0023](decisions/0023-controlled-extractor-in-ci.md)). Another job type would get a contract of its own. |
+| `Clock` | `common/clock.py` | `SystemClock`, and `FixedClock` for tests (the signing keys' cache, leases, backoffs). |
 | Identity provider | `auth/signing_keys.py`, `auth/access_tokens.py` | Any OpenID Connect provider that issues RFC 9068 access tokens: its issuer, audience and algorithms are settings, `PORTLED_OIDC__*`. Keycloak in Compose. |
 
-Readers are chosen by format, through a small registry. They are plain functions, not plugins.
+Readers and the extraction model live in the extractor ([extractor-requirements.md](extractor-requirements.md)).
 
 ## Coding conventions
 
@@ -202,4 +298,4 @@ Readers are chosen by format, through a small registry. They are plain functions
 
 ## Configuration overview
 
-All settings come from environment variables prefixed with `PORTLED_`. Each process reads its own settings class, and signs in as its own database role. The API and the CLI also read the identity provider's settings, `PORTLED_OIDC__*`. In Compose the three login roles share one password ([operations.md](operations.md#environment-variables)). Provider credentials such as `ANTHROPIC_API_KEY` are configured outside the image. The full list is in [operations.md](operations.md#environment-variables).
+All settings come from environment variables prefixed with `PORTLED_`. Each process reads its own settings class, and signs in as its own database role. The API and the CLI also read the identity provider's settings, `PORTLED_OIDC__*`. The API reads the object store's, `PORTLED_OBJECT_STORE__*`, the queue's, `PORTLED_JOBS__*`, and which clients are extractors, `PORTLED_EXTRACTOR__*`. In Compose the two login roles share one password ([operations.md](operations.md#environment-variables)). The extractor's settings, including the model provider's key, belong to its own project. The full list is in [operations.md](operations.md#environment-variables).
