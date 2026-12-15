@@ -62,6 +62,7 @@ _SENT_REFERENCES = frozenset(
         # A lot of another asset is as unknown here as a missing one.
         "fk_lot_allocations_owner_id_lot_id_asset_id_lots",
         "fk_balance_snapshots_owner_id_asset_id_assets",
+        "fk_operation_links_owner_id_related_operation_id_operations",
     }
 )
 

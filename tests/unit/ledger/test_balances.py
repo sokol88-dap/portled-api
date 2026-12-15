@@ -10,6 +10,7 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 from src.common.errors import (
+    ACCOUNT_CLOSED,
     ACCOUNT_NOT_OPENED,
     ALREADY_SUPERSEDED,
     BELOW_ZERO,
@@ -421,14 +422,19 @@ def record(
     ids=["first-snapshot", "beside-a-statement"],
 )
 def test_a_first_opening_demotes_nothing(snapshots: list[Snapshot]) -> None:
-    assert admit_snapshot(snapshots, record(SEPTEMBER_30), opened_on=None) is None
+    assert (
+        admit_snapshot(snapshots, record(SEPTEMBER_30), opened_on=None, closed_on=None)
+        is None
+    )
 
 
 def test_a_statement_is_admitted_beside_the_opening() -> None:
     snapshots = [opening(100, SEPTEMBER_30)]
 
     assert (
-        admit_snapshot(snapshots, record(OCTOBER_1, "statement"), opened_on=None)
+        admit_snapshot(
+            snapshots, record(OCTOBER_1, "statement"), opened_on=None, closed_on=None
+        )
         is None
     )
 
@@ -437,14 +443,19 @@ def test_a_second_opening_is_refused_unless_it_is_adopted() -> None:
     snapshots = [opening(100, SEPTEMBER_30)]
 
     with pytest.raises(OpeningExists):
-        admit_snapshot(snapshots, record(date(2026, 8, 31)), opened_on=None)
+        admit_snapshot(
+            snapshots, record(date(2026, 8, 31)), opened_on=None, closed_on=None
+        )
 
 
 def test_an_earlier_opening_adopted_demotes_the_current_one() -> None:
     current = opening(100, SEPTEMBER_30)
 
     demotion = admit_snapshot(
-        [current], record(date(2026, 8, 31), adopt_as_opening=True), opened_on=None
+        [current],
+        record(date(2026, 8, 31), adopt_as_opening=True),
+        opened_on=None,
+        closed_on=None,
     )
 
     assert demotion == Demotion(supersedes_id=current.id)
@@ -460,7 +471,10 @@ def test_an_opening_adopted_on_or_after_the_current_one_is_refused(
 
     with pytest.raises(InvalidFields) as refused:
         admit_snapshot(
-            snapshots, record(opening_on, adopt_as_opening=True), opened_on=None
+            snapshots,
+            record(opening_on, adopt_as_opening=True),
+            opened_on=None,
+            closed_on=None,
         )
 
     assert refused.value.fields == (("observed_on", NOT_BEFORE_OPENING),)
@@ -476,7 +490,10 @@ def test_a_corrected_opening_replaces_the_current_one_on_any_day(
 
     assert (
         admit_snapshot(
-            [current], record(observed_on, supersedes=current), opened_on=None
+            [current],
+            record(observed_on, supersedes=current),
+            opened_on=None,
+            closed_on=None,
         )
         is None
     )
@@ -488,7 +505,10 @@ def test_correcting_the_latest_of_a_chain_of_openings_revives_none_of_them() -> 
 
     assert (
         admit_snapshot(
-            [first, second], record(OCTOBER_1, supersedes=second), opened_on=None
+            [first, second],
+            record(OCTOBER_1, supersedes=second),
+            opened_on=None,
+            closed_on=None,
         )
         is None
     )
@@ -502,6 +522,7 @@ def test_an_opening_that_corrects_a_statement_adopts_beside_the_opening() -> Non
         [current, checkpoint],
         record(date(2026, 8, 31), supersedes=checkpoint, adopt_as_opening=True),
         opened_on=None,
+        closed_on=None,
     )
 
     assert demotion == Demotion(supersedes_id=current.id)
@@ -516,7 +537,7 @@ def test_parts_held_apart_are_never_below_zero() -> None:
     )
 
     with pytest.raises(InvalidFields) as refused:
-        admit_snapshot([], snapshot, opened_on=None)
+        admit_snapshot([], snapshot, opened_on=None, closed_on=None)
 
     assert refused.value.fields == (
         ("blocked", BELOW_ZERO),
@@ -533,7 +554,7 @@ def test_an_overdrafts_available_part_may_be_below_zero() -> None:
         blocked=Decimal(10),
     )
 
-    assert admit_snapshot([], overdraft, opened_on=None) is None
+    assert admit_snapshot([], overdraft, opened_on=None, closed_on=None) is None
 
 
 def stated(available: int | None, blocked: int | None) -> RecordSnapshot:
@@ -554,7 +575,10 @@ def test_parts_that_fit_in_the_holding_are_admitted(
     available: int | None, blocked: int | None
 ) -> None:
     """While the available part isn't stated, it may be an overdraft's."""
-    assert admit_snapshot([], stated(available, blocked), opened_on=None) is None
+    assert (
+        admit_snapshot([], stated(available, blocked), opened_on=None, closed_on=None)
+        is None
+    )
 
 
 @pytest.mark.parametrize(
@@ -566,7 +590,7 @@ def test_parts_that_add_up_to_more_than_the_holding_are_refused(
     available: int | None, blocked: int | None
 ) -> None:
     with pytest.raises(InvalidFields) as refused:
-        admit_snapshot([], stated(available, blocked), opened_on=None)
+        admit_snapshot([], stated(available, blocked), opened_on=None, closed_on=None)
 
     assert refused.value.fields == (("", BREAKDOWN_MISMATCH),)
 
@@ -576,7 +600,7 @@ def test_a_complete_breakdown_that_falls_short_of_the_holding_is_refused() -> No
     snapshot = replace(stated(80, 0), restricted=Decimal(0), in_transit=Decimal(0))
 
     with pytest.raises(InvalidFields) as refused:
-        admit_snapshot([], snapshot, opened_on=None)
+        admit_snapshot([], snapshot, opened_on=None, closed_on=None)
 
     assert refused.value.fields == (("", BREAKDOWN_MISMATCH),)
 
@@ -584,7 +608,7 @@ def test_a_complete_breakdown_that_falls_short_of_the_holding_is_refused() -> No
 def test_a_complete_breakdown_that_adds_up_to_the_holding_is_admitted() -> None:
     snapshot = replace(stated(80, 15), restricted=Decimal(0), in_transit=Decimal(5))
 
-    assert admit_snapshot([], snapshot, opened_on=None) is None
+    assert admit_snapshot([], snapshot, opened_on=None, closed_on=None) is None
 
 
 def test_a_ledger_opening_that_states_units_in_transit_is_refused() -> None:
@@ -640,7 +664,7 @@ def test_a_snapshot_before_its_account_opens_is_refused() -> None:
     snapshot = record(date(2026, 9, 29), "statement")
 
     with pytest.raises(InvalidFields) as refused:
-        admit_snapshot([], snapshot, opened_on=OCTOBER_1)
+        admit_snapshot([], snapshot, opened_on=OCTOBER_1, closed_on=None)
 
     assert refused.value.fields == (("observed_on", ACCOUNT_NOT_OPENED),)
 
@@ -655,7 +679,28 @@ def test_a_snapshot_from_the_end_of_the_day_before_its_account_opens_is_admitted
     (docs/accounting.md#statement-checkpoints)."""
     snapshot = record(observed_on, "statement")
 
-    assert admit_snapshot([], snapshot, opened_on=OCTOBER_1) is None
+    assert admit_snapshot([], snapshot, opened_on=OCTOBER_1, closed_on=None) is None
+
+
+def test_a_snapshot_after_its_account_closes_is_refused() -> None:
+    """The account holds nothing after its closing day, so nothing is observed."""
+    snapshot = record(date(2026, 10, 2), "statement")
+
+    with pytest.raises(InvalidFields) as refused:
+        admit_snapshot([], snapshot, opened_on=None, closed_on=OCTOBER_1)
+
+    assert refused.value.fields == (("observed_on", ACCOUNT_CLOSED),)
+
+
+@pytest.mark.parametrize(
+    "observed_on", [SEPTEMBER_30, OCTOBER_1], ids=["before", "the-day"]
+)
+def test_a_snapshot_up_to_its_accounts_closing_day_is_admitted(
+    observed_on: date,
+) -> None:
+    snapshot = record(observed_on, "statement")
+
+    assert admit_snapshot([], snapshot, opened_on=None, closed_on=OCTOBER_1) is None
 
 
 def test_a_snapshot_already_superseded_is_not_superseded_again() -> None:
@@ -667,6 +712,7 @@ def test_a_snapshot_already_superseded_is_not_superseded_again() -> None:
             [original, corrected],
             record(OCTOBER_1, "statement", supersedes=original),
             opened_on=None,
+            closed_on=None,
         )
 
     assert refused.value.fields == (("supersedes_id", ALREADY_SUPERSEDED),)
@@ -677,7 +723,10 @@ def test_a_snapshot_of_another_holding_is_not_found_to_supersede() -> None:
 
     with pytest.raises(NotFound):
         admit_snapshot(
-            [], record(OCTOBER_1, "statement", supersedes=elsewhere), opened_on=None
+            [],
+            record(OCTOBER_1, "statement", supersedes=elsewhere),
+            opened_on=None,
+            closed_on=None,
         )
 
 

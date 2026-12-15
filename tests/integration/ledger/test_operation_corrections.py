@@ -343,6 +343,62 @@ def test_another_owners_operation_gets_404(alice: Books, boris: Books) -> None:
     assert kinds(alice.operation(posted["id"])) == ["original"]
 
 
+def close_bank(books: Books, closed_on: str) -> None:
+    closed = books.client.patch(
+        f"{ACCOUNTS}/{books.bank}", json={"closed_on": closed_on}, headers=books.headers
+    )
+    assert closed.status_code == 200, closed.text
+
+
+def test_a_replacement_dated_after_its_account_closed_gets_422_and_changes_nothing(
+    alice: Books,
+) -> None:
+    posted = created(alice.post(alice.lari("100", "2024-06-02")))
+    close_bank(alice, "2024-06-10")
+    before = alice.operation(posted["id"])
+
+    error = refused(
+        alice.correct(posted["id"], replace(1, alice.lari("100", "2024-06-11"))),
+        422,
+        "validation_error",
+    )
+
+    assert error["fields"] == [{"path": "booked_on", "reason": "account_closed"}]
+    assert alice.operation(posted["id"]) == before
+
+
+def test_a_closed_accounts_history_is_corrected_up_to_its_closing_day(
+    alice: Books,
+) -> None:
+    posted = created(alice.post(alice.lari("100", "2024-06-02")))
+    close_bank(alice, "2024-06-10")
+
+    created(alice.correct(posted["id"], replace(1, alice.lari("120", "2024-06-10"))))
+    created(alice.correct(posted["id"], void(2)))
+
+    assert kinds(alice.operation(posted["id"])) == ["original", "replace", "void"]
+
+
+@pytest.mark.parametrize("reference", ["account_id", "asset_id"])
+def test_a_replacement_naming_another_owners_record_gets_404_and_changes_nothing(
+    alice: Books, boris: Books, reference: str
+) -> None:
+    posted = created(alice.post(alice.lari("100", "2024-06-02")))
+    before = alice.operation(posted["id"])
+    boriss = {"account_id": boris.bank, "asset_id": boris.gel}[reference]
+
+    refused(
+        alice.correct(
+            posted["id"],
+            replace(1, {**alice.lari("100", "2024-06-02"), reference: boriss}),
+        ),
+        404,
+        "not_found",
+    )
+
+    assert alice.operation(posted["id"]) == before
+
+
 def test_voiding_a_credit_a_later_debit_needs_gets_409_and_changes_nothing(
     alice: Books,
 ) -> None:

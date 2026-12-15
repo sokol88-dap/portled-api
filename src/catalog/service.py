@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.catalog import repository, schemas
 from src.catalog.core.accounts import (
+    closing_day_refusal,
     has_deposit_terms,
     may_record_institution,
     opening_day_refusal,
@@ -172,16 +173,25 @@ async def change_account(
         ):
             raise InvalidField("institution_id", INSTITUTION_CHANGE_FORBIDDEN)
         if changes.opened_on is not MISSING:
+            first_leg_on, _ = await ledger.leg_days(session, account_id)
+            first_snapshot_on, _ = await ledger.snapshot_days(session, account_id)
             refusal = opening_day_refusal(
-                changes.opened_on,
-                changed.closed_on,
-                await ledger.first_leg_on(session, account_id),
-                await ledger.first_snapshot_on(session, account_id),
+                changes.opened_on, changed.closed_on, first_leg_on, first_snapshot_on
             )
             if refusal is not None:
                 raise InvalidField("opened_on", refusal)
         if changed != account:
             await repository.update_account(session, changed)
+        if changes.closed_on is not MISSING:
+            # After the update, so the CHECK names a closing before the opening
+            # day as such: every leg falls on or after the opening day.
+            _, last_leg_on = await ledger.leg_days(session, account_id)
+            _, last_snapshot_on = await ledger.snapshot_days(session, account_id)
+            refusal = closing_day_refusal(
+                changes.closed_on, last_leg_on, last_snapshot_on
+            )
+            if refusal is not None:
+                raise InvalidField("closed_on", refusal)
         if changes.terms is not MISSING:
             await _put_deposit_terms(session, owner, account_id, changes.terms)
             changed = _found(await repository.find_account(session, account_id))

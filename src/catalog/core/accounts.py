@@ -6,7 +6,9 @@ from uuid import UUID
 
 from src.common.errors import (
     CLOSED_BEFORE_OPENED,
+    LEGS_AFTER_CLOSING,
     LEGS_BEFORE_OPENING,
+    SNAPSHOTS_AFTER_CLOSING,
     SNAPSHOTS_BEFORE_OPENING,
 )
 
@@ -47,4 +49,21 @@ def opening_day_refusal(
         return LEGS_BEFORE_OPENING
     if first_snapshot_on is not None and (opened_on - first_snapshot_on).days > 1:
         return SNAPSHOTS_BEFORE_OPENING
+    return None
+
+
+def closing_day_refusal(
+    closed_on: date, last_leg_on: date | None, last_snapshot_on: date | None
+) -> str | None:
+    """Why the account can't have closed on ``closed_on``, or None if it can.
+
+    It can't close before a leg already posted to it, or a balance it was observed
+    with, which would then fall after the day it closed: nothing happens at an
+    account once it has closed (docs/accounting.md#closing-day). A closing before
+    the opening day is the table's own CHECK to refuse.
+    """
+    if last_leg_on is not None and last_leg_on > closed_on:
+        return LEGS_AFTER_CLOSING
+    if last_snapshot_on is not None and last_snapshot_on > closed_on:
+        return SNAPSHOTS_AFTER_CLOSING
     return None

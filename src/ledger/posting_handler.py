@@ -29,7 +29,14 @@ from src.ledger.core.balances import (
     refuse_transit_opening,
     select_anchor,
 )
-from src.ledger.core.commands import Command, RecordSnapshot
+from src.ledger.core.commands import (
+    Command,
+    Dividend,
+    Fee,
+    Interest,
+    RecordSnapshot,
+    TaxWithheld,
+)
 from src.ledger.core.corrections import (
     Correction,
     earliest_changed_date,
@@ -46,6 +53,7 @@ from src.ledger.core.invariants import (
     refuse_shortfall,
     unsettled_inferences,
 )
+from src.ledger.core.links import booked_component
 from src.ledger.core.lots import HeldLeg, anchor_leg, measures_holdings
 from src.ledger.core.movements import BETWEEN_BUCKETS, Movement
 from src.ledger.core.posting import (
@@ -54,10 +62,10 @@ from src.ledger.core.posting import (
     attribute_draws,
     name_new_lots,
     plan_operation,
-    refuse_before_opening,
     refuse_fiat_trade,
+    refuse_outside_open_days,
 )
-from src.ledger.locking import lock_for_posting, lock_operation
+from src.ledger.locking import lock_for_posting, lock_operations
 from src.ledger.repository import NewRevision, PostingAccount, StoredSnapshot
 
 _COMMANDS: TypeAdapter[Command] = TypeAdapter(Command)
@@ -97,9 +105,11 @@ async def post_operation(
     holds (docs/accounting.md#invariants).
     """
     plan = plan_operation(command)
+    await lock_operations(session, _related_operations(command))
     await lock_for_posting(session, plan.accounts)
     state = await _read_locked(session, plan.movements)
     plan, opened = _admitted(plan, state)
+    await _refuse_unknown_related_asset(session, command)
     plan = await _attribute(session, plan, state)
     operation_id = new_id()
     original = NewRevision(
@@ -109,6 +119,7 @@ async def post_operation(
         session, owner, operation_id, original, occurred_on=plan.occurred_on
     )
     await _write_legs(session, owner, operation_id, original, plan, opened)
+    await _link_related(session, owner, operation_id, original.id, command)
     await _refuse_shortfall(
         session, state, plan.movements, removed=(), since=plan.occurred_on
     )
@@ -122,26 +133,30 @@ async def correct_operation(
     """Replace or void the operation as a new revision, and return the balances of
     the holdings its old and new legs are at, before and after.
 
-    The steps of docs/accounting.md#corrections, in order: lock the operation and
-    check its revision; plan the replacement; lock the accounts and lots both
-    revisions touch; retire the old legs and write the new revision; check the
-    invariants again from the earliest day either revision changes.
+    The steps of docs/accounting.md#corrections, in order: lock the operation, and
+    the one its replacement relates to, and check its revision; plan the
+    replacement; lock the accounts and lots both revisions touch; retire the old
+    legs and write the new revision; check the invariants again from the earliest
+    day either revision changes.
     """
-    locked = await lock_operation(session, operation_id)
+    command = correction.replacement
+    locked = (
+        await lock_operations(session, {operation_id, *_related_operations(command)})
+    ).get(operation_id)
     if locked is None:
         raise NotFound
     refuse_stale_revision(
         expected=correction.expected_revision, current=locked.current_revision
     )
-    command = correction.replacement
     plan = None if command is None else plan_operation(command)
     old = await repository.current_movements(session, operation_id)
     touched = [*old, *(() if plan is None else plan.movements)]
     await lock_for_posting(session, _accounts_of(touched), _lots_of(touched))
     state = await _read_locked(session, touched)
     opened: tuple[OpenedLot, ...] = ()
-    if plan is not None:
+    if plan is not None and command is not None:
         plan, opened = _admitted(plan, state)
+        await _refuse_unknown_related_asset(session, command)
     before = await _balances(session, state)
     await repository.retire_movements(session, operation_id)
     revision = NewRevision(
@@ -155,11 +170,12 @@ async def correct_operation(
     await repository.insert_revision(session, owner, operation_id, revision)
     new: tuple[Movement, ...] = ()
     occurred_on = None
-    if plan is not None:
+    if plan is not None and command is not None:
         # Attributed once the old legs are retired, so the replacement never draws
         # on units the operation itself moved before.
         plan = await _attribute(session, plan, state)
         await _write_legs(session, owner, operation_id, revision, plan, opened)
+        await _link_related(session, owner, operation_id, revision.id, command)
         new, occurred_on = plan.movements, plan.occurred_on
     await repository.advance_operation(
         session, operation_id, revision, occurred_on=occurred_on
@@ -198,7 +214,9 @@ async def record_snapshot(
         session, record.account_id, record.asset_id, named
     )
     before = [entry.snapshot for entry in stored]
-    demotion = admit_snapshot(before, record, opened_on=account.opened_on)
+    demotion = admit_snapshot(
+        before, record, opened_on=account.opened_on, closed_on=account.closed_on
+    )
     snapshot_id = new_id()
     await repository.insert_snapshot(session, owner, snapshot_id, record)
     if demotion is not None:
@@ -218,6 +236,64 @@ async def record_snapshot(
     if anchor != previous:
         await _refuse_moved_anchor(session, record, account, anchor, previous)
     return snapshot_id
+
+
+def _related_operations(command: Command | None) -> frozenset[UUID]:
+    """The operation a fee or tax withheld names as the one it relates to."""
+    if (
+        isinstance(command, Fee | TaxWithheld)
+        and command.related_operation_id is not None
+    ):
+        return frozenset({command.related_operation_id})
+    return frozenset()
+
+
+async def _refuse_unknown_related_asset(
+    session: AsyncSession, command: Command
+) -> None:
+    """Refuse income whose related asset the owner doesn't have, as a missing one.
+
+    The revision's payload is all that keeps it, so no foreign key checks it.
+    """
+    if (
+        isinstance(command, Interest | Dividend)
+        and command.related_asset_id is not None
+        and not await repository.has_asset(session, command.related_asset_id)
+    ):
+        raise NotFound
+
+
+async def _link_related(
+    session: AsyncSession,
+    owner: OwnerId,
+    operation_id: UUID,
+    revision_id: UUID,
+    command: Command,
+) -> None:
+    """Link a fee or tax withheld's revision to the operation it relates to, and to
+    the disclosed component there that it books, if one matches
+    (docs/accounting.md#related-operations).
+
+    The related operation is locked, so its current revision and the components
+    other charges book stay as read until commit.
+    """
+    if (
+        not isinstance(command, Fee | TaxWithheld)
+        or command.related_operation_id is None
+    ):
+        return
+    related = command.related_operation_id
+    components = await repository.related_components(
+        session, related, charge_id=operation_id
+    )
+    await repository.insert_link(
+        session,
+        owner,
+        operation_id,
+        revision_id,
+        related,
+        booked_component(command, components),
+    )
 
 
 def _demoted(displaced: StoredSnapshot, demotion: Demotion) -> RecordSnapshot:
@@ -307,14 +383,19 @@ async def _read_locked(session: AsyncSession, legs: Sequence[Movement]) -> _Lock
 def _admitted(
     plan: PostingPlan, state: _LockedState
 ) -> tuple[PostingPlan, tuple[OpenedLot, ...]]:
-    """The plan with the lots it opens named, once its legs are dated on or after
-    their accounts' opening days and it trades no cash: cash is in no lot."""
-    refuse_before_opening(
+    """The plan with the lots it opens named, once its legs are dated within their
+    accounts' open days and it trades no cash: cash is in no lot."""
+    refuse_outside_open_days(
         plan,
         {
             account_id: account.opened_on
             for account_id, account in state.accounts.items()
             if account.opened_on is not None
+        },
+        {
+            account_id: account.closed_on
+            for account_id, account in state.accounts.items()
+            if account.closed_on is not None
         },
     )
     refuse_fiat_trade(plan, state.fiat)

@@ -247,6 +247,11 @@ class _Income(RequestModel):
     net_amount: DecimalStr
     booked_on: Date
     components: IncomeComponents = Field(default_factory=IncomeComponents)
+    # The asset the income is paid on, such as a dividend's share. Left out of the
+    # dump while empty, so a key stored before it existed still matches (ADR-0013).
+    related_asset_id: UUID | None = Field(
+        default=None, exclude_if=lambda related: related is None
+    )
 
 
 class InterestRequest(_Income):
@@ -261,6 +266,7 @@ class InterestRequest(_Income):
             self.net_amount,
             self.booked_on,
             self.components.components(),
+            self.related_asset_id,
         )
 
 
@@ -276,6 +282,7 @@ class DividendRequest(_Income):
             self.net_amount,
             self.booked_on,
             self.components.components(),
+            self.related_asset_id,
         )
 
 
@@ -286,6 +293,11 @@ class _Charge(RequestModel):
     asset_id: UUID
     amount: DecimalStr
     booked_on: Date
+    # The operation whose disclosed fee or withholding this books. Left out of the
+    # dump while empty, so a key stored before it existed still matches (ADR-0013).
+    related_operation_id: UUID | None = Field(
+        default=None, exclude_if=lambda related: related is None
+    )
 
 
 class FeeRequest(_Charge):
@@ -294,7 +306,13 @@ class FeeRequest(_Charge):
     type: Literal["fee"]
 
     def command(self) -> commands.Fee:
-        return commands.Fee(self.account_id, self.asset_id, self.amount, self.booked_on)
+        return commands.Fee(
+            self.account_id,
+            self.asset_id,
+            self.amount,
+            self.booked_on,
+            self.related_operation_id,
+        )
 
 
 class TaxWithheldRequest(_Charge):
@@ -304,7 +322,11 @@ class TaxWithheldRequest(_Charge):
 
     def command(self) -> commands.TaxWithheld:
         return commands.TaxWithheld(
-            self.account_id, self.asset_id, self.amount, self.booked_on
+            self.account_id,
+            self.asset_id,
+            self.amount,
+            self.booked_on,
+            self.related_operation_id,
         )
 
 

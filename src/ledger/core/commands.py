@@ -155,6 +155,7 @@ class Interest:
     net_amount: Decimal
     booked_on: date
     components: IncomeComponents = IncomeComponents()
+    related_asset_id: UUID | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -166,6 +167,7 @@ class Dividend:
     net_amount: Decimal
     booked_on: date
     components: IncomeComponents = IncomeComponents()
+    related_asset_id: UUID | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -176,6 +178,7 @@ class Fee:
     asset_id: UUID
     amount: Decimal
     booked_on: date
+    related_operation_id: UUID | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -186,6 +189,7 @@ class TaxWithheld:
     asset_id: UUID
     amount: Decimal
     booked_on: date
+    related_operation_id: UUID | None = None
 
 
 @dataclass(frozen=True, slots=True)

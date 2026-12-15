@@ -157,6 +157,28 @@ def test_a_snapshot_before_the_start_of_the_opening_day_is_refused(
     assert at_the_start.status_code == 201, at_the_start.text
 
 
+def test_a_snapshot_after_the_closing_day_is_refused(
+    client: TestClient, alice: dict[str, str]
+) -> None:
+    """The account holds nothing after the day it closed."""
+    closed = open_holding(client, alice)
+    closing = client.patch(
+        f"{ACCOUNTS}/{closed.account_id}",
+        json={"closed_on": "2026-11-02"},
+        headers=alice,
+    )
+    assert closing.status_code == 200, closing.text
+
+    refused = closed.record("2026-11-03", "0", "statement")
+    on_the_day = closed.record("2026-11-02", "0", "statement")
+
+    assert refused.status_code == 422
+    assert refusal(refused)["fields"] == [
+        {"path": "observed_on", "reason": "account_closed"}
+    ]
+    assert on_the_day.status_code == 201, on_the_day.text
+
+
 def test_the_opening_day_moves_up_to_the_day_after_the_first_active_snapshot(
     client: TestClient, alice: dict[str, str]
 ) -> None:
@@ -183,6 +205,33 @@ def test_the_opening_day_moves_up_to_the_day_after_the_first_active_snapshot(
         {"path": "opened_on", "reason": "snapshots_before_opening"}
     ]
     assert after_it.status_code == 200, after_it.text
+
+
+def test_the_closing_day_moves_back_only_to_the_last_active_snapshot(
+    client: TestClient, alice: dict[str, str]
+) -> None:
+    """A superseded snapshot is no longer a fact of the account."""
+    held = open_holding(client, alice, opened_on="2026-11-02")
+    mistaken = created(held.record("2026-11-06", "10", "statement"))
+    created(
+        held.record(
+            "2026-11-04",
+            "10",
+            "statement",
+            supersedes_id=mistaken["id"],
+            reason="Wrong day",
+        )
+    )
+    path = f"{ACCOUNTS}/{held.account_id}"
+
+    before_it = client.patch(path, json={"closed_on": "2026-11-03"}, headers=alice)
+    on_it = client.patch(path, json={"closed_on": "2026-11-04"}, headers=alice)
+
+    assert before_it.status_code == 422
+    assert refusal(before_it)["fields"] == [
+        {"path": "closed_on", "reason": "snapshots_after_closing"}
+    ]
+    assert on_it.status_code == 200, on_it.text
 
 
 def test_a_part_held_apart_below_zero_is_refused(wallet: Holding) -> None:

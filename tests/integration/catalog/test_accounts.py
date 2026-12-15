@@ -260,6 +260,52 @@ def test_the_opening_day_can_move_up_to_the_first_posted_leg(
     assert on_the_leg.json()["opened_on"] == "2026-10-05"
 
 
+def test_an_account_closes_no_earlier_than_its_last_posted_leg(
+    client: TestClient, alice: dict[str, str]
+) -> None:
+    """The leg would otherwise fall after the day the account closed."""
+    account = created(
+        client.post(ACCOUNTS, json={**WALLET, "opened_on": "2026-10-02"}, headers=alice)
+    )
+    assert cash_in(client, alice, account["id"], "2026-10-05").status_code == 201
+    path = f"{ACCOUNTS}/{account['id']}"
+
+    before_the_leg = client.patch(path, json={"closed_on": "2026-10-04"}, headers=alice)
+    on_the_leg = client.patch(path, json={"closed_on": "2026-10-05"}, headers=alice)
+    earlier_again = client.patch(path, json={"closed_on": "2026-10-04"}, headers=alice)
+
+    assert invalid_fields(before_the_leg) == (
+        422,
+        [{"path": "closed_on", "reason": "legs_after_closing"}],
+    )
+    assert on_the_leg.status_code == 200, on_the_leg.text
+    assert invalid_fields(earlier_again) == (
+        422,
+        [{"path": "closed_on", "reason": "legs_after_closing"}],
+    )
+    assert client.get(path, headers=alice).json()["closed_on"] == "2026-10-05"
+
+
+def test_a_closing_before_the_opening_day_is_named_so_whatever_was_posted(
+    client: TestClient, alice: dict[str, str]
+) -> None:
+    """Every leg falls on or after the opening day, so it would also fall after
+    such a closing day: the opening day is the mistake to name."""
+    account = created(
+        client.post(ACCOUNTS, json={**WALLET, "opened_on": "2026-10-02"}, headers=alice)
+    )
+    assert cash_in(client, alice, account["id"], "2026-10-05").status_code == 201
+
+    response = client.patch(
+        f"{ACCOUNTS}/{account['id']}", json={"closed_on": "2026-10-01"}, headers=alice
+    )
+
+    assert invalid_fields(response) == (
+        422,
+        [{"path": "closed_on", "reason": "closed_before_opened"}],
+    )
+
+
 def test_the_opening_day_cannot_move_past_the_closing_day(
     client: TestClient, alice: dict[str, str]
 ) -> None:
