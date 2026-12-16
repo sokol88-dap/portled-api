@@ -3,7 +3,7 @@
 This is the ordered build plan for the Portfolio Ledger service. The behaviour it implements is defined in the [specification](../portfolio-ledger-spec-en.md). The design decisions behind each step are in the other documents in this folder.
 
 - **Spec version:** 1.4, 15 December 2026
-- **Plan status:** in progress. Stages 0 and 1 are done, with authentication rebuilt on Keycloak ([ADR-0017](decisions/0017-keycloak-oidc-local-authorization.md)). Steps 2.1–2.11 are done. Stages 3 and 4 were replanned on 2026-12-15 for the separate extraction service, portled-doc-extractor ([ADR-0019](decisions/0019-document-extraction-service.md)). The next step is 3.1.
+- **Plan status:** in progress. Stages 0 and 1 are done, with authentication rebuilt on Keycloak ([ADR-0017](decisions/0017-keycloak-oidc-local-authorization.md)). Steps 2.1–2.11 are done. Stages 3 and 4 were replanned on 2026-12-15 for the separate extraction service, portled-doc-extractor ([ADR-0019](decisions/0019-document-extraction-service.md)). Step 3.1 is done. The next step is 3.2.
 
 ## How to use this plan
 

@@ -2,8 +2,8 @@
 
 A historical debit at Bank A is corrected and a fee is voided, each with its
 reason. The originals stay traceable, the balances are restated, and a retry on
-the stale revision gets ``409``. The worker part, a worker stopped after a chunk
-and started again, comes with step 3.5.
+the stale revision gets ``409``. The extraction part, an extractor stopped after a
+chunk and started again, comes with step 3.5.
 """
 
 from dataclasses import dataclass

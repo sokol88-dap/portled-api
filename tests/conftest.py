@@ -25,7 +25,7 @@ from functools import cache
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Protocol
+from typing import NamedTuple, Protocol
 from uuid import UUID, uuid4
 
 import jwt
@@ -79,6 +79,28 @@ from src.portfolio.tables import quotes
 REPO_ROOT = Path(__file__).parents[1]
 BOOTSTRAP = REPO_ROOT / "deploy" / "postgres" / "bootstrap-roles.sql"
 KEYCLOAK_BOOTSTRAP = REPO_ROOT / "deploy" / "postgres" / "bootstrap-keycloak.sql"
+ROLE_PASSWORDS = ("migrator_password", "api_password")
+# xdist workers sharing a server take turns at changing the roles under this lock.
+# PostgreSQL keeps an advisory lock to one database, so every holder takes it through
+# the superuser engine, in the superuser's database.
+ROLES_LOCK = "hashtext('portled bootstrap')"
+TAKE_THE_ROLES_LOCK = text(f"SELECT pg_advisory_xact_lock({ROLES_LOCK})")
+SHARE_THE_ROLES_LOCK = text(f"SELECT pg_advisory_xact_lock_shared({ROLES_LOCK})")
+# What the role bootstrap gave portled_worker until step 3.1.
+BUNDLED_WORKER = rb"""\set ON_ERROR_STOP on
+ALTER ROLE portled_worker LOGIN PASSWORD :'password';
+GRANT CONNECT ON DATABASE portled TO portled_worker;
+"""
+# What it has done to the role since.
+RETIRED_WORKER = rb"""\set ON_ERROR_STOP on
+ALTER ROLE portled_worker NOLOGIN PASSWORD NULL;
+REVOKE CONNECT ON DATABASE portled FROM portled_worker;
+"""
+READ_THE_WORKER_ROLE = text(
+    "SELECT rolcanlogin, rolpassword IS NOT NULL,"
+    " has_database_privilege(oid, 'portled', 'CONNECT')"
+    " FROM pg_authid WHERE rolname = 'portled_worker'"
+)
 ALEMBIC_INI = REPO_ROOT / "alembic.ini"
 SERVER_IMAGE = "postgres:18.7-trixie@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328"
 
@@ -89,6 +111,52 @@ TEST_ISSUER = "https://identity.example/realms/portled"
 
 type MakeUser = Callable[[str], Awaitable[OwnerId]]
 type MakeLedger = Callable[[str], Awaitable[Ledger]]
+type PrivilegesOf = Callable[[AsyncEngine, str], Awaitable[dict[str, str]]]
+
+# Effective privileges, so a grant through PUBLIC or an inherited role counts too.
+# A column is listed only for a privilege its table doesn't give as a whole.
+EFFECTIVE_PRIVILEGES = text(
+    """
+    WITH relations AS (
+        SELECT pg_class.oid, relkind, format('%I.%I', nspname, relname) AS name
+          FROM pg_class JOIN pg_namespace ON pg_namespace.oid = relnamespace
+         WHERE nspname IN ('portled', 'public')
+           AND relkind IN ('r', 'p', 'v', 'm', 'f', 'S')
+    )
+    SELECT name, string_agg(privilege, ', ' ORDER BY privilege)
+      FROM (SELECT nspname::text, privilege
+              FROM pg_namespace, unnest(ARRAY['USAGE', 'CREATE']) AS privilege
+             WHERE nspname IN ('portled', 'public')
+               AND has_schema_privilege(:role, oid, privilege)
+            UNION ALL
+            SELECT name, privilege
+              FROM relations,
+                   unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE',
+                                'REFERENCES', 'TRIGGER', 'MAINTAIN']) AS privilege
+             WHERE relkind <> 'S' AND has_table_privilege(:role, oid, privilege)
+            UNION ALL
+            SELECT name, privilege
+              FROM relations, unnest(ARRAY['USAGE', 'SELECT', 'UPDATE']) AS privilege
+             WHERE relkind = 'S' AND has_sequence_privilege(:role, oid, privilege)
+            UNION ALL
+            SELECT format('%s.%I', name, attname), privilege
+              FROM relations
+              JOIN pg_attribute
+                ON attrelid = relations.oid AND attnum > 0 AND NOT attisdropped,
+                   unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'REFERENCES']) AS privilege
+             WHERE relkind <> 'S'
+               AND has_column_privilege(:role, relations.oid, attnum, privilege)
+               AND NOT has_table_privilege(:role, relations.oid, privilege)
+            UNION ALL
+            SELECT format('%I.%I(%s)', nspname, proname, oidvectortypes(proargtypes)),
+                   'EXECUTE'
+              FROM pg_proc JOIN pg_namespace ON pg_namespace.oid = pronamespace
+             WHERE nspname IN ('portled', 'public')
+               AND has_function_privilege(:role, pg_proc.oid, 'EXECUTE')
+           ) AS effective (name, privilege)
+     GROUP BY name
+    """
+)
 
 
 class SuperuserSettings(BaseModel):
@@ -113,6 +181,7 @@ class PytestSettings(ProcessSettings):
 class Server:
     superuser_url: URL
     psql: tuple[str, ...]
+    psql_environment: Mapping[str, str] = field(repr=False)
 
 
 @dataclass(frozen=True)
@@ -165,10 +234,49 @@ class WorkerDatabase:
         )
 
 
+class WorkerRole(NamedTuple):
+    can_login: bool
+    has_password: bool
+    can_connect: bool
+
+
 @dataclass(frozen=True)
 class DatabaseServer:
+    _server: Server
     _superuser: Engine
     role_password: str
+
+    def rerun_the_role_bootstrap_over_the_bundled_worker(
+        self,
+    ) -> tuple[WorkerRole, WorkerRole]:
+        """Give ``portled_worker`` what the bootstrap gave it until step 3.1, then run
+        the bootstrap again. Returns the role before and after the rerun.
+
+        The role is retired again even if the rerun fails, so no later test meets a
+        role that can sign in.
+        """
+        with self._superuser.begin() as connection:
+            connection.execute(TAKE_THE_ROLES_LOCK)
+            try:
+                run_psql(self._server, BUNDLED_WORKER, {"password": self.role_password})
+                before = WorkerRole(*connection.execute(READ_THE_WORKER_ROLE).one())
+                run_psql(
+                    self._server,
+                    BOOTSTRAP.read_bytes(),
+                    dict.fromkeys(ROLE_PASSWORDS, self.role_password),
+                )
+                after = WorkerRole(*connection.execute(READ_THE_WORKER_ROLE).one())
+            finally:
+                run_psql(self._server, RETIRED_WORKER, {})
+            return before, after
+
+    @contextmanager
+    def settled_worker_role(self) -> Generator[WorkerRole]:
+        """Read ``portled_worker`` and keep the roles' lock, shared, until the block
+        ends, so no other xdist worker reruns the bootstrap meanwhile."""
+        with self._superuser.begin() as connection:
+            connection.execute(SHARE_THE_ROLES_LOCK)
+            yield WorkerRole(*connection.execute(READ_THE_WORKER_ROLE).one())
 
     @contextmanager
     def database(self, name: str) -> Generator[WorkerDatabase]:
@@ -184,17 +292,20 @@ class DatabaseServer:
 @contextmanager
 def postgres_server() -> Generator[Server]:
     if server := PytestSettings().test_database:
-        superuser_url = URL.create(
-            "postgresql+psycopg",
+        password = server.password.get_secret_value()
+        # psql gets the password in its environment, since errors show its arguments.
+        libpq_url = URL.create(
+            "postgresql",
             username=server.user,
-            password=server.password.get_secret_value(),
             host=server.host,
             port=server.port,
             database=server.name,
         )
-        libpq_url = superuser_url.set(drivername="postgresql")
-        psql_target = f"--dbname={libpq_url.render_as_string(hide_password=False)}"
-        yield Server(superuser_url, ("psql", psql_target))
+        yield Server(
+            libpq_url.set(drivername="postgresql+psycopg", password=password),
+            ("psql", f"--dbname={libpq_url.render_as_string()}"),
+            {"PGPASSWORD": password},
+        )
         return
     with PostgresContainer(SERVER_IMAGE, driver="psycopg") as container:
         container_id = container.get_wrapped_container().id
@@ -203,6 +314,7 @@ def postgres_server() -> Generator[Server]:
         yield Server(
             make_url(container.get_connection_url()),
             (*psql, f"--username={container.username}"),
+            {},
         )
 
 
@@ -211,25 +323,30 @@ def autocommit(engine: Engine) -> Connection:
     return engine.connect().execution_options(isolation_level="AUTOCOMMIT")
 
 
+def run_psql(server: Server, script: bytes, variables: Mapping[str, str]) -> None:
+    subprocess.run(
+        [
+            *server.psql,
+            "--no-psqlrc",
+            *(f"--set={name}={value}" for name, value in variables.items()),
+            "--file=-",
+        ],
+        input=script,
+        env={**os.environ, **server.psql_environment},
+        check=True,
+    )
+
+
 def bootstrap_roles(server: Server, superuser: Engine, role_password: str) -> None:
     """Run the production bootstraps. Workers sharing a server take turns."""
     with superuser.begin() as connection:
-        connection.execute(
-            text("SELECT pg_advisory_xact_lock(hashtext('portled bootstrap'))")
-        )
+        connection.execute(TAKE_THE_ROLES_LOCK)
         for bootstrap, passwords in (
-            (BOOTSTRAP, ("migrator_password", "api_password", "worker_password")),
+            (BOOTSTRAP, ROLE_PASSWORDS),
             (KEYCLOAK_BOOTSTRAP, ("keycloak_password",)),
         ):
-            subprocess.run(
-                [
-                    *server.psql,
-                    "--no-psqlrc",
-                    *(f"--set={password}={role_password}" for password in passwords),
-                    "--file=-",
-                ],
-                input=bootstrap.read_bytes(),
-                check=True,
+            run_psql(
+                server, bootstrap.read_bytes(), dict.fromkeys(passwords, role_password)
             )
 
 
@@ -239,9 +356,7 @@ def create_database(superuser: Engine, name: str) -> None:
         connection.execute(text(f"DROP DATABASE IF EXISTS {database} WITH (FORCE)"))
         connection.execute(text(f"CREATE DATABASE {database} OWNER portled_migrator"))
         connection.execute(text(f"REVOKE ALL ON DATABASE {database} FROM PUBLIC"))
-        connection.execute(
-            text(f"GRANT CONNECT ON DATABASE {database} TO portled_api, portled_worker")
-        )
+        connection.execute(text(f"GRANT CONNECT ON DATABASE {database} TO portled_api"))
 
 
 def drop_database(superuser: Engine, name: str) -> None:
@@ -257,7 +372,7 @@ def database_server(testrun_uid: str) -> Iterator[DatabaseServer]:
         # One password per run, so a rerun bootstrap leaves other workers' valid.
         bootstrap_roles(server, superuser, role_password=testrun_uid)
 
-        yield DatabaseServer(superuser, role_password=testrun_uid)
+        yield DatabaseServer(server, superuser, role_password=testrun_uid)
 
         superuser.dispose()
 
@@ -294,12 +409,23 @@ async def api_engine(worker_database: WorkerDatabase) -> AsyncIterator[AsyncEngi
 
 
 @pytest.fixture(scope="session")
-async def worker_engine(
-    worker_database: WorkerDatabase,
-) -> AsyncIterator[AsyncEngine]:
-    engine = create_database_engine(worker_database.settings_for("portled_worker"))
-    yield engine
-    await engine.dispose()
+def privileges_of() -> PrivilegesOf:
+    """``await privileges_of(engine, role)`` names each schema, table, column,
+    sequence and function the role may use, and how.
+
+    It reads the catalog by the role's name, so it needs no login as that role.
+    """
+
+    async def privileges(engine: AsyncEngine, role: str) -> dict[str, str]:
+        async with engine.connect() as connection:
+            return {
+                name: granted
+                for name, granted in await connection.execute(
+                    EFFECTIVE_PRIVILEGES, {"role": role}
+                )
+            }
+
+    return privileges
 
 
 @pytest.fixture(scope="session")

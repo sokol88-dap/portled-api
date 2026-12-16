@@ -29,7 +29,7 @@ def test_console_scripts_load() -> None:
         if entry_point.group == "console_scripts"
     }
 
-    assert sorted(scripts) == ["document-import-worker", "portfolio-ledger"]
+    assert sorted(scripts) == ["portfolio-ledger"]
     for script in scripts.values():
         assert callable(script.load())
 

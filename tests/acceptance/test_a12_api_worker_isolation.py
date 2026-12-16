@@ -1,6 +1,6 @@
-"""A12 (spec §8): isolation through the API and the worker.
+"""A12 (spec §8): isolation through the API and the extraction service.
 
-Covers the catalog and the ledger. Files (step 3.1) and imports (3.7, 3.9) are not
+Covers the catalog and the ledger. Files (step 3.2) and imports (3.7, 3.9) are not
 covered yet.
 """
 

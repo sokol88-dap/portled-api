@@ -2,31 +2,37 @@
 
 from typing import TYPE_CHECKING
 
-from sqlalchemy import select, text
+import pytest
+from sqlalchemy import TextClause, select, text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from src.catalog.tables import accounts
+from src.db.engine import create_database_engine
+from src.db.errors import sqlstate
 from src.db.uow import UnitOfWork
 from src.ledger.tables import lots, operations
 
 if TYPE_CHECKING:
-    from conftest import MakeLedger, WorkerDatabase
+    from conftest import DatabaseServer, MakeLedger, PrivilegesOf, WorkerDatabase
 
-SIGNED_IN_ROLE = text(
-    "SELECT rolname, rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user"
-)
+ROLE_FLAGS = "SELECT rolname, rolsuper, rolbypassrls FROM pg_roles"
+SIGNED_IN_ROLE = text(f"{ROLE_FLAGS} WHERE rolname = current_user")
+# It can't sign in, so the catalog is the only way to read it.
+RETIRED_WORKER_ROLE = text(f"{ROLE_FLAGS} WHERE rolname = 'portled_worker'")
 
 
-async def signed_in_role(engine: AsyncEngine) -> tuple[object, ...]:
+async def flags_of(engine: AsyncEngine, query: TextClause) -> tuple[object, ...]:
     """Exact values, so a flag must be ``False``, not ``NULL``."""
     async with engine.connect() as connection:
-        return tuple((await connection.execute(SIGNED_IN_ROLE)).one())
+        return tuple((await connection.execute(query)).one())
 
 
-async def test_runtime_roles_are_not_privileged(
-    api_engine: AsyncEngine, worker_engine: AsyncEngine
-) -> None:
-    roles = [await signed_in_role(api_engine), await signed_in_role(worker_engine)]
+async def test_runtime_roles_are_not_privileged(api_engine: AsyncEngine) -> None:
+    roles = [
+        await flags_of(api_engine, SIGNED_IN_ROLE),
+        await flags_of(api_engine, RETIRED_WORKER_ROLE),
+    ]
 
     assert roles == [
         ("portled_api", False, False),
@@ -45,62 +51,10 @@ async def test_the_migrator_owns_schema_portled(api_engine: AsyncEngine) -> None
     assert owner == "portled_migrator"
 
 
-# Effective privileges, so a grant through PUBLIC or an inherited role counts too.
-# A column is listed only for a privilege its table doesn't give as a whole.
-PRIVILEGES = text(
-    """
-    WITH relations AS (
-        SELECT pg_class.oid, relkind, format('%I.%I', nspname, relname) AS name
-          FROM pg_class JOIN pg_namespace ON pg_namespace.oid = relnamespace
-         WHERE nspname IN ('portled', 'public')
-           AND relkind IN ('r', 'p', 'v', 'm', 'f', 'S')
-    )
-    SELECT name, string_agg(privilege, ', ' ORDER BY privilege)
-      FROM (SELECT nspname::text, privilege
-              FROM pg_namespace, unnest(ARRAY['USAGE', 'CREATE']) AS privilege
-             WHERE nspname IN ('portled', 'public')
-               AND has_schema_privilege(oid, privilege)
-            UNION ALL
-            SELECT name, privilege
-              FROM relations,
-                   unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE',
-                                'REFERENCES', 'TRIGGER', 'MAINTAIN']) AS privilege
-             WHERE relkind <> 'S' AND has_table_privilege(oid, privilege)
-            UNION ALL
-            SELECT name, privilege
-              FROM relations, unnest(ARRAY['USAGE', 'SELECT', 'UPDATE']) AS privilege
-             WHERE relkind = 'S' AND has_sequence_privilege(oid, privilege)
-            UNION ALL
-            SELECT format('%s.%I', name, attname), privilege
-              FROM relations
-              JOIN pg_attribute
-                ON attrelid = relations.oid AND attnum > 0 AND NOT attisdropped,
-                   unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'REFERENCES']) AS privilege
-             WHERE relkind <> 'S'
-               AND has_column_privilege(relations.oid, attnum, privilege)
-               AND NOT has_table_privilege(relations.oid, privilege)
-            UNION ALL
-            SELECT format('%I.%I(%s)', nspname, proname, oidvectortypes(proargtypes)),
-                   'EXECUTE'
-              FROM pg_proc JOIN pg_namespace ON pg_namespace.oid = pronamespace
-             WHERE nspname IN ('portled', 'public')
-               AND has_function_privilege(pg_proc.oid, 'EXECUTE')
-           ) AS effective (name, privilege)
-     GROUP BY name
-    """
-)
-
-
-async def privileges(engine: AsyncEngine) -> dict[str, str]:
-    """Schemas, tables, columns, sequences and functions, each by its own name."""
-    async with engine.connect() as connection:
-        return {name: granted for name, granted in await connection.execute(PRIVILEGES)}
-
-
 async def test_the_api_has_exactly_the_documented_privileges(
-    api_engine: AsyncEngine,
+    api_engine: AsyncEngine, privileges_of: PrivilegesOf
 ) -> None:
-    assert await privileges(api_engine) == {
+    assert await privileges_of(api_engine, "portled_api") == {
         "portled": "USAGE",
         "public": "USAGE",
         "portled.ref_countries": "SELECT",
@@ -140,33 +94,43 @@ async def test_the_api_has_exactly_the_documented_privileges(
     }
 
 
-async def test_the_worker_has_exactly_the_documented_privileges(
-    worker_engine: AsyncEngine,
+async def test_the_retired_worker_role_has_no_privileges(
+    api_engine: AsyncEngine, privileges_of: PrivilegesOf
 ) -> None:
-    assert await privileges(worker_engine) == {
-        "portled": "USAGE",
+    """Only what PUBLIC gives every role. Without USAGE on schema portled, the
+    function is out of its reach."""
+    assert await privileges_of(api_engine, "portled_worker") == {
         "public": "USAGE",
-        "portled.ref_countries": "SELECT",
-        "portled.ref_currencies": "SELECT",
-        "portled.institutions": "SELECT",
-        "portled.accounts": "SELECT",
-        "portled.account_currencies": "SELECT",
-        "portled.assets": "SELECT",
-        "portled.asset_identifiers": "SELECT",
-        "portled.deposit_terms": "SELECT",
-        "portled.deposit_expected_payments": "SELECT",
-        "portled.operations": "SELECT",
-        "portled.operation_revisions": "SELECT",
-        "portled.movements": "SELECT",
-        "portled.operation_components": "SELECT",
-        "portled.operation_links": "SELECT",
-        "portled.operation_sources": "SELECT",
-        "portled.lots": "SELECT",
-        "portled.lot_allocations": "SELECT",
-        "portled.balance_snapshots": "SELECT",
-        "portled.quotes": "SELECT",
         "portled.current_owner_id()": "EXECUTE",
     }
+
+
+async def test_the_retired_worker_role_cannot_sign_in(
+    database_server: DatabaseServer, worker_database: WorkerDatabase
+) -> None:
+    engine = create_database_engine(worker_database.settings_for("portled_worker"))
+    with database_server.settled_worker_role() as role:
+        try:
+            with pytest.raises(DBAPIError) as refusal:
+                async with engine.connect():
+                    pass
+        finally:
+            await engine.dispose()
+
+    assert not (role.can_login or role.has_password or role.can_connect)
+    # 28P01 where the server checks a password, 28000 where it trusts the client.
+    assert sqlstate(refusal.value) in {"28P01", "28000"}
+
+
+def test_the_bootstrap_retires_the_worker_role_of_an_existing_cluster(
+    database_server: DatabaseServer,
+) -> None:
+    """The bootstrap gave it a login, a password and CONNECT on portled until step
+    3.1, and a rerun takes all three away."""
+    before, after = database_server.rerun_the_role_bootstrap_over_the_bundled_worker()
+
+    assert before.can_login and before.has_password and before.can_connect
+    assert not (after.can_login or after.has_password or after.can_connect)
 
 
 async def test_the_api_can_lock_ledger_rows_in_the_lock_order(

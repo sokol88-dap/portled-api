@@ -154,8 +154,9 @@ The two function-owner roles are granted to the migrator with `WITH INHERIT FALS
 
 What the bootstrap does on each run:
 - It stops before changing anything if `migrator_password` or `api_password` is missing or empty. The passwords arrive only as psql variables, never as literals in the file. Until step 3.1 it also took `worker_password`.
-- It creates each role only if it is missing. Attributes are given once, at creation. A non-superuser admin on managed PostgreSQL cannot re-assert `NOSUPERUSER` or `NOBYPASSRLS`, and the baseline migration catches a role that has them.
+- It creates each role only if it is missing. Attributes are given once, at creation, except `portled_worker`'s below. A non-superuser admin on managed PostgreSQL cannot re-assert `NOSUPERUSER` or `NOBYPASSRLS`, and the baseline migration catches a role that has them.
 - It sets the two passwords.
+- It makes `portled_worker` NOLOGIN with no password and revokes its `CONNECT` on `portled`, so a cluster bootstrapped before step 3.1 loses what the bootstrap gave the worker. On managed PostgreSQL this needs the admin option on that role, as setting a password does.
 - It creates database `portled` if it is missing, then makes `portled_migrator` its owner. Compose creates the database as the superuser, so the owner is set either way.
 
 The first migration checks that the runtime roles exist and have neither `rolsuper` nor `rolbypassrls`. If either check fails, the migration stops with an error.

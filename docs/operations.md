@@ -80,7 +80,7 @@ The roles and their grants are described in [data-model.md](data-model.md#roles-
   psql "$ADMIN_URL" -v migrator_password=… -v api_password=… \
        -f deploy/postgres/bootstrap-roles.sql
   ```
-  The script is idempotent. Running it again updates the passwords and leaves the attributes unchanged. Keycloak's database is made the same way:
+  The script is idempotent. Running it again updates the passwords and leaves the attributes unchanged, except `portled_worker`'s (below). Keycloak's database is made the same way:
   ```bash
   psql "$ADMIN_URL" -v keycloak_password=… -f deploy/postgres/bootstrap-keycloak.sql
   ```
@@ -482,13 +482,19 @@ Production upgrades only go forward. Downgrade scripts exist for development, bu
 Step 3.1 removes the bundled worker ([ADR-0019](decisions/0019-document-extraction-service.md)). Revision 0016 revokes every privilege of `portled_worker`. The bootstrap then makes it a role that can't sign in. The role stays, because revisions 0001 to 0015 grant to it and must replay on a clean database.
 
 1. Back up the database ([Backups and restore](#backups-and-restore)).
-2. Stop and remove the old `worker` container. It never did anything: `docker compose rm -sf worker`.
-3. Run the usual steps. `migrate` applies revision 0016.
-4. Run the bootstrap again as superuser, without `worker_password`. It makes `portled_worker` NOLOGIN with no password and revokes its `CONNECT` ([Database roles](#database-roles)):
+2. Run the usual steps. `migrate` applies revision 0016. In the last one, add `--remove-orphans`, which stops and removes the old `worker` container. It never did anything:
    ```bash
+   docker compose up -d --remove-orphans api
+   ```
+   `docker compose rm worker` can't remove it, because the new `compose.yaml` no longer names that service. `--remove-orphans` removes every container of the project that the command's Compose files don't name, so give it the same `-f` files you always use.
+3. Restart `db`, then run the bootstrap again as superuser, without `worker_password`. It makes `portled_worker` NOLOGIN with no password and revokes its `CONNECT` ([Database roles](#database-roles)):
+   ```bash
+   docker compose restart db
    docker compose exec db /docker-entrypoint-initdb.d/10-bootstrap-roles.sh
    ```
-5. Remove the `originals` volume, which no service mounts any more and which never held a file, since no step before 3.2 stored one: `docker volume rm portled_originals`.
+   - The restart makes `db` see the new bootstrap file. Docker binds a mounted file when the container starts, and the update replaced the file. Until the restart, `db` sees the old file, or on Docker Desktop no file at all, and the bootstrap fails.
+   - The restart closes every connection to the server, the API's and Keycloak's, so choose a quiet moment. A sign-in during the restart fails. The API's first request after it can fail, and `/health/ready` answer `503` once, while its pool replaces the closed connections.
+4. Remove the `originals` volume, which no service mounts any more and which never held a file, since no step before 3.2 stored one: `docker volume rm portled_originals`.
 
 On a clean installation, the bootstrap creates the role NOLOGIN from the start and the migrations leave it with nothing.
 

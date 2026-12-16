@@ -28,8 +28,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 FROM python:3.14.10-slim-trixie@sha256:f57c4c23b985d95deea5bc5249e2f9c8a512b4cc9d5d3fd31900cbd2f5f0a604 AS runtime
 
 RUN groupadd --gid 10001 portled \
-    && useradd --uid 10001 --gid portled --no-create-home --shell /usr/sbin/nologin portled \
-    && install --directory --owner=portled --group=portled --mode=0750 /var/lib/portled/files
+    && useradd --uid 10001 --gid portled --no-create-home --shell /usr/sbin/nologin portled
 
 WORKDIR /app
 COPY --from=builder /app/.venv ./.venv

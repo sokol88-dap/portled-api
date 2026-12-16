@@ -11,7 +11,6 @@ from src.config import (
     MigrationSettings,
     OidcSettings,
     ProcessSettings,
-    WorkerSettings,
 )
 
 DATABASE_VARIABLES = [
@@ -42,7 +41,6 @@ DOCUMENTED_VARIABLES: dict[type[ProcessSettings], list[str]] = {
         "PORTLED_PUBLIC_URL",
         "PORTLED_MAX_UPLOAD_BYTES",
     ],
-    WorkerSettings: ["ANTHROPIC_API_KEY"],
 }
 type ProcessWithADatabase = MigrationSettings | CliSettings | ApiSettings
 PROCESSES_WITH_A_DATABASE: list[type[ProcessWithADatabase]] = [
@@ -81,9 +79,7 @@ def variables_read_by(settings_class: type[ProcessSettings]) -> list[str]:
     variables: list[str] = []
     for name, field in settings_class.model_fields.items():
         group = field.annotation
-        if isinstance(field.validation_alias, str):
-            variables.append(field.validation_alias)
-        elif isinstance(group, type) and issubclass(group, BaseModel):
+        if isinstance(group, type) and issubclass(group, BaseModel):
             variables += [
                 f"PORTLED_{name}__{part}".upper() for part in group.model_fields
             ]
@@ -250,30 +246,6 @@ def test_settings_error_never_shows_the_password(
         ApiSettings()
 
     assert NOT_A_REAL_SECRET not in str(error.value)
-
-
-def test_anthropic_api_key_is_read_and_hidden(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("ANTHROPIC_API_KEY", NOT_A_REAL_SECRET)
-
-    settings = WorkerSettings()
-
-    assert settings.anthropic_api_key is not None
-    assert settings.anthropic_api_key.get_secret_value() == NOT_A_REAL_SECRET
-    assert NOT_A_REAL_SECRET not in repr(settings)
-
-
-def test_anthropic_api_key_has_no_default() -> None:
-    assert WorkerSettings().anthropic_api_key is None
-
-
-def test_empty_anthropic_api_key_counts_as_not_given(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "")
-
-    assert WorkerSettings().anthropic_api_key is None
 
 
 @pytest.mark.parametrize(
