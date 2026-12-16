@@ -50,5 +50,10 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    # GRANT changes each table's pg_class row without locking the table. A vacuum
+    # holding one would wait for this transaction to update that row, and deadlock
+    # with a later downgrade that needs the table, as dropping quotes needs
+    # ref_currencies.
+    op.execute(f"LOCK TABLE {WORKER_READS} IN SHARE UPDATE EXCLUSIVE MODE")
     op.execute("GRANT USAGE ON SCHEMA portled TO portled_worker")
     op.execute(f"GRANT SELECT ON {WORKER_READS} TO portled_worker")
