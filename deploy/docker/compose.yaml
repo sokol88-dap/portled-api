@@ -91,8 +91,6 @@ services:
       PORTLED_OIDC__JWKS_CACHE_SECONDS: ${PORTLED_OIDC__JWKS_CACHE_SECONDS:-}
       PORTLED_OIDC__HTTP_TIMEOUT_SECONDS: ${PORTLED_OIDC__HTTP_TIMEOUT_SECONDS:-}
       PORTLED_OIDC__SWAGGER_CLIENT_ID: ${PORTLED_OIDC__SWAGGER_CLIENT_ID:-}
-    volumes:
-      - originals:/var/lib/portled/files
     ports:
       - "127.0.0.1:8000:8000"
     depends_on:
@@ -100,17 +98,5 @@ services:
         condition: service_completed_successfully
     restart: unless-stopped
 
-  worker:
-    <<: *app
-    command: ["sleep", "infinity"]
-    init: true
-    volumes:
-      - originals:/var/lib/portled/files
-    depends_on:
-      migrate:
-        condition: service_completed_successfully
-    restart: unless-stopped
-
 volumes:
   pgdata:
-  originals:

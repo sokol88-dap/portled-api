@@ -20,14 +20,14 @@ Fast tests cover the accounting rules. Routes, RLS and concurrency always use re
 |---|---|---|
 | `smoke` | Needs `PORTLED_SMOKE_BASE_URL` pointing at a running stack, and for the Keycloak tests `PORTLED_SMOKE_KEYCLOAK_URL` and `PORTLED_SMOKE_KEYCLOAK_ADMIN_PASSWORD` | Excluded by `addopts = "-m 'not smoke'"`. The CI `image` job runs these. |
 
-`pyproject.toml` also declares `ocr`, which no test uses. Step 3.1 removes it: the OCR tests belong to the extractor's repository.
+Until step 3.1 `pyproject.toml` also declared `ocr`, which no test used. The OCR tests belong to the extractor's repository.
 
 ## Database fixtures
 
 `tests/conftest.py` sets up the database ([ADR-0004](decisions/0004-rls-roles-and-definer-functions.md)):
 
 1. **Server.**
-   - It uses the server that `PORTLED_TEST_DATABASE__*` names, and signs in as its superuser. CI sets them for its `postgres:18` service. In this mode the bootstrap runs `psql` from `PATH`, so the host needs the PostgreSQL client.
+   - It uses the server that `PORTLED_TEST_DATABASE__*` names, and signs in as its superuser. CI sets them for its `postgres:18` service. In this mode the bootstrap runs `psql` from `PATH`, so the host needs the PostgreSQL client. The superuser's password reaches `psql` through `PGPASSWORD`, never its arguments, which a failure report shows.
 
      | Variable | Default |
      |---|---|
@@ -40,14 +40,17 @@ Fast tests cover the accounting rules. Routes, RLS and concurrency always use re
    - If none is set, each pytest process starts its own `postgres:18` container through **testcontainers** and runs `psql` inside it. So `uv run pytest` works on any machine with Docker running. Under xdist, each worker gets its own container.
    - Point them only at a throwaway server. The run creates the `portled_*` roles there and resets their passwords.
 2. **Roles.** It runs `deploy/postgres/bootstrap-roles.sql` and `deploy/postgres/bootstrap-keycloak.sql` through `psql` once per session, which means once per xdist worker. These are the same scripts that production uses.
-   - Workers that share a server take turns, under a PostgreSQL advisory lock. Two runs at once can both find a role missing and both try to create it.
-   - Every role gets the run's ID (`testrun_uid`) as its password. All xdist workers share that ID, so a worker that reruns the bootstrap leaves the other workers' passwords unchanged.
+   - Workers that share a server take turns, under a PostgreSQL advisory lock. Two runs at once can both find a role missing and both try to create it. PostgreSQL keeps an advisory lock to one database, so every holder takes it through the superuser engine, in the superuser's database.
+   - Each login role gets the run's ID (`testrun_uid`) as its password. All xdist workers share that ID, so a worker that reruns the bootstrap leaves the other workers' passwords unchanged.
 3. **Database per xdist worker.** It creates `portled_test_<worker>`, or `portled_test_master` without `-n`. The database gets the same owner and `CONNECT` grants that the bootstrap gives `portled`. Then the fixture runs `alembic upgrade head` on it as `portled_migrator`, in a subprocess, as the Compose `migrate` service does. The database is dropped when the session ends. A database left behind by a crashed run is dropped before the new one is created.
    - `unmigrated_database` gives one test a database of its own, as the bootstrap leaves `portled` before the first migration: no schema and no `alembic_version`. The test can migrate it with `migrate()`. The readiness test uses it to see `503` before migrations and `200` after.
-   - `database_server` creates and drops these databases. It keeps the superuser engine to itself.
-4. **Engines per role.** It provides `api_engine`, an `AsyncEngine` on the default driver, asyncpg. Until step 3.1 it also provided `worker_engine`, which signed in as the retired `portled_worker`. From then on, the role tests check that role with the superuser's catalog queries instead. Application code under test always uses these runtime-role engines. The superuser URL is used only for setup and teardown, and no fixture exposes it.
+   - `database_server` creates and drops these databases. It keeps the superuser engine to itself, and uses it for the tests of `portled_worker`'s login in two methods:
+     - `rerun_the_role_bootstrap_over_the_bundled_worker()` gives `portled_worker` what the bootstrap gave it until step 3.1, runs the bootstrap again, and returns the role before and after, all under the lock the bootstraps take turns with. It retires the role again even if the rerun fails.
+     - `settled_worker_role()` reads the role and holds that lock shared until its block ends, so the sign-in test never meets a rerun half done.
+4. **Engines per role.** It provides `api_engine`, an `AsyncEngine` on the default driver, asyncpg. Until step 3.1 it also provided `worker_engine`, which signed in as the retired `portled_worker`. From then on, the role tests read that role from the catalog by its name, since it can't sign in. Application code under test always uses these runtime-role engines. The superuser URL is used only for setup, teardown and those two methods, and no fixture exposes it.
    - `api_uow` is a `UnitOfWork` on `api_engine`.
    - `single_connection_engine` signs in as `portled_api` with a pool of one connection, so consecutive transactions share one server session. The pool-reuse tests use it. It comes from `create_database_engine(..., pool_size=1)`, so it reads and writes as every other engine does.
+   - `await privileges_of(engine, role)` lists a role's effective privileges on schemas, tables, columns, sequences and functions, a grant through `PUBLIC` included. It asks the catalog by the role's name, so any engine can read any role. The role tests compare it with the [grant matrix](data-model.md#roles-bootstrap-and-grants), and the tests of revision 0016 with the grants before and after it.
 5. **Isolation by owner, not by truncation.** Every test creates fresh users for fresh identities. `await make_user("alice")` provisions the identity `alice-<random>` of `TEST_ISSUER` and returns its user's `OwnerId`. It calls `user_for` in `auth/service.py`, which provisions a user on an identity's first request, so test users are made as the API makes them. Row policies keep the users' data apart. xdist workers never collide, and tables are not truncated between tests.
 6. **The app.** `api_settings` points the API at this worker's database as `portled_api`, trusts the test's own [identity provider](#identity-provider), and is served over HTTPS at `https://ledger.example`. `local_api_settings` is the same API in local HTTP mode at `http://127.0.0.1:8000`. A route test builds the app with `create_app(api_settings)` and calls it through `TestClient`.
    - **`clock`.** A `FixedClock` that starts at 2026-12-01 09:00 UTC. A test that needs time to pass calls `clock.advance(...)`, never `sleep`. It moves the signing keys' cache. Token lifetimes are checked by PyJWT against real time, so a test makes an expired token by giving it a past `exp`.

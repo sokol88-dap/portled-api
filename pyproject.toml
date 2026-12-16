@@ -1,7 +1,7 @@
 [project]
 name = "portfolio-ledger"
 version = "0.1.0"
-description = "Portfolio Ledger service: a FastAPI API, a document-import worker and a PostgreSQL ledger"
+description = "Portfolio Ledger service: a FastAPI API and a PostgreSQL ledger"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -24,7 +24,6 @@ psycopg = ["psycopg[binary]==3.3.9"]
 
 [project.scripts]
 portfolio-ledger = "src.cli.main:app"
-document-import-worker = "src.worker.main:main"
 
 [dependency-groups]
 dev = [
@@ -97,6 +96,5 @@ anyio_mode = "auto"
 addopts = "-m 'not smoke'"
 strict = true
 markers = [
-    "ocr: needs Tesseract and the Docling models",
     "smoke: needs PORTLED_SMOKE_BASE_URL pointing at a running stack",
 ]

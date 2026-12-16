@@ -1,6 +1,6 @@
 """A14 (spec §8): isolation in PostgreSQL under the runtime roles.
 
-Not covered yet: worker jobs (step 3.2).
+Not covered yet: extraction jobs (step 3.3).
 """
 
 from decimal import Decimal

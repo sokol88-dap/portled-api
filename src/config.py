@@ -189,11 +189,3 @@ class ApiSettings(ProcessSettings):
     @property
     def public_path(self) -> str:
         return urlsplit(self.public_url).path
-
-
-class WorkerSettings(ProcessSettings):
-    """The ``worker`` service, which signs in as ``portled_worker``."""
-
-    anthropic_api_key: SecretStr | None = Field(
-        default=None, validation_alias="ANTHROPIC_API_KEY"
-    )
