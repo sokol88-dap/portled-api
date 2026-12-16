@@ -6,7 +6,7 @@ This document adds the conventions and design decisions behind the [HTTP API con
 
 | Topic | Rule |
 |---|---|
-| Base path | `/api/v1`. `GET /health/ready`, `/openapi.json`, `/docs` and `/docs/oauth2-redirect` live outside it. Paths match exactly: one with an extra trailing slash gets `404`, never a redirect ([security.md](security.md#http-security-headers)). |
+| Base path | `/api/v1`. `GET /health/ready`, `/openapi.json`, `/docs` and `/docs/oauth2-redirect` live outside it, and so does `/internal/v1`, which only the extraction service may use ([Internal job API](#internal-job-api)). Paths match exactly: one with an extra trailing slash gets `404`, never a redirect ([security.md](security.md#http-security-headers)). |
 | Media types | Requests and responses use `application/json`. Uploads use `multipart/form-data`. |
 | Money, quantities, prices, rates | **Decimal strings** such as `"2700.00"` or `"0.005"`: an optional `-`, ASCII digits, and optionally a point and more digits. A JSON number in one of these fields is rejected with `422 invalid_decimal`. So are an exponent, `NaN`, `Infinity`, a `+` sign, whitespace and a bare point such as `".5"`. More digits than `NUMERIC(38,18)` holds, which is more than 18 decimal places or more than 20 digits before the point, gives `422 scale_exceeded`. A rate is held in `NUMERIC(12,8)`, so for a rate the limits are 8 decimal places and 4 digits before the point (`RateStr`, pattern `^-?0*[0-9]{1,4}(\.[0-9]{1,8})?$`). Leading zeros don't count as digits; trailing zeros after the point do, because they are kept. Responses never use an exponent. They keep the stored precision, and only valuation totals are rounded to minor units. OpenAPI publishes the same limits as the pattern `^-?0*[0-9]{1,20}(\.[0-9]{1,18})?$`. `DecimalStr` in `api/schemas.py`. A total the API derives, such as a position's `quantity` or a shortfall, can need more digits than one stored value. It is written out in full, never refused, and published as `^-?[0-9]+(\.[0-9]+)?$` (`TotalStr`). |
 | Dates | `YYYY-MM-DD` business dates, `Date` in `api/schemas.py`. Any other form, or a day the calendar doesn't have, gives `422 invalid_date`. `as_of` includes the whole business day. Where a date defaults to today, today is the current date in UTC. |
@@ -28,7 +28,7 @@ This document adds the conventions and design decisions behind the [HTTP API con
 
 ### Idempotency
 
-`POST /operations`, `POST /operations/{id}/corrections` and `POST /imports/{id}/commit` accept `Idempotency-Key`, a string of 1–255 printable ASCII characters. Any other value gets `422` with the path `Idempotency-Key`.
+`POST /operations`, `POST /operations/{id}/corrections`, `POST /imports/{id}/commit` and, from step 3.2, `POST /imports` accept `Idempotency-Key`, a string of 1–255 printable ASCII characters. For an upload the key is optional, and the body's fingerprint is the file's SHA-256 with `account_id` and `language`. Any other value gets `422` with the path `Idempotency-Key`.
 - A retry with the same key and the same body returns the original status and body, plus `Idempotent-Replayed: true`. The body is the same JSON value. It is stored as `jsonb`, which keeps no key order, so its keys may come in another order.
 - The same key with a different body returns `409 idempotency_key_reused`.
 - A key is scoped to the owner, the method and the concrete resource path.
@@ -87,9 +87,11 @@ Every error uses the same envelope. FastAPI's default `422` body is replaced wit
 | 409 | `unresolved_items` | The commit includes items that have no decision. The IDs are listed. |
 | 409 | `import_already_committed` | The import was already committed. This applies even with a new idempotency key. |
 | 409 | `candidate_already_linked` | Two items try to link the same target. |
+| 409 | `original_unavailable` | The stored original is missing or damaged ([import-pipeline.md](import-pipeline.md#storage-recovery)). |
 | 413 | `file_too_large` | The upload is larger than `PORTLED_MAX_UPLOAD_BYTES`. |
 | 422 | `validation_error` | Wraps field-level reasons: `missing`, `extra_forbidden`, `invalid_decimal`, `scale_exceeded`, `invalid_date`, `invalid_timestamp`, `invalid_cursor`, `unknown_currency`, `unknown_country`, `invalid_isin`, `closed_before_opened`, `institution_change_forbidden`, `not_a_term_deposit`, `received_before_sent`, `settled_before_traded`, `not_positive`, `duplicate_lot`, `lots_exceed_quantity`, `not_before_opening`, `owner_override_forbidden`, `account_closed`, `empty_file`, `invalid_variant`, `ambiguous_asset`, `account_not_opened`, `legs_before_opening`, `snapshots_before_opening`, `legs_after_closing`, `snapshots_after_closing`, `same_account`, `fiat_asset`, `already_superseded`, `below_zero`, `breakdown_mismatch`, `in_transit_at_account`, `same_currency`. |
 | 500 | `internal_server_error` | An exception that nothing handled. |
+| 503 | `object_store_unavailable` | An upload or a download can't reach the object store. Everything else works. |
 | 503 | `identity_provider_unavailable` | No trusted signing key can decide the access token, because the identity provider can't be reached. The response includes `Retry-After` ([security.md](security.md#signing-keys)). |
 | 503 | — | `/health/ready` while startup is incomplete. The body is `{"status":"starting"}`. |
 
@@ -98,6 +100,7 @@ Every error uses the same envelope. FastAPI's default `422` body is replaced wit
 **Auth legend:**
 - **B**: a Bearer access token from the identity provider, whose identity has the `portled-user` role. Every `/api/v1` endpoint needs one.
 - **Idem.**: the endpoint accepts `Idempotency-Key`.
+- The internal routes have their own legend, in [Internal job API](#internal-job-api).
 
 Signing in, signing out, and issuing, refreshing and revoking tokens happen at the identity provider, never at the API ([operations.md](operations.md#getting-an-access-token)).
 
@@ -274,14 +277,35 @@ One security or cryptoasset has one asset in an owner's catalog, whichever broke
 
 | Method and path | Auth | Notes |
 |---|---|---|
-| `POST /imports` | B | Multipart: `file`, plus optional `account_id` and `language`. Returns `202 {import_id, stage: "queued"}` with `Location: /api/v1/imports/{id}`. Uploading only the file is enough. |
+| `POST /imports` | B, Idem. | Multipart: `file`, plus optional `account_id` and `language`. Returns `202 {import_id, stage: "queued"}` with `Location: /api/v1/imports/{id}`, once the original is in the object store and the job is in PostgreSQL. Uploading only the file is enough. `413 file_too_large`, `422 empty_file`, `503 object_store_unavailable`. It works the same whether the extraction service is running or not. |
 | `GET /imports` | B | Filters: `account_id`, `stage`. Paginated. |
-| `GET /imports/{id}` | B | Stage, revision, inferred accounts and period, page/sheet coverage, checks, errors (`failure_reason`, `failure_detail`), and `file_url`. |
+| `GET /imports/{id}` | B | Stage, revision, `progress.chunks_saved`, inferred accounts and period, page/sheet coverage, checks, errors (`failure_reason`, `failure_detail`), and `file_url`. A job that no extractor holds shows the stage `queued` ([import-pipeline.md](import-pipeline.md#stages)). |
 | `GET /imports/{id}/items` | B | Filters: `cursor`, `kind`, `status`. Each item has its fields, evidence, issues and matching candidates. |
 | `PATCH /imports/{id}/items/{item_id}` | B | Body `{expected_revision?, edits?, account_id?, decision?: "create" \| "link" \| "skip", target_id?, reason?, adopt_as_opening?}`. Increments the import revision and re-runs the affected checks. |
 | `POST /imports/{id}/commit` | B, Idem. | Body `{expected_revision}`. Returns `200 {created, linked, skipped, operation_ids[], snapshot_ids[], terms_ids[]}` in one atomic step. Unresolved items return `409 unresolved_items`. |
-| `GET /imports/{id}/file` | B | The original bytes, with the detected content type, `Content-Disposition: attachment` and `Cache-Control: private, no-store`. |
+| `GET /imports/{id}/file` | B | The original bytes, streamed from the object store, with the detected content type (`application/octet-stream` until extraction has detected it), `Content-Disposition: attachment` and `Cache-Control: private, no-store`. `409 original_unavailable`, `503 object_store_unavailable`. |
 | `POST /imports/{id}/reextract` | B | **Addition.** Body `{expected_revision}`. Runs extraction again and keeps the earlier decisions ([import-pipeline.md](import-pipeline.md#re-extraction)). |
+
+## Internal job API
+
+`/internal/v1` serves only the extraction service, portled-doc-extractor ([ADR-0021](decisions/0021-internal-job-api-over-postgresql-queue.md)). Its contract is [`contracts/document-extraction-v1.yaml`](contracts/document-extraction-v1.yaml), which this repository owns. The contract is the authority for its schemas, reason codes, limits and compatibility rules. This section only places it beside the public API.
+
+| Method and path | Auth | Notes |
+|---|---|---|
+| `POST /internal/v1/jobs/claim` | S | `200` with the job, its lease token, a presigned URL and the checkpoint, or `204` when no job is available |
+| `POST /internal/v1/jobs/{id}/heartbeat` | S, L | Renews the lease, records the phase, returns whether external inference is allowed |
+| `POST /internal/v1/jobs/{id}/download-url` | S, L | A new presigned URL, valid no longer than the lease |
+| `GET /internal/v1/jobs/{id}/context` | S, L | The owner's catalog snapshot and the upload's hints |
+| `PUT /internal/v1/jobs/{id}/chunks/{n}` | S, L | Saves chunk `n`: `201`, or `200` with `Idempotent-Replayed: true` for the same body |
+| `POST /internal/v1/jobs/{id}/complete` | S, L | Ends the attempt; the job goes to `review` |
+| `POST /internal/v1/jobs/{id}/fail` | S, L | Reports a failure by code; the API decides on a retry |
+| `POST /internal/v1/jobs/{id}/release` | S, L | Gives the job back on a graceful stop |
+
+- **Auth.** **S** is a Bearer access token of an extractor client with the `portled-extractor` role ([security.md](security.md#service-access)). **L** is the `Lease-Token` header with the token the claim returned. A person's token gets `403 access_denied` on every one of these routes.
+- **Versions.** Every request and response carries `Portled-Contract-Version`. A request with a newer minor version than the API's gets `400 unsupported_contract_version`.
+- **Errors** use the same envelope as the public API. The internal reasons are `lease_lost` (with `lease_status`), `attempt_mismatch`, `chunk_out_of_order` and `chunks_missing` (with `next_chunk_no`), `chunk_conflict`, `cloud_processing_disabled`, `payload_too_large` and `unsupported_contract_version`.
+- **Owner.** No internal request takes an owner. An `owner_id` key gets `422 owner_override_forbidden`, as everywhere ([security.md](security.md#owner-override)).
+- **OpenAPI.** The internal routes are left out of `/openapi.json`, which documents the public API. The contract tests check them against the YAML file instead ([testing.md](testing.md#contract-tests)).
 
 ## Examples
 
@@ -465,6 +489,8 @@ The plan adds these to the spec's API surface. Each one is also listed under [op
 | Addition | Why |
 |---|---|
 | `POST /imports/{id}/reextract` | Spec §6 requires re-extraction that keeps manual decisions, but defines no endpoint to start it. |
+| `Idempotency-Key` on `POST /imports` | An upload whose commit outcome is unknown can be retried without making a second import ([import-pipeline.md](import-pipeline.md#storage-recovery)). |
+| `progress` on `GET /imports/{id}`, and the public stage `queued` for a job no extractor holds | The owner can see that a job waits for the extraction service. |
 | `adopt_as_opening` on `POST /balance-snapshots` and on review `PATCH` | The owner needs an explicit way to adopt an earlier anchor (A05). |
 | `allow_cloud_processing` in settings | Spec §6 makes external inference depend on the owner's choice. |
 | `allow_negative` on accounts | Overdraft and margin accounts. All other accounts reject negative balances (A09). |
@@ -483,5 +509,6 @@ The plan adds these to the spec's API surface. Each one is also listed under [op
 - **Errors.** Each route lists the error statuses it answers with, through `error_responses(...)` in `api/openapi.py`. A `409` is described by the reasons that route can give, through `conflict_responses(...)`.
 - **Replays.** The `201` of `POST /operations` declares the `Idempotent-Replayed` header. Every `/api/v1` route lists `422`, because the owner guard can refuse its query string (`api_v1_router` in `api/app.py`). FastAPI adds a `422` to any route that takes parameters, with a schema of its own. `publish_validation_errors_as_envelopes` points those at `ErrorEnvelope` too, and removes FastAPI's `HTTPValidationError` and `ValidationError` schemas.
 - Operation variants are published as a `oneOf` with `discriminator.propertyName = "type"`.
+- The `/internal/v1` routes are left out (`include_in_schema=False`). Their contract is [`contracts/document-extraction-v1.yaml`](contracts/document-extraction-v1.yaml).
 - Every error response references the shared `ErrorEnvelope` schema.
 - `tests/integration/api/test_openapi.py` checks that every route declares its security, its request and response types, and its error responses. So far it checks the security schemes, and each `/api/v1` route's security and error statuses.

@@ -10,7 +10,7 @@ This document defines the physical PostgreSQL schema that implements the logical
 | IDs | `uuid` values in UUIDv7 format, generated in Python with `uuid.uuid7()`. The column default is `uuidv7()`. They are time-ordered, so they also work as the cursor tie-breaker ([ADR-0003](decisions/0003-uuidv7-ids.md)). |
 | Ownership | Every table that holds private data has `owner_id uuid NOT NULL REFERENCES users(id)`, `UNIQUE (owner_id, id)`, and row policies. |
 | References | References between private tables are **composite**. For example, `FOREIGN KEY (owner_id, account_id) REFERENCES accounts (owner_id, id)`. This applies to both legs of a transfer, to lot allocations and to evidence links. `tests/integration/db/test_schema_conventions.py` reads every foreign key between two tables with an `owner_id` from the catalog, and fails on one that leaves `owner_id` out. |
-| Indexes | Secondary indexes start with `owner_id`. The documented exceptions are the worker claim index on `import_jobs (stage, lease_expires_at)`, and the unique index on `users (identity_issuer, identity_subject)`, which finds a user before any owner context exists. |
+| Indexes | Secondary indexes start with `owner_id`. The documented exceptions find rows before any owner context exists: the unique index on `users (identity_issuer, identity_subject)`, the claim index on `import_jobs (job_type, next_claim_at, id)`, and the unique index on `job_leases (token_sha256)`. |
 | Quantities, amounts, prices | `NUMERIC(38,18)`: 20 integer digits and 18 decimals, which covers ETH down to wei. The API rejects input that would need more precision (`422 scale_exceeded`). Without that check, PostgreSQL would silently round it. `tests/integration/db/test_schema_conventions.py` lists every `NUMERIC` column with its precision. |
 | Rates | `NUMERIC(12,8)` together with an explicit `rate_unit`. |
 | Dates | Business dates are `date`, the calendar date stated in the source. Timestamps are `timestamptz`, stored in UTC. A `recorded_at` or `created_at` defaults to `now()`, the start of the transaction, so the rows one command writes share it. A balance snapshot's `recorded_at` is the exception: it is the time the row is written ([ledger](#ledger)). |
@@ -73,16 +73,19 @@ Credentials, sessions and tokens live in Keycloak's own database, which Portled 
 
 ### Imports
 
+These tables arrive in Stage 3, each with the step that first uses it ([development-plan.md](development-plan.md#stage-3--documents)). Every one of them is private, with `owner_id`, `UNIQUE (owner_id, id)`, composite foreign keys and the row policy.
+
 | Table | Key columns | Notes |
 |---|---|---|
-| `stored_files` | `owner_id`, `id`, `sha256 bytea`, `size_bytes`, `content_type`, `detected_format`, `original_filename`, `storage_key` | Unique on `(owner_id, sha256)`. Two owners who upload identical bytes get independent rows. |
-| `import_jobs` | `owner_id`, `id`, `file_id`, `account_hint_id` NULL, `language`, `stage`, `revision`, `failure_reason`, `failure_detail`, `duplicate_of_id` NULL, `lease_owner`, `lease_token`, `lease_expires_at`, `claim_count`, `next_attempt_at`, `current_attempt_id`, `committed_at`, `commit_result jsonb` | The claim index is on `(stage, lease_expires_at)`. |
-| `import_attempts` | `owner_id`, `id`, `job_id`, `attempt_no`, `file_id`, `schema_version`, `instruction_version`, `reader_version`, `model_identifier`, `started_at`, `finished_at`, `outcome`, `reason_code`, `coverage jsonb`, `usage jsonb` | Records what [spec §6](../portfolio-ledger-spec-en.md#failure-recovery-revisions-and-privacy) requires for every attempt. |
-| `import_chunks` | `owner_id`, `id`, `attempt_id`, `chunk_no`, `locator`, `status`, `carry_in jsonb`, `result jsonb` | Unique on `(owner_id, attempt_id, chunk_no)`. This is what lets a worker resume after a crash. |
-| `document_fragments` | `owner_id`, `id`, `job_id`, `reader_version`, `ref`, `page`, `bbox jsonb`, `sheet`, `cell_range`, `row_start`, `row_end`, `text`, `ocr`, `ocr_confidence` | The citable units of the source document. |
-| `import_account_refs` | `owner_id`, `id`, `job_id`, `ref`, `label`, `inferred jsonb`, `mapped_account_id` NULL | Maps an `account_ref` in the document to a real account. |
-| `draft_items` | `owner_id`, `id`, `job_id`, `attempt_id`, `seq`, `fingerprint`, `section_ref`, `kind`, `type`, `account_ref`, `fields jsonb`, `edits jsonb`, `issues jsonb`, `candidates jsonb`, `proposed_decision jsonb`, `decision`, `decision_target_id`, `decision_reason`, `decided_revision`, `status`, `result_target_id` | Unique on `(owner_id, attempt_id, seq)`. |
-| `evidence_refs` | `owner_id`, `id`, `file_id`, `job_id`, `draft_item_id`, `fragment_id`, `fields text[]`, `page`, `bbox`, `sheet`, `cell_range`, `row_start`, `row_end`, `excerpt` | Several evidence refs can support one item. |
+| `stored_files` | `owner_id`, `id`, `sha256 bytea`, `size_bytes`, `storage_key`, `storage_state` (`pending` \| `stored` \| `missing` \| `corrupt`), `original_filename`, `declared_content_type`, `detected_format` NULL (`csv` \| `xls` \| `xlsx` \| `pdf`), `created_at`, `updated_at`, `verified_at` NULL | Unique on `(owner_id, sha256)`, so two owners who upload identical bytes get independent rows. `storage_key` is `owners/<owner_id>/originals/<id>`, unique. A row is `pending` until its object is written in full ([import-pipeline.md](import-pipeline.md#intake-and-object-storage)). `updated_at` is set with `clock_timestamp()` on every touch, and the sweep deletes only rows it hasn't touched since its grace period began. `detected_format` comes from the extractor at completion. |
+| `import_jobs` | `owner_id`, `id`, `job_type` (`document_extraction`), `file_id`, `account_hint_id` NULL, `language` NULL, `stage`, `revision`, `queued_at`, `next_claim_at`, `current_lease_id` NULL, `current_attempt_id` NULL, `technical_failures`, `last_failure_code` NULL, `failure_reason` NULL, `failure_detail` NULL, `duplicate_of_id` NULL, `committed_at` NULL, `commit_result jsonb` NULL | `(owner_id, file_id)` references `stored_files`. The claim index, `(job_type, next_claim_at, id) WHERE stage IN ('queued', 'reading', 'extracting', 'checking')`, doesn't start with `owner_id`, because a claim looks across owners. |
+| `job_leases` | `owner_id`, `id`, `job_id`, `attempt_id`, `token_sha256 bytea`, `holder`, `claimed_at`, `expires_at`, `progressed`, `ended_at` NULL, `end_reason` NULL (`completed` \| `failed` \| `released` \| `expired` \| `superseded`), `end_digest bytea` NULL, `end_response jsonb` NULL | One row per claim, never deleted, so lease history gives the queue's metrics ([operations.md](operations.md#job-queue-metrics-and-scaling)). `token_sha256` is unique across all owners, which finds a lease before any owner context exists. The token itself is never stored. `holder` is the extractor's `instance_id`. `end_digest` and `end_response` let a repeated `complete`, `fail` or `release` get the stored answer. |
+| `import_attempts` | `owner_id`, `id`, `job_id`, `attempt_no`, `file_id`, `status` (`open` \| `completed` \| `superseded` \| `failed`), `checkpoint_key bytea`, `extractor_version`, `reader_version`, `chunking_version`, `schema_version`, `instruction_version`, `model_identifier`, `inference_location` (`local` \| `external`), `started_at`, `finished_at` NULL, `outcome` NULL, `reason_code` NULL, `coverage jsonb` NULL, `usage jsonb` NULL | Records what [spec §6](../portfolio-ledger-spec-en.md#failure-recovery-revisions-and-privacy) requires for every attempt. Unique on `(owner_id, job_id, attempt_no)`. At most one `open` attempt per job. |
+| `import_chunks` | `owner_id`, `id`, `attempt_id`, `chunk_no`, `digest bytea`, `locator`, `result jsonb`, `lease_id`, `saved_at` | Unique on `(owner_id, attempt_id, chunk_no)`. The checkpoint: what lets an extractor resume after a crash. `result` is the chunk as the contract's `ChunkResult` defines it, validated before it is stored. |
+| `document_fragments` | `owner_id`, `id`, `attempt_id`, `chunk_no`, `ref`, `kind`, `locator`, `page`, `bbox jsonb`, `sheet`, `cell_range`, `row_start`, `row_end`, `text`, `cells jsonb`, `ocr`, `ocr_confidence_pct` | Unique on `(owner_id, attempt_id, ref)`. The citable units of the source document. |
+| `import_account_refs` | `owner_id`, `id`, `job_id`, `attempt_id`, `ref`, `label`, `inferred jsonb`, `mapped_account_id` NULL | Maps an `account_ref` in the document to a real account. |
+| `draft_items` | `owner_id`, `id`, `job_id`, `attempt_id`, `seq`, `chunk_no`, `fingerprint`, `section_ref`, `kind`, `type`, `account_ref`, `fields jsonb`, `edits jsonb`, `issues jsonb`, `candidates jsonb`, `proposed_decision jsonb`, `decision`, `decision_target_id`, `decision_reason`, `decided_revision`, `status`, `result_target_id` | Unique on `(owner_id, attempt_id, seq)`. `issues` holds the API's issues and the extractor's, each with its `source`. |
+| `evidence_refs` | `owner_id`, `id`, `file_id`, `job_id`, `attempt_id`, `draft_item_id`, `fragment_id`, `fields text[]`, `excerpt` | Unique on `(owner_id, draft_item_id, fragment_id)`. Several evidence refs can support one item. The locator comes from the fragment. |
 | `evidence_links` | `owner_id`, `id`, `evidence_ref_id`, `target_kind`, `operation_id` NULL, `movement_id` NULL, `balance_snapshot_id` NULL, `deposit_terms_id` NULL | Connects committed facts to their evidence. Has composite FKs to every possible target. |
 
 ### Core relationships
@@ -99,7 +102,11 @@ erDiagram
     lots ||--o{ lot_allocations : "is allocated by"
     accounts ||--o{ balance_snapshots : "observed in"
     accounts ||--o{ deposit_terms : "versioned terms"
-    import_jobs ||--o{ draft_items : "drafts"
+    stored_files ||--o{ import_jobs : "is imported by"
+    import_jobs ||--o{ job_leases : "is leased by"
+    import_jobs ||--o{ import_attempts : "is extracted by"
+    import_attempts ||--o{ import_chunks : "saves"
+    import_attempts ||--o{ draft_items : "drafts"
     draft_items ||--o{ evidence_refs : "cites"
     evidence_refs ||--o{ evidence_links : "supports"
     evidence_links }o--o| operations : "links to"
@@ -135,27 +142,27 @@ Login roles are global to the cluster and have passwords, so they are created **
 
 | Role | Attributes | Purpose |
 |---|---|---|
-| `portled_migrator` | LOGIN, NOSUPERUSER, NOCREATEROLE, NOBYPASSRLS. Owns database `portled` and schema `portled`. | Runs Alembic and `users list`. It is the only role that owns tables. |
-| `portled_api` | LOGIN, NOSUPERUSER, NOBYPASSRLS, owns nothing | The API process, `users disable` and `users link`. |
-| `portled_worker` | LOGIN, NOSUPERUSER, NOBYPASSRLS, owns nothing | The import worker. |
+| `portled_migrator` | LOGIN, NOSUPERUSER, NOCREATEROLE, NOBYPASSRLS. Owns database `portled` and schema `portled`. | Runs Alembic, `users list` and the `storage` commands. It is the only role that owns tables. |
+| `portled_api` | LOGIN, NOSUPERUSER, NOBYPASSRLS, owns nothing | The API process, its internal job API, `users disable` and `users link`. |
+| `portled_worker` | NOLOGIN since step 3.1, NOSUPERUSER, NOBYPASSRLS, owns nothing, holds nothing | Retired with the bundled worker ([ADR-0019](decisions/0019-document-extraction-service.md)). It stays because revisions 0001 to 0015 grant to it, and a clean database replays them. Revision 0016 revokes every grant it had. |
 | `portled_auth_lookup` | NOLOGIN | Owns the `auth_*` definer functions. |
-| `portled_job_dispatch` | NOLOGIN | Owns `claim_import_job`. |
+| `portled_job_dispatch` | NOLOGIN | Owns `claim_extraction_job` and `job_lease_for_token`. |
 
 Keycloak has a role and a database of its own on the same server, made by `deploy/postgres/bootstrap-keycloak.sql`: the role `keycloak` (LOGIN, no other attributes) owns database `keycloak`, which revokes `CONNECT` from `PUBLIC`. Database `portled` grants `CONNECT` only to its own roles, so neither side can connect to the other's database. `tests/integration/db/test_role_privileges.py` checks this.
 
-The two function-owner roles are granted to the migrator with `WITH INHERIT FALSE, SET TRUE`. That lets the migrator run `ALTER FUNCTION … OWNER TO` without inheriting their privileges. The bootstrap also runs `REVOKE ALL ON DATABASE portled FROM PUBLIC` and grants `CONNECT` to the two runtime roles.
+The two function-owner roles are granted to the migrator with `WITH INHERIT FALSE, SET TRUE`. That lets the migrator run `ALTER FUNCTION … OWNER TO` without inheriting their privileges. The bootstrap also runs `REVOKE ALL ON DATABASE portled FROM PUBLIC` and grants `CONNECT` to `portled_api`. From step 3.1 it also makes `portled_worker` NOLOGIN, with no password, and revokes its `CONNECT`.
 
 What the bootstrap does on each run:
-- It stops before changing anything if `migrator_password`, `api_password` or `worker_password` is missing or empty. The passwords arrive only as psql variables, never as literals in the file.
+- It stops before changing anything if `migrator_password` or `api_password` is missing or empty. The passwords arrive only as psql variables, never as literals in the file. Until step 3.1 it also took `worker_password`.
 - It creates each role only if it is missing. Attributes are given once, at creation. A non-superuser admin on managed PostgreSQL cannot re-assert `NOSUPERUSER` or `NOBYPASSRLS`, and the baseline migration catches a role that has them.
-- It sets the three passwords.
+- It sets the two passwords.
 - It creates database `portled` if it is missing, then makes `portled_migrator` its owner. Compose creates the database as the superuser, so the owner is set either way.
 
 The first migration checks that the runtime roles exist and have neither `rolsuper` nor `rolbypassrls`. If either check fails, the migration stops with an error.
 
-**Grant matrix.** Every grant is listed explicitly in the migrations, through `migrations/helpers/grants.py::grant_runtime(table, api=[...], worker=[...])`. Both roles are named on every call, so each table states what the worker may do, even when that is nothing (`worker=[]`). `UpdateOf("col", …)` grants `UPDATE` on the named columns only. `tests/integration/db/test_role_privileges.py` compares each runtime role's effective privileges on schemas, tables, columns, sequences and functions against this matrix, so a grant through `PUBLIC` or an inherited role counts too. That adds what `PUBLIC` has by default: `USAGE` on schema `public` and `EXECUTE` on `current_owner_id()`:
+**Grant matrix.** Every grant is listed explicitly in the migrations, through `migrations/helpers/grants.py::grant_runtime(table, api=[...], worker=[...])`. Both roles are named on every call. Revisions 0001 to 0015 gave the worker the `SELECT`s in the right-hand column. Revision 0016 revokes them all, its downgrade grants them back, and every later revision passes `worker=[]`, so the helper and the old revisions stay as they are. `UpdateOf("col", …)` grants `UPDATE` on the named columns only. `tests/integration/db/test_role_privileges.py` compares each runtime role's effective privileges on schemas, tables, columns, sequences and functions against this matrix, so a grant through `PUBLIC` or an inherited role counts too. That adds what `PUBLIC` has by default: `USAGE` on schema `public` and `EXECUTE` on `current_owner_id()`:
 
-| Object group | `portled_api` | `portled_worker` |
+| Object group | `portled_api` | `portled_worker` before revision 0016 (nothing since) |
 |---|---|---|
 | Schema `portled` | USAGE | USAGE |
 | `ref_*` | SELECT | SELECT |
@@ -163,22 +170,23 @@ The first migration checks that the runtime roles exist and have neither `rolsup
 | Catalog tables | SELECT, INSERT, UPDATE, and DELETE on `asset_identifiers`, because a change replaces an asset's identifiers. `deposit_expected_payments` gets SELECT, INSERT and DELETE, because a replaced version's payments are replaced, and never UPDATE. | SELECT (for matching and catalog search) |
 | Ledger tables (`operations` … `quotes`) | SELECT, INSERT. UPDATE only on the columns `operations.type`, `current_revision`, `status` and `occurred_on`, `movements.is_current`, and the cost columns of `lots` (`cost_amount`, `cost_currency`, `fee_amount`, `cost_status`). A row lock (`FOR NO KEY UPDATE`) needs UPDATE on a column, so the [lock order](accounting.md#concurrency-and-locking) depends on these. | SELECT (for matching) |
 | `idempotency_keys` | SELECT, INSERT, UPDATE | — |
-| Import tables | SELECT, INSERT, UPDATE | SELECT, INSERT, UPDATE |
+| Import tables (`stored_files` … `evidence_links`, `job_leases`) | SELECT, INSERT, UPDATE. The storage sweep deletes rows as `portled_migrator`, which owns the tables. | — |
 | `alembic_version` (schema `public`) | SELECT (readiness) | — |
 | `auth_find_identity` | EXECUTE | — |
-| `claim_import_job` | — | EXECUTE |
+| `claim_extraction_job`, `job_lease_for_token` | EXECUTE | — |
 
 Neither runtime role may execute `auth_list_users`. Only `portled_migrator` may ([ADR-0015](decisions/0015-user-administration-lookups.md)).
 
 ## SECURITY DEFINER functions
 
-Some lookups have to happen before an owner context exists: finding the user of a token's identity, claiming the next job, and the administrator's `users disable` and `users list`. They are done through narrow definer functions, not through a role with `BYPASSRLS` ([ADR-0004](decisions/0004-rls-roles-and-definer-functions.md), [ADR-0015](decisions/0015-user-administration-lookups.md), [ADR-0017](decisions/0017-keycloak-oidc-local-authorization.md)).
+Some lookups have to happen before an owner context exists: finding the user of a token's identity, claiming the next job, finding the job of a lease token, and the administrator's `users disable` and `users list`. They are done through narrow definer functions, not through a role with `BYPASSRLS` ([ADR-0004](decisions/0004-rls-roles-and-definer-functions.md), [ADR-0015](decisions/0015-user-administration-lookups.md), [ADR-0017](decisions/0017-keycloak-oidc-local-authorization.md)).
 
 | Function | Returns | Rules inside |
 |---|---|---|
 | `auth_find_identity(issuer text, subject text)` | `user_id, status` | Exact match on both, so it cannot be used to list users. Every authenticated request and `users disable` use it. The API checks `status` itself, so a disabled user gets `403 account_disabled` rather than a new user. |
 | `auth_list_users()` | `user_id, identity_issuer, identity_subject, legacy_login, status, created_at, disabled_at` | Every user, oldest first, for `users list`. Only `portled_migrator` may call it: the API never needs to list users. |
-| `claim_import_job(worker text, lease_seconds int)` | `job_id, owner_id, lease_token, lease_expires_at` | `FOR UPDATE SKIP LOCKED` on claimable stages whose lease has expired ([import-pipeline.md](import-pipeline.md#jobs-leases-and-retries)). |
+| `claim_extraction_job(job_types text[], holder text, claimed_at timestamptz, expires_at timestamptz, token_sha256 bytea, max_technical_failures int)` | `job_id, owner_id, lease_id`, or no row | Takes the oldest claimable job with `FOR UPDATE SKIP LOCKED`, ends an expired lease, counts a lease that expired without progress as a technical failure, fails a job at the limit, and creates the new lease ([import-pipeline.md](import-pipeline.md#jobs-leases-and-retries)). Its policies let it read and write only `import_jobs` and `job_leases`. From step 3.3. |
+| `job_lease_for_token(token_sha256 bytea)` | `job_id, owner_id, lease_id` | Exact match on a 256-bit hash, so it cannot list jobs. Every job-scoped internal request uses it. It says nothing about whether the lease is still valid: the API checks that under the owner's context. From step 3.3. |
 
 Every definer function is hardened the same way:
 - `SET search_path = pg_catalog, portled`.
@@ -190,7 +198,7 @@ Every definer function is hardened the same way:
 
 Only `auth_list_users` lists users, and only `portled_migrator` may call it, so SQL that runs as `portled_api`, for example through an injection, needs an exact issuer and subject to find a user. The `users.status` the lookup returns is what makes **disabling a user end its access** at the next request.
 
-Only `auth/repository.py` calls the auth functions, which keeps all pre-authentication lookups inside the authentication module. The architecture test enforces this.
+Only `auth/repository.py` calls the auth functions, which keeps all pre-authentication lookups inside the authentication module. Only `imports/jobs.py` calls the job functions. The architecture test enforces both.
 
 ## Owner context per transaction
 

@@ -1,44 +1,79 @@
 # Document import pipeline
 
-This document describes how an uploaded statement becomes reviewed ledger facts. It implements [spec §6](../portfolio-ledger-spec-en.md#6-document-import-with-pydanticai). The HTTP endpoints are listed in [api.md](api.md#documents-and-review).
+This document describes how an uploaded statement becomes reviewed ledger facts, from portled-api's side. It implements [spec §6](../portfolio-ledger-spec-en.md#6-document-import-with-pydanticai). The HTTP endpoints are listed in [api.md](api.md#documents-and-review), and the internal ones in [the contract](contracts/document-extraction-v1.yaml).
+
+Reading and extraction happen in a separate service, **portled-doc-extractor** ([ADR-0019](decisions/0019-document-extraction-service.md)). What that service must do (readers, chunking, the agent, the model and its own checks) is in [extractor-requirements.md](extractor-requirements.md).
 
 ## Overview
 
 ```mermaid
-flowchart LR
-    U["POST /imports"] --> IN["Intake<br/>(api)"]
-    IN -->|"file durable, then job row"| Q[("import_jobs<br/>queued")]
-    Q --> CL["Claim with lease<br/>(worker)"]
-    CL --> RD["Read<br/>CSV, XLS, XLSX, PDF, OCR"]
-    RD --> EX["Extract<br/>PydanticAI, per chunk"]
-    EX --> CK["Check<br/>Python validation"]
-    CK --> MT["Match<br/>against the owner's ledger"]
-    MT --> RV["review"]
-    RV -->|"PATCH items"| RV
-    RV -->|"POST commit<br/>(api, one transaction)"| CM["committed"]
-    CM --> L["Ledger and catalog<br/>via posting_handler"]
+sequenceDiagram
+    participant O as Owner
+    participant A as portled-api
+    participant PG as PostgreSQL
+    participant S as Object store
+    participant X as portled-doc-extractor
+    participant M as Model provider
+    O->>A: POST /imports (file)
+    A->>PG: stored_files pending
+    A->>S: PutObject
+    A->>PG: stored, import_jobs queued
+    A-->>O: 202 import_id
+    Note over X: may be off for months, jobs wait
+    X->>A: POST /internal/v1/jobs/claim
+    A->>PG: claim_extraction_job (lease), attempt, consent
+    A-->>X: job, Lease-Token, presigned URL, checkpoint
+    X->>S: GET presigned URL
+    X->>X: check SHA-256, read, chunk
+    loop each chunk
+        X->>M: fragments (only with consent)
+        X->>A: PUT chunks/{n} (fragments, items, carry_out)
+        A->>PG: import_chunks, document_fragments
+        X->>A: heartbeat (every 40 s)
+    end
+    X->>A: POST complete
+    A->>PG: one tx: draft items, evidence, checks, matching, stage review
+    A-->>X: 200 stage review
+    O->>A: GET items, PATCH decisions
+    O->>A: POST commit
+    A->>PG: one tx: posting_handler, evidence links, committed
 ```
 
-The API owns intake, review and commit. The worker owns reading, extraction, checking and matching. **The worker never writes to the ledger.**
+| Part | Who | Where described |
+|---|---|---|
+| Intake, private storage, downloads | API | [Intake and object storage](#intake-and-object-storage) |
+| Job queue, leases, retries, recovery | API | [Jobs, leases and retries](#jobs-leases-and-retries) |
+| Download, format detection, reading, OCR, chunking, extraction, preliminary checks | Extractor | [extractor-requirements.md](extractor-requirements.md) |
+| Checkpoints, results, draft items and evidence | API | [Extraction results and checkpoints](#extraction-results-and-checkpoints) |
+| Final validation and reconciliation | API | [Validation checks](#validation-checks) |
+| Matching, review, commit, re-extraction | API | [Ledger matching](#ledger-matching) and the sections after it |
+
+**The extractor never writes to the ledger.** Every posting goes through `ledger/posting_handler.py`, at commit, in the API.
 
 ## Stages
 
 ```mermaid
 stateDiagram-v2
-    [*] --> queued
-    queued --> reading: claimed
-    reading --> extracting
-    extracting --> checking
-    checking --> review
+    [*] --> queued: POST /imports
+    queued --> reading: claim
+    reading --> extracting: heartbeat phase or first chunk
+    extracting --> checking: heartbeat phase or complete
+    checking --> review: complete (final checks, matching)
+    reading --> queued: release, technical failure, lease expired
+    extracting --> queued: release, technical failure, lease expired
+    checking --> queued: release, technical failure, lease expired
     review --> committed: POST commit
     review --> queued: POST reextract
-    reading --> failed: unreadable file / retries exhausted
-    extracting --> failed: model or technical error, retries exhausted
-    checking --> failed: retries exhausted
+    queued --> failed: no consent at claim, retries exhausted
+    reading --> failed: permanent failure, original unavailable
+    extracting --> failed: permanent failure, consent withdrawn
+    checking --> failed: permanent failure
     committed --> [*]
     failed --> [*]
 ```
 
+- **The stored stage** is the furthest phase the current lease reached. A claim sets `reading`, heartbeats and chunks move it forward, and a completion moves it through `checking` to `review` in one transaction.
+- **The public stage** of a job whose lease has expired, or was released, is `queued`, whatever its stored stage: no one is working on it. `imports/core/stages.py::public_stage(stage, lease_expires_at, now)` computes it, and `GET /imports/{id}` shows it with `progress.chunks_saved`. A release and a technical failure write `queued` back. An expired lease is noticed at the next claim, which moves the job straight to `reading` or `failed`.
 - **Financial ambiguity is never a failure.** Unclear currencies, discrepancies and possible duplicates all go to `review`.
 - `failed` always carries a `failure_reason` code and a `failure_detail` that tells the owner what to do.
 
@@ -50,204 +85,219 @@ stateDiagram-v2
 | `corrupt_file` | The file could not be parsed. Download it from the bank again. |
 | `empty_document` | No pages, sheets or rows were found. |
 | `no_text_after_ocr` | OCR found no text. Check the scan quality. |
-| `cloud_processing_disabled` | The owner has not enabled cloud processing. Enable it in settings and retry. |
+| `document_too_large` | The document has more pages or rows than one extraction takes. Split it and upload the parts. |
 | `model_refused` | The provider declined the request, even after the configured fallback. |
-| `worker_retries_exhausted` | Repeated technical errors such as provider timeouts. The detail holds the last error code. |
+| `cloud_processing_disabled` | The owner has not enabled cloud processing, or withdrew it during extraction. Enable it in settings and upload the file again. |
+| `original_unavailable` | The stored original is missing or damaged. Upload the same file again, or ask the operator to restore it ([Storage recovery](#storage-recovery)). |
+| `extraction_retries_exhausted` | Repeated technical errors, such as provider timeouts. The detail holds the last error code. Upload the file again later. |
+
+An upload of the same bytes after a failure makes a new import of the same stored file ([Reuploads and duplicates](#reuploads-and-duplicates)).
+
+## Intake and object storage
+
+Originals live in one private bucket of an S3-compatible object store ([ADR-0020](decisions/0020-originals-in-s3-object-storage.md)). `imports/object_store.py` holds the narrow `OriginalStore` protocol and its S3 implementation. Only that module imports the S3 library.
+
+| Method | Does |
+|---|---|
+| `put(key, file, size, sha256)` | `PutObject`, with the SHA-256 checksum when the store supports it |
+| `open(key)` | `GetObject`, as a stream for downloads |
+| `head(key)` | `HeadObject`: whether the object exists, and its size |
+| `delete(key)` | `DeleteObject` |
+| `keys(prefix)` | `ListObjectsV2` under a prefix, page by page |
+| `presign_get(key, expires_in)` | A presigned `GET` URL signed for `PORTLED_OBJECT_STORE__PRESIGN_ENDPOINT_URL`. No network call. |
+
+The key of each original is `owners/<owner_id>/originals/<file_id>`.
+
+**Intake sequence** in `POST /imports`:
+
+1. Stream the upload to a temporary file, computing its SHA-256 and size on the way.
+   - Over `PORTLED_MAX_UPLOAD_BYTES` (default 25 MB): `413 file_too_large`, while streaming.
+   - Zero bytes: `422 empty_file`.
+   - A broken or interrupted upload ends here. The temporary file is deleted in every case.
+2. In one owner transaction, upsert `stored_files` on `(owner_id, sha256)`:
+   - a new row gets a new `file_id`, its key and `storage_state = 'pending'`
+   - an existing row gets `updated_at = now()`, so a running sweep leaves it alone
+3. Unless the row is `stored`, put the object at the row's key. The store is down: `503 object_store_unavailable`.
+4. In a second owner transaction:
+   - set the row to `stored`, checking that it still exists
+   - insert `import_jobs` with stage `queued`, `job_type = 'document_extraction'` and `next_claim_at = now()`
+   - set `duplicate_of_id` to the owner's earliest other import of the same file, if there is one
+   - store the idempotency response, if the request had an `Idempotency-Key`
+5. Return `202`.
+
+A job row is inserted only together with a `stored` file, so the extractor never gets a lease on an original that isn't there. **The API never sends original bytes over the internal API.**
+
+**Downloads.** `GET /imports/{id}/file` loads the import and its file under the owner's row policies, so a missing or foreign ID gets `404` before any storage call. It streams the object with the headers in [security.md](security.md#file-privacy). The content type follows `detected_format`, which the extractor reports at completion, and is `application/octet-stream` until then. A file in state `missing` or `corrupt` gets `409 original_unavailable`. A `404` from the store marks the file `missing` first.
+
+### Reuploads and duplicates
+
+- An exact reupload by the same owner reuses the stored file, matched on `(owner_id, sha256)`, and gets a job of its own. Matching offers all its items as links to the records already committed from that file.
+- Two different owners who upload identical bytes get completely independent files, objects, jobs and drafts (A12).
+- **Retrying an upload.** `POST /imports` accepts an optional `Idempotency-Key`, scoped as for commands ([api.md](api.md#idempotency)). The fingerprint is the file's SHA-256 with `account_id` and `language`. A retry with the same key returns the first `202`. Without a key, a retry makes a second import of the same file, marked with `duplicate_of_id`.
+
+### Storage recovery
+
+| Failure | What is left | Recovery |
+|---|---|---|
+| The upload fails or is interrupted before step 2 | Nothing | The temporary file is deleted. The client retries. |
+| The object put fails | A `pending` row, maybe a partial object | `503 object_store_unavailable`. A retry of the same bytes reuses the row and puts the object again. Otherwise the sweep removes both. |
+| The object is stored, then step 4 fails | A `pending` row with its object, no job | `500`. A retry marks the row `stored` and makes the job. Otherwise the sweep removes both. |
+| Step 4's commit has an unknown outcome | A job, or none | A retry with the same `Idempotency-Key` replays the `202` or makes the job. |
+| Two uploads of the same bytes by one owner, at once | One row, one key | The unique index serialises step 2. Both put the same bytes at the same key. Each gets its own job. |
+| An object with no row | Garbage | The sweep deletes it after the grace period. |
+| An object missing, or with the wrong size or SHA-256 | A `stored` row without good bytes | The extractor reports `original_not_found` or `original_checksum_mismatch`. The API checks with `head`, and with a hash of its own download for a mismatch. A missing object marks the file `missing`, a different one `corrupt`. Every open job of the file fails with `original_unavailable`, and downloads get `409 original_unavailable`. If the API's own check passes, the report counts as a technical failure. |
+| A missing or corrupt original is restored | The row is still `missing` or `corrupt` | `portfolio-ledger storage verify` finds the good object and sets the row back to `stored`. An upload of the same bytes does the same. Failed imports stay failed: upload again to extract. |
+
+**Maintenance commands** run as `portled_migrator`, which alone may list users ([ADR-0015](decisions/0015-user-administration-lookups.md)). They take the owners from `auth_list_users` and work through each owner's files in `owner_transaction(owner_id)` ([operations.md](operations.md#object-storage)):
+
+- `portfolio-ledger storage sweep [--older-than 1h]`
+  - deletes each `pending` row not touched within the grace period, then its object
+  - deletes each object under `owners/<owner_id>/originals/` that has no row and is older than the grace period
+  - deletes a row only under the condition on `updated_at`, and the object only after the row, so an upload that touched the row in the meantime keeps both
+- `portfolio-ledger storage verify [--deep]`
+  - checks that each `stored` object exists with its size, and with `--deep` that its SHA-256 matches
+  - marks a missing or different object, and sets a restored one back to `stored`
+  - fails the open jobs of a file it marks
+
+**Retention.** An original is kept as long as its import exists. The first release deletes no import, so it deletes no original that an import uses. Removing an owner's data is a separate, deliberate operation that the first release doesn't offer ([security.md](security.md#account-lifecycle)).
 
 ## Jobs, leases and retries
 
-- **Claiming.** The worker calls the SECURITY DEFINER function `claim_import_job(worker, lease_seconds)`, which uses `FOR UPDATE SKIP LOCKED` ([data-model.md](data-model.md#security-definer-functions)). It returns `job_id`, `owner_id`, `lease_token` and `lease_expires_at`. From then on, every read and write runs in `owner_transaction(owner_id)`, using the owner from the trusted job record ([spec](../portfolio-ledger-spec-en.md#how-postgresql-separates-portfolios)).
-- **Heartbeat.** While working, the worker renews its lease with `UPDATE … SET lease_expires_at = … WHERE id = :id AND lease_token = :token`. If that updates zero rows, the lease is lost and the worker abandons the job without writing anything else.
-- **Recovery.** A worker that dies leaves its lease to expire. Another worker can then claim the job and resume it from the first unfinished chunk (A10).
-- **Retries.**
-  - A technical error (a provider 5xx, a timeout, a lost connection) sets `next_attempt_at` with exponential backoff, up to `PORTLED_JOBS__MAX_ATTEMPTS` (default 3).
-  - More than 5 claims without progress fail the job with `worker_retries_exhausted`.
-  - Permanent reading errors fail immediately.
-- **Defaults:** `PORTLED_JOBS__LEASE_SECONDS=120` and `PORTLED_JOBS__POLL_SECONDS=2`.
+PostgreSQL is the queue, and only the API touches it ([ADR-0021](decisions/0021-internal-job-api-over-postgresql-queue.md)). The extractor reaches it only through `/internal/v1`, signed in as a service ([security.md](security.md#service-access)).
 
-## Intake and the file store
+**Claiming.** `POST /internal/v1/jobs/claim` runs, in order:
+1. `claim_extraction_job(...)`, the SECURITY DEFINER function, in its own transaction ([data-model.md](data-model.md#security-definer-functions)). It takes the oldest claimable job, by `next_claim_at` then `id`, with `FOR UPDATE SKIP LOCKED`:
+   - its `job_type` is one the caller's roles allow
+   - its stage is `queued`, `reading`, `extracting` or `checking`
+   - it has no current lease, or its lease has expired
+   - its `next_claim_at` has passed
 
-`OriginalFileStore` is a narrow protocol with methods `put_temp`, `promote`, `open`, `delete` and `list_owner_keys`. v1 implements it with `LocalFileStore`, which lays files out under `PORTLED_FILES_DIR` like this:
+   If the job's lease has expired, the function ends it as `expired`. If that lease saved no chunk, it adds one technical failure with the code `lease_expired`, and fails the job with `extraction_retries_exhausted` once the limit is reached, then takes the next job. Otherwise it creates the new lease and moves the job to `reading`. It returns the job ID, the owner ID and the lease ID.
+2. Then, in `owner_transaction(owner_id)` with the owner from the job row:
+   - **Consent.** If the extractor declared `inference_location: external` and the owner's `allow_cloud_processing` is false, the job fails with `cloud_processing_disabled`, the lease ends, and the API goes back to step 1, at most 10 times per request.
+   - **Attempt.** It resumes the job's open attempt if the extractor's versions give the same `checkpoint_key`. Otherwise it marks the open attempt `superseded` and starts a new one.
+   - **Response.** It reads the checkpoint, signs the URL, and returns the job.
+3. No claimable job: `204`.
 
-```
-owners/<owner_id>/tmp/<file_id>.part
-owners/<owner_id>/originals/<file_id>
-```
+Several extractor instances can claim at once. `SKIP LOCKED` gives each job to one of them.
 
-**Intake sequence** in `POST /imports` ([ADR-0011](decisions/0011-file-then-row-intake.md)):
+**The lease.**
+- A claim returns a random 256-bit token once. The API stores only its SHA-256, in `job_leases.token_sha256`.
+- Every later request sends it in `Lease-Token`. The API finds the lease with `job_lease_for_token`, then locks the job row in the owner's context. It accepts the request only if the lease is the job's current one, not ended, and `expires_at` is after now. Otherwise the answer is `409 lease_lost`, with `lease_status`.
+- A heartbeat, a saved chunk and a URL renewal each extend the lease to `PORTLED_JOBS__LEASE_SECONDS` (default 120) from now. The extractor sends a heartbeat every third of that.
+- Lease times come from the API's `Clock`. Tests move a `FixedClock` instead of sleeping.
 
-1. Stream the upload to `tmp/<file_id>.part`, computing its SHA-256 and size on the way.
-   - Over `PORTLED_MAX_UPLOAD_BYTES` (default 25 MB): `413`.
-   - Zero bytes: `422 empty_file`.
-2. `fsync` the file, rename it into `originals/`, then `fsync` the directory.
-3. In one owner transaction, insert a `stored_files` row and an `import_jobs(stage='queued')` row.
-   - If a `stored_files` row with the same `(owner_id, sha256)` already exists, reuse it and set `duplicate_of_id` on the new job.
-4. Return `202`.
-   - The job row exists only after the bytes are durable, so a worker never sees a missing original.
+**Lease expiry and recovery.**
 
-**Cleanup.**
-- If step 3 fails, the request deletes the promoted file.
-- A crash between steps 2 and 3 leaves an orphan file. The worker's housekeeping loop, and `portfolio-ledger files sweep-orphans`, remove originals that have no row and are more than 1 hour old. They check each owner's directory in that owner's context.
-
-**Reuploads and duplicates.**
-- An exact reupload by the same owner is matched on `(owner_id, sha256)`. All of its items are offered as links to the records already committed from that file.
-- Two different owners who upload identical bytes get completely independent files, jobs and drafts (A12).
-
-## Readers and fragments
-
-Readers turn a file into a `ReadDocument(units, fragments, skipped_regions)`. Each **fragment** is a unit the model can cite, with a stable `ref`. Fragments are saved in `document_fragments` so that evidence can always be traced back to them.
-
-| Format | Detection | Library | Fragment locator | Notes |
-|---|---|---|---|---|
-| CSV | Not OLE2, ZIP or PDF, and decodes as text | stdlib `csv` + `charset-normalizer` | `rows:12` or `rows:12-14` | Detects the encoding (cp1251, utf-8-sig and others) and sniffs the delimiter |
-| XLSX | ZIP with `xl/workbook.xml` | `openpyxl` (`read_only=True`, `data_only=True`) | `Deposit GEL!A8:D8` | Keeps the sheet name, row number, cell range, raw value and number format. The text is the cells joined with `" \| "`. |
-| XLS (BIFF) | OLE2 magic bytes | `xlrd` 2.x | `Sheet1!A8:D8` | HTML or SpreadsheetML disguised as `.xls` fails with `xls_is_html` |
-| Text PDF | `%PDF` with a text layer | Docling | `p3-t17`, `p3-tbl2-r5` | Records the page, bounding box (from Docling provenance) and table structure |
-| Scanned PDF | `%PDF` pages without text | Docling + Tesseract CLI OCR (`eng+rus+kat`) | `p2-t4` with `ocr: true` | OCR runs only on pages that need it. Each fragment records its OCR confidence. |
-
-Detection uses the file's content (magic bytes), never its extension. Encrypted inputs fail with `password_protected`. Regions that could not be read, such as an image-only page with no OCR result, are listed in `skipped_regions` and reported in the coverage figures.
-
-## Chunking and carry context
-
-- **Chunk size.** Spreadsheets: about 200 rows per chunk, with any detected header rows repeated in every chunk. PDFs: about 3 pages or 20k characters.
-- **Order and carry context.** Chunks run in order. Each one receives a `carry_in` from the previous chunk: the current section heading, account ref, currency, column meanings, the account refs seen so far, and the number and date conventions. It returns a `carry_out` for the next chunk. This is how headings, currency and account context survive across chunk boundaries ([spec](../portfolio-ledger-spec-en.md#from-original-file-to-draft)).
-- **Saving progress.** When a chunk finishes, its result is committed to `import_chunks` with `status = extracted`. A resumed worker skips chunks that are already extracted.
-- **Final merge.** Draft items and evidence are created only in a single final transaction. That transaction is guarded by the unique key `(attempt_id, seq)`. A crash and resume therefore never duplicates evidence (A10).
-- **Coverage.** Every sheet and page is covered. Coverage per attempt (units seen, units extracted, skipped regions) is stored in `import_attempts.coverage` and shown by `GET /imports/{id}`.
-
-## Extraction
-
-### Model output contract
-
-`DocumentDraft` (in `imports/core/draft.py`) is deliberately **flat and permissive**. It is a superset of the [spec example](../portfolio-ledger-spec-en.md#model-output-contract). Amounts and dates are strings, because Python validates them afterwards. The stricter posting schemas, selected by `kind` and `type`, apply only at review and commit.
-
-```python
-class EvidenceCite(BaseModel):
-    fields: list[str]                 # which item fields this excerpt supports
-    fragment_refs: list[str] = []     # refs from ReadDocument
-    sheet: str | None = None; cells: str | None = None
-    page: int | None = None; rows: str | None = None
-    text: str                         # verbatim excerpt
-
-class DraftItem(BaseModel):
-    section_ref: str | None
-    kind: Literal["operation", "balance_snapshot", "contract_terms", "unclassified"]
-    type: str | None                  # operation type when kind == "operation"
-    account_ref: str | None; counter_account_ref: str | None
-    booked_on: str | None; value_on: str | None; document_date: str | None
-    amount: str | None; currency: str | None
-    asset_hint: str | None; quantity: str | None; price: str | None
-    direction: Literal["in", "out"] | None
-    external_id: str | None; description: str | None
-    components: list[DraftComponent] = []   # gross / withholding / fee
-    terms: DraftTerms | None = None         # for contract_terms
-    reason: str | None = None               # required for unclassified
-    evidence: list[EvidenceCite]
-
-class DocumentDraft(BaseModel):
-    schema_version: Literal["1"]
-    document: DocumentInfo            # language, institution, period, number and date conventions
-    sections: list[DraftSection]
-    accounts: list[DraftAccount]      # document-local refs, resolved to account_id during review
-    items: list[DraftItem]
-    skipped_regions: list[SkippedRegion] = []
-    carry_out: CarryContext | None = None
+```mermaid
+sequenceDiagram
+    participant X1 as Extractor 1
+    participant A as portled-api
+    participant PG as PostgreSQL
+    participant X2 as Extractor 2
+    X1->>A: claim
+    A->>PG: lease L1 (expires t+120)
+    A-->>X1: token T1, checkpoint next_chunk_no 1
+    X1->>A: PUT chunks/1 (T1)
+    A->>PG: chunk 1 saved, L1 progressed, expires t2+120
+    Note over X1: process killed, PC off or network down
+    Note over PG: L1 passes expires_at. Nothing runs.
+    X2->>A: claim
+    A->>PG: L1 ended expired (it saved a chunk, so no failure counted),<br/>lease L2, same attempt
+    A-->>X2: token T2, checkpoint next_chunk_no 2, carry_in
+    X1->>A: PUT chunks/2 (T1), back online
+    A-->>X1: 409 lease_lost, lease_status superseded
+    X1->>X1: drop the job, delete temporary files
+    X2->>A: PUT chunks/2 (T2) ... complete (T2)
+    A-->>X2: 200 stage review
 ```
 
-| `kind` | Effect after the owner confirms it |
-|---|---|
-| `operation` | Posted through `posting_handler.post_operation`, or linked to an existing fact |
-| `balance_snapshot` | Recorded through `record_snapshot`. A reported blocked balance does **not** create a `restrict` operation. |
-| `contract_terms` | Added as a terms version through `catalog.service.add_terms_version`. Expected income stays a contract term. |
-| `unclassified` | Shown with its evidence and reason. The owner classifies it, fixes it, or skips it. |
+Each kind of failure ends the same way:
 
-### Agent
-
-```python
-extraction_agent = Agent(
-    model,                       # from PORTLED_EXTRACTION__MODEL
-    output_type=DocumentDraft,
-    deps_type=ExtractionDeps,
-    instructions=INSTRUCTIONS_V1,  # versioned text in imports/extraction/instructions.py
-)
-```
-
-**Read-only tools.** The tools never touch the database. Their data is loaded under the owner's context before the run starts.
-
-| Tool | Returns | Boundary |
+| What fails | What happens | Effect on the retry budget |
 |---|---|---|
-| `read_fragments(refs)` | The text and locators of the requested fragments | Only refs that belong to this job's `ReadDocument`. Any other ref gets an error result. |
-| `read_unit(n)` | One whole page or sheet window | Only this job's document |
-| `search_catalog(query, kind)` | Matches among the owner's institutions, accounts and assets | Searches an in-memory `CatalogSnapshot` that was loaded under the owner's RLS context |
+| The extractor process is killed, or its PC shuts down | The lease expires. The next claim resumes from the last saved chunk. | One technical failure, unless the lease saved a chunk |
+| The extractor stops gracefully | `release` ends the lease. The job is claimable at once. | None |
+| The network between them breaks | The extractor retries with backoff while its lease lasts. Past that it gets `409 lease_lost` and claims again. | As for a killed process |
+| The API restarts | Leases live in PostgreSQL. In-flight requests fail and are repeated. A lease that ran out meanwhile is lost, as above. | As above |
+| A response is lost after a committed write | The repeated request is answered from what was stored (**Idempotency**, below) | None |
+| A lost claim response | The lease nobody received expires | One technical failure |
 
-Prompt-injection posture and consent rules are described in [security.md](security.md#llm-data-handling-and-prompt-injection).
+**Retries.** The API classifies every failure. The extractor only reports a code ([the contract's `FailureReason`](contracts/document-extraction-v1.yaml)).
+- **Permanent** codes fail the job with that code.
+- **Technical** codes end the lease, add one to `technical_failures`, record `last_failure_code`, and put the job back in the queue at `next_claim_at = now + min(PORTLED_JOBS__RETRY_BASE_SECONDS × 2^(n−1), PORTLED_JOBS__RETRY_MAX_SECONDS)`, with defaults of 30 and 3600 seconds.
+- **Original problems** (`original_not_found`, `original_checksum_mismatch`) make the API check the object ([Storage recovery](#storage-recovery)).
+- `technical_failures` counts consecutive failures. A saved chunk resets it to 0. When it reaches `PORTLED_JOBS__MAX_TECHNICAL_FAILURES` (default 5), the job fails with `extraction_retries_exhausted`, and `failure_detail` names the last code.
 
-**What each attempt records** (`import_attempts`):
-- file ID
-- `schema_version`
-- `instruction_version`
-- `reader_version`
-- model identifier
-- coverage
-- token usage
-- outcome and reason code
+**Offline operation.** The extractor can be off for months.
+- `GET /health/ready` checks only the database schema. Uploads, downloads, review of earlier imports and every accounting endpoint keep working.
+- Retries are counted only when a failure report arrives, or when a claim finds an abandoned lease. No extractor, no counting.
+- No job has an expiry time, and a URL is made only at claim time. When an extractor starts, it finds the oldest jobs first.
+- At most one lease per job is lost to the shutdown, and it costs at most one technical failure.
 
-### Model configuration
+**Idempotency.**
 
-The default model is **Claude Opus 5.5** through PydanticAI's Anthropic provider (`pydantic-ai-slim[anthropic]`). The model is set in configuration, so any PydanticAI-supported provider can replace it.
-
-| Setting | Default | Notes |
+| Request | Repeated as is | With different content |
 |---|---|---|
-| `PORTLED_EXTRACTION__MODEL` | `anthropic:claude-opus-5-5` | A PydanticAI model string. The special value `controlled` selects the CI model. |
-| `PORTLED_EXTRACTION__EFFORT` | `high` | Sent as `output_config.effort`. Claude Opus 5.5 defaults to `medium` when effort is not set, so the project sets it explicitly. Step 4.3's evaluation decides the final value. |
-| `PORTLED_EXTRACTION__MAX_TOKENS` | `16000` | Per chunk. Raise it only together with streaming. |
-| `PORTLED_EXTRACTION__REFUSAL_FALLBACK` | `true` | Enables Anthropic's server-side refusal fallback (see below). |
-| `ANTHROPIC_API_KEY` | — | Provided from outside, never committed or baked into the image. |
+| `PUT chunks/{n}` | `200`, `Idempotent-Replayed: true`, nothing written | `409 chunk_conflict` |
+| `complete`, `fail`, `release` | The lease's stored end response, with `Idempotent-Replayed: true`, even after the lease has ended | `409 lease_lost` |
+| `heartbeat`, `download-url`, `context` | Safe | — |
 
-**API constraints for Claude Opus 5.5** (checked against the current Anthropic API reference):
-- **Thinking.** Thinking is always on, in adaptive mode. Do not send `thinking: {type: "disabled"}` or `budget_tokens`: both return `400`. Depth is controlled only through `effort`.
-- **Sampling.** Sampling parameters (`temperature`, `top_p`, `top_k`) are rejected with `400`. Do not set them in PydanticAI model settings.
-- **Tool choice.** Forced `tool_choice` (`any` or a named tool) is rejected with `400`. Structured output must therefore use native structured outputs (`output_config.format`) or `auto` tool choice.
-  - At step 3.5, confirm that the installed PydanticAI version uses one of these for this model when `output_type=DocumentDraft` is given.
-  - If it does not, wrap the type as `NativeOutput(DocumentDraft)`. That still satisfies the spec's `output_type` requirement.
-  - Keep `DocumentDraft` flat so that it fits the limits on structured-output schema complexity.
-- **Refusals.** A refusal comes back as HTTP 200 with `stop_reason: "refusal"`. Check `stop_reason` before reading the content.
-  - With `PORTLED_EXTRACTION__REFUSAL_FALLBACK=true`, requests send the beta `server-side-fallback-2026-07-01` with `fallbacks: "default"`, passed through PydanticAI's extra request body or headers settings.
-  - A refusal that survives the fallback fails the attempt with `model_refused`.
-- **Prompt caching.** The cache matches on a prefix, in the order tools → system → messages.
-  - Keep the tool definitions and `INSTRUCTIONS_V1` byte-identical across chunks: no timestamps or IDs in them, and tools always in the same order.
-  - Put the chunk content and the carry context in the messages.
-  - Mark the stable prefix for caching, and check `usage.cache_read_input_tokens` in the attempt's usage record.
+"As is" means the same lease and the same SHA-256 of the canonical request body: keys sorted, no insignificant whitespace, UTF-8. The end of a lease stores its request digest and response on the `job_leases` row (`end_digest`, `end_response`).
 
-### Controlled model in CI
+**Logging.** Each event is one JSON line, with no token, URL or document text ([operations.md](operations.md#job-queue-metrics-and-scaling)): `job.claimed`, `job.claim_empty`, `job.lease_expired`, `job.chunk_saved`, `job.completed`, `job.failed`, `job.released` and `job.consent_refused`.
 
-In CI, `PORTLED_EXTRACTION__MODEL=controlled` selects a PydanticAI `FunctionModel` built in `imports/extraction/controlled.py` ([ADR-0012](decisions/0012-controlled-model-in-ci.md)). It:
-1. reads a `document-key: <sha256>#<chunk_no>` marker from the prompt
-2. optionally calls `read_fragments` once, so that the tool path is exercised
-3. returns the recorded `DocumentDraft` JSON from `PORTLED_CONTROLLED_RESPONSES_DIR/<sha256>/<chunk_no>.json`
+## Extraction results and checkpoints
 
-Unit tests use PydanticAI's `TestModel`, with `ALLOW_MODEL_REQUESTS = False` set for the whole test session. A real model is called only by the manual evaluation workflow ([testing.md](testing.md#extraction-quality-evaluation)).
+**Chunks.** `PUT /internal/v1/jobs/{id}/chunks/{n}` saves one chunk of the lease's attempt, in one owner transaction:
+- `n` must equal the path's `chunk_no` and the attempt's next chunk. A saved `n` with the same digest is a replay. A larger `n` gets `409 chunk_out_of_order` with `next_chunk_no`.
+- The body is checked against the [contract's](contracts/document-extraction-v1.yaml) `ChunkResult` and its `limits`. Fragment refs are unique within the attempt. Item numbers run from 1 without gaps. Every cited ref is a fragment of this chunk or of an earlier saved chunk of the attempt (`422 unknown_fragment_ref`).
+- The API writes the chunk to `import_chunks`, with its digest, its locator and the body as `result jsonb`, and its fragments to `document_fragments`. It marks the lease as having made progress, and resets `technical_failures`.
+- The answer is `201` with `next_chunk_no`.
+
+**The checkpoint** is the attempt's saved chunks. Every claim returns their numbers and digests, the next number, and the last chunk's `carry_out` as `carry_in`. A resumed extractor reads the document again, skips the saved chunks and goes on.
+
+**Checkpoint compatibility.** An attempt records the versions that produced it: extractor, reader, chunking, schema, instructions and model. Their SHA-256 is the attempt's `checkpoint_key`. A claim from an extractor with other versions supersedes the open attempt, so fragments, refs and items from different versions never mix.
+
+**Completion.** `POST /internal/v1/jobs/{id}/complete` runs one owner transaction:
+1. Check the lease, the attempt and that `chunk_count` equals the saved chunks (`409 chunks_missing` otherwise).
+2. Merge the chunks in order:
+   - sections, keeping each one's latest values that aren't null
+   - account refs, into `import_account_refs`, with a suggested account checked under the owner's row policies and dropped if it isn't the owner's
+   - items, into `draft_items`, numbered by `seq` in chunk and item order
+   - their evidence, into `evidence_refs`, one per cited fragment
+
+   `UNIQUE (owner_id, attempt_id, seq)` and `UNIQUE (owner_id, draft_item_id, fragment_id)` guard the merge, so it happens once.
+3. Record `detected_format` on the stored file, and the coverage and usage on the attempt.
+4. Run the [validation checks](#validation-checks), then [matching](#ledger-matching). On a re-extraction, run the [rediff](#re-extraction).
+5. Set the attempt `completed`, the job to `review`, and end the lease as `completed` with its digest and response.
+
+Until step 3.6, step 4 is empty and the job stops at `checking`.
+
+**What each attempt records** (`import_attempts`), as [spec §6](../portfolio-ledger-spec-en.md#failure-recovery-revisions-and-privacy) requires: the file ID, the schema, instruction, reader and chunking versions, the extractor version, the model identifier, where inference ran, the coverage, the token usage, and the outcome with its reason code.
 
 ## Validation checks
 
-Python decides whether each value is supported by its source (`imports/core/checks.py`, `conventions.py`, `reconciliation.py`). Each item gets a list of issues, and each issue has a severity: **blocking** issues prevent a clear decision, **warnings** do not.
+The extractor checks the source first, to retry the model while it can ([extractor-requirements.md](extractor-requirements.md#preliminary-validation)). The API then decides, in Python, whether each extracted value is supported by its source. It never relies on the extractor's verdicts. The checks are pure functions in `imports/core/checks.py`, `conventions.py` and `reconciliation.py`, and they read the stored excerpts and fragments. Each item gets a list of issues, each with a severity: **blocking** issues prevent a clear decision, **warnings** don't.
 
-| Issue code | Severity | Check |
-|---|---|---|
-| `amount_not_in_excerpt` | blocking | The amount, parsed with the document's number conventions (decimal and thousands separators, minus sign or parentheses), must appear in the cited excerpt. For spreadsheets it must also equal the numeric cell value. |
-| `date_not_in_excerpt` | blocking | The date, parsed with the document's date convention, must appear in the excerpt. |
-| `currency_ambiguous` | blocking | The currency is missing, conflicts with the section context, or the symbol is ambiguous, such as `$`. |
-| `currency_not_in_excerpt` | warning | The currency is inferred only from context, such as the section heading. |
-| `sign_mismatch` | blocking | `direction` conflicts with the debit/credit column or the sign in the excerpt. |
-| `classification_unverified` | warning | The `type` does not match the lexicon of the excerpt, for example "interest" or "процент". |
-| `fee_mismatch` | blocking | Fees in the components don't match the fees in the excerpt. |
-| `reconciliation_discrepancy` | blocking | For an (account, currency) pair in a section, opening + movements ≠ closing. The difference is shown. |
-| `reconciliation_insufficient_data` | warning | There are no opening or closing totals, so the section cannot be reconciled. |
-| `ocr_correction_unconfirmed` | blocking | The model's value differs from the OCR text, and re-running OCR on that bounding box at 2× DPI does not confirm it. |
-| `evidence_missing` | blocking | A material field (amount, date, currency, type) has no evidence cited. |
-| `account_unmapped` | blocking until mapped | The `account_ref` is not yet resolved to an `account_id`. |
+| Issue code | Raised by | Severity | Check |
+|---|---|---|---|
+| `amount_not_in_excerpt` | API | blocking | The amount, parsed with the document's number conventions (decimal and thousands separators, minus sign, parentheses or debit and credit columns), must appear in the cited excerpt. For a spreadsheet it must also equal the cell's stored value. |
+| `date_not_in_excerpt` | API | blocking | The date, parsed with the document's date convention, must appear in the excerpt. |
+| `currency_ambiguous` | API | blocking | The currency is missing, conflicts with the section context, or the symbol is ambiguous, such as `$`. |
+| `currency_not_in_excerpt` | API | warning | The currency comes only from context, such as the section heading. |
+| `sign_mismatch` | API | blocking | `direction` conflicts with the debit or credit column, or the sign in the excerpt. |
+| `classification_unverified` | API | warning | The `type` doesn't match the words of the excerpt, for example "interest" or "процент". |
+| `fee_mismatch` | API | blocking | The fees in the components don't match the fees in the excerpt. |
+| `reconciliation_discrepancy` | API | blocking | For an (account, currency) pair in a section, opening + movements ≠ closing. The difference is shown. |
+| `reconciliation_insufficient_data` | API | warning | No opening or closing balance is stated, so the section can't be reconciled. |
+| `evidence_missing` | API | blocking | A material field (amount, date, currency, type) cites no evidence. |
+| `account_unmapped` | API | blocking until mapped | The `account_ref` is not resolved to one of the owner's accounts yet. |
+| `ocr_correction_unconfirmed` | extractor | blocking | The value differs from the OCR text, and OCR again at twice the resolution doesn't confirm it. Only the extractor has the image. |
+| `model_retry_exhausted` | extractor | blocking | The extractor's single retry on a disputed fragment didn't confirm a value. |
+| `ambiguous_layout` | extractor | warning | The extractor is unsure what a column means. |
 
-When a check disputes a fragment, the model may get **one** bounded retry on that fragment alone, up to 10 per job. The retry's result is checked again like any other.
+An issue the extractor raised is stored as it came, marked `source: extractor`. The API's checks run as well, whatever the extractor said.
 
 ## Ledger matching
 
@@ -264,6 +314,7 @@ Matching runs under the owner's RLS context, so candidates can only ever be the 
 
 - Two genuine entries on the same day with the same amount but different external IDs stay **separate** (A08).
 - One target can be linked by only one item. A second link returns `409 candidate_already_linked` at commit.
+- Matching runs at completion and again after each review change that affects it.
 
 ## Review
 
@@ -305,9 +356,11 @@ After the commit, `GET /operations/{id}` lists each piece of evidence with:
 
 That makes it possible to open the supporting fragment from the operation, as the definition of done requires.
 
+**No duplicate postings.** A commit happens once per import, whatever the key. A committed import can't be re-extracted. An exact reupload matches the records already committed from that file, and a repeated chunk or completion writes nothing.
+
 ## Re-extraction
 
-`POST /imports/{id}/reextract` takes `{expected_revision}`. It moves the job from `review` back to `queued` and creates a new attempt. When the new draft arrives, `imports/core/rediff.py` compares it with the previous items using a **fingerprint**: kind, type, resolved account, dates, amount, currency and the locator of the primary evidence.
+`POST /imports/{id}/reextract` takes `{expected_revision}`. It moves the job from `review` back to `queued`, with `next_claim_at = now()` and `technical_failures = 0`. The job's attempt is `completed`, so the next claim starts a new attempt, under the owner's consent at that time. When the new attempt completes, `imports/core/rediff.py` compares its items with the previous attempt's, using a **fingerprint**: kind, type, resolved account, dates, amount, currency and the locator of the primary evidence.
 
 | Situation | Result |
 |---|---|
@@ -316,12 +369,24 @@ That makes it possible to open the supporting fragment from the operation, as th
 | In the old draft but missing from the new one | Marked `withdrawn` and excluded from the commit. |
 | Only in the new draft | Marked `pending`. |
 
-A committed import cannot be re-extracted into a second posting. Re-extraction is refused after commit, and commit is protected against reposting.
+A committed import cannot be re-extracted into a second posting. Re-extraction is refused after commit (`409 import_not_in_review`), and commit is protected against reposting.
+
+## Cloud processing consent
+
+Document fragments go to an external model provider only when the owner has set `allow_cloud_processing = true` ([security.md](security.md#llm-data-handling-and-prompt-injection)). The extractor declares at each claim whether its model is `external` or `local`. For an external one, the API checks the owner's **current** setting at every step that lets work go on:
+
+| When | If consent is off |
+|---|---|
+| Claim | The job fails with `cloud_processing_disabled`. No lease and no URL are issued, so the bytes never leave the store. |
+| Heartbeat, URL renewal, chunk | The job fails with `cloud_processing_disabled`, the lease ends, and the request gets `409 cloud_processing_disabled`. |
+
+The extractor checks the latest `external_inference_allowed` before every model call. So a withdrawal stops external calls within one heartbeat interval, about 40 seconds, and a job queued long ago follows the owner's current choice, not the one at upload. An extractor with a local model needs no consent.
 
 ## Privacy and diagnostics
 
-- Originals, fragments and drafts are private to their owner, both through RLS and through the owner-scoped file layout.
-- Logs and metrics carry IDs, stages, timings, token counts and reason codes. They never carry document text or model output ([security.md](security.md#logging-and-secrets)).
+- Originals, fragments and drafts are private to their owner, through RLS and through the owner-scoped object keys.
+- The extractor reaches one original at a time, for a few minutes, while it holds that job's lease.
+- Logs and metrics carry IDs, stages, timings, token counts and reason codes. They never carry document text, model output, presigned URLs or lease tokens ([security.md](security.md#logging-and-secrets)).
 - External inference only happens when the owner has turned on cloud processing. Only the fragments the task needs are sent.
 
 ## Deferred: saved column mappings
@@ -331,4 +396,4 @@ Recurring spreadsheet layouts could skip the model by saving an approved column 
 - unknown row types
 - a reconciliation discrepancy
 
-The spec says this optimisation comes after the end-to-end import of unfamiliar layouts. It is step 3.12, deferred beyond v1.
+The API would store the owner's approved mappings, and the extractor would receive and apply them through a minor version of the contract. The spec says this optimisation comes after the end-to-end import of unfamiliar layouts. It is step 3.12, deferred beyond v1.

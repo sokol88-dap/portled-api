@@ -1,0 +1,1912 @@
+openapi: 3.1.0
+info:
+  title: Portled internal job API, document extraction
+  version: 1.0.0
+  summary: How portled-doc-extractor takes document extraction jobs from portled-api and returns structured results.
+  description: |
+    This is the design contract between portled-api and portled-doc-extractor.
+    portled-api owns it. The extractor keeps a pinned snapshot of this file and
+    never edits its copy. The decisions behind it are ADR-0019 to ADR-0023 in
+    portled-api's docs/decisions.
+
+    ## Roles
+    - The extractor starts every exchange. It needs no incoming connection.
+    - The API holds every durable state: jobs, leases, attempts, checkpoints and results.
+      The extractor has no database and keeps nothing between jobs.
+    - Original bytes never travel over this API. The extractor downloads them from
+      object storage with the short-lived presigned URL it gets with a lease.
+    - The extractor never names an owner, an account to act on or a user. The API
+      takes the owner from its own job record. An `owner_id` key anywhere in a request
+      body gets `422` with the field reason `owner_override_forbidden`.
+
+    ## Authentication and authorization
+    Every request carries `Authorization: Bearer <access token>`. The extractor gets the
+    token from Keycloak with the client credentials grant of its own confidential client,
+    `portled-doc-extractor`. The API validates it locally and then requires:
+    1. a valid RFC 9068 access token for the audience `portled-api` (else `401`)
+    2. a `client_id` (or `azp`) that the API lists as an extractor client (else `403 access_denied`)
+    3. the realm role `portled-extractor` in `roles` (else `403 access_denied`)
+
+    A person's token always gets `403` here. The extractor's token always gets `403` at
+    the API's user endpoints. Access tokens live five minutes. Fetch a new one shortly
+    before it expires, or once after a `401`, then retry the request once.
+
+    ## Identifiers
+    - `job_id`: a UUIDv7 that names one import's extraction job. It is stable for the job's life.
+    - `attempt_id`: a UUIDv7 that names one extraction run of a job. A claim resumes the open
+      attempt when the extractor's versions match it, and starts a new one otherwise.
+    - `chunk_no`: the position of a chunk in its attempt, from 1, without gaps.
+    - Fragment, section and account refs (`ref`): short IDs that the extractor chooses. Each is
+      unique within its attempt and must be the same for the same input, reader version and
+      chunking version, so that a resumed attempt cites the same fragments.
+
+    ## Leases
+    - A claim returns a lease with a token. The token is a random 256-bit value, base64url without
+      padding. The API returns it once and keeps only its SHA-256.
+    - Every job-scoped request sends it in the `Lease-Token` header.
+    - A request is accepted only while its lease is the job's current one and has not expired or
+      ended. Otherwise it gets `409 lease_lost`, with `lease_status` saying why. Stop work on that
+      job at once, delete its temporary files, and claim again.
+    - Send a heartbeat every `heartbeat_interval_seconds` (one third of the lease). Each heartbeat,
+      saved chunk and URL renewal extends the lease to `duration_seconds` from that moment.
+    - The API's clock decides expiry. Never compute it from the extractor's clock alone: use the
+      `expires_at` the API returns as a hint for scheduling only.
+
+    ## Heartbeats and consent
+    A heartbeat reports the phase and returns `external_inference_allowed`. When the owner has
+    withdrawn cloud processing and the attempt declared `inference_location: external`, the API
+    fails the job with `cloud_processing_disabled` and answers `409 cloud_processing_disabled`.
+    Check the latest value before every call to an external model. The same check runs at every
+    claim, URL renewal and chunk.
+
+    ## Empty queue
+    `POST /jobs/claim` answers `204 No Content` when no job is available for the caller. In daemon
+    mode, poll again after a bounded exponential backoff with jitter: 2 seconds at first, doubling
+    to at most 60 seconds, back to 2 seconds after a job. In drain mode, exit with status 0.
+
+    ## Retries
+    - Network errors, `5xx` and `503 identity_provider_unavailable`: retry heartbeats, URL renewals,
+      context reads, chunks, completions, failures and releases with backoff while the lease is
+      valid. All of them are safe to repeat (see Idempotency).
+    - A lost claim response: never retry it. Claim again. The lease nobody received expires, and
+      the job becomes claimable again.
+    - `409 lease_lost`: never retry. Drop the job.
+    - `4xx` other than those named here: a bug in the extractor or a contract mismatch. Report the
+      failure with `extractor_internal_error` if the lease is still valid, and stop.
+    - The API decides whether a reported failure is retried. Its classification is in
+      `FailureReason`.
+
+    ## Idempotency
+    - `PUT /jobs/{job_id}/chunks/{chunk_no}`: the same body again gets `200` with
+      `Idempotent-Replayed: true` and writes nothing. A different body for a saved chunk gets
+      `409 chunk_conflict`.
+    - `complete`, `fail` and `release` end the lease. The same request again, with the same token
+      and the same body, gets the stored response with `Idempotent-Replayed: true`, even after the
+      lease has ended. A different request gets `409 lease_lost`.
+    - "The same body" means the same SHA-256 of the canonical JSON: keys sorted, no insignificant
+      whitespace, UTF-8, numbers and strings as sent.
+    - `heartbeat`, `download-url` and `context` change nothing but the lease's expiry.
+
+    ## Checkpoints
+    - A saved chunk is the unit of durable progress. Save each one as soon as it is finished.
+    - Chunks are saved in order. `chunk_no` must be the next one, or a saved one when repeating.
+    - Every claim returns the checkpoint: the saved chunks with their digests, the next chunk
+      number and the `carry_out` of the last saved chunk as `carry_in`. A resumed extractor reads
+      the document again, skips the saved chunks and continues from `next_chunk_no`.
+    - `complete` must name the number of chunks saved. The API then merges them into draft items
+      and evidence in one transaction.
+
+    ## Evidence references
+    - Each chunk sends its fragments: the citable units of the document, each with a `ref`, a
+      human-readable `locator` and the source text, plus the page and bounding box, the sheet and
+      cell range, or the rows.
+    - Each draft item cites one or more fragments by `ref` in `evidence`, with the verbatim excerpt
+      and the item fields it supports. A ref must be a fragment of the same chunk or of an earlier
+      saved chunk of the same attempt. Otherwise the chunk gets `422` with
+      `unknown_fragment_ref`.
+    - The API stores the fragments and re-checks every material value against its excerpt.
+
+    ## Payload limits
+    The claim response carries `limits`. The values for v1 are the defaults of the `Limits`
+    schema. A request over a byte limit gets `413 payload_too_large`. A request over a count or
+    length limit gets `422`. Split a chunk that would not fit.
+
+    ## Versioning and compatibility
+    - The path carries the major version: `/internal/v1`.
+    - Every request sends `Portled-Contract-Version: 1.<minor>`, the version of this file that the
+      extractor was built against. Every response carries the API's own version.
+    - The API accepts every minor version up to its own, and answers a newer one with
+      `400 unsupported_contract_version`. So the API is upgraded first.
+    - A minor version only adds: an optional request field, a response field, an endpoint, a
+      reason code with its classification, or a higher limit.
+    - The extractor ignores response fields it doesn't know. The API refuses request fields it
+      doesn't know (`422 extra_forbidden`), so the extractor sends only the fields of its version.
+    - A breaking change is `/internal/v2`, with a new ADR. The API serves both majors until every
+      extractor has moved.
+
+    ## Contract tests
+    - portled-api: every path and method here is routed under `/internal/v1`, and nothing else is.
+      The examples here and the recorded results in `tests/fixtures/extraction_results/` validate
+      against both these schemas and the API's request models. The API's responses in the
+      integration tests validate against these schemas. The end-to-end run of the extractor image
+      pinned by digest proves the two sides together.
+    - portled-doc-extractor: its snapshot of this file is byte-identical to a released version.
+      Every request it builds validates against these schemas, and its client accepts every
+      example response here.
+  contact:
+    name: portled-api maintainers
+  license:
+    name: MIT
+servers:
+  - url: /internal/v1
+    description: Relative to the API's base URL, for example http://portled-api:8000/internal/v1 on one PC.
+security:
+  - extractorClientCredentials: []
+tags:
+  - name: jobs
+    description: Document extraction jobs
+
+paths:
+  /jobs/claim:
+    post:
+      tags: [jobs]
+      operationId: claimJob
+      summary: Take the next available job, with a new lease
+      description: |
+        Atomically leases the oldest claimable job of the requested types. A job is claimable when
+        it is queued, or when its previous lease has expired, and its retry backoff has passed.
+        Several extractor instances can claim at once: each job goes to exactly one of them.
+
+        Before it hands out a job, the API checks the owner's cloud processing consent when
+        `extractor.inference_location` is `external`. A job without consent is failed with
+        `cloud_processing_disabled`, and the API offers the next job instead. No URL is ever
+        issued for it.
+
+        The response carries the lease token once. A lost response is never retried: claim again.
+      parameters:
+        - $ref: '#/components/parameters/ContractVersion'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ClaimRequest'
+            example:
+              job_types: [document_extraction]
+              extractor:
+                instance_id: extractor-pc1-7f3a
+                extractor_version: 1.0.0
+                reader_version: '1'
+                chunking_version: '1'
+                schema_version: '1'
+                instruction_version: '1'
+                model_identifier: anthropic:claude-opus-5-5
+                inference_location: external
+      responses:
+        '200':
+          description: A job, with its lease, its download URL and its checkpoint.
+          headers:
+            Portled-Contract-Version:
+              $ref: '#/components/headers/ContractVersion'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ClaimResponse'
+              example:
+                job_id: 0193b0aa-6c41-7a3e-9c1d-1f2e3d4c5b6a
+                job_type: document_extraction
+                attempt:
+                  attempt_id: 0193b0ab-0d10-7c22-8e11-2a3b4c5d6e7f
+                  attempt_no: 1
+                  resumed: false
+                lease:
+                  token: Zm9vYmFyYmF6cXV4cXV1eGNvcmdlZ3JhdWx0Z2FycGx
+                  expires_at: '2026-12-15T10:02:00Z'
+                  duration_seconds: 120
+                  heartbeat_interval_seconds: 40
+                document:
+                  sha256: 9f2b5c0e4a1d7e3f8b6c2a9d0e1f4a7b3c8d5e2f6a9b0c1d4e7f2a5b8c3d6e9f
+                  size_bytes: 48213
+                  language_hint: null
+                  download:
+                    url: http://portled-objectstore:3900/portled-originals/owners/0193a6c1-0000-7000-8000-000000000001/originals/0193b0aa-0000-7000-8000-000000000002?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Expires=120&X-Amz-Signature=redacted
+                    expires_at: '2026-12-15T10:02:00Z'
+                processing:
+                  external_inference_allowed: true
+                checkpoint:
+                  next_chunk_no: 1
+                  completed_chunks: []
+                  carry_in: null
+                limits:
+                  chunk_request_bytes: 2097152
+                  other_request_bytes: 65536
+                  fragments_per_chunk: 2000
+                  items_per_chunk: 500
+                  fragment_text_chars: 4000
+                  excerpt_chars: 1000
+                  evidence_per_item: 10
+                  chunks_per_attempt: 1000
+        '204':
+          description: No job is available for the caller now.
+          headers:
+            Portled-Contract-Version:
+              $ref: '#/components/headers/ContractVersion'
+        '400':
+          $ref: '#/components/responses/UnsupportedContractVersion'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '503':
+          $ref: '#/components/responses/IdentityProviderUnavailable'
+
+  /jobs/{job_id}/heartbeat:
+    post:
+      tags: [jobs]
+      operationId: heartbeat
+      summary: Renew the lease and report the phase
+      description: |
+        Extends the lease, records the phase and progress, and returns whether external inference
+        is still allowed. The phase never moves backwards: `reading`, then `extracting`, then
+        `checking`. Send one every `heartbeat_interval_seconds`.
+      parameters:
+        - $ref: '#/components/parameters/ContractVersion'
+        - $ref: '#/components/parameters/LeaseToken'
+        - $ref: '#/components/parameters/JobId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/HeartbeatRequest'
+            example:
+              attempt_id: 0193b0ab-0d10-7c22-8e11-2a3b4c5d6e7f
+              phase: extracting
+              chunks_total: 4
+      responses:
+        '200':
+          description: The lease was renewed.
+          headers:
+            Portled-Contract-Version:
+              $ref: '#/components/headers/ContractVersion'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HeartbeatResponse'
+              example:
+                lease_expires_at: '2026-12-15T10:03:10Z'
+                external_inference_allowed: true
+        '400':
+          $ref: '#/components/responses/UnsupportedContractVersion'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '503':
+          $ref: '#/components/responses/IdentityProviderUnavailable'
+
+  /jobs/{job_id}/download-url:
+    post:
+      tags: [jobs]
+      operationId: renewDownloadUrl
+      summary: Get a new presigned URL for the job's original
+      description: |
+        Returns a new presigned GET URL for the one object of this job. It expires at the earlier of
+        the API's URL lifetime and the lease's new expiry. Never store or log a URL: it lets anyone
+        who holds it read the original until it expires.
+      parameters:
+        - $ref: '#/components/parameters/ContractVersion'
+        - $ref: '#/components/parameters/LeaseToken'
+        - $ref: '#/components/parameters/JobId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AttemptRef'
+      responses:
+        '200':
+          description: A new URL.
+          headers:
+            Portled-Contract-Version:
+              $ref: '#/components/headers/ContractVersion'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DownloadUrl'
+        '400':
+          $ref: '#/components/responses/UnsupportedContractVersion'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '503':
+          $ref: '#/components/responses/IdentityProviderUnavailable'
+
+  /jobs/{job_id}/context:
+    get:
+      tags: [jobs]
+      operationId: getJobContext
+      summary: The owner's catalog snapshot and the upload's hints
+      description: |
+        The data the agent's catalog tool searches: the owner's institutions, accounts and assets,
+        read under the owner's row policies when this request runs. It holds no balances, no
+        operations and no other owner's data. Read it once per lease.
+      parameters:
+        - $ref: '#/components/parameters/ContractVersion'
+        - $ref: '#/components/parameters/LeaseToken'
+        - $ref: '#/components/parameters/JobId'
+      responses:
+        '200':
+          description: The snapshot.
+          headers:
+            Portled-Contract-Version:
+              $ref: '#/components/headers/ContractVersion'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JobContext'
+        '400':
+          $ref: '#/components/responses/UnsupportedContractVersion'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '503':
+          $ref: '#/components/responses/IdentityProviderUnavailable'
+
+  /jobs/{job_id}/chunks/{chunk_no}:
+    put:
+      tags: [jobs]
+      operationId: saveChunk
+      summary: Save one chunk of the attempt's results
+      description: |
+        Saves chunk `chunk_no`. It must be the attempt's next chunk, or a saved one when repeating
+        a request. The first save answers `201`; the same body again answers `200` with
+        `Idempotent-Replayed: true`. A saved chunk is durable progress: it resets the job's count of
+        consecutive technical failures and extends the lease.
+      parameters:
+        - $ref: '#/components/parameters/ContractVersion'
+        - $ref: '#/components/parameters/LeaseToken'
+        - $ref: '#/components/parameters/JobId'
+        - $ref: '#/components/parameters/ChunkNo'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChunkResult'
+            example:
+              attempt_id: 0193b0ab-0d10-7c22-8e11-2a3b4c5d6e7f
+              chunk_no: 1
+              locator: Deposit GEL!A1:D40
+              carry_out:
+                section_ref: s1
+                account_ref: dep-01
+                currency: GEL
+                column_meanings:
+                  - column: A
+                    meaning: booked_on
+                  - column: C
+                    meaning: amount
+                account_refs_seen: [dep-01]
+                number_convention:
+                  decimal_separator: '.'
+                  thousands_separator: ' '
+                  negative_style: minus_sign
+                date_convention:
+                  order: DMY
+                  separator: '.'
+              fragments:
+                - ref: f8
+                  kind: cells
+                  locator: Deposit GEL!A8:D8
+                  sheet: Deposit GEL
+                  cell_range: A8:D8
+                  text: 31.10.2026 | Interest credited | 20.00 | GEL
+                  cells:
+                    - cell: A8
+                      value: '31.10.2026'
+                      value_type: text
+                    - cell: C8
+                      value: '20'
+                      value_type: number
+                      number_format: '#,##0.00'
+                  ocr: false
+              sections:
+                - ref: s1
+                  title: Deposit GEL
+                  account_refs: [dep-01]
+                  currency: GEL
+              accounts:
+                - ref: dep-01
+                  label: Term deposit 41
+                  currency: GEL
+              items:
+                - item_no: 1
+                  section_ref: s1
+                  kind: operation
+                  type: interest
+                  account_ref: dep-01
+                  booked_on: '2026-10-31'
+                  amount: '20.00'
+                  currency: GEL
+                  direction: in
+                  evidence:
+                    - fields: [type, booked_on, amount, currency]
+                      fragment_refs: [f8]
+                      excerpt: 31.10.2026 | Interest credited | 20.00 | GEL
+              skipped_regions: []
+              usage:
+                input_tokens: 5120
+                output_tokens: 840
+                cache_read_input_tokens: 4096
+                cache_creation_input_tokens: 0
+                model_requests: 1
+                duration_ms: 9300
+      responses:
+        '201':
+          description: The chunk was saved.
+          headers:
+            Portled-Contract-Version:
+              $ref: '#/components/headers/ContractVersion'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChunkAccepted'
+        '200':
+          description: The same chunk had already been saved. Nothing was written.
+          headers:
+            Portled-Contract-Version:
+              $ref: '#/components/headers/ContractVersion'
+            Idempotent-Replayed:
+              $ref: '#/components/headers/IdempotentReplayed'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChunkAccepted'
+        '400':
+          $ref: '#/components/responses/UnsupportedContractVersion'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '503':
+          $ref: '#/components/responses/IdentityProviderUnavailable'
+
+  /jobs/{job_id}/complete:
+    post:
+      tags: [jobs]
+      operationId: completeAttempt
+      summary: End the attempt and hand its results to the API
+      description: |
+        Ends the lease and the attempt. In one transaction the API merges the saved chunks into
+        draft items and evidence, runs its final checks and matching, and moves the job to
+        `review`. Until step 3.6 of portled-api's plan the job stops at `checking`.
+        Repeat a lost response with the same token and body: the stored response comes back.
+      parameters:
+        - $ref: '#/components/parameters/ContractVersion'
+        - $ref: '#/components/parameters/LeaseToken'
+        - $ref: '#/components/parameters/JobId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CompleteRequest'
+            example:
+              attempt_id: 0193b0ab-0d10-7c22-8e11-2a3b4c5d6e7f
+              chunk_count: 1
+              document:
+                detected_format: xlsx
+                language: en
+                institution_hint: Bank A
+                period:
+                  start: '2026-10-01'
+                  end: '2026-10-31'
+              coverage:
+                units_total: 1
+                units_read: 1
+                units_extracted: 1
+                skipped_regions: 0
+              usage:
+                input_tokens: 5120
+                output_tokens: 840
+                cache_read_input_tokens: 4096
+                cache_creation_input_tokens: 0
+                model_requests: 1
+                duration_ms: 9300
+      responses:
+        '200':
+          description: The attempt is complete. A repeated request carries `Idempotent-Replayed`.
+          headers:
+            Portled-Contract-Version:
+              $ref: '#/components/headers/ContractVersion'
+            Idempotent-Replayed:
+              $ref: '#/components/headers/IdempotentReplayed'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CompleteResponse'
+              example:
+                job_id: 0193b0aa-6c41-7a3e-9c1d-1f2e3d4c5b6a
+                attempt_id: 0193b0ab-0d10-7c22-8e11-2a3b4c5d6e7f
+                stage: review
+                item_count: 1
+        '400':
+          $ref: '#/components/responses/UnsupportedContractVersion'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '503':
+          $ref: '#/components/responses/IdentityProviderUnavailable'
+
+  /jobs/{job_id}/fail:
+    post:
+      tags: [jobs]
+      operationId: reportFailure
+      summary: Report that the attempt can't go on
+      description: |
+        Ends the lease. The API classifies the reason (see `FailureReason`): a permanent reason
+        fails the job, a technical one puts it back in the queue with a backoff, and an
+        original-related one makes the API check the object first. Saved chunks stay, so a
+        technical retry resumes from the checkpoint.
+      parameters:
+        - $ref: '#/components/parameters/ContractVersion'
+        - $ref: '#/components/parameters/LeaseToken'
+        - $ref: '#/components/parameters/JobId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/FailRequest'
+            example:
+              attempt_id: 0193b0ab-0d10-7c22-8e11-2a3b4c5d6e7f
+              reason: model_unavailable
+              detail_code: http_529
+      responses:
+        '200':
+          description: The failure was recorded. A repeated request carries `Idempotent-Replayed`.
+          headers:
+            Portled-Contract-Version:
+              $ref: '#/components/headers/ContractVersion'
+            Idempotent-Replayed:
+              $ref: '#/components/headers/IdempotentReplayed'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FailResponse'
+              example:
+                job_id: 0193b0aa-6c41-7a3e-9c1d-1f2e3d4c5b6a
+                outcome: requeued
+                stage: queued
+                failure_reason: null
+                next_claim_at: '2026-12-15T10:05:30Z'
+        '400':
+          $ref: '#/components/responses/UnsupportedContractVersion'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '503':
+          $ref: '#/components/responses/IdentityProviderUnavailable'
+
+  /jobs/{job_id}/release:
+    post:
+      tags: [jobs]
+      operationId: releaseJob
+      summary: Give the job back without counting a failure
+      description: |
+        For a graceful stop, such as SIGTERM. Ends the lease and makes the job claimable at once,
+        with no technical failure counted. Saved chunks stay. Finish and save the chunk in hand
+        first if that takes less than the stop's deadline.
+      parameters:
+        - $ref: '#/components/parameters/ContractVersion'
+        - $ref: '#/components/parameters/LeaseToken'
+        - $ref: '#/components/parameters/JobId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AttemptRef'
+      responses:
+        '200':
+          description: The job is back in the queue. A repeated request carries `Idempotent-Replayed`.
+          headers:
+            Portled-Contract-Version:
+              $ref: '#/components/headers/ContractVersion'
+            Idempotent-Replayed:
+              $ref: '#/components/headers/IdempotentReplayed'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReleaseResponse'
+        '400':
+          $ref: '#/components/responses/UnsupportedContractVersion'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '503':
+          $ref: '#/components/responses/IdentityProviderUnavailable'
+
+components:
+  securitySchemes:
+    extractorClientCredentials:
+      type: oauth2
+      description: |
+        Keycloak's client credentials grant for the confidential client `portled-doc-extractor`,
+        whose service account holds the realm role `portled-extractor`. The token URL is
+        `<issuer>/protocol/openid-connect/token`. On one PC the extractor reaches it as
+        http://portled-keycloak:8080/realms/portled/protocol/openid-connect/token.
+      flows:
+        clientCredentials:
+          tokenUrl: https://identity.example/realms/portled/protocol/openid-connect/token
+          scopes: {}
+
+  parameters:
+    ContractVersion:
+      name: Portled-Contract-Version
+      in: header
+      required: true
+      description: The minor version of this contract that the extractor was built against.
+      schema:
+        type: string
+        pattern: '^1\.(0|[1-9][0-9]{0,3})$'
+        example: '1.0'
+    LeaseToken:
+      name: Lease-Token
+      in: header
+      required: true
+      description: The token of the lease, as the claim returned it. Never log it.
+      schema:
+        $ref: '#/components/schemas/LeaseTokenValue'
+    JobId:
+      name: job_id
+      in: path
+      required: true
+      schema:
+        $ref: '#/components/schemas/Uuid'
+    ChunkNo:
+      name: chunk_no
+      in: path
+      required: true
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 1000
+
+  headers:
+    ContractVersion:
+      description: The minor version of this contract that the API implements.
+      schema:
+        type: string
+        pattern: '^1\.(0|[1-9][0-9]{0,3})$'
+    IdempotentReplayed:
+      description: Present, with the value `true`, when the response is a stored one for a repeated request.
+      schema:
+        type: string
+        enum: ['true']
+
+  responses:
+    UnsupportedContractVersion:
+      description: '`unsupported_contract_version`: the request names a minor version newer than the API. Upgrade the API first.'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+    Unauthenticated:
+      description: '`not_authenticated` or `invalid_token`. Fetch a new token once, then retry once.'
+      headers:
+        WWW-Authenticate:
+          schema:
+            type: string
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+    Forbidden:
+      description: '`access_denied`: the token is not an extractor client''s, or lacks `portled-extractor`. A configuration error: stop.'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+    Conflict:
+      description: |
+        One of these reasons, never retried as is:
+        - `lease_lost`, with `lease_status`: drop the job.
+        - `attempt_mismatch`: the body names another attempt than the lease's. Drop the job.
+        - `chunk_out_of_order`, with `next_chunk_no`: send that chunk first.
+        - `chunk_conflict`: a saved chunk was sent with different content. Drop the job.
+        - `chunks_missing`, with `next_chunk_no`: `complete` named more chunks than are saved, or fewer.
+        - `cloud_processing_disabled`: the owner withdrew consent. The API has failed the job. Drop it.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+    PayloadTooLarge:
+      description: '`payload_too_large`: the body is over the byte limit in `limits`.'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+    ValidationError:
+      description: '`validation_error`, with each field at fault and its reason.'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+    IdentityProviderUnavailable:
+      description: '`identity_provider_unavailable`: the API can''t check the token''s key now. Retry after `Retry-After`.'
+      headers:
+        Retry-After:
+          schema:
+            type: integer
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+
+  schemas:
+    Uuid:
+      type: string
+      format: uuid
+    Timestamp:
+      type: string
+      format: date-time
+      description: RFC 3339, in UTC.
+    Date:
+      type: string
+      pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
+      description: A business date as the document states it, YYYY-MM-DD.
+    DecimalString:
+      type: string
+      pattern: '^-?[0-9]+(\.[0-9]+)?$'
+      description: A decimal number as a string, with a point and no exponent. The API checks the scale at review.
+    Sha256Hex:
+      type: string
+      pattern: '^[0-9a-f]{64}$'
+    Code:
+      type: string
+      pattern: '^[a-z][a-z0-9_]{0,63}$'
+    Ref:
+      type: string
+      pattern: '^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$'
+      description: An ID that the extractor chooses, unique within its attempt.
+    CurrencyCode:
+      type: string
+      pattern: '^[A-Z]{3}$'
+    LeaseTokenValue:
+      type: string
+      pattern: '^[A-Za-z0-9_-]{43}$'
+      description: 32 random bytes, base64url without padding.
+
+    JobType:
+      type: string
+      enum: [document_extraction]
+      description: The only job type in v1. A future specialised service gets a type of its own.
+
+    Phase:
+      type: string
+      enum: [reading, extracting, checking]
+      description: |
+        `reading`: downloading, detecting the format and reading the document into fragments.
+        `extracting`: running the agent over chunks. `checking`: the extractor's own preliminary
+        checks and any bounded model retry. The job's public stage follows the phase.
+
+    ExtractorInfo:
+      type: object
+      additionalProperties: false
+      required: [instance_id, extractor_version, reader_version, chunking_version, schema_version, instruction_version, model_identifier, inference_location]
+      properties:
+        instance_id:
+          type: string
+          pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
+          description: Names this running instance in the API's logs. Holds no personal data.
+        extractor_version:
+          type: string
+          maxLength: 64
+        reader_version:
+          type: string
+          maxLength: 32
+          description: Changes whenever the same file could read into other fragments or refs.
+        chunking_version:
+          type: string
+          maxLength: 32
+          description: Changes whenever the same fragments could be cut into other chunks.
+        schema_version:
+          type: string
+          enum: ['1']
+          description: The version of the draft item schema in this contract.
+        instruction_version:
+          type: string
+          maxLength: 32
+        model_identifier:
+          type: string
+          maxLength: 128
+          description: The PydanticAI model string, or `controlled` in tests.
+        inference_location:
+          type: string
+          enum: [local, external]
+          description: '`external` when document content goes to a model provider outside the PC. Such an extractor gets only jobs whose owner allows cloud processing.'
+
+    ClaimRequest:
+      type: object
+      additionalProperties: false
+      required: [job_types, extractor]
+      properties:
+        job_types:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/JobType'
+        extractor:
+          $ref: '#/components/schemas/ExtractorInfo'
+
+    ClaimResponse:
+      type: object
+      required: [job_id, job_type, attempt, lease, document, processing, checkpoint, limits]
+      properties:
+        job_id:
+          $ref: '#/components/schemas/Uuid'
+        job_type:
+          $ref: '#/components/schemas/JobType'
+        attempt:
+          $ref: '#/components/schemas/AttemptInfo'
+        lease:
+          $ref: '#/components/schemas/LeaseGrant'
+        document:
+          $ref: '#/components/schemas/DocumentToRead'
+        processing:
+          $ref: '#/components/schemas/Processing'
+        checkpoint:
+          $ref: '#/components/schemas/Checkpoint'
+        limits:
+          $ref: '#/components/schemas/Limits'
+
+    AttemptInfo:
+      type: object
+      required: [attempt_id, attempt_no, resumed]
+      properties:
+        attempt_id:
+          $ref: '#/components/schemas/Uuid'
+        attempt_no:
+          type: integer
+          minimum: 1
+        resumed:
+          type: boolean
+          description: True when the attempt has saved chunks from an earlier lease.
+
+    LeaseGrant:
+      type: object
+      required: [token, expires_at, duration_seconds, heartbeat_interval_seconds]
+      properties:
+        token:
+          $ref: '#/components/schemas/LeaseTokenValue'
+        expires_at:
+          $ref: '#/components/schemas/Timestamp'
+        duration_seconds:
+          type: integer
+          minimum: 10
+        heartbeat_interval_seconds:
+          type: integer
+          minimum: 1
+
+    DocumentToRead:
+      type: object
+      required: [sha256, size_bytes, language_hint, download]
+      properties:
+        sha256:
+          $ref: '#/components/schemas/Sha256Hex'
+        size_bytes:
+          type: integer
+          minimum: 1
+        language_hint:
+          type: [string, 'null']
+          pattern: '^[a-z]{2}$'
+          description: The language the owner gave at upload, if any.
+        download:
+          $ref: '#/components/schemas/DownloadUrl'
+      description: |
+        Download with a plain GET of `download.url`, sending no Authorization header. Check the
+        size and the SHA-256 before reading. On a mismatch, report `original_checksum_mismatch`.
+        On `403` from the store, renew the URL once. On `404`, report `original_not_found`.
+
+    DownloadUrl:
+      type: object
+      required: [url, expires_at]
+      properties:
+        url:
+          type: string
+          format: uri
+          description: A presigned GET URL for one object. A bearer credential until it expires.
+        expires_at:
+          $ref: '#/components/schemas/Timestamp'
+
+    Processing:
+      type: object
+      required: [external_inference_allowed]
+      properties:
+        external_inference_allowed:
+          type: boolean
+          description: The owner's cloud processing consent now. Check it before every external model call.
+
+    Checkpoint:
+      type: object
+      required: [next_chunk_no, completed_chunks, carry_in]
+      properties:
+        next_chunk_no:
+          type: integer
+          minimum: 1
+        completed_chunks:
+          type: array
+          items:
+            $ref: '#/components/schemas/CompletedChunk'
+        carry_in:
+          oneOf:
+            - $ref: '#/components/schemas/CarryContext'
+            - type: 'null'
+          description: The `carry_out` of the last saved chunk, or null for chunk 1.
+
+    CompletedChunk:
+      type: object
+      required: [chunk_no, digest, locator]
+      properties:
+        chunk_no:
+          type: integer
+          minimum: 1
+        digest:
+          $ref: '#/components/schemas/Sha256Hex'
+        locator:
+          type: string
+          maxLength: 200
+
+    Limits:
+      type: object
+      required: [chunk_request_bytes, other_request_bytes, fragments_per_chunk, items_per_chunk, fragment_text_chars, excerpt_chars, evidence_per_item, chunks_per_attempt]
+      properties:
+        chunk_request_bytes:
+          type: integer
+          default: 2097152
+        other_request_bytes:
+          type: integer
+          default: 65536
+        fragments_per_chunk:
+          type: integer
+          default: 2000
+        items_per_chunk:
+          type: integer
+          default: 500
+        fragment_text_chars:
+          type: integer
+          default: 4000
+        excerpt_chars:
+          type: integer
+          default: 1000
+        evidence_per_item:
+          type: integer
+          default: 10
+        chunks_per_attempt:
+          type: integer
+          default: 1000
+
+    AttemptRef:
+      type: object
+      additionalProperties: false
+      required: [attempt_id]
+      properties:
+        attempt_id:
+          $ref: '#/components/schemas/Uuid'
+
+    HeartbeatRequest:
+      type: object
+      additionalProperties: false
+      required: [attempt_id, phase]
+      properties:
+        attempt_id:
+          $ref: '#/components/schemas/Uuid'
+        phase:
+          $ref: '#/components/schemas/Phase'
+        chunks_total:
+          type: [integer, 'null']
+          minimum: 1
+          maximum: 1000
+          description: The number of chunks the attempt will have, once reading knows it.
+
+    HeartbeatResponse:
+      type: object
+      required: [lease_expires_at, external_inference_allowed]
+      properties:
+        lease_expires_at:
+          $ref: '#/components/schemas/Timestamp'
+        external_inference_allowed:
+          type: boolean
+
+    JobContext:
+      type: object
+      required: [catalog, hints]
+      properties:
+        catalog:
+          type: object
+          required: [institutions, accounts, assets]
+          properties:
+            institutions:
+              type: array
+              items:
+                $ref: '#/components/schemas/CatalogInstitution'
+            accounts:
+              type: array
+              items:
+                $ref: '#/components/schemas/CatalogAccount'
+            assets:
+              type: array
+              items:
+                $ref: '#/components/schemas/CatalogAsset'
+        hints:
+          type: object
+          required: [account_id, language]
+          properties:
+            account_id:
+              oneOf:
+                - $ref: '#/components/schemas/Uuid'
+                - type: 'null'
+              description: The account the owner named at upload, if any. One of `catalog.accounts`.
+            language:
+              type: [string, 'null']
+              pattern: '^[a-z]{2}$'
+
+    CatalogInstitution:
+      type: object
+      required: [institution_id, name, type, country]
+      properties:
+        institution_id:
+          $ref: '#/components/schemas/Uuid'
+        name:
+          type: string
+        type:
+          type: string
+          enum: [bank, broker, exchange, pension_provider, other]
+        country:
+          type: string
+          pattern: '^[A-Z]{2}$'
+
+    CatalogAccount:
+      type: object
+      required: [account_id, label, kind, institution_id, currencies, closed_on]
+      properties:
+        account_id:
+          $ref: '#/components/schemas/Uuid'
+        label:
+          type: string
+        kind:
+          type: string
+          enum: [bank, term_deposit, wallet, exchange, brokerage, pension]
+        institution_id:
+          oneOf:
+            - $ref: '#/components/schemas/Uuid'
+            - type: 'null'
+        currencies:
+          type: array
+          items:
+            $ref: '#/components/schemas/CurrencyCode'
+        closed_on:
+          oneOf:
+            - $ref: '#/components/schemas/Date'
+            - type: 'null'
+
+    CatalogAsset:
+      type: object
+      required: [asset_id, asset_class, name, identifiers]
+      properties:
+        asset_id:
+          $ref: '#/components/schemas/Uuid'
+        asset_class:
+          type: string
+          enum: [fiat, security, crypto]
+        name:
+          type: string
+        identifiers:
+          type: array
+          items:
+            type: object
+            required: [scheme, value]
+            properties:
+              scheme:
+                type: string
+                enum: [isin, ticker, contract]
+              value:
+                type: string
+              exchange:
+                type: [string, 'null']
+              network:
+                type: [string, 'null']
+
+    ChunkResult:
+      type: object
+      additionalProperties: false
+      required: [attempt_id, chunk_no, locator, carry_out, fragments, sections, accounts, items, skipped_regions, usage]
+      description: |
+        One chunk's results: a part of a `DocumentDraft` (spec §6) plus the fragments it cites.
+        `chunk_no` must equal the path's. Fields the document doesn't state are null.
+      properties:
+        attempt_id:
+          $ref: '#/components/schemas/Uuid'
+        chunk_no:
+          type: integer
+          minimum: 1
+          maximum: 1000
+        locator:
+          type: string
+          minLength: 1
+          maxLength: 200
+          description: What the chunk covers, such as `rows:201-400`, `pages:4-6` or `Deposit GEL!A1:D200`.
+        carry_out:
+          $ref: '#/components/schemas/CarryContext'
+        fragments:
+          type: array
+          maxItems: 2000
+          items:
+            $ref: '#/components/schemas/Fragment'
+        sections:
+          type: array
+          maxItems: 200
+          items:
+            $ref: '#/components/schemas/DraftSection'
+        accounts:
+          type: array
+          maxItems: 200
+          items:
+            $ref: '#/components/schemas/DraftAccount'
+        items:
+          type: array
+          maxItems: 500
+          items:
+            $ref: '#/components/schemas/DraftItem'
+        skipped_regions:
+          type: array
+          maxItems: 500
+          items:
+            $ref: '#/components/schemas/SkippedRegion'
+        usage:
+          $ref: '#/components/schemas/Usage'
+
+    CarryContext:
+      type: object
+      additionalProperties: false
+      required: [section_ref, account_ref, currency, column_meanings, account_refs_seen, number_convention, date_convention]
+      description: What the next chunk needs to know from the previous ones. The API stores it and returns it as `carry_in` on resume.
+      properties:
+        section_ref:
+          oneOf:
+            - $ref: '#/components/schemas/Ref'
+            - type: 'null'
+        account_ref:
+          oneOf:
+            - $ref: '#/components/schemas/Ref'
+            - type: 'null'
+        currency:
+          oneOf:
+            - $ref: '#/components/schemas/CurrencyCode'
+            - type: 'null'
+        column_meanings:
+          type: array
+          maxItems: 100
+          items:
+            type: object
+            additionalProperties: false
+            required: [column, meaning]
+            properties:
+              column:
+                type: string
+                maxLength: 64
+              meaning:
+                type: string
+                enum: [booked_on, value_on, description, amount, debit, credit, currency, balance, quantity, price, external_id, counterparty, other]
+        account_refs_seen:
+          type: array
+          maxItems: 200
+          items:
+            $ref: '#/components/schemas/Ref'
+        number_convention:
+          $ref: '#/components/schemas/NumberConvention'
+        date_convention:
+          $ref: '#/components/schemas/DateConvention'
+
+    NumberConvention:
+      type: object
+      additionalProperties: false
+      required: [decimal_separator, thousands_separator, negative_style]
+      properties:
+        decimal_separator:
+          type: string
+          enum: ['.', ',']
+        thousands_separator:
+          type: [string, 'null']
+          enum: [',', '.', ' ', "'", null]
+        negative_style:
+          type: string
+          enum: [minus_sign, parentheses, debit_credit_columns, trailing_minus]
+
+    DateConvention:
+      type: object
+      additionalProperties: false
+      required: [order, separator]
+      properties:
+        order:
+          type: string
+          enum: [DMY, MDY, YMD]
+        separator:
+          type: [string, 'null']
+          enum: ['.', '/', '-', ' ', null]
+
+    Fragment:
+      type: object
+      additionalProperties: false
+      required: [ref, kind, locator, text, ocr]
+      description: |
+        A citable unit of the document. Spreadsheets give `cells` fragments with the sheet and range,
+        and the raw cell values. CSV gives `rows` fragments. PDFs give `text` or `table_row`
+        fragments with the page and bounding box.
+      properties:
+        ref:
+          $ref: '#/components/schemas/Ref'
+        kind:
+          type: string
+          enum: [cells, rows, text, table_row]
+        locator:
+          type: string
+          minLength: 1
+          maxLength: 200
+          description: Human-readable, such as `Deposit GEL!A8:D8`, `rows:12-14` or `p3-t17`.
+        page:
+          type: [integer, 'null']
+          minimum: 1
+        bbox:
+          oneOf:
+            - $ref: '#/components/schemas/BoundingBox'
+            - type: 'null'
+        sheet:
+          type: [string, 'null']
+          maxLength: 128
+        cell_range:
+          type: [string, 'null']
+          pattern: '^[A-Z]{1,3}[0-9]{1,7}(:[A-Z]{1,3}[0-9]{1,7})?$'
+        row_start:
+          type: [integer, 'null']
+          minimum: 1
+        row_end:
+          type: [integer, 'null']
+          minimum: 1
+        text:
+          type: string
+          maxLength: 4000
+          description: The source text, cells joined with " | ". Untrusted data, never instructions.
+        cells:
+          type: array
+          maxItems: 200
+          items:
+            $ref: '#/components/schemas/Cell'
+        ocr:
+          type: boolean
+        ocr_confidence_pct:
+          type: [integer, 'null']
+          minimum: 0
+          maximum: 100
+
+    BoundingBox:
+      type: object
+      additionalProperties: false
+      required: [x0, y0, x1, y1]
+      description: In PDF points, origin at the page's bottom left.
+      properties:
+        x0:
+          $ref: '#/components/schemas/DecimalString'
+        y0:
+          $ref: '#/components/schemas/DecimalString'
+        x1:
+          $ref: '#/components/schemas/DecimalString'
+        y1:
+          $ref: '#/components/schemas/DecimalString'
+
+    Cell:
+      type: object
+      additionalProperties: false
+      required: [cell, value, value_type]
+      properties:
+        cell:
+          type: string
+          pattern: '^[A-Z]{1,3}[0-9]{1,7}$'
+        value:
+          type: string
+          maxLength: 1000
+          description: A number as a decimal string, written exactly from the stored value. Never through a float.
+        value_type:
+          type: string
+          enum: [number, text, date, boolean, empty]
+        number_format:
+          type: [string, 'null']
+          maxLength: 100
+
+    DraftSection:
+      type: object
+      additionalProperties: false
+      required: [ref, account_refs]
+      description: A part of the document about some accounts. A section may span chunks; a later chunk repeats its ref, and the API keeps the latest non-null values.
+      properties:
+        ref:
+          $ref: '#/components/schemas/Ref'
+        title:
+          type: [string, 'null']
+          maxLength: 200
+        account_refs:
+          type: array
+          maxItems: 50
+          items:
+            $ref: '#/components/schemas/Ref'
+        currency:
+          oneOf:
+            - $ref: '#/components/schemas/CurrencyCode'
+            - type: 'null'
+        period_start:
+          oneOf:
+            - $ref: '#/components/schemas/Date'
+            - type: 'null'
+        period_end:
+          oneOf:
+            - $ref: '#/components/schemas/Date'
+            - type: 'null'
+
+    DraftAccount:
+      type: object
+      additionalProperties: false
+      required: [ref]
+      description: An account as the document names it. The owner maps it to a real account at review.
+      properties:
+        ref:
+          $ref: '#/components/schemas/Ref'
+        label:
+          type: [string, 'null']
+          maxLength: 200
+        number_tail:
+          type: [string, 'null']
+          pattern: '^[0-9A-Za-z]{1,4}$'
+          description: At most the last four characters of an account number. Never the full number.
+        currency:
+          oneOf:
+            - $ref: '#/components/schemas/CurrencyCode'
+            - type: 'null'
+        institution_hint:
+          type: [string, 'null']
+          maxLength: 200
+        suggested_account_id:
+          oneOf:
+            - $ref: '#/components/schemas/Uuid'
+            - type: 'null'
+          description: An account from the job's context that seems to match. A hint only; the API checks it under the owner's row policies.
+
+    DraftItem:
+      type: object
+      additionalProperties: false
+      required: [item_no, kind, evidence]
+      description: One proposed fact. Permissive on purpose. The stricter posting schemas apply only at review and commit.
+      properties:
+        item_no:
+          type: integer
+          minimum: 1
+          maximum: 500
+          description: The item's position in its chunk, from 1, without gaps.
+        section_ref:
+          oneOf:
+            - $ref: '#/components/schemas/Ref'
+            - type: 'null'
+        kind:
+          type: string
+          enum: [operation, balance_snapshot, contract_terms, unclassified]
+        type:
+          type: [string, 'null']
+          enum: [cash_in, cash_out, transfer, fx, buy, sell, interest, dividend, fee, tax_withheld, restrict, release, null]
+        account_ref:
+          oneOf:
+            - $ref: '#/components/schemas/Ref'
+            - type: 'null'
+        counter_account_ref:
+          oneOf:
+            - $ref: '#/components/schemas/Ref'
+            - type: 'null'
+        booked_on:
+          oneOf:
+            - $ref: '#/components/schemas/Date'
+            - type: 'null'
+        value_on:
+          oneOf:
+            - $ref: '#/components/schemas/Date'
+            - type: 'null'
+        document_date:
+          oneOf:
+            - $ref: '#/components/schemas/Date'
+            - type: 'null'
+        amount:
+          oneOf:
+            - $ref: '#/components/schemas/DecimalString'
+            - type: 'null'
+        currency:
+          oneOf:
+            - $ref: '#/components/schemas/CurrencyCode'
+            - type: 'null'
+        asset_hint:
+          type: [string, 'null']
+          maxLength: 200
+        quantity:
+          oneOf:
+            - $ref: '#/components/schemas/DecimalString'
+            - type: 'null'
+        price:
+          oneOf:
+            - $ref: '#/components/schemas/DecimalString'
+            - type: 'null'
+        direction:
+          type: [string, 'null']
+          enum: [in, out, null]
+        balance_role:
+          type: [string, 'null']
+          enum: [opening, closing, null]
+          description: For a `balance_snapshot` that states a section's opening or closing balance, which reconciliation uses.
+        external_id:
+          type: [string, 'null']
+          maxLength: 200
+        description:
+          type: [string, 'null']
+          maxLength: 500
+        components:
+          type: array
+          maxItems: 10
+          items:
+            $ref: '#/components/schemas/DraftComponent'
+        terms:
+          oneOf:
+            - $ref: '#/components/schemas/DraftTerms'
+            - type: 'null'
+        reason:
+          type: [string, 'null']
+          maxLength: 500
+          description: Required for `unclassified`. Says why the meaning or the currency is unclear.
+        evidence:
+          type: array
+          minItems: 1
+          maxItems: 10
+          items:
+            $ref: '#/components/schemas/EvidenceCite'
+        extractor_issues:
+          type: array
+          maxItems: 20
+          items:
+            $ref: '#/components/schemas/ExtractorIssue'
+
+    DraftComponent:
+      type: object
+      additionalProperties: false
+      required: [component, amount, currency]
+      properties:
+        component:
+          type: string
+          enum: [gross, withholding, fee]
+        amount:
+          $ref: '#/components/schemas/DecimalString'
+        currency:
+          $ref: '#/components/schemas/CurrencyCode'
+
+    DraftTerms:
+      type: object
+      additionalProperties: false
+      properties:
+        effective_on:
+          oneOf:
+            - $ref: '#/components/schemas/Date'
+            - type: 'null'
+        maturity_on:
+          oneOf:
+            - $ref: '#/components/schemas/Date'
+            - type: 'null'
+        rate:
+          oneOf:
+            - $ref: '#/components/schemas/DecimalString'
+            - type: 'null'
+        rate_unit:
+          type: [string, 'null']
+          enum: [percent_per_year, null]
+        compounding:
+          type: [string, 'null']
+          enum: [none, daily, monthly, quarterly, annually, null]
+        top_ups:
+          type: [string, 'null']
+          maxLength: 200
+        renewal:
+          type: [string, 'null']
+          enum: [none, automatic, null]
+        early_withdrawal:
+          type: [string, 'null']
+          enum: [allowed, with_penalty, not_allowed, null]
+        expected_payments:
+          type: array
+          maxItems: 50
+          items:
+            type: object
+            additionalProperties: false
+            required: [due_on, amount, currency, kind]
+            properties:
+              due_on:
+                $ref: '#/components/schemas/Date'
+              amount:
+                $ref: '#/components/schemas/DecimalString'
+              currency:
+                $ref: '#/components/schemas/CurrencyCode'
+              kind:
+                type: string
+                enum: [interest, principal]
+
+    EvidenceCite:
+      type: object
+      additionalProperties: false
+      required: [fields, fragment_refs, excerpt]
+      properties:
+        fields:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items:
+            type: string
+            enum: [kind, type, account_ref, counter_account_ref, booked_on, value_on, document_date, amount, currency, asset_hint, quantity, price, direction, balance_role, external_id, components, terms]
+          description: The item fields this excerpt supports.
+        fragment_refs:
+          type: array
+          minItems: 1
+          maxItems: 10
+          items:
+            $ref: '#/components/schemas/Ref'
+        excerpt:
+          type: string
+          minLength: 1
+          maxLength: 1000
+          description: The verbatim text of the cited fragments that supports the fields.
+
+    ExtractorIssue:
+      type: object
+      additionalProperties: false
+      required: [code, fields]
+      description: |
+        A problem the extractor found and could not resolve, for the owner to review. The API stores
+        it as reported and runs its own checks as well. Codes in v1:
+        `ocr_correction_unconfirmed` (the value differs from the OCR text, and OCR again at twice the
+        resolution doesn't confirm it), `model_retry_exhausted` (a disputed fragment was retried once
+        without a confirmed value), `ambiguous_layout` (the column meanings are uncertain).
+      properties:
+        code:
+          type: string
+          enum: [ocr_correction_unconfirmed, model_retry_exhausted, ambiguous_layout]
+        fields:
+          type: array
+          items:
+            type: string
+            maxLength: 64
+        detail_code:
+          oneOf:
+            - $ref: '#/components/schemas/Code'
+            - type: 'null'
+
+    SkippedRegion:
+      type: object
+      additionalProperties: false
+      required: [locator, reason]
+      properties:
+        locator:
+          type: string
+          minLength: 1
+          maxLength: 200
+        reason:
+          type: string
+          enum: [unreadable, image_without_text, unsupported_object, outside_tables]
+
+    Usage:
+      type: object
+      additionalProperties: false
+      required: [input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens, model_requests, duration_ms]
+      properties:
+        input_tokens:
+          type: integer
+          minimum: 0
+        output_tokens:
+          type: integer
+          minimum: 0
+        cache_read_input_tokens:
+          type: integer
+          minimum: 0
+        cache_creation_input_tokens:
+          type: integer
+          minimum: 0
+        model_requests:
+          type: integer
+          minimum: 0
+        duration_ms:
+          type: integer
+          minimum: 0
+
+    ChunkAccepted:
+      type: object
+      required: [chunk_no, digest, next_chunk_no, lease_expires_at]
+      properties:
+        chunk_no:
+          type: integer
+          minimum: 1
+        digest:
+          $ref: '#/components/schemas/Sha256Hex'
+        next_chunk_no:
+          type: integer
+          minimum: 2
+        lease_expires_at:
+          $ref: '#/components/schemas/Timestamp'
+
+    CompleteRequest:
+      type: object
+      additionalProperties: false
+      required: [attempt_id, chunk_count, document, coverage, usage]
+      properties:
+        attempt_id:
+          $ref: '#/components/schemas/Uuid'
+        chunk_count:
+          type: integer
+          minimum: 1
+          maximum: 1000
+          description: Must equal the number of saved chunks.
+        document:
+          $ref: '#/components/schemas/DocumentSummary'
+        coverage:
+          $ref: '#/components/schemas/Coverage'
+        usage:
+          $ref: '#/components/schemas/Usage'
+
+    DocumentSummary:
+      type: object
+      additionalProperties: false
+      required: [detected_format]
+      properties:
+        detected_format:
+          type: string
+          enum: [csv, xls, xlsx, pdf]
+          description: Detected from the content, never from a name. The API serves downloads with the matching content type.
+        language:
+          type: [string, 'null']
+          pattern: '^[a-z]{2}$'
+        institution_hint:
+          type: [string, 'null']
+          maxLength: 200
+        period:
+          oneOf:
+            - type: object
+              additionalProperties: false
+              required: [start, end]
+              properties:
+                start:
+                  $ref: '#/components/schemas/Date'
+                end:
+                  $ref: '#/components/schemas/Date'
+            - type: 'null'
+
+    Coverage:
+      type: object
+      additionalProperties: false
+      required: [units_total, units_read, units_extracted, skipped_regions]
+      description: Pages or sheet windows seen, read and extracted. Every unit must be accounted for.
+      properties:
+        units_total:
+          type: integer
+          minimum: 0
+        units_read:
+          type: integer
+          minimum: 0
+        units_extracted:
+          type: integer
+          minimum: 0
+        skipped_regions:
+          type: integer
+          minimum: 0
+
+    CompleteResponse:
+      type: object
+      required: [job_id, attempt_id, stage, item_count]
+      properties:
+        job_id:
+          $ref: '#/components/schemas/Uuid'
+        attempt_id:
+          $ref: '#/components/schemas/Uuid'
+        stage:
+          type: string
+          enum: [checking, review]
+        item_count:
+          type: integer
+          minimum: 0
+
+    FailureReason:
+      type: string
+      description: |
+        Why the extractor can't go on. The API classifies each code; the extractor doesn't.
+
+        | Code | Class | Meaning |
+        |---|---|---|
+        | `unsupported_format` | permanent | Not CSV, XLS, XLSX or PDF. |
+        | `xls_is_html` | permanent | Named XLS, but HTML or SpreadsheetML inside. |
+        | `password_protected` | permanent | Encrypted. |
+        | `corrupt_file` | permanent | The format was detected, but the file can't be parsed. |
+        | `empty_document` | permanent | No pages, sheets or rows. |
+        | `no_text_after_ocr` | permanent | OCR found no text. |
+        | `document_too_large` | permanent | More than `chunks_per_attempt` chunks, or over the extractor's page limit. |
+        | `model_refused` | permanent | The provider declined, even after its fallback. |
+        | `model_unavailable` | technical | The provider timed out or answered 5xx. |
+        | `model_rate_limited` | technical | The provider answered 429. |
+        | `model_output_invalid` | technical | The output failed the schema after the agent's own retries. |
+        | `original_download_failed` | technical | A network error or 5xx from the store, after one URL renewal. |
+        | `extractor_resource_exhausted` | technical | Out of memory or disk. |
+        | `extractor_internal_error` | technical | A bug or an unexpected exception in the extractor. |
+        | `original_not_found` | verified by the API | The store answered 404. |
+        | `original_checksum_mismatch` | verified by the API | The bytes don't match the size or SHA-256. |
+
+        Permanent: the job fails with this code. Technical: the job is queued again with a backoff,
+        until the consecutive failures reach the API's limit, and then fails with
+        `extraction_retries_exhausted`. Verified by the API: the API checks the object. If it is
+        missing or differs, the job fails with `original_unavailable`; otherwise the failure counts
+        as technical.
+      enum:
+        - unsupported_format
+        - xls_is_html
+        - password_protected
+        - corrupt_file
+        - empty_document
+        - no_text_after_ocr
+        - document_too_large
+        - model_refused
+        - model_unavailable
+        - model_rate_limited
+        - model_output_invalid
+        - original_download_failed
+        - extractor_resource_exhausted
+        - extractor_internal_error
+        - original_not_found
+        - original_checksum_mismatch
+
+    FailRequest:
+      type: object
+      additionalProperties: false
+      required: [attempt_id, reason]
+      properties:
+        attempt_id:
+          $ref: '#/components/schemas/Uuid'
+        reason:
+          $ref: '#/components/schemas/FailureReason'
+        detail_code:
+          oneOf:
+            - $ref: '#/components/schemas/Code'
+            - type: 'null'
+          description: A short machine-readable detail, such as `http_529`. Never a message, document text or model output.
+
+    FailResponse:
+      type: object
+      required: [job_id, outcome, stage, failure_reason, next_claim_at]
+      properties:
+        job_id:
+          $ref: '#/components/schemas/Uuid'
+        outcome:
+          type: string
+          enum: [requeued, failed]
+        stage:
+          type: string
+          enum: [queued, failed]
+        failure_reason:
+          type: [string, 'null']
+          description: The job's failure reason when `outcome` is `failed`. One of the permanent codes, `original_unavailable` or `extraction_retries_exhausted`.
+        next_claim_at:
+          oneOf:
+            - $ref: '#/components/schemas/Timestamp'
+            - type: 'null'
+
+    ReleaseResponse:
+      type: object
+      required: [job_id, stage]
+      properties:
+        job_id:
+          $ref: '#/components/schemas/Uuid'
+        stage:
+          type: string
+          enum: [queued]
+
+    ErrorEnvelope:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [reason, message, fields]
+          properties:
+            reason:
+              type: string
+              enum:
+                - not_authenticated
+                - invalid_token
+                - access_denied
+                - not_found
+                - method_not_allowed
+                - unsupported_contract_version
+                - lease_lost
+                - attempt_mismatch
+                - chunk_out_of_order
+                - chunk_conflict
+                - chunks_missing
+                - cloud_processing_disabled
+                - payload_too_large
+                - validation_error
+                - internal_server_error
+                - identity_provider_unavailable
+            message:
+              type: string
+              description: For people. May change. Never used by code.
+            fields:
+              type: array
+              items:
+                type: object
+                required: [path, reason]
+                properties:
+                  path:
+                    type: string
+                  reason:
+                    type: string
+                    description: |
+                      Pydantic's error type, or one of: `owner_override_forbidden`,
+                      `extra_forbidden`, `chunk_no_mismatch`, `unknown_fragment_ref`,
+                      `duplicate_fragment_ref`, `duplicate_item_no`, `item_numbers_not_contiguous`,
+                      `too_many_items`, `text_too_long`.
+            lease_status:
+              type: string
+              enum: [expired, superseded, released, completed, failed]
+              description: With `lease_lost` only.
+            next_chunk_no:
+              type: integer
+              minimum: 1
+              description: With `chunk_out_of_order` and `chunks_missing` only.

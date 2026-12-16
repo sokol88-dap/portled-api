@@ -14,14 +14,14 @@ This document covers configuration, local runtime, the Docker image, upgrades an
 | Variable | Used by | Default / example | Secret |
 |---|---|---|---|
 | `POSTGRES_PASSWORD` | `db` (superuser, used only for initdb) | `change-me` | yes |
-| `PORTLED_DB_PASSWORD` | `db` bootstrap, `migrate`, `api`, `worker` | `change-me`. The one password of `portled_migrator`, `portled_api` and `portled_worker`. | yes |
+| `PORTLED_DB_PASSWORD` | `db` bootstrap, `migrate`, `api` | `change-me`. The one password of `portled_migrator` and `portled_api`. Until step 3.1 it was also `portled_worker`'s. | yes |
 | `KEYCLOAK_DB_PASSWORD` | `db` bootstrap, `keycloak` | `change-me`. The password of the role `keycloak`, which reaches only database `keycloak`. | yes |
 | `KEYCLOAK_ADMIN_PASSWORD` | `keycloak` | `change-me`. The temporary administrator `admin`, made on Keycloak's first start only ([First administrator](#first-administrator)). | yes |
 | `KEYCLOAK_PUBLIC_URL` | `keycloak`, `api` | `http://localhost:8080`. Where browsers reach Keycloak. Every token names `<this>/realms/portled` as its issuer, and Compose gives the API that as `PORTLED_OIDC__ISSUER`. Production: `https://` ([Keycloak in production](#keycloak-in-production)). | no |
-| `PORTLED_DATABASE__DRIVER` | `migrate`, `api`, CLI, `worker` | `asyncpg`. The driver SQLAlchemy reaches PostgreSQL through: `asyncpg` or `psycopg`. An image holds only the driver it was built with, and sets this variable to it. In `.env`, it picks the driver Compose builds the image with ([Database driver](#database-driver)). Any other value stops the process at start, or the build. | no |
-| `PORTLED_DATABASE__HOST` / `__PORT` / `__NAME` | `migrate`, `api`, CLI, `worker` | `db` / `5432` / `portled` | no |
-| `PORTLED_DATABASE__USER` | `migrate`, `api`, CLI, `worker` | The process's own role: `portled_migrator`, `portled_api` or `portled_worker`. No default. | no |
-| `PORTLED_DATABASE__PASSWORD` | `migrate`, `api`, CLI, `worker` | That role's password. Compose sets it from `PORTLED_DB_PASSWORD`. No default. | yes |
+| `PORTLED_DATABASE__DRIVER` | `migrate`, `api`, CLI | `asyncpg`. The driver SQLAlchemy reaches PostgreSQL through: `asyncpg` or `psycopg`. An image holds only the driver it was built with, and sets this variable to it. In `.env`, it picks the driver Compose builds the image with ([Database driver](#database-driver)). Any other value stops the process at start, or the build. | no |
+| `PORTLED_DATABASE__HOST` / `__PORT` / `__NAME` | `migrate`, `api`, CLI | `db` / `5432` / `portled` | no |
+| `PORTLED_DATABASE__USER` | `migrate`, `api`, CLI | The process's own role: `portled_migrator` or `portled_api`. No default. | no |
+| `PORTLED_DATABASE__PASSWORD` | `migrate`, `api`, CLI | That role's password. Compose sets it from `PORTLED_DB_PASSWORD`. No default. | yes |
 | `PORTLED_PUBLIC_URL` | `api`, `keycloak` | `http://127.0.0.1:8000`. A loopback HTTP URL turns on local mode. Any other `http://` URL stops the API at start, and so does one without a host, with a port that isn't valid, a trailing slash, a query or a fragment. A path, such as `https://ledger.example/ledger`, is the prefix a proxy serves the API under: OpenAPI names it as the server, so `/docs` sends its requests under it. Its segments hold only letters, digits and `-._~`, and none is empty, `.` or `..`, so it can never name another host, as `//elsewhere.example` would. Compose passes it as optional, so an empty value keeps the default. Keycloak's realm import registers `<this>/docs/oauth2-redirect` for the documentation client. | no |
 | `PORTLED_OIDC__ISSUER` | `api`, CLI | No default. The issuer the API trusts, compared exactly with every token's `iss`. `https://`, or `http://` on loopback. Compose sets it from `KEYCLOAK_PUBLIC_URL`. | no |
 | `PORTLED_OIDC__DISCOVERY_URL` | `api`, CLI | `<issuer>/.well-known/openid-configuration`. Where the API reads the discovery document, when that differs from the issuer's address. Compose sets `http://keycloak:8080/realms/portled/.well-known/openid-configuration` ([Identity provider](#identity-provider)). | no |
@@ -31,28 +31,34 @@ This document covers configuration, local runtime, the Docker image, upgrades an
 | `PORTLED_OIDC__USER_CLIENTS` | `api`, CLI | `["portled-swagger", "portled-cli"]`, a JSON list. The clients whose tokens act for a person, by the token's `client_id` or `azp`. Only their tokens reach or provision a user ([security.md](security.md#local-users)). It must include `PORTLED_OIDC__SWAGGER_CLIENT_ID`, or the process stops at start. A future web client's BFF joins the list. | no |
 | `PORTLED_OIDC__JWKS_CACHE_SECONDS` / `__HTTP_TIMEOUT_SECONDS` | `api`, CLI | `300` / `5`. How long the signing keys are used before they are fetched again, and the longest one request to the provider may take, from connecting to its last byte. Zero or less stops the process at start. | no |
 | `PORTLED_OIDC__SWAGGER_CLIENT_ID` | `api`, CLI | `portled-swagger`. The public client that `/docs` signs in as. | no |
-| `PORTLED_FILES_DIR` | `api`, `worker` | `/var/lib/portled/files` | no |
 | `PORTLED_MAX_UPLOAD_BYTES` | `api` | `26214400` (25 MB) | no |
-| `PORTLED_EXTRACTION__MODEL` | `worker` | `anthropic:claude-opus-5-5` (`controlled` in CI) | no |
-| `PORTLED_EXTRACTION__EFFORT` | `worker` | `high` | no |
-| `PORTLED_EXTRACTION__MAX_TOKENS` | `worker` | `16000` | no |
-| `PORTLED_EXTRACTION__REFUSAL_FALLBACK` | `worker` | `true` | no |
-| `PORTLED_CONTROLLED_RESPONSES_DIR` | `worker` (CI only) | `/fixtures/model_responses` | no |
-| `ANTHROPIC_API_KEY` | `worker` | — | yes |
-| `PORTLED_OCR_LANGUAGES` | `worker` | `eng+rus+kat` | no |
-| `PORTLED_JOBS__LEASE_SECONDS` / `__POLL_SECONDS` / `__MAX_ATTEMPTS` | `worker` | `120` / `2` / `3` | no |
+| `PORTLED_LOCAL_HOST_ALIASES` | `api` | Empty, a JSON list. Extra host names that local HTTP mode accepts, each one DNS label with no dot. Compose sets `["portled-api"]`, the API's name on the shared network ([security.md](security.md#local-http-mode)). From step 3.3. | no |
+| `PORTLED_OBJECT_STORE__ENDPOINT_URL` | `api`, `migrate` (storage commands) | No default. Where the API reaches the object store. Compose: `http://portled-objectstore:3900`. From step 3.2. | no |
+| `PORTLED_OBJECT_STORE__PRESIGN_ENDPOINT_URL` | `api` | The endpoint URL. Where the extractor reaches the store: presigned URLs are signed for this host. On separate PCs, the store's `https://` address as the extractor's PC sees it. | no |
+| `PORTLED_OBJECT_STORE__REGION` / `__BUCKET` | `api`, `migrate` | `garage` / `portled-originals` in Compose. The region must be the one the store signs with. | no |
+| `PORTLED_OBJECT_STORE__ACCESS_KEY_ID` / `__SECRET_ACCESS_KEY` | `api`, `migrate` | No default. The API's key, limited to the bucket ([Object storage](#object-storage)). | the secret is |
+| `PORTLED_OBJECT_STORE__PRESIGN_SECONDS` | `api` | `300`. The longest life of a presigned URL. A URL never outlives its lease either. | no |
+| `PORTLED_JOBS__LEASE_SECONDS` | `api` | `120`. How long a lease lasts after a claim, heartbeat, saved chunk or URL renewal. The extractor sends a heartbeat every third of it. From step 3.3. | no |
+| `PORTLED_JOBS__MAX_TECHNICAL_FAILURES` | `api` | `5`. Consecutive technical failures before a job fails with `extraction_retries_exhausted`. From step 3.4. | no |
+| `PORTLED_JOBS__RETRY_BASE_SECONDS` / `__RETRY_MAX_SECONDS` | `api` | `30` / `3600`. The backoff after a technical failure doubles from the base, up to the maximum. From step 3.4. | no |
+| `PORTLED_EXTRACTOR__CLIENT_IDS` | `api` | `["portled-doc-extractor"]`, a JSON list. The clients whose tokens may use `/internal/v1`, by `client_id` or `azp`. It must not share a client with `PORTLED_OIDC__USER_CLIENTS`, or the API stops at start. From step 3.3. | no |
+| `PORTLED_EXTRACTOR__REQUIRED_ROLE` | `api` | `portled-extractor`. The role a service token must carry. | no |
 | `PORTLED_LOG_LEVEL` | all | `INFO` | no |
+
+The object store's own secrets (for Garage, its RPC secret and admin token) join `.env.example` in step 3.2, for the `objectstore` and `objectstore-init` services only.
+
+The extraction service's variables, including its client secret and the model provider's key, belong to its own project and its own `.env` ([The extraction service](#the-extraction-service)). Until step 3.1, this table also listed the bundled worker's: `PORTLED_FILES_DIR`, `PORTLED_EXTRACTION__*`, `PORTLED_CONTROLLED_RESPONSES_DIR`, `ANTHROPIC_API_KEY`, `PORTLED_OCR_LANGUAGES` and `PORTLED_JOBS__POLL_SECONDS` / `__MAX_ATTEMPTS`. None was ever read by the code.
 
 Compose passes every optional `PORTLED_OIDC__*` variable to `api` as `${VAR:-}`, so a value set in `.env` reaches the API, and one left empty keeps the default. Only `PORTLED_OIDC__ISSUER` and `PORTLED_OIDC__DISCOVERY_URL` are set by Compose itself. `PORTLED_DATABASE__DRIVER` in `.env` is a build argument instead: it picks the driver the image holds, and the image sets the variable for every service.
 
-Every process reads the same `PORTLED_DATABASE__*` variables, and each one signs in as its own role. In Compose the three portled login roles share one password, `PORTLED_DB_PASSWORD`, so `.env` holds four secrets: that one, the superuser's, Keycloak's database password and Keycloak's first administrator's.
+Every process reads the same `PORTLED_DATABASE__*` variables, and each one signs in as its own role. In Compose the two portled login roles share one password, `PORTLED_DB_PASSWORD`. So `.env` holds that one, the superuser's, Keycloak's database password, Keycloak's first administrator's and, from step 3.2, the object store's secrets.
 
-- **The cost.** `api` and `worker` hold a password that also signs in as `portled_migrator`, which owns the tables and could turn off row-level security. RLS still stops a bug in application code, because each process connects as its own role. It doesn't stop someone who has taken over the `api` or `worker` container.
-- **Separate passwords** stay possible. The bootstrap still takes one password per role, so a cluster set up by hand can be given three ([Database roles](#database-roles)).
+- **The cost.** `api` holds a password that also signs in as `portled_migrator`, which owns the tables and could turn off row-level security. RLS still stops a bug in application code, because each process connects as its own role. It doesn't stop someone who has taken over the `api` container.
+- **Separate passwords** stay possible. The bootstrap still takes one password per role, so a cluster set up by hand can be given two ([Database roles](#database-roles)).
 
 Options such as `sslmode` come from libpq's own variables, for example `PGSSLMODE`. psycopg reads all of them, through libpq. asyncpg, the default driver, reads only some: the `PGSSL*` TLS variables and `PGTARGETSESSIONATTRS` among them ([TLS to the database](#tls-to-the-database)). It ignores the others, such as `PGOPTIONS`, `PGCONNECT_TIMEOUT` and `PGAPPNAME`, so a server setting like `statement_timeout` given through `PGOPTIONS` takes effect only with psycopg.
 
-Each process reads its own settings class in `src.config`: `MigrationSettings`, `ApiSettings`, `WorkerSettings`, or `CliSettings` for `users disable` and `users link`, which need the database and the issuer of the identities they name.
+Each process reads its own settings class in `src.config`: `MigrationSettings`, `ApiSettings`, or `CliSettings` for `users disable` and `users link`, which need the database and the issuer of the identities they name. Step 3.1 removes `WorkerSettings`. Step 3.2 adds a class for the storage commands, which need the database as `portled_migrator` and the object store.
 - An optional variable that Compose passes as `${VAR:-}` arrives empty when `.env` leaves it empty, and an empty value counts as not given, so the default applies.
 - A class is made of groups, and each group is a class of its own, such as `DatabaseSettings`. A group's variables are named `PORTLED_<GROUP>__<FIELD>` ([ADR-0016](decisions/0016-settings-groups.md)).
   - **Two or more settings of one concern form a group.** The group is a model named `<Concern>Settings`, and the process's class has a field named after the concern. For example, the identity provider's settings are `ApiSettings.oidc`, an `OidcSettings`, read from `PORTLED_OIDC__ISSUER`, `PORTLED_OIDC__AUDIENCE` and the rest.
@@ -61,17 +67,17 @@ Each process reads its own settings class in `src.config`: `MigrationSettings`, 
   - A group variable that is left out, or given empty, keeps its default. The rest of its group is read as usual.
 - A class has a field only once code uses that field by name, so each step adds the fields it uses.
 - A setting without a default must be given. A process that lacks one stops at start, and a value given empty counts as not given. The error names the missing field, but never quotes a value it was given.
-- An optional secret, such as `ANTHROPIC_API_KEY`, is `None` when it is not given.
+- An optional secret is `None` when it is not given.
 
 ## Database roles
 
 The roles and their grants are described in [data-model.md](data-model.md#roles-bootstrap-and-grants). They are created by `deploy/postgres/bootstrap-roles.sql`:
 
-- **New Compose volume.** The script runs automatically from `/docker-entrypoint-initdb.d/10-bootstrap-roles.sh`, which passes `PORTLED_DB_PASSWORD` from the environment as all three passwords. Compose mounts the script at `/opt/portled/bootstrap-roles.sql`. Then `20-bootstrap-keycloak.sh` runs `deploy/postgres/bootstrap-keycloak.sql` with `KEYCLOAK_DB_PASSWORD`, which creates the role and database `keycloak` ([data-model.md](data-model.md#roles-bootstrap-and-grants)).
+- **New Compose volume.** The script runs automatically from `/docker-entrypoint-initdb.d/10-bootstrap-roles.sh`, which passes `PORTLED_DB_PASSWORD` from the environment as both passwords. Until step 3.1 it passed a third, the worker's. Compose mounts the script at `/opt/portled/bootstrap-roles.sql`. Then `20-bootstrap-keycloak.sh` runs `deploy/postgres/bootstrap-keycloak.sql` with `KEYCLOAK_DB_PASSWORD`, which creates the role and database `keycloak` ([data-model.md](data-model.md#roles-bootstrap-and-grants)).
   - The postgres image runs initdb scripts only when it creates a new cluster. To change a password in `.env` later, run the bootstrap again as below.
 - **Existing cluster, or managed PostgreSQL.** Run it once as a superuser or admin:
   ```bash
-  psql "$ADMIN_URL" -v migrator_password=… -v api_password=… -v worker_password=… \
+  psql "$ADMIN_URL" -v migrator_password=… -v api_password=… \
        -f deploy/postgres/bootstrap-roles.sql
   ```
   The script is idempotent. Running it again updates the passwords and leaves the attributes unchanged. Keycloak's database is made the same way:
@@ -79,7 +85,8 @@ The roles and their grants are described in [data-model.md](data-model.md#roles-
   psql "$ADMIN_URL" -v keycloak_password=… -f deploy/postgres/bootstrap-keycloak.sql
   ```
 - **Rules for running it.**
-  - Each of the three variables must be given and must not be empty. Otherwise the script stops before it changes anything.
+  - Each of the two variables must be given and must not be empty. Otherwise the script stops before it changes anything. Before step 3.1 the script also took `worker_password`.
+  - From step 3.1 the script makes `portled_worker` NOLOGIN with no password, and revokes its `CONNECT`, on every run ([Upgrading past the bundled worker](#upgrading-past-the-bundled-worker)).
   - Don't pass `--single-transaction`. The script creates database `portled` if it is missing, and `CREATE DATABASE` cannot run inside a transaction block.
   - The script turns off psql's statement echo, so `-a` or `-e` cannot copy a password into a log.
 
@@ -95,7 +102,7 @@ Every process reaches PostgreSQL through async SQLAlchemy, with one of two drive
 The sizes are before step 3.4 adds torch and the OCR models. An image that held both drivers was 365 MB.
 
 - **Choosing the driver.** Set `PORTLED_DATABASE__DRIVER=psycopg` in `.env`, then run `docker compose up --build -d`. Compose builds the image with that driver alone. Without Compose, run `docker build --build-arg DATABASE_DRIVER=psycopg --file deploy/docker/Dockerfile .`.
-- **Using it.** The image sets `PORTLED_DATABASE__DRIVER` to the driver it holds, so `migrate`, `api`, `worker` and the CLI use it with nothing more to set.
+- **Using it.** The image sets `PORTLED_DATABASE__DRIVER` to the driver it holds, so `migrate`, `api` and the CLI use it with nothing more to set.
 - **A driver the image lacks.** A process given the other driver, as in `docker run -e PORTLED_DATABASE__DRIVER=…`, stops at start with `ModuleNotFoundError`. A build given a name that isn't an extra stops at its first `uv sync`.
 - **Outside Docker.** `uv sync --locked --group dev` installs both drivers, so the tests can check each one. A runtime install names its driver: `uv sync --locked --no-dev --extra asyncpg`.
 
@@ -116,7 +123,8 @@ flowchart LR
     DB["db<br/>postgres:18<br/>healthcheck: pg_isready"] -->|service_healthy| MIG["migrate<br/>alembic upgrade head<br/>(one-shot)"]
     DB -->|service_healthy| KC["keycloak<br/>start --import-realm<br/>healthcheck: /health/ready"]
     MIG -->|service_completed_successfully| API["api<br/>uvicorn"]
-    MIG -->|service_completed_successfully| WRK["worker<br/>document-import-worker"]
+    OS["objectstore<br/>Garage"] -->|service_healthy| OSI["objectstore-init<br/>bucket + key (one-shot)"]
+    OSI -->|service_completed_successfully| API
 ```
 
 | Service | Image | Command | Volumes | Ports |
@@ -124,28 +132,31 @@ flowchart LR
 | `db` | `postgres:18` (pinned by digest) | default | `pgdata:/var/lib/postgresql`, `deploy/postgres/initdb:/docker-entrypoint-initdb.d:ro`, `deploy/postgres/bootstrap-roles.sql:/opt/portled/bootstrap-roles.sql:ro` | none published |
 | `keycloak` | `quay.io/keycloak/keycloak` (pinned by digest) | `start --import-realm` | `deploy/keycloak/import:/opt/keycloak/data/import:ro` | `127.0.0.1:8080:8080` |
 | `migrate` | project image | `alembic upgrade head` | — | — |
-| `api` | project image | the image's default: `uvicorn src.api.app:create_app --factory --host 0.0.0.0 --port 8000 --no-proxy-headers` | `originals:/var/lib/portled/files` | `127.0.0.1:8000:8000` |
-| `worker` | project image | `document-import-worker`. Until step 3.2 it is a placeholder, `sleep infinity`, under `init: true` so that it stops at once. | `originals:/var/lib/portled/files` | — |
+| `objectstore` | Garage (pinned by digest, from step 3.2) | the store's own | `objectstore:<its data directory>` | `127.0.0.1:3900:3900` |
+| `objectstore-init` | the same image | a script that creates the bucket and the API's key once | — | — |
+| `api` | project image | the image's default: `uvicorn src.api.app:create_app --factory --host 0.0.0.0 --port 8000 --no-proxy-headers` | — | `127.0.0.1:8000:8000` |
+
+Until step 3.1 the stack also had a `worker` service, running `sleep infinity`, and an `originals` volume mounted in `api` and `worker`. Step 3.1 removes both ([Upgrading past the bundled worker](#upgrading-past-the-bundled-worker)).
 
 - **Files.** The stack is `deploy/docker/compose.yaml`. Its relative paths start from its own folder, so it writes the mounts above as `../postgres/…` and the build context as `../..`, the repository root.
-- **Project and image names.** `deploy/docker/compose.yaml` sets `name: portled`, so the volumes are `portled_pgdata` and `portled_originals`. The project image is `portfolio-ledger:local`, built from `deploy/docker/Dockerfile`.
+- **Project and image names.** `deploy/docker/compose.yaml` sets `name: portled`, so the volumes are `portled_pgdata` and, from step 3.2, `portled_objectstore`. The project image is `portfolio-ledger:local`, built from `deploy/docker/Dockerfile`.
+- **The shared network.** From step 3.2 the stack creates the network `portled-link`, named so other projects can join it. `api`, `keycloak` and `objectstore` join it with the aliases `portled-api`, `portled-keycloak` and `portled-objectstore`. The extractor's project joins it as an external network ([The extraction service](#the-extraction-service)).
 
 - **PostgreSQL 18 volume path.** Mount the volume at `/var/lib/postgresql`, not `/var/lib/postgresql/data`. The PG 18 image keeps its data in a versioned subdirectory. Mounting the old path silently creates an empty cluster.
 - **Start order.**
-  - `api` and `worker` both depend on `migrate` with `condition: service_completed_successfully`.
+  - `api` depends on `migrate` and, from step 3.2, `objectstore-init`, each with `condition: service_completed_successfully`.
   - `migrate` and `keycloak` depend on `db` with `condition: service_healthy`.
   - `api` doesn't wait for `keycloak`. The two are deployed independently: the API fetches the signing keys on the first request that needs them, and answers `503 identity_provider_unavailable` until it can.
-  - `db`, `keycloak`, `api` and `worker` restart unless stopped. `migrate` runs once.
+  - `db`, `keycloak`, `objectstore` and `api` restart unless stopped. `migrate` and `objectstore-init` run once.
+  - Nothing here waits for the extractor, which isn't part of this stack.
   - Docker reference: [Compose startup order](https://docs.docker.com/compose/how-tos/startup-order/).
 - **Health checks.**
   - `db` runs `pg_isready` over TCP (`--host=127.0.0.1`). While the initdb script runs, the server listens only on its socket, so `db` turns healthy only after the roles exist.
   - `keycloak` checks `/health/ready` on its management port, 9000, with bash, because the image has no curl. The port is never published.
   - `api` has a container healthcheck that calls `/health/ready`.
-- **CI override.** `deploy/docker/compose.ci.yaml` changes two things:
-  - It sets `PORTLED_EXTRACTION__MODEL=controlled`.
-  - It mounts `tests/fixtures/model_responses` read-only.
+- **Extractor override.** From step 4.2, `deploy/docker/compose.extractor.yaml` adds one service: the extractor's published image, pinned by digest, with its controlled model and the synthetic fixtures mounted read-only, in drain mode. CI uses it. Locally it is optional, and the extractor's own Compose project is the normal way to run it.
 
-  The override doesn't change the image. The CI `image` job starts the stack with `docker compose up --no-build`, so Compose runs the image the job built ([CI workflow](#ci-workflow)).
+  The override doesn't change this project's image. The CI `image` job starts the stack with `docker compose up --no-build`, so Compose runs the image the job built ([CI workflow](#ci-workflow)).
 
 ### First run
 
@@ -154,13 +165,14 @@ The final wording lives in the README (step 4.4). The sequence is:
 ```bash
 cp .env.example .env            # fill in every "change-me"
 docker compose up --build -d
-docker compose ps               # db and keycloak healthy, api running
+docker compose ps               # db, keycloak and objectstore healthy, api running
 ```
 
 Then:
 1. Invite a person in Keycloak ([Inviting a person](#inviting-a-person)).
 2. Open `http://127.0.0.1:8000/docs`, choose **Authorize**, then **authorization_code with PKCE**, and sign in as that person ([Getting an access token](#getting-an-access-token)).
 3. Call `GET /api/v1/auth/me`. The first call creates the person's user in Portled.
+4. To process documents, start the extraction service from its own project ([The extraction service](#the-extraction-service)). Everything else works without it.
 
 ### Managing users
 
@@ -184,13 +196,76 @@ Exit statuses, for scripts:
 - `1`: the command was refused, for example an unknown subject or an identity that another user has. It prints `Error: …` to stderr.
 - `2`: a usage error, such as a missing subject, a user ID that isn't a UUID, or an unknown command. Click prints the usage and the problem to stderr.
 
+## Object storage
+
+Originals live in one private bucket of an S3-compatible object store ([ADR-0020](decisions/0020-originals-in-s3-object-storage.md)). Its layout and the intake order are in [import-pipeline.md](import-pipeline.md#intake-and-object-storage).
+
+- **Bucket.** `portled-originals`, with no public access, no anonymous policy, no CORS rules and no lifecycle rule that deletes objects. Keys are `owners/<owner_id>/originals/<file_id>`.
+- **The API's key** may put, get, head, delete and list in that bucket, and nothing else. The extractor has no key: it gets presigned URLs ([security.md](security.md#presigned-urls)).
+- **What the API needs of a store:** `PutObject`, `GetObject`, `HeadObject`, `DeleteObject`, `ListObjectsV2` and presigned `GetObject` (signature version 4, signed in the query string), with path-style addressing. Any store that has them works.
+- **Readiness** doesn't check the store. While it is down, uploads and downloads answer `503 object_store_unavailable`, and everything else works.
+- **Encryption at rest.** Use the store's own where it has one, or the disk's.
+
+### Local object store
+
+Compose runs **Garage**, a single-binary S3-compatible store, as `objectstore`, in a single-node layout with its data on the `objectstore` volume. Why Garage, and the fallback, are in [ADR-0020](decisions/0020-originals-in-s3-object-storage.md). Step 3.2 pins its image by digest and proves presigned `GET`, expiry and path-style addressing before anything depends on them.
+
+- `objectstore-init`, a one-shot service, applies the single-node layout, creates the bucket, imports the API's key from `.env` and allows it on the bucket. It does nothing on a store that already has them.
+- The S3 port, 3900, is published on `127.0.0.1` only, for backups and maintenance. The API and the extractor reach it on the shared network as `portled-objectstore`.
+
+### Storage commands
+
+The storage commands run in the `migrate` service as `portled_migrator`, which alone may list users ([ADR-0015](decisions/0015-user-administration-lookups.md)). They go through each owner's files in that owner's context, with the API's object store key. From step 3.2:
+
+```bash
+docker compose run --rm migrate portfolio-ledger storage sweep              # default grace: 1 hour
+docker compose run --rm migrate portfolio-ledger storage sweep --older-than 24h
+docker compose run --rm migrate portfolio-ledger storage verify             # existence and size
+docker compose run --rm migrate portfolio-ledger storage verify --deep      # and SHA-256: reads every object
+```
+
+| Command | What it does |
+|---|---|
+| `storage sweep` | Deletes `pending` rows untouched for the grace period, then their objects, and objects with no row older than the grace period. It prints the counts, never a file name. |
+| `storage verify` | Marks each `stored` file whose object is missing as `missing`, and with `--deep` each one whose SHA-256 differs as `corrupt`, then fails their open jobs with `original_unavailable`. It sets a file whose object is back and correct to `stored` again. |
+
+Run `storage sweep` daily, for example from cron or a systemd timer on the host, and `storage verify` after every restore. Neither deletes an original that an import uses.
+
+## The extraction service
+
+portled-doc-extractor runs from its own repository and image ([ADR-0019](decisions/0019-document-extraction-service.md)). Its own README is the reference for its settings. This section covers what this stack provides for it.
+
+**On one PC** ([architecture.md](architecture.md#one-pc)):
+1. Start this stack first. It creates the Docker network `portled-link`, on which `api`, `keycloak` and `objectstore` have the aliases `portled-api`, `portled-keycloak` and `portled-objectstore`.
+2. Copy the extractor's client secret from Keycloak into the extractor's `.env` ([The extractor's client](#the-extractors-client)).
+3. In the extractor's checkout, start it with its own Compose file, which joins `portled-link` as an external network, in daemon mode, or run it once in drain mode.
+
+| The extractor needs | Value on one PC |
+|---|---|
+| The API's base URL | `http://portled-api:8000` |
+| Keycloak's token endpoint | `http://portled-keycloak:8080/realms/portled/protocol/openid-connect/token` |
+| Its client ID and secret | `portled-doc-extractor`, and the secret from Keycloak |
+| The contract version | The snapshot it was built with. This API must be at least as new. |
+
+**Stopping it.** Stop it at any time, for as long as you like: `docker compose stop` in its project. This stack doesn't notice, apart from jobs waiting. Uploads, downloads and every accounting request keep working, and queued jobs keep their place and their retry budget ([import-pipeline.md](import-pipeline.md#jobs-leases-and-retries)). Started again, the extractor takes the oldest jobs first. To work through a backlog and stop, run it in drain mode.
+
+**Watching the queue.** The superuser sees every owner's rows:
+
+```bash
+docker compose exec db psql -U postgres portled -c "SELECT stage, count(*), min(queued_at) AS oldest FROM portled.import_jobs GROUP BY stage"
+```
+
+**Upgrading.** Upgrade this API first when the extractor's contract version is newer: an older API answers `400 unsupported_contract_version`. An extractor on an older minor version keeps working with a newer API.
+
+**On separate PCs.** The same settings, with `https://` URLs as PC 2 sees them, and `PORTLED_OBJECT_STORE__PRESIGN_ENDPOINT_URL` set to the store's address as PC 2 sees it. Publish the API, Keycloak's token endpoint and the store through a TLS reverse proxy, and limit `/internal/` to the extractor's address where you can ([architecture.md](architecture.md#separate-pcs)). How the two PCs are connected is still an [open decision](development-plan.md#open-decisions-and-additions-to-the-spec).
+
 ## Identity provider
 
 Keycloak signs people in and issues the tokens the API accepts ([ADR-0017](decisions/0017-keycloak-oidc-local-authorization.md)). It runs as the `keycloak` service, in production mode (`start`), with its data in database `keycloak` on the `db` server.
 
 ### The realm
 
-`deploy/keycloak/import/portled-realm.json` defines the realm `portled`. Keycloak imports it on start when the realm doesn't exist yet, and never changes an existing realm. To apply a change to the file, change the realm in the admin console too, or start from a new Keycloak database. The file holds no users and no secrets. `${PORTLED_PUBLIC_URL}` in it is filled in from the `keycloak` service's environment.
+`deploy/keycloak/import/portled-realm.json` defines the realm `portled`. Keycloak imports it on start when the realm doesn't exist yet, and never changes an existing realm. To apply a change to the file, change the realm in the admin console too, or start from a new Keycloak database. The file holds no people and no secrets. From step 3.3 its one user entry is the extractor's service account, which has no credential. `${PORTLED_PUBLIC_URL}` in it is filled in from the `keycloak` service's environment.
 
 | Setting | Value | Why |
 |---|---|---|
@@ -204,6 +279,7 @@ Keycloak signs people in and issues the tokens the API accepts ([ADR-0017](decis
 | MFA | TOTP, WebAuthn and passkeys available as required actions | An administrator can require them per person, or for everyone through the authentication flows. |
 | Events | login and admin events kept for 30 days | An audit trail of sign-ins and administration. |
 | Role `portled-user` | granted by an administrator, no one has it by default | The one role that lets an identity use Portled. |
+| Role `portled-extractor` | granted by the import to the extractor's service account only, from step 3.3 | Lets a service process `document_extraction` jobs at `/internal/v1` ([The extractor's client](#the-extractors-client)). |
 
 Two public clients come with the realm. Neither has a secret.
 
@@ -219,7 +295,7 @@ Both clients issue access tokens with:
 
 The mappers sit on each client, not in a realm client scope: a realm import that lists client scopes replaces Keycloak's built-in ones, and access tokens then lose their `sub` claim.
 
-A service that calls the API gets a confidential client of its own, with client credentials. Its client is not in `PORTLED_OIDC__USER_CLIENTS`, so the API refuses its tokens with `403 access_denied` and never provisions a user for it, even if its service account holds `portled-user`. No endpoint serves services yet; one that does would be a new decision.
+A service that calls the API gets a confidential client of its own, with client credentials. Its client is not in `PORTLED_OIDC__USER_CLIENTS`, so the API refuses its tokens at `/api/v1` with `403 access_denied` and never provisions a user for it, even if its service account holds `portled-user`. The extraction service is the one such service: its client reaches only `/internal/v1` ([The extractor's client](#the-extractors-client)).
 
 ### Hostname and the API's view of Keycloak
 
@@ -308,6 +384,38 @@ rm -r "$TOKENS"   # when you are done: every token and secret in it goes
 
 To check that owners are isolated, sign in as two people and call `GET /api/v1/auth/me` with each token: the `id`s differ, and each person's requests run in their own owner context. From step 1.6 on, a resource one person creates gets `404` for the other.
 
+### The extractor's client
+
+From step 3.3, the realm import declares the confidential client `portled-doc-extractor` and the role `portled-extractor` ([ADR-0022](decisions/0022-service-authentication-for-internal-endpoints.md)).
+
+| Setting | Value |
+|---|---|
+| Client authentication | On (a confidential client). The import holds no secret: Keycloak generates one. |
+| Grants | Client credentials only: no standard flow, no device grant, no direct access grant |
+| Service account | On. The import's only user entry is this service account, with the realm role `portled-extractor`. |
+| Mappers | `portled-api` audience, realm roles as `roles`, `at+jwt` access tokens, as on the other clients |
+
+Read the secret after the import, in the admin console under **Clients → portled-doc-extractor → Credentials**, or with `kcadm.sh`:
+
+```bash
+docker compose exec keycloak /opt/keycloak/bin/kcadm.sh config credentials \
+  --server http://localhost:8080 --realm master --user admin
+docker compose exec keycloak /opt/keycloak/bin/kcadm.sh get clients -r portled \
+  -q clientId=portled-doc-extractor --fields id
+docker compose exec keycloak /opt/keycloak/bin/kcadm.sh get clients/<id>/client-secret -r portled
+```
+
+Put it in the extractor's `.env` or secret store, never in this repository. A realm imported before step 3.3 lacks the client and the role: create them in the admin console as the table says, since Keycloak never re-imports an existing realm ([The realm](#the-realm)).
+
+On separate PCs, **Signed JWT** client authentication (`private_key_jwt`) can replace the secret. The extractor then signs with a key that only it holds, and Keycloak keeps only the public key. The API doesn't change.
+
+### Rotating the extractor's secret
+
+1. In the realm, turn on Keycloak's client secret rotation policy for the client (**Realm settings → Client policies**), with a grace period long enough for a redeploy, such as one day.
+2. **Clients → portled-doc-extractor → Credentials → Regenerate.** The old secret keeps working until the grace period ends.
+3. Put the new secret in the extractor's secret store and restart it. Its next token request uses it.
+4. After the grace period the old secret stops working. A leaked secret is cut off at once by regenerating without a grace period, or by disabling the client. Access tokens issued before stay valid for five minutes at most.
+
 ### Linking an identity
 
 `users link <user-id> <subject>` gives an existing local user a new identity. Use it when:
@@ -360,14 +468,29 @@ The API logs why it refuses a token, as `auth.token_rejected` with a `reason`, n
 
 ## Upgrading an existing database
 
-1. Back up the database and the originals volume (see below).
+1. Back up the database and the object store (see below).
 2. Compare your `.env` with the new `.env.example`, and add each variable it gains, keeping your existing passwords. A required variable that is missing stops every Compose command, `migrate` included. Remove variables it no longer lists.
 3. Pull or build the new image.
 4. If one of the new revisions needs the old API stopped, stop it: `docker compose stop api`. Revisions 0009 and 0013 do ([Upgrading to assets](#upgrading-to-assets), [Upgrading to lots](#upgrading-to-lots)). An upgrade across revision 0006 follows [Upgrading to Keycloak](#upgrading-to-keycloak) instead of these steps. An old API left running answers `/health/ready` with `503` once `migrate` moves the database past the head it ships with, until step 6 replaces it.
 5. Run `docker compose run --rm migrate`. Alembic applies only the new revisions, as `portled_migrator`.
-6. Run `docker compose up -d api worker`. It starts the new API, and replaces a running one. Readiness returns `503` until the schema matches the head shipped with the image, so an API on a new image never serves against an old schema.
+6. Run `docker compose up -d api`. It starts the new API, and replaces a running one. The extraction service needs nothing, unless the new API's contract version is older than the extractor's ([The extraction service](#the-extraction-service)). Readiness returns `503` until the schema matches the head shipped with the image, so an API on a new image never serves against an old schema.
 
 Production upgrades only go forward. Downgrade scripts exist for development, but they are not a rollback strategy. To roll back, restore the backup.
+
+### Upgrading past the bundled worker
+
+Step 3.1 removes the bundled worker ([ADR-0019](decisions/0019-document-extraction-service.md)). Revision 0016 revokes every privilege of `portled_worker`. The bootstrap then makes it a role that can't sign in. The role stays, because revisions 0001 to 0015 grant to it and must replay on a clean database.
+
+1. Back up the database ([Backups and restore](#backups-and-restore)).
+2. Stop and remove the old `worker` container. It never did anything: `docker compose rm -sf worker`.
+3. Run the usual steps. `migrate` applies revision 0016.
+4. Run the bootstrap again as superuser, without `worker_password`. It makes `portled_worker` NOLOGIN with no password and revokes its `CONNECT` ([Database roles](#database-roles)):
+   ```bash
+   docker compose exec db /docker-entrypoint-initdb.d/10-bootstrap-roles.sh
+   ```
+5. Remove the `originals` volume, which no service mounts any more and which never held a file, since no step before 3.2 stored one: `docker volume rm portled_originals`.
+
+On a clean installation, the bootstrap creates the role NOLOGIN from the start and the migrations leave it with nothing.
 
 ### Upgrading to the account rules
 
@@ -428,9 +551,11 @@ docker compose exec db psql -U postgres portled
 ## Backups and restore
 
 - **Database:** `docker compose exec db pg_dump -U postgres -Fc portled > portled-$(date +%F).dump`
-- **Keycloak:** `docker compose exec db pg_dump -U postgres -Fc keycloak > keycloak-$(date +%F).dump`. It holds the people, their credentials and the realm. Back it up with the portled database: a restore of one without the other can leave a user's identity pointing at no one.
-- **Originals:** archive the `originals` volume, for example `docker run --rm -v portled_originals:/data -v "$PWD":/backup alpine tar czf /backup/originals.tgz -C /data .`
-- **Consistency.** Back up the database first, then the files. A file without a database row is harmless, because the orphan sweep removes it. A database row without its file is not.
+- **Keycloak:** `docker compose exec db pg_dump -U postgres -Fc keycloak > keycloak-$(date +%F).dump`. It holds the people, their credentials, the extractor's client and the realm. Back it up with the portled database: a restore of one without the other can leave a user's identity pointing at no one.
+- **Originals:** copy the bucket with any S3 tool, using the API's key, for example `rclone sync` from the store's `127.0.0.1:3900` to a backup location. On one PC you can archive the store's volume instead while the store is stopped: `docker run --rm -v portled_objectstore:/data -v "$PWD":/backup alpine tar czf /backup/objectstore.tgz -C /data .`
+- **Order.** Back up the database first, then the bucket. An object without a row is harmless, because the sweep removes it. A row without its object is not.
+- **Restore.** Restore the database and the bucket from the same backup pair, then run `storage verify` and `storage sweep` ([Storage commands](#storage-commands)). `verify` marks every file whose object didn't come back and fails its open jobs. Uploading the same bytes again makes such a file `stored` again.
+- The extraction service holds no state to back up.
 
 ## Docker image
 
@@ -438,11 +563,11 @@ docker compose exec db psql -U postgres portled
 
 | Stage | Base | Does |
 |---|---|---|
-| `builder` | `python:3.14.10-slim-trixie` (pinned by digest) + uv from `ghcr.io/astral-sh/uv:<pinned>` | Runs `uv sync --locked --no-dev --no-install-project`, then copies the source and runs `uv sync --locked --no-dev --no-editable`. Both add `--extra <driver>`, from the build argument `DATABASE_DRIVER`, by default `asyncpg` ([Database driver](#database-driver)). The project is installed as a package, so `.venv` holds the application and its migrations. Torch comes from the PyTorch CPU index. Downloads the Docling layout and TableFormer models into a model cache. |
-| `runtime` | `python:3.14.10-slim-trixie` (pinned by digest) | Installs `tesseract-ocr`, `tesseract-ocr-eng`, `tesseract-ocr-rus` and `tesseract-ocr-kat` with apt, using `--no-install-recommends`. Copies `.venv` and the model cache from `builder`, and `alembic.ini` from the build context. Creates the user `portled` (uid 10001) and `/var/lib/portled/files`, owned by it, so a new `originals` volume is writable. Sets `HF_HUB_OFFLINE=1` and `OMP_NUM_THREADS`. Runs as `USER 10001:10001`. The default command serves the API. |
+| `builder` | `python:3.14.10-slim-trixie` (pinned by digest) + uv from `ghcr.io/astral-sh/uv:<pinned>` | Runs `uv sync --locked --no-dev --no-install-project`, then copies the source and runs `uv sync --locked --no-dev --no-editable`. Both add `--extra <driver>`, from the build argument `DATABASE_DRIVER`, by default `asyncpg` ([Database driver](#database-driver)). The project is installed as a package, so `.venv` holds the application and its migrations. |
+| `runtime` | `python:3.14.10-slim-trixie` (pinned by digest) | Copies `.venv` from `builder` and `alembic.ini` from the build context. Creates the user `portled` (uid 10001). Runs as `USER 10001:10001`. The default command serves the API. |
 
-- **One image.** The same image runs `migrate`, `api`, `worker` and the CLI. Only the command differs.
-- **Size budget.** The target is under 2.5 GB, driven by CPU torch and the OCR models. Step 4.1 records the measured size here.
+- **One image.** The same image runs `migrate`, `api` and the CLI. Only the command differs. It holds no OCR, no torch and no model SDK: those are in the extractor's image ([ADR-0019](decisions/0019-document-extraction-service.md)). Until step 3.1 the runtime stage also created `/var/lib/portled/files` for the `originals` volume.
+- **Size budget.** About its size at step 2.11, 344 MB with asyncpg ([Database driver](#database-driver)), plus the S3 library from step 3.2. Step 4.1 records the measured size here.
 - **Build context.** `deploy/docker/Dockerfile.dockerignore` excludes everything (`*`), then lets in only what the Dockerfile copies: `pyproject.toml`, `uv.lock`, `README.md`, `LICENSE`, `alembic.ini` and `src/`, without `__pycache__/`. `uv_build` needs the README and the license to build the package.
   - So `.env`, `.venv/`, `.git/`, the caches, the agent settings, `tests/fixtures/private/`, dumps and any statement saved anywhere in the checkout stay out.
   - BuildKit reads an ignore file that sits beside the Dockerfile and carries its name, so the repository root needs no `.dockerignore`. Its paths start from the build context.
@@ -488,12 +613,12 @@ flowchart LR
     subgraph checks["job: checks (ubuntu, postgres:18 service)"]
         A["uv lock --check<br/>uv sync --locked --group dev<br/>pip-audit"] --> B["ruff check<br/>ruff format --check"]
         B --> C["mypy src<br/>mypy tests<br/>pyright"]
-        C --> D["pytest --cov<br/>(unit, integration, acceptance,<br/>PORTLED_REQUIRE_OCR_TESTS=1)<br/>job summary: test coverage"]
+        C --> D["pytest --cov<br/>(unit, integration, contract, acceptance,<br/>PostgreSQL service, object store via testcontainers)<br/>job summary: test coverage"]
         D --> E["actionlint<br/>hadolint deploy/docker/Dockerfile"]
     end
     subgraph image["job: image"]
-        F["docker build"] --> G["compose up (built image,<br/>Keycloak, compose.ci.yaml)"]
-        G --> H["smoke: readiness, Keycloak sign-in<br/>(code flow + PKCE), access-token requests,<br/>statement → review"]
+        F["docker build"] --> G["compose up (built image, Keycloak,<br/>object store, compose.extractor.yaml)"]
+        G --> H["smoke: readiness, Keycloak sign-in<br/>(code flow + PKCE), access-token requests,<br/>upload while the extractor is stopped,<br/>extractor --drain: statement → review"]
         H --> I["compose down (no -v) + up,<br/>account and original persist"]
         I --> V["Trivy: images"]
         V --> J["job summary:<br/>commit SHA + image ID"]
@@ -510,7 +635,7 @@ flowchart LR
 | Behaviour | `uv run --locked pytest` (PostgreSQL service, `-n auto`, `--cov`) |
 | Test coverage | `uv run --locked coverage report`, written to the job summary: the total, then the modules not fully covered ([testing.md](testing.md#coverage)) |
 | Build files | `actionlint` and `hadolint deploy/docker/Dockerfile` at pinned versions |
-| Image | `docker build`, a check that each image holds only the driver it was built with and starts on it, a Compose smoke test with Keycloak, a restart, and a persistence check |
+| Image | `docker build`, a check that each image holds only the driver it was built with and starts on it, a Compose smoke test with Keycloak, the object store and the extractor's pinned image, a restart, and a persistence check |
 | Image vulnerabilities | Trivy on the images the stack runs, and on the psycopg image ([Vulnerability scanning](#vulnerability-scanning)) |
 
 - **Runner.** Both jobs run on the [pinned](#pinned-tool-versions) `ubuntu-26.04` image, never on `ubuntu-latest`, so GitHub can't move the build to a new Ubuntu release unannounced.
@@ -521,7 +646,7 @@ flowchart LR
 - **One image.** The `image` job runs `docker build` once, then `docker compose up --no-build`, so Compose runs that image. Before that, it checks that the image holds asyncpg alone, and that the CLI loads and the app is built on asyncpg with the image's own settings. It also builds `portfolio-ledger:psycopg` with `DATABASE_DRIVER=psycopg`, and checks the same of it with psycopg ([Database driver](#database-driver)). Then `curl --retry` waits for `/health/ready` and for the realm's discovery document.
 - **End to end.** The `image` job runs `pytest -m smoke tests/smoke` against the stack: people sign in at Keycloak's own login page and call the API ([testing.md](testing.md#end-to-end-tests-with-keycloak)). It reads the Keycloak administrator's password from `.env` and masks it in the log.
 - **Secrets in CI.** The `image` job copies `.env.example` to `.env` and replaces every `change-me` with a random value. A secret that `.env.example` gains later needs no change to the workflow.
-- **OCR in CI.** The `checks` job installs Tesseract and its language packs with apt. It caches the Docling models with `actions/cache`, keyed on the Docling version.
+- **Object store in CI.** From step 3.2 the integration tests start the pinned object store through testcontainers, as they do PostgreSQL when no server is named ([testing.md](testing.md#object-store)). The `checks` job needs no OCR and no model: those are tested in the extractor's repository.
 - **On failure.** The `image` job prints `docker compose logs` when it fails.
 - **Every check is required.** Any failing step fails the workflow.
 - **Job summary.** The workflow writes the commit SHA (`$GITHUB_SHA`) and the tested image ID (`docker image inspect --format '{{.Id}}'`) to `$GITHUB_STEP_SUMMARY`, with the fixable vulnerabilities of each image.
@@ -569,6 +694,10 @@ Pin these at step 0.1, 0.6 or 0.7, using the release that is current at that tim
 | GitHub runner | `runs-on` of both jobs in `ci.yml`, `self-hosted-runner.labels` in `.github/actionlint.yaml` | `ubuntu-26.04`. Image version 20261122.9.1 ships PostgreSQL 18.7 (looked up 2026-12-02). |
 | actionlint | `ci.yml`, `checks` job | 1.7.12 (released 2026-03-30). Image `rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667` (looked up 2026-12-02) |
 | hadolint | `ci.yml`, `checks` job | 2.15.1 (released 2026-07-31). Image `hadolint/hadolint:v2.15.1@sha256:32dac94127fd60b7b7e3fbfc65e1383b9b5e25c9bfd7b8536de7a539fe68a12d` (looked up 2026-12-02). The image is amd64 only, so on an Apple silicon Mac add `--platform linux/amd64`. |
+| Object store (Garage) | Compose `objectstore` and `objectstore-init`, `OBJECT_STORE_IMAGE` in `tests/conftest.py` | Not pinned yet. Step 3.2 looks up the release and its digest. |
+| boto3 | `dependencies` in `pyproject.toml`, locked in `uv.lock` | Not pinned yet. Step 3.2 looks it up and checks it installs on Python 3.14. |
+| PyYAML, jsonschema | `dev` group, for the contract tests | Not pinned yet. Step 3.3 looks them up. |
+| portled-doc-extractor | `deploy/docker/compose.extractor.yaml`, by digest | Not pinned yet. Step 4.2 pins the first published image, with the contract version it was built with. |
 | GitHub Actions | `ci.yml`, pinned by commit SHA | `actions/checkout` v7.0.1 at `3d3c42e5aac5ba805825da76410c181273ba90b1`. `astral-sh/setup-uv` v10.4.1 at `2a39bcff78b189a5800d31cfcf0205c7a3e8381e`. Both looked up 2026-12-02. |
 
 `required-version` makes every other uv refuse to run in this project. Install the pinned release with `brew upgrade uv`, `uv self update 0.13.10` or the [installer](https://docs.astral.sh/uv/getting-started/installation/). To move to a new uv, change every place in the uv row in one commit.
@@ -577,28 +706,52 @@ To move an action to a new release, look up the release's commit, never its tag 
 
 ## Model selection
 
-- `PORTLED_EXTRACTION__MODEL` takes any PydanticAI model string. The default is `anthropic:claude-opus-5-5`, with `PORTLED_EXTRACTION__EFFORT=high`.
-- The provider credentials go in `.env` (for example `ANTHROPIC_API_KEY`). They are never baked into the image.
-- To compare models or effort levels, run the extraction evaluation (below) for each candidate. Choose using accuracy, the number of manual edits, and cost per document.
-- Owners must turn on `allow_cloud_processing` before any external provider is called ([security.md](security.md#llm-data-handling-and-prompt-injection)).
+The model and its provider are the extraction service's configuration, not this API's ([extractor-requirements.md](extractor-requirements.md#model-configuration)). The default is `anthropic:claude-opus-5-5` at effort `high` ([open decision #9](development-plan.md#open-decisions-and-additions-to-the-spec)).
 
-## Real-model evaluation workflow
+- The provider's key goes in the extractor's environment. This repository holds none.
+- To compare models or effort levels, run the extractor's evaluation for each candidate. Choose using accuracy, the number of manual edits, and cost per document ([extractor-requirements.md](extractor-requirements.md#evaluation)). Step 4.3 commits the chosen run's report under `docs/reports/`.
+- An extractor that sends content to a provider outside the PC declares `inference_location: external`. The API then gives it only jobs whose owners allow cloud processing ([security.md](security.md#llm-data-handling-and-prompt-injection)).
 
-`.github/workflows/extraction-eval.yml` is triggered only by `workflow_dispatch`. It never runs on pull requests.
-- Permissions: `contents: read`.
-- It reads `ANTHROPIC_API_KEY` from repository secrets.
-- It runs `scripts/evaluate_extraction.py` over the held-out set of anonymised documents ([testing.md](testing.md#extraction-quality-evaluation)).
-- It uploads the report as an artifact.
+## Job queue metrics and scaling
 
-Commit the reviewed report to `docs/reports/extraction-eval-<date>.md` by hand.
+The first release has no message broker ([ADR-0021](decisions/0021-internal-job-api-over-postgresql-queue.md)). These metrics show whether that still holds, and if not, which part is short. They come from the API's job events and from `job_leases`, which keeps every lease. Decide on measurements against the delay the owners accept, not on fixed thresholds.
+
+| Metric | Source | What it shows |
+|---|---|---|
+| Queue depth | claimable jobs: `stage` in (`queued`, `reading`, `extracting`, `checking`) with no live lease and `next_claim_at` passed | Work waiting |
+| Oldest queued job age | `now() - min(queued_at)` of those jobs | How long an owner waits for the first result |
+| Claim request rate, and the share of empty claims | `job.claimed` and `job.claim_empty` per minute | Polling load, and idle extractors |
+| Claim latency | `duration_ms` on `job.claimed` and `job.claim_empty`, p50 and p95 | The cost of `claim_extraction_job` in the database |
+| Database load of the queue | `pg_stat_statements` for the claim and lease statements: calls, mean time, rows; lock waits on `import_jobs` | Whether coordination competes with accounting |
+| Lease expiration frequency | leases ended `expired` ÷ all ended leases, per day | Crashed or overloaded extractors, or a lease that is too short |
+| Heartbeat rate | heartbeats per minute | Write load from running jobs |
+| Extraction duration | claim to `complete` per attempt, and per chunk, from `job_leases` and `import_chunks.saved_at` | How long a document takes |
+| Throughput | attempts completed per hour | Capacity actually used |
+
+**Telling capacity from coordination.**
+- **Extraction capacity is short** when the queue depth and the oldest age grow while claims stay fast and rarely empty, and every extractor is always busy. Add extractor instances or a faster model. A broker wouldn't help.
+- **Coordination is short** when claim latency or lock waits grow with the number of extractors or with the polling rate, when empty claims dominate the database's queue statements, or when the queue's statements take a visible share of the database's time. Tune first: polling backoff, the claim index, a longer lease with rarer heartbeats. Then consider PostgreSQL `LISTEN/NOTIFY` behind a long-poll claim. Only after measuring those, consider a broker, in a new ADR.
+- **Expiring leases** with low throughput point at the extractors (memory, crashes, a lease shorter than a chunk), not at coordination.
+
+The queries, as superuser:
+
+```sql
+-- depth and oldest age
+SELECT count(*), now() - min(queued_at) FROM portled.import_jobs
+ WHERE stage IN ('queued', 'reading', 'extracting', 'checking') AND next_claim_at <= now();
+-- lease endings in the last day
+SELECT end_reason, count(*) FROM portled.job_leases
+ WHERE ended_at > now() - interval '1 day' GROUP BY end_reason;
+```
 
 ## Observability
 
 - **Logs.** Structured JSON goes to stdout, and Docker collects it. `src.logging.log_as_json` sets it up: `create_app` calls it when uvicorn starts the API, and `migrations/env.py` when Alembic runs. Uvicorn's own lines, its startup and one access line per request with the path, keep uvicorn's plain format. The authorization code of `/docs` never appears in them: it travels in the URL's fragment ([security.md](security.md#browser-clients)).
 - **Sign-in events.** `auth.token_rejected` and `auth.access_denied` with their `reason`, `auth.user_provisioned` with the new `owner_id`, and `oidc.signing_keys_fetched` and `oidc.signing_keys_unavailable` with a `reason`. None carries a token or a claim value ([Troubleshooting sign-in](#troubleshooting-sign-in)).
-- **Fields.** `ts`, `level`, `event`, `request_id`, `route`, `status`, `duration_ms`, `owner_id`, `import_id`, `stage`, `reason`, `exception`, and `usage` for model calls.
+- **Job events** (from step 3.3): `job.claimed`, `job.claim_empty`, `job.lease_expired`, `job.chunk_saved`, `job.completed`, `job.failed`, `job.released` and `job.consent_refused`. None carries a lease token, a URL or document text ([Job queue metrics and scaling](#job-queue-metrics-and-scaling)).
+- **Fields.** `ts`, `level`, `event`, `request_id`, `route`, `status`, `duration_ms`, `owner_id`, `import_id`, `stage`, `reason`, `exception`, and for job events `job_id`, `attempt_id`, `lease_id`, `client_id`, `holder`, `chunk_no` and `usage`.
   - Every line has `ts` (ISO 8601, UTC), `level` and `event`.
   - `request_id` comes from the request being served (`src.logging.REQUEST_ID`). The other fields are passed with `extra=`.
   - The formatter is `src.logging.JsonFormatter`. It writes no tracebacks, because exception messages can quote document text. A failure is logged with its `reason` code.
   - An exception that no handler catches is logged as `request.failed`, with `route`, `status` `500`, `reason` `internal_server_error` and the exception's class name in `exception`. The API answers it itself, so the server never logs a traceback for it.
-- **What is never logged.** Secrets, document text and model output ([security.md](security.md#logging-and-secrets)).
+- **What is never logged.** Secrets, tokens, lease tokens, presigned URLs, document text and model output ([security.md](security.md#logging-and-secrets)).

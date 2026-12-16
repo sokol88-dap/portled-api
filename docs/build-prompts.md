@@ -2,6 +2,8 @@
 
 These are ready-to-paste prompts for running the [development plan](development-plan.md) one step at a time. They are written for Claude Code, and they work the same way in Codex and Cursor.
 
+They cover portled-api only. Document extraction is a separate service, portled-doc-extractor, with its own repository, plan and prompts ([ADR-0019](decisions/0019-document-extraction-service.md)). The prompts below that mention it say exactly what to ask for or copy from it. [Hand the extraction work to portled-doc-extractor](#hand-the-extraction-work-to-portled-doc-extractor) starts that project.
+
 The standing rules live in [`AGENTS.md`](../AGENTS.md) at the repo root. Codex and Cursor read it directly, and Claude Code reads it through `CLAUDE.md`, which imports it. The rules cover how to do a step, which checks to run, the code rules and what to report. The workflows (planning, implementing, testing, reviewing, debugging, verifying and docs) are [agent skills](../AGENTS.md#skills) in `.agents/skills/`. That keeps each prompt below short: it names the step, the doc sections to read, and the places where the step is easy to get wrong.
 
 ## Before you start
@@ -13,10 +15,11 @@ Do these once:
    brew install gh hadolint actionlint
    gh auth login
    ```
-   Before step 3.4, you can also run `brew install tesseract tesseract-lang` so the OCR tests run locally. Without it they are skipped locally, but CI still runs them.
+   This repository needs no OCR tools: OCR belongs to the extractor's repository. From step 3.2 the integration tests start an S3-compatible store with Docker, as they start PostgreSQL.
 2. **Review the open decisions** in the [plan's table](development-plan.md#open-decisions-and-additions-to-the-spec). The step prompts name the decision due at that step and say "use the default". To override one, edit that line before you paste the prompt, or use the [Change a decision](#change-an-open-decision) prompt first.
 3. **Commit the docs** with the [first commit](#first-commit-of-the-docs) prompt, so that every step branch starts from a clean `main`.
 4. **After step 0.7**, protect `main` on GitHub: require pull requests and the `checks` and `image` status checks.
+5. **Before step 3.3**, start the extractor's project with the [hand-over prompt](#hand-the-extraction-work-to-portled-doc-extractor), so it can build its protocol client against contract 1.0 while this repository builds Stage 3. The two projects then move in parallel, and meet at steps 3.11 and 4.2.
 
 ## The loop for each step
 
@@ -29,6 +32,7 @@ Do these once:
 | 5 | Ship | Paste the [Ship the step](#ship-the-step) prompt, or type `/ship`, which also watches CI. |
 | 6 | Merge | When CI is green, merge the pull request. Then run `git checkout main && git pull`. |
 | 7 | Close the stage | After the last step of a stage, paste the [Stage gate](#stage-gate) prompt. Then ship that as well. |
+| 8 | Tell the extractor | When a step changed the contract, release it and paste [Sync the extractor](#sync-the-extractor-after-a-contract-release) in the extractor's repository. |
 
 Before step 0.7 there is no CI. Until then, "green" means the local checks in `AGENTS.md` pass.
 
@@ -69,6 +73,7 @@ For each one, write or extend a test that fails because of it, then fix the code
 ```text
 CI failed on the pull request for step <N.M>. Use gh to find the failing job and read its log. Reproduce the failure locally if you can, fix the cause, run the checks from AGENTS.md, then commit and push.
 Don't skip, weaken or delete a test to make it pass. If a test itself is wrong, explain why before you change it. Tell me what failed and why.
+From step 3.2 the tests also start an object store container: if it fails to start, look at its container log before the tests' output. From step 4.2 the image job also runs the extractor's pinned image: if only that part fails, check whether its digest or contract version moved, and tell me rather than changing the pin.
 ```
 
 ### Resume an unfinished step
@@ -82,7 +87,7 @@ Step <N.M> was started in an earlier session and isn't finished. Read git status
 ```text
 Stage <N> is finished. Check it before I close it:
 1. On an up-to-date main, run the checks from AGENTS.md and every Done when test of the steps in Stage <N>. List each one as pass or fail.
-2. Rebuild and restart the Compose stack with docker compose up --build -d. Run the Stage <N> demo from docs/development-plan.md#stage-demos and show me the output. Stages 0 and 4 have no demo: for those, show the readiness check instead. For Stage 3, use PORTLED_EXTRACTION__MODEL=controlled unless I say otherwise. If the demo users already exist, use new logins. Never run docker compose down -v: it deletes the database.
+2. Rebuild and restart the Compose stack with docker compose up --build -d. Run the Stage <N> demo from docs/development-plan.md#stage-demos and show me the output. Stages 0 and 4 have no demo: for those, show the readiness check instead. For Stage 3, run the extractor from its own project in drain mode with its controlled model unless I say otherwise, or the demo's automated twin if its image doesn't exist yet, and say which. If the demo users already exist, use new logins. Never run docker compose down -v: it deletes the database and the stored originals.
 3. Compare the docs with what was built. Fix every doc that is now wrong, and list the fixes.
 4. Set the stage's row in the docs/README.md status table to "Done", and update "Plan status" in docs/development-plan.md.
 5. List anything that was pushed to a later step.
@@ -98,6 +103,38 @@ Before any code changes:
 2. If the change reverses an ADR, add a new ADR that supersedes it.
 3. If code already implements the old default, list what has to change and in which step. Don't change the code yet.
 Show me the doc diff.
+```
+
+### Change the internal contract
+
+```text
+I want to change the internal contract, docs/contracts/document-extraction-v1.yaml: <the change>.
+Before any code changes:
+1. Say whether it is additive (a new optional request field, a response field, an endpoint, a reason code with its class, a higher limit) or breaking. A breaking change is /internal/v2 and needs a new ADR: stop and tell me.
+2. Bump info.version's minor number and the version the API sends, and update the YAML, its examples and docs/import-pipeline.md.
+3. List what the extractor must do to use it, and what still works for an extractor on the old version.
+4. Show me the doc diff and wait for my OK. Then implement it with the contract tests first.
+```
+
+### Hand the extraction work to portled-doc-extractor
+
+Paste this in a session in the extractor's repository, not in this one. It starts that project's own planning.
+
+```text
+This repository is portled-doc-extractor, a new service. Its requirements come from portled-api, at <path or URL of the portled-api checkout>, which owns the contract between the two.
+1. Read, in portled-api: docs/extractor-requirements.md, docs/contracts/document-extraction-v1.yaml, docs/decisions/0019 to 0023, and spec §6 and A07, A10 and A16 in portfolio-ledger-spec-en.md.
+2. Copy docs/contracts/document-extraction-v1.yaml into this repository as a pinned snapshot, unchanged, with a note of the portled-api commit it came from. Never edit the copy.
+3. Write this project's own AGENTS.md, ADRs (starting with the decisions extractor-requirements.md#decisions-to-adopt lists), development plan and build prompts, following the suggested build plan E0 to E8. Never import portled-api's code or share a package with it.
+4. Show me the plan and wait for my OK before writing any code.
+```
+
+### Sync the extractor after a contract release
+
+```text
+portled-api released contract version <1.N> at commit <sha>. In this repository (portled-doc-extractor):
+1. Replace the contract snapshot with that version, byte for byte, and record the commit.
+2. Run the contract tests. List what is new, and whether this extractor must change to keep working. An additive version needs no change.
+3. Don't send any new request field until the API that serves you is at <1.N> or later.
 ```
 
 ### Report a bug
@@ -122,11 +159,16 @@ First write a test that reproduces it and fails. Then fix it. Check whether the 
 | 1.3 | yes | |
 | 1.4 | | Sign in from `/docs` in the browser |
 | 2.1, 2.2, 2.4, 2.5, 2.8, 2.9 | yes | |
-| 3.1, 3.2, 3.5, 3.9 | yes | |
-| 3.4 | | Optional: install Tesseract locally |
-| 3.11 | | Choose the controlled or the real model for the demo |
-| 4.3 | | Provide the anonymised evaluation documents, add the `ANTHROPIC_API_KEY` repository secret, and trigger the evaluation |
-| 4.4 | | Read the README as a newcomer would, and fill in the TODOs in the handoff |
+| 3.1 | yes | Approve each test that is removed or rewritten. Run [the upgrade](operations.md#upgrading-past-the-bundled-worker) on your own stack after the merge. |
+| 3.2 | yes | After the merge, add the object store's secrets to your `.env` from `.env.example`, and run `docker compose up --build -d`. |
+| 3.3 | yes | Start the extractor's project ([hand-over prompt](#hand-the-extraction-work-to-portled-doc-extractor)) if you haven't. Copy the extractor's client secret from Keycloak to the extractor's secret store ([operations.md](operations.md#the-extractors-client)). |
+| 3.4, 3.5, 3.9 | yes | |
+| 3.11 | | Give the path and commit of the extractor's fixtures and recordings, or accept hand-written ones. Choose the controlled or a real model for the demo. |
+| 4.2 | | Publish the extractor's image and give its name and contract version |
+| 4.3 | | Run the extractor's real-model evaluation in its repository, and give the report |
+| 4.4 | | Read both READMEs as a newcomer would, and fill in the TODOs in the handoff |
+
+The prompts for steps 0.1 to 2.11 are kept as they were run. Some of them mention the bundled worker, the `originals` volume or Docling, which step 3.1 removes or which moved to the extractor.
 
 ### Stage 0 — Foundation
 
@@ -555,110 +597,129 @@ Focus:
 
 ### Stage 3 — Documents
 
-#### 3.1 Intake and private download
+These prompts follow the plan as replanned on 2026-12-15, with extraction in the separate service portled-doc-extractor. Each one is tested here with the controlled extractor, so none waits for the extractor's repository. The prompts of the earlier Stage 3 are replaced. The [step migration](development-plan.md#step-migration-from-the-previous-plan) says where their work went.
+
+#### 3.1 Remove the bundled worker and transition database privileges
 
 ```text
-Implement step 3.1 (Intake and private download) from docs/development-plan.md.
+Implement step 3.1 (Remove the bundled worker and transition database privileges) from docs/development-plan.md.
 
-Read: docs/import-pipeline.md#overview, docs/import-pipeline.md#intake-and-the-file-store, docs/security.md#file-privacy, docs/decisions/0011-file-then-row-intake.md, docs/api.md#documents-and-review, and the "Upload" example in docs/api.md#examples.
+Read: docs/decisions/0019-document-extraction-service.md, docs/data-model.md#roles-bootstrap-and-grants, docs/data-model.md#migration-conventions, docs/operations.md#database-roles, docs/operations.md#upgrading-past-the-bundled-worker, docs/testing.md#database-fixtures.
 
 Focus:
-- Follow the intake sequence in import-pipeline.md exactly. The job row exists only after the bytes are durable, and a crash leaves at most an orphan file, which sweep-orphans removes.
-- Storage paths are built from owner_id and file_id only, never from the client's filename.
-- Enforce PORTLED_MAX_UPLOAD_BYTES while streaming (413 file_too_large). Don't read the whole body into memory first.
-- Duplicates are detected on (owner_id, sha256), so identical files from Alice and Boris stay independent.
-- Downloads go through the API under RLS. Another owner gets 404.
-- Write the file parts of test_a11 and test_a12.
+- This step removes code that tests cover. AGENTS.md forbids deleting a test, or code a test uses, without my OK. In your plan, list every test you will delete or rewrite, with the reason, and wait for my OK before you touch any.
+- Never edit revisions 0001 to 0015: a clean database must still replay them, and they grant to portled_worker. Revision 0016 revokes exactly what they granted, and its downgrade grants it back. Leave grant_runtime's worker parameter as it is; new revisions pass worker=[].
+- The bootstrap stays idempotent: it creates portled_worker NOLOGIN on a new cluster, and on every run sets NOLOGIN and PASSWORD NULL and revokes its CONNECT. It takes only migrator_password and api_password.
+- worker_id and worker_database in tests/conftest.py belong to pytest-xdist, not to the document worker. Keep them.
+- Prove the upgrade on a Compose volume made before this step, as operations.md#upgrading-past-the-bundled-worker describes: use a throwaway project (docker compose -p <name>), never my stack. Show me rolcanlogin and the role's privileges afterwards.
+- Finish with the grep from the step's Verification, and show me that it prints nothing.
 
-Plan first: before writing code, show me your plan (files, tables, functions, tests) and wait for my OK.
+Plan first: before writing code, show me your plan (files, the revision's grants and revokes, the bootstrap change, and every test you will change) and wait for my OK.
 ```
 
-#### 3.2 Worker runtime and leases
+#### 3.2 Object storage, document intake and private downloads
 
 ```text
-Implement step 3.2 (Worker runtime and leases) from docs/development-plan.md.
+Implement step 3.2 (Object storage, document intake and private downloads) from docs/development-plan.md.
 
-Read: docs/import-pipeline.md#stages, docs/import-pipeline.md#jobs-leases-and-retries, docs/data-model.md#security-definer-functions, docs/architecture.md#runtime-processes.
+Read: docs/decisions/0020-originals-in-s3-object-storage.md, docs/import-pipeline.md#intake-and-object-storage, docs/import-pipeline.md#storage-recovery, docs/security.md#file-privacy, docs/operations.md#object-storage, docs/api.md#documents-and-review, docs/api.md#idempotency, docs/testing.md#object-store, and the "Upload" example in docs/api.md#examples.
+
+Decisions: open decisions #10 (Garage as the local store, SeaweedFS as the fallback), #11 (boto3 behind OriginalStore) and #12 (Idempotency-Key on POST /imports). Use the defaults.
 
 Focus:
-- claim_import_job is the worker's only lookup made before an owner context exists, and only imports/jobs.py calls it. Extend the architecture test.
-- After the claim, all work runs in owner_transaction with the job's owner_id.
-- Lease renewal and every stage change check the lease token, so a worker that has lost its lease cannot write.
-- Stage transitions are a pure function in imports/core/stages.py, with unit tests for every allowed and every forbidden transition.
-- On SIGTERM the worker finishes its current unit of work and exits cleanly.
-- From this step on, the Compose worker service runs the real worker.
-- Write the worker part of test_a14.
+- Look up the current Garage release and its image digest, and the current boto3 release, and check boto3 installs on Python 3.14. Record both in docs/operations.md#pinned-tool-versions. Before anything depends on it, prove with a test that the pinned store honours a presigned GET with path-style addressing, refuses it after expiry, and refuses it for another key. If Garage fails, stop and tell me before you switch to SeaweedFS.
+- Follow the intake sequence exactly: spool and hash, upsert pending, put, then stored together with the job. Enforce PORTLED_MAX_UPLOAD_BYTES while streaming, and delete the temporary file in every case.
+- Object keys are built from owner_id and file_id only, never from the client's filename. Only imports/object_store.py imports boto3 or botocore: extend the architecture test.
+- Test every row of import-pipeline.md#storage-recovery that this step can produce, against the real store: a failed put, a failure after the put, a lost commit with an Idempotency-Key, and two concurrent uploads of the same bytes (20 repetitions, asserting the end state).
+- The storage commands run as portled_migrator in the migrate service and list owners through the auth service, which alone calls auth_list_users. The sweep deletes the row before the object, under a condition on updated_at.
+- Readiness still checks only the database. A store outage gives 503 object_store_unavailable on uploads and downloads only.
+- python-multipart moves from the dev group to the runtime dependencies, because an application route now takes a form.
+- Start tests/acceptance/test_a16_extractor_offline.py with the offline intake part, and add the file parts of test_a11 and test_a12.
+- Run the Done when against Compose: objectstore healthy, objectstore-init completed, an upload and a download with curl that return the same bytes.
 
-Plan first: before writing code, show me your plan (files, tables, functions, tests) and wait for my OK.
+Plan first: before writing code, show me your plan (files, tables, the store's Compose services, functions, tests) and wait for my OK.
 ```
 
-#### 3.3 CSV, XLSX and XLS readers
+#### 3.3 Service authentication and atomic job claiming
 
 ```text
-Implement step 3.3 (CSV, XLSX and XLS readers) from docs/development-plan.md.
+Implement step 3.3 (Service authentication and atomic job claiming) from docs/development-plan.md.
 
-Read: docs/import-pipeline.md#readers-and-fragments, the failure reasons in docs/import-pipeline.md#stages, docs/testing.md#fixtures, and the spec's §6 section "From original file to draft".
+Read: docs/decisions/0021-internal-job-api-over-postgresql-queue.md, docs/decisions/0022-service-authentication-for-internal-endpoints.md, docs/contracts/document-extraction-v1.yaml (the info description, POST /jobs/claim and its schemas), docs/security.md#service-access, docs/security.md#presigned-urls, docs/import-pipeline.md#jobs-leases-and-retries, docs/import-pipeline.md#cloud-processing-consent, docs/data-model.md#imports, docs/data-model.md#security-definer-functions, docs/operations.md#the-extractors-client, docs/testing.md#controlled-extractor, docs/testing.md#contract-tests.
 
-Decision: open decision #6 (HTML or SpreadsheetML saved as .xls is rejected with unsupported_format and the detail xls_is_html). Use the default.
+Decision: open decision #3 (allow_cloud_processing defaults to false, and the API checks it at every claim of an external extractor). Use the default.
 
 Focus:
-- Detect the format from magic bytes, never from the extension.
-- openpyxl and xlrd return numbers as float. Convert them at the reader boundary with Decimal(repr(value)), and keep the number format, so that no float leaves the reader. Document this in import-pipeline.md#readers-and-fragments.
-- Each failure reason in the step gets a fixture and a test. Its message tells the owner what to do.
-- Generate the fixtures with tests/fixtures/statements/generate.py. If you can't produce a real BIFF .xls file here, tell me and I'll make one in Excel or LibreOffice.
+- The contract is the authority. Implement POST /internal/v1/jobs/claim exactly as the YAML defines it, and nothing of the other endpoints yet. If the contract seems wrong, stop and tell me: a change to it is a contract change, not an implementation detail.
+- service_caller_dependency reuses AccessTokenValidator and the signing keys, then checks the client, then the role. It never finds or provisions a user. Every /internal/v1 route depends on it and no other route does. ApiSettings refuses a client in both PORTLED_OIDC__USER_CLIENTS and PORTLED_EXTRACTOR__CLIENT_IDS.
+- The realm import holds no secret: Keycloak generates the client's. Its only user entry is the client's service account, with portled-extractor. Check Keycloak's documentation for the import format of a service account before you write it.
+- claim_extraction_job is a hardened SECURITY DEFINER function owned by portled_job_dispatch, executable only by portled_api, called only from imports/jobs.py. Add it to test_definer_functions.py and the architecture test. In this step it claims only jobs without a lease.
+- The lease token is 32 bytes from secrets, returned once, stored as its SHA-256. The presigned URL expires with the lease at the latest. Neither is ever stored or logged: add Lease-Token, lease_token and url to the redaction, and prove it with caplog.
+- An external extractor never gets a job whose owner hasn't allowed cloud processing: that job fails with cloud_processing_disabled, no URL is made, and the claim tries the next one.
+- Build tests/support/controlled_extractor.py (claim and download only for now) and tests/contract/test_document_extraction_contract.py. Look up PyYAML and jsonschema, pin them in the dev group, and record them.
+- Race the claim: 10 concurrent claims for 5 jobs, 20 times, each job leased exactly once.
+- PORTLED_LOCAL_HOST_ALIASES accepts single DNS labels only. Prove on a throwaway Compose project that a container on portled-link gets a client-credentials token and claims through http://portled-api:8000, and that the same token gets 403 at /api/v1/auth/me. Never touch my stack.
+
+Plan first: before writing code, show me your plan (files, tables, the definer function, the realm changes, tests) and wait for my OK.
 ```
 
-#### 3.4 PDF reader with OCR
+#### 3.4 Job leases, heartbeats, retries and recovery
 
 ```text
-Implement step 3.4 (PDF reader with OCR) from docs/development-plan.md.
+Implement step 3.4 (Job leases, heartbeats, retries and recovery) from docs/development-plan.md.
 
-Read: docs/import-pipeline.md#readers-and-fragments, docs/decisions/0010-docling-tesseract-cpu-torch.md, docs/operations.md#docker-image, docs/operations.md#ci-workflow, docs/testing.md#markers.
+Read: docs/import-pipeline.md#jobs-leases-and-retries, docs/import-pipeline.md#stages, docs/import-pipeline.md#storage-recovery, docs/import-pipeline.md#cloud-processing-consent, docs/contracts/document-extraction-v1.yaml (heartbeat, download-url, context, fail, release, FailureReason, and the Leases, Retries and Idempotency parts of its description), docs/decisions/0021-internal-job-api-over-postgresql-queue.md, docs/data-model.md#security-definer-functions, docs/testing.md#failure-injection.
+
+Decisions: open decisions #15 (no requeue endpoint: an owner uploads again) and #16 (a 120-second lease, 5 consecutive technical failures, backoff from 30 seconds to 1 hour). Use the defaults.
 
 Focus:
-- Install CPU-only torch through a uv index, and check that the lockfile resolves for macOS (local) and Linux (the image and CI).
-- OCR runs only on pages without a text layer. Each fragment records its page, bbox, ocr flag and confidence.
-- Download the Docling models when the image is built. At runtime the image works offline.
-- The ocr marker skips locally when Tesseract is missing. PORTLED_REQUIRE_OCR_TESTS=1 turns that skip into a failure. Add the Tesseract install and the Docling model cache to the CI checks job.
-- Report the image size before and after this step.
-- Write tests/smoke/test_pdf_ocr_in_image.py, and run it against the built image.
+- A request is accepted only if its token's lease is the job's current one, not ended and not expired by the API's Clock. Lock the job row in the owner's context before any write. Everything else gets 409 lease_lost with lease_status. Tests move a FixedClock, never sleep.
+- job_lease_for_token is the only lookup by token, hardened like claim_extraction_job. The claim now takes over an expired lease, and counts one technical failure only when that lease saved nothing. Replace the function in a new revision; never edit revision 0018.
+- The failure classes and the backoff are pure functions in imports/core/retries.py, with a unit test for every FailureReason.
+- complete, fail and release end the lease once and store their digest and response. A repeated request gets the stored response with Idempotent-Replayed: true.
+- The offline guarantee is a test: with no extractor and the clock 180 days on, every job is still queued with technical_failures = 0, and a claim then succeeds with a working URL. Add it to test_a16_extractor_offline.py.
+- For original_not_found and original_checksum_mismatch, check the object yourself before you fail the job with original_unavailable. A report the object contradicts counts as a technical failure.
+- context returns only the owner's catalog, read under RLS. Prove that Boris's job's context holds nothing of Alice's.
+- Extend the controlled extractor and the contract tests to every endpoint of this step.
+
+Plan first: before writing code, show me your plan (files, the revision, the lease check, the retry table, tests) and wait for my OK.
 ```
 
-#### 3.5 Extraction agent and chunk persistence
+#### 3.5 Extraction results, chunks and checkpoint persistence
 
 ```text
-Implement step 3.5 (Extraction agent and chunk persistence) from docs/development-plan.md.
+Implement step 3.5 (Extraction results, chunks and checkpoint persistence) from docs/development-plan.md.
 
-Read: docs/import-pipeline.md#chunking-and-carry-context, docs/import-pipeline.md#extraction with all its subsections, docs/import-pipeline.md#privacy-and-diagnostics, docs/security.md#llm-data-handling-and-prompt-injection, docs/decisions/0012-controlled-model-in-ci.md, docs/testing.md#failure-injection, spec §6.
+Read: docs/import-pipeline.md#extraction-results-and-checkpoints, docs/contracts/document-extraction-v1.yaml (PUT chunks, complete, ChunkResult and its schemas, and the Checkpoints, Evidence references and Payload limits parts of its description), docs/data-model.md#imports, docs/decisions/0023-controlled-extractor-in-ci.md, docs/testing.md#controlled-extractor, docs/testing.md#failure-injection, spec §6.
 
-Decision: open decision #9 (the default model is anthropic:claude-opus-5-5 at effort high). Use the default.
+Decision: open decision #19 (hand-written recordings until the extractor produces them). Use the default.
 
 Focus:
-- Load the claude-api skill before you write the model configuration. Check every Claude-specific setting in import-pipeline.md#model-configuration against it and against the installed PydanticAI version, and report any difference.
-- Tests never call a real model. Use TestModel or the controlled model, with ALLOW_MODEL_REQUESTS = False for the whole session.
-- Tools are read-only and work on data already loaded under the owner's context. Document text is data, never instructions.
-- Keep the tool definitions and instructions byte-identical across chunks, so that prompt caching works.
-- Save each chunk as soon as it finishes. Draft items and evidence are created only in the final merge transaction.
-- If the owner hasn't enabled allow_cloud_processing, an external model is never called, and the job fails with cloud_processing_disabled.
-- Write the worker part of test_a10_corrections_recovery.py, using the failure-injection hook from testing.md.
+- The result models in imports/core/results.py follow the contract's schemas field for field, with extra="forbid". The contract tests prove the two agree in both directions.
+- The digest is the SHA-256 of the canonical JSON of the request body. checkpoint_key is the SHA-256 of the attempt's versions. A claim with other versions supersedes the open attempt.
+- Chunks are saved in order. The same digest replays, another one gets 409 chunk_conflict, a gap gets 409 chunk_out_of_order. Every cited fragment ref must be known in the attempt.
+- Draft items and evidence are written only in complete, in one transaction, under UNIQUE (owner_id, attempt_id, seq) and UNIQUE (owner_id, draft_item_id, fragment_id). A suggested account that isn't the owner's is dropped.
+- Write the extraction part of A10 with the controlled extractor: stop after chunk 1, move the clock past the lease, take over, and check the checkpoint, the stale holder's 409, and evidence identical to an uninterrupted run. Drop the response of a chunk and of complete, repeat them, and check that no row was added.
+- Write the CSV fixture's recordings by hand from the synthetic CSV, and say so in your report.
+- Until step 3.6, a completed attempt stops at checking.
 
-Plan first: before writing code, show me your plan (files, tables, functions, tests) and wait for my OK.
+Plan first: before writing code, show me your plan (files, tables, the merge, the digest, tests) and wait for my OK.
 ```
 
-#### 3.6 Validation checks
+#### 3.6 Financial validation and reconciliation
 
 ```text
-Implement step 3.6 (Validation checks) from docs/development-plan.md.
+Implement step 3.6 (Financial validation and reconciliation) from docs/development-plan.md.
 
-Read: docs/import-pipeline.md#validation-checks, docs/import-pipeline.md#model-output-contract, spec §6.
+Read: docs/import-pipeline.md#validation-checks, docs/extractor-requirements.md#preliminary-validation, docs/contracts/document-extraction-v1.yaml (DraftItem, Fragment, Cell, CarryContext, ExtractorIssue), spec §6.
 
 Focus:
-- The checks are pure functions in imports/core. The model's own confidence never overrides a failed check.
-- Every issue code in import-pipeline.md#validation-checks has a unit test that triggers it and one that doesn't.
-- Parse amounts using the document's own conventions: decimal separator, sign column, debit and credit columns. Never guess silently. Anything ambiguous becomes an issue for review.
-- Reconcile opening + movements = closing per account and currency, or report insufficient_data.
-- Bound the model retry on a disputed fragment, and record it on the attempt.
-- An end-to-end job with the controlled model reaches review, with the issues attached to its items.
+- The checks are pure functions in imports/core over the stored items, excerpts and fragments. They never rely on the extractor's own verdicts, and they never call a model.
+- Every API issue code in import-pipeline.md#validation-checks has a unit test that raises it and one that doesn't. The extractor's codes are stored as they came, marked source: extractor.
+- Parse amounts and dates with the document's own conventions. Never guess silently: an ambiguity becomes an issue for review.
+- Reconcile opening + movements = closing per section, account and currency, from the balance_snapshot items with a balance_role, or report reconciliation_insufficient_data.
+- The bounded model retry and OCR confirmation are the extractor's, not this step's.
+- A completion now ends in review, with the issues on their items. Finish test_a16_extractor_offline.py.
 ```
 
 #### 3.7 Ledger matching
@@ -669,10 +730,10 @@ Implement step 3.7 (Ledger matching) from docs/development-plan.md.
 Read: docs/import-pipeline.md#ledger-matching, docs/accounting.md#transfers-and-transit, the A08 row in docs/testing.md#acceptance-matrix, and spec §6 and A08 in §8.
 
 Focus:
-- Apply the matching rules in the order import-pipeline.md gives them. Scoring is pure (imports/core/matching.py). The queries run under the owner's RLS context.
+- Apply the matching rules in the order import-pipeline.md gives them. Scoring is pure (imports/core/matching.py). The queries run under the owner's RLS context, inside the complete transaction.
 - The same amount and date only makes a candidate. It is never linked automatically, and two genuine same-day entries stay separate.
-- The two legs of a transfer in one document become one item.
-- Start test_a08_duplicates.py with the candidate assertions before commit. Add the matching case to test_a12: Boris never sees Alice's records as candidates.
+- The two legs of a transfer in one document become one item with two pieces of evidence.
+- Write the A08 recordings for the controlled extractor, and start test_a08_duplicates.py with the candidate assertions before commit. Add the matching case to test_a12: Boris never sees Alice's records as candidates.
 ```
 
 #### 3.8 Review API
@@ -684,25 +745,26 @@ Read: docs/import-pipeline.md#review, docs/api.md#documents-and-review, docs/api
 
 Focus:
 - Every PATCH takes expected_revision. A stale one gets 409 stale_revision. Each accepted change bumps the import revision by exactly one.
-- An account mapping applies to every item with the same account_ref, in the same transaction.
+- An account mapping applies to every item with the same account_ref, in the same transaction, and the response lists them.
 - After each change, re-run only the checks and the matching that the change affects.
-- A review action on an import that isn't in review gets 409 import_not_in_review.
-- Linking two items to the same target gets 409 candidate_already_linked.
+- A review action on an import that isn't in review gets 409 import_not_in_review. Linking two items to the same target gets 409 candidate_already_linked.
+- Boris gets 404 on Alice's import and items.
 ```
 
-#### 3.9 Atomic commit
+#### 3.9 Atomic import commit
 
 ```text
-Implement step 3.9 (Atomic commit) from docs/development-plan.md.
+Implement step 3.9 (Atomic import commit) from docs/development-plan.md.
 
-Read: docs/import-pipeline.md#commit, docs/architecture.md#the-shared-posting-path, docs/accounting.md#concurrency-and-locking, docs/accounting.md#idempotency, docs/testing.md#failure-injection, and "Definition of done" in spec §8.
+Read: docs/import-pipeline.md#commit, docs/architecture.md#the-shared-posting-path, docs/accounting.md#concurrency-and-locking, docs/accounting.md#idempotency, docs/data-model.md#ledger, docs/testing.md#failure-injection, and "Definition of done" in spec §8.
 
 Focus:
 - The whole batch is one transaction. Lock the union of everything the commit touches up front, in the global lock order.
 - Operations go through posting_handler, through the same functions manual entry uses. There is no second posting path.
+- Add source_kind and import_job_id where data-model.md says they arrive with this step, in one revision with a working downgrade.
 - A second commit gets 409 import_already_committed, even with a new Idempotency-Key.
 - A failure injected at the N-th posting leaves no movements, evidence links or idempotency rows, and the import stays in review. The next commit succeeds.
-- GET /operations/{id} returns each piece of evidence with its file locator and excerpt.
+- GET /operations/{id} returns each piece of evidence with its file locator and excerpt, so the supporting fragment opens from the operation.
 - Finish test_a08_duplicates.py, write the commit part of test_a09, and finish the import parts of test_a12.
 
 Plan first: before writing code, show me your plan (files, tables, functions, tests) and wait for my OK.
@@ -713,88 +775,85 @@ Plan first: before writing code, show me your plan (files, tables, functions, te
 ```text
 Implement step 3.10 (Re-extraction with preserved decisions) from docs/development-plan.md.
 
-Read: docs/import-pipeline.md#re-extraction, docs/import-pipeline.md#review, docs/import-pipeline.md#stages, docs/api.md#spec-additions.
+Read: docs/import-pipeline.md#re-extraction, docs/import-pipeline.md#review, docs/import-pipeline.md#stages, docs/import-pipeline.md#cloud-processing-consent, docs/api.md#spec-additions.
 
 Decision: open decision #1 (add POST /imports/{id}/reextract). Use the default.
 
 Focus:
-- Compute the fingerprints exactly as import-pipeline.md#re-extraction defines them. The diff is a pure function in imports/core/rediff.py.
+- Re-extraction starts only from review, takes expected_revision, resets technical_failures and next_claim_at, and goes back to queued. The next claim starts a new attempt, under the owner's consent at that time. A committed import cannot be re-extracted.
+- Compute the fingerprints exactly as import-pipeline.md#re-extraction defines them. The diff is a pure function in imports/core/rediff.py, with a unit test for each row of its table.
 - An unchanged item keeps its decision and its edits. A changed item goes back to review with changed_since_revision.
-- Re-extraction starts only from review, takes expected_revision, and goes back through queued. A committed import cannot be re-extracted.
+- Drive the second attempt with the controlled extractor and a changed recording.
 ```
 
-#### 3.11 Multi-format acceptance
+#### 3.11 End-to-end multi-format acceptance
 
 ```text
-Implement step 3.11 (Multi-format acceptance) from docs/development-plan.md.
+Implement step 3.11 (End-to-end multi-format acceptance) from docs/development-plan.md.
 
-Read: docs/testing.md#fixtures, the A05 and A07 rows of docs/testing.md#acceptance-matrix, docs/import-pipeline.md#controlled-model-in-ci, docs/development-plan.md#stage-3-demo, and A05 and A07 in spec §8.
+Read: docs/testing.md#fixtures, docs/testing.md#controlled-extractor, the A05 and A07 rows of docs/testing.md#acceptance-matrix, docs/development-plan.md#stage-3-demo, docs/extractor-requirements.md#testing, and A05 and A07 in spec §8.
 
 Focus:
-- The fixtures are synthetic and generated by tests/fixtures/statements/generate.py. No real statement, account number or name.
-- Each fixture gets recorded controlled-model responses. One unit test checks all of them against DocumentDraft.
-- No bank-specific code paths: nothing in the pipeline branches on a bank name or a file name.
-- Write test_a07_unfamiliar_layouts.py and the import variant of test_a05_backfill_adoption.py.
-- Then run the Stage 3 demo against Compose with PORTLED_EXTRACTION__MODEL=controlled, and show me the output. A real-model run costs money, so ask me before doing one.
+- The statements and their recorded results come from portled-doc-extractor's synthetic fixtures and its output on them. Ask me for the path to its checkout and the commit to copy from. If it can't produce them yet, write the recordings by hand from the synthetic statements and say so in your report. Never a real statement, account number or institution name.
+- A contract test validates every recording.
+- No bank-specific code paths: nothing in the API branches on a bank name or a file name.
+- Write test_a07_unfamiliar_layouts.py, the import variant of test_a05_backfill_adoption.py and tests/acceptance/test_stage3_documents.py.
+- Then run the Stage 3 demo against Compose. If the extractor's image exists, run it in drain mode with its controlled model. A real-model run costs money, so ask me before doing one. Otherwise run the demo's twin and say so. Show me the output.
 ```
 
 ### Stage 4 — Build and acceptance
 
-#### 4.1 Image hardening
+#### 4.1 API image hardening
 
 ```text
-Implement step 4.1 (Image hardening) from docs/development-plan.md.
+Implement step 4.1 (API image hardening) from docs/development-plan.md.
 
-Read: docs/operations.md#docker-image, docs/decisions/0010-docling-tesseract-cpu-torch.md, and the spec's §7 section "Image, Compose and GitHub Actions".
+Read: docs/operations.md#docker-image, docs/operations.md#compose, docs/decisions/0019-document-extraction-service.md, and the spec's §7 section "Image, Compose and GitHub Actions".
 
 Focus:
 - Measure the image before you change anything, and report how each change affects its size.
-- One image runs api, migrate and worker. Only the command differs.
-- The runtime works offline: HF_HUB_OFFLINE=1, with the models baked in at build time. Set OMP_NUM_THREADS.
-- The runtime user is non-root (uid 10001). The api container has a healthcheck on /health/ready.
+- One image runs api, migrate and the CLI. Only the command differs. It holds no OCR, torch or model SDK: those belong to the extractor's image.
+- The runtime user is non-root (uid 10001). The api container has a healthcheck on /health/ready and a read-only root filesystem, with a tmpfs for upload spooling. Prove an upload still works.
 - Record the final size in docs/operations.md#docker-image.
 ```
 
-#### 4.2 Compose smoke test and restart persistence
+#### 4.2 Integration smoke tests and restart persistence
 
 ```text
-Implement step 4.2 (Compose smoke test and restart persistence) from docs/development-plan.md.
+Implement step 4.2 (Integration smoke tests and restart persistence) from docs/development-plan.md.
 
-Read: docs/testing.md#running-the-tests, the A15 row of docs/testing.md#acceptance-matrix, docs/operations.md#ci-workflow, the spec's §7 section "Image, Compose and GitHub Actions", and A15 in §8.
+Read: docs/testing.md#end-to-end-tests-with-the-extractor, docs/testing.md#end-to-end-tests-with-keycloak, the A15 and A16 rows of docs/testing.md#acceptance-matrix, docs/operations.md#ci-workflow, docs/operations.md#the-extraction-service, the spec's §7 section "Image, Compose and GitHub Actions", and A15 and A16 in §8.
 
 Focus:
-- deploy/docker/compose.ci.yaml switches on the controlled model and mounts the fixtures and the recorded responses. It needs no secrets other than the ones CI generates.
-- The smoke test drives the stack only through HTTP and docker compose, as an operator would.
-- The restart check runs docker compose down without -v, then up, then fetches the same account and the same original file.
-- The CI image job runs the smoke test and writes the commit SHA and the tested image ID to the job summary.
-- Run the whole smoke flow locally first. Stop my running stack with docker compose stop beforehand and start it again afterwards. Never run down -v on it.
+- Ask me for the published portled-doc-extractor image and the contract version it was built with. Resolve its digest yourself, pin it in deploy/docker/compose.extractor.yaml, and record it in docs/operations.md#pinned-tool-versions. If no image is published yet, do the API-only smoke tests and report the step as not done.
+- The smoke tests drive the stack only through HTTP and docker compose, as an operator would, in the order the step lists: uploads while the extractor is stopped, drain mode to review and exit status 0, an API restart during an extraction, the extractor restarted on its own, then docker compose down without -v and up, after which the same account, original and import are there.
+- The CI image job runs them and writes the commit SHA, the tested image ID and the extractor's digest with its contract version to the job summary.
+- Run the whole smoke flow locally first, on a throwaway project. Stop my running stack with docker compose stop beforehand and start it again afterwards. Never run down -v on it.
 ```
 
-#### 4.3 Full acceptance matrix and real-model evaluation
+#### 4.3 Full acceptance matrix and evaluation evidence
 
 ```text
-Implement step 4.3 (Full acceptance matrix and real-model evaluation) from docs/development-plan.md.
+Implement step 4.3 (Full acceptance matrix and evaluation evidence) from docs/development-plan.md.
 
-Read: docs/development-plan.md#acceptance-matrix, docs/testing.md#acceptance-matrix, docs/testing.md#extraction-quality-evaluation, docs/operations.md#real-model-evaluation-workflow, docs/operations.md#model-selection.
+Read: docs/development-plan.md#acceptance-matrix, docs/testing.md#acceptance-matrix, docs/testing.md#extraction-quality-evaluation, docs/extractor-requirements.md#evaluation, docs/operations.md#model-selection.
 
 Focus:
-- Start with a table: each assertion in the A01–A15 rows of testing.md, and the test that proves it. Fill every gap.
-- extraction-eval.yml runs only on workflow_dispatch, with contents: read, and reads ANTHROPIC_API_KEY from the repository secrets.
-- scripts/evaluate_extraction.py writes its report in the template from testing.md, including the cost computed from the usage records. Load the claude-api skill for the usage fields and current pricing.
-- Tell me which documents and labels you need from me and where they go. Private documents stay out of git.
-- Don't run the real-model evaluation yourself. Tell me how to trigger it and roughly what it will cost. I'll run it and give you the report to commit under docs/reports/.
+- Start with a table: each assertion in the A01–A16 rows of testing.md, and the test that proves it. Fill every gap.
+- The real-model evaluation runs in portled-doc-extractor, not here. Ask me for its report. Commit it under docs/reports/ with the extractor's commit and image digest, and check it has every metric testing.md lists. Don't run a model yourself.
+- Say in the report which checks used controlled responses (all of this repository's) and which called a real model.
 ```
 
-#### 4.4 README quickstart and handoff
+#### 4.4 README, quickstart and handoff
 
 ```text
-Implement step 4.4 (README quickstart and handoff) from docs/development-plan.md.
+Implement step 4.4 (README, quickstart and handoff) from docs/development-plan.md.
 
-Read: docs/development-plan.md#handoff-checklist, docs/operations.md#first-run, and spec §1 and "Definition of done" in §8.
+Read: docs/development-plan.md#handoff-checklist, docs/operations.md#first-run, docs/operations.md#the-extraction-service, docs/operations.md#the-extractors-client, and spec §1 and "Definition of done" in §8.
 
 Focus:
-- Write the README for a developer who has never seen the project: commands they can copy, the output to expect, and nothing that depends on this machine.
-- Do the dry run yourself. Clone into a temporary directory, follow only the README, and note every place where you had to improvise. Fix the README until there are none. Stop my stack with docker compose stop first and start it again afterwards. Never run down -v on it.
-- docs/handoff.md fills every checklist item with real evidence: the commands actually run, CI run URLs, the commit SHA, and the image ID and size. Leave a TODO wherever only I can supply something, and list those TODOs.
+- Write the README for a developer who has never seen either project: commands they can copy, the output to expect, and nothing that depends on this machine. Link to the extractor's README for its own setup, and don't repeat it.
+- Do the dry run yourself. Clone both repositories into a temporary directory, follow only the READMEs, and note every place where you had to improvise. Fix this README until there are none, and list what the extractor's README needs. Stop my stack with docker compose stop first and start it again afterwards. Never run down -v on it.
+- docs/handoff.md fills every checklist item with real evidence: the commands actually run, CI run URLs, the commit SHA, the image ID and size, and the extractor's digest and contract version. Leave a TODO wherever only I can supply something, and list those TODOs.
 - Update the status table in docs/README.md and the plan status in docs/development-plan.md.
 ```
