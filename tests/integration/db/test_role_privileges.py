@@ -88,6 +88,8 @@ async def test_the_api_has_exactly_the_documented_privileges(
         "portled.balance_snapshots": "INSERT, SELECT",
         "portled.quotes": "INSERT, SELECT",
         "portled.idempotency_keys": "INSERT, SELECT, UPDATE",
+        "portled.stored_files": "INSERT, SELECT, UPDATE",
+        "portled.import_jobs": "INSERT, SELECT, UPDATE",
         "public.alembic_version": "SELECT",
         "portled.current_owner_id()": "EXECUTE",
         "portled.auth_find_identity(text, text)": "EXECUTE",

@@ -12,12 +12,16 @@ from src.common.errors import (
     LOT_ALLOCATION_CONFLICT,
     LOT_NOT_AVAILABLE,
     OPENING_EXISTS,
+    ORIGINAL_UNAVAILABLE,
     STALE_REVISION,
 )
 
 ACCESS_TOKEN: dict[str, object] = {"security": [{"oidc": []}, {"bearerToken": []}]}
 
 _ERROR_DESCRIPTIONS = {
+    HTTPStatus.BAD_REQUEST: (
+        "bad_request: the multipart body is malformed, ends early or has no boundary."
+    ),
     HTTPStatus.UNAUTHORIZED: (
         "The access token is missing or invalid: not_authenticated or invalid_token."
     ),
@@ -29,6 +33,9 @@ _ERROR_DESCRIPTIONS = {
     HTTPStatus.NOT_FOUND: (
         "not_found: the record, or one the request refers to, is missing or"
         " belongs to another owner."
+    ),
+    HTTPStatus.CONTENT_TOO_LARGE: (
+        "file_too_large: the file is larger than this API accepts."
     ),
     HTTPStatus.UNPROCESSABLE_CONTENT: (
         "validation_error: fields lists each invalid field and its reason."
@@ -68,7 +75,15 @@ _CONFLICT_DESCRIPTIONS = {
         "stale_revision: expected_revision isn't the operation's current revision."
         " current_revision names it."
     ),
+    ORIGINAL_UNAVAILABLE: (
+        "original_unavailable: the stored original is missing or damaged. Upload"
+        " the same file again, or ask the operator to restore it."
+    ),
 }
+_OBJECT_STORE_UNAVAILABLE = (
+    "object_store_unavailable: the object store can't be reached now. Nothing else"
+    " depends on it."
+)
 _ERROR_ENVELOPE_REF = {"$ref": f"#/components/schemas/{ErrorEnvelope.__name__}"}
 
 
@@ -79,6 +94,17 @@ def error_responses(*statuses: HTTPStatus) -> dict[int | str, dict[str, object]]
             "description": _ERROR_DESCRIPTIONS[status],
         }
         for status in statuses
+    }
+
+
+def object_store_responses() -> dict[int | str, dict[str, object]]:
+    """The 503 of a route that reaches the object store, which has two reasons."""
+    status = HTTPStatus.SERVICE_UNAVAILABLE
+    return {
+        status.value: {
+            "model": ErrorEnvelope,
+            "description": f"{_ERROR_DESCRIPTIONS[status]} {_OBJECT_STORE_UNAVAILABLE}",
+        }
     }
 
 

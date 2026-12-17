@@ -1,4 +1,5 @@
-"""The purity rule, and the only modules that set owner context or call auth_*."""
+"""The purity rule, and the only modules that set owner context, call auth_* or
+import the S3 library."""
 
 import ast
 import re
@@ -21,6 +22,8 @@ ADAPTER_LIBRARIES = [
     "asyncpg",
     "psycopg",
     "alembic",
+    "boto3",
+    "botocore",
     "pydantic_ai",
     "anthropic",
     "docling",
@@ -482,3 +485,63 @@ def test_other_names_that_start_with_auth_pass(package: Path) -> None:
         'ROLE = "portled_auth_lookup"\nPOLICY = "auth_lookup"\n',
     )
     assert check_auth_functions(package) == []
+
+
+OBJECT_STORE = "src/imports/object_store.py"
+S3_LIBRARIES = frozenset({"boto3", "botocore"})
+
+
+def s3_library_problems(package_root: Path, path: Path) -> list[str]:
+    where = path.relative_to(package_root.parent).as_posix()
+    if where == OBJECT_STORE:
+        return []
+    name = module_name(package_root, path)
+    package = name if path.name == "__init__.py" else name.rpartition(".")[0]
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    return [
+        f"{where}:{line}: imports {imported}"
+        for line, imported in imported_names(tree, package)
+        if imported.partition(".")[0] in S3_LIBRARIES
+    ]
+
+
+def check_s3_libraries(package_root: Path) -> list[str]:
+    return [
+        problem
+        for path in sorted(package_root.rglob("*.py"))
+        for problem in s3_library_problems(package_root, path)
+    ]
+
+
+def test_only_the_object_store_imports_the_s3_library() -> None:
+    assert check_s3_libraries(PACKAGE_ROOT) == []
+
+
+@pytest.mark.parametrize(
+    "source, imported",
+    [
+        ("import boto3\n", "boto3"),
+        (
+            "from botocore.exceptions import ClientError\n",
+            "botocore.exceptions.ClientError",
+        ),
+        (
+            "def client():\n    from boto3 import session\n",
+            "boto3.session",
+        ),
+    ],
+    ids=["boto3", "botocore", "inside-function"],
+)
+def test_a_module_that_imports_the_s3_library_fails(
+    package: Path, source: str, imported: str
+) -> None:
+    write(package, "imports/service.py", source)
+    line = 2 if source.startswith("def") else 1
+    assert check_s3_libraries(package) == [
+        f"src/imports/service.py:{line}: imports {imported}"
+    ]
+
+
+def test_the_object_store_may_import_the_s3_library(package: Path) -> None:
+    write(package, "imports/object_store.py", "import boto3\nimport botocore\n")
+    assert check_s3_libraries(package) == []

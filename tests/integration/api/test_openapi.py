@@ -12,6 +12,8 @@ if TYPE_CHECKING:
 
 ACCESS_TOKEN: list[dict[str, list[str]]] = [{"oidc": []}, {"bearerToken": []}]
 CORRECTIONS = "POST /api/v1/operations/{operation_id}/corrections"
+UPLOAD = "POST /api/v1/imports"
+DOWNLOAD = "GET /api/v1/imports/{import_id}/file"
 
 
 AUTHENTICATED = ["401", "403", "422", "503"]
@@ -43,6 +45,10 @@ ERROR_STATUSES = {
     "GET /api/v1/portfolio/summary": AUTHENTICATED,
     "GET /api/v1/quotes": AUTHENTICATED,
     "POST /api/v1/quotes": ABOUT_A_RECORD,
+    "POST /api/v1/imports": ["400", "401", "403", "404", "409", "413", "422", "503"],
+    "GET /api/v1/imports": AUTHENTICATED,
+    "GET /api/v1/imports/{import_id}": ABOUT_A_RECORD,
+    "GET /api/v1/imports/{import_id}/file": ["401", "403", "404", "409", "422", "503"],
 }
 OPERATION_TYPES = {
     "cash_in",
@@ -163,6 +169,8 @@ def test_each_conflict_lists_only_the_reasons_its_route_gives(
             "POST /api/v1/assets",
             "POST /api/v1/operations",
             CORRECTIONS,
+            UPLOAD,
+            DOWNLOAD,
         )
     }
 
@@ -175,6 +183,37 @@ def test_each_conflict_lists_only_the_reasons_its_route_gives(
     assert "stale_revision" not in conflicts["POST /api/v1/operations"]
     assert "stale_revision" in conflicts[CORRECTIONS]
     assert "lot_allocation_conflict" in conflicts[CORRECTIONS]
+    assert "idempotency_key_reused" in conflicts[UPLOAD]
+    assert "original_unavailable" not in conflicts[UPLOAD]
+    assert "original_unavailable" in conflicts[DOWNLOAD]
+
+
+@pytest.mark.parametrize("operation", [UPLOAD, DOWNLOAD])
+def test_the_routes_that_reach_the_store_say_it_can_be_unavailable(
+    client: TestClient, operation: str
+) -> None:
+    unavailable = api_operations(client)[operation]["responses"]["503"]
+
+    assert "object_store_unavailable" in unavailable["description"]
+    assert "identity_provider_unavailable" in unavailable["description"]
+
+
+def test_an_upload_is_published_as_a_multipart_form(client: TestClient) -> None:
+    body = api_operations(client)[UPLOAD]["requestBody"]
+    form = body["content"]["multipart/form-data"]["schema"]
+
+    assert body["required"] is True
+    assert form["required"] == ["file"]
+    assert form["properties"]["file"] == {"type": "string", "format": "binary"}
+    assert set(form["properties"]) == {"file", "account_id", "language"}
+
+
+def test_a_download_is_published_as_bytes(client: TestClient) -> None:
+    ok = api_operations(client)[DOWNLOAD]["responses"]["200"]
+
+    assert ok["content"] == {
+        "application/octet-stream": {"schema": {"type": "string", "format": "binary"}}
+    }
 
 
 @pytest.mark.parametrize("operation", ["POST /api/v1/operations", CORRECTIONS])

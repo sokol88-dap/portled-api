@@ -22,7 +22,9 @@ from src.common.errors import (
     INTERNAL_SERVER_ERROR,
     LOT_ALLOCATION_CONFLICT,
     LOT_NOT_AVAILABLE,
+    OBJECT_STORE_UNAVAILABLE,
     OPENING_EXISTS,
+    ORIGINAL_UNAVAILABLE,
     OWNER_OVERRIDE_FORBIDDEN,
     STALE_REVISION,
     VALIDATION_ERROR,
@@ -30,6 +32,8 @@ from src.common.errors import (
     IdempotencyKeyReused,
     InvalidFields,
     NotFound,
+    ObjectStoreUnavailable,
+    OriginalUnavailable,
 )
 from src.ledger.core.balances import OpeningExists
 from src.ledger.core.corrections import StaleRevision
@@ -215,6 +219,31 @@ async def opening_exists(_request: Request, _error: OpeningExists) -> JSONRespon
             " one with adopt_as_opening, or correct it with supersedes_id.",
         ),
         status_code=HTTPStatus.CONFLICT,
+    )
+
+
+async def original_unavailable(
+    _request: Request, _error: OriginalUnavailable
+) -> JSONResponse:
+    return JSONResponse(
+        envelope(
+            ORIGINAL_UNAVAILABLE,
+            "The stored original is missing or damaged. Upload the same file again,"
+            " or ask the operator to restore it.",
+        ),
+        status_code=HTTPStatus.CONFLICT,
+    )
+
+
+async def object_store_unavailable(
+    _request: Request, _error: ObjectStoreUnavailable
+) -> JSONResponse:
+    """Only uploads and downloads reach the store, so only they get this."""
+    return JSONResponse(
+        envelope(
+            OBJECT_STORE_UNAVAILABLE, "The object store can't be reached. Retry later."
+        ),
+        status_code=HTTPStatus.SERVICE_UNAVAILABLE,
     )
 
 

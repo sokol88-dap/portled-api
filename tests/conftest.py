@@ -1,5 +1,7 @@
-"""Shared fixtures: real PostgreSQL under the runtime roles, and a stand-in provider."""
+"""Shared fixtures: real PostgreSQL under the runtime roles, a real object store, and
+a stand-in provider."""
 
+import hashlib
 import json
 import os
 import secrets
@@ -17,7 +19,7 @@ from collections.abc import (
     Iterator,
     Mapping,
 )
-from contextlib import ExitStack, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from decimal import Decimal
@@ -25,13 +27,16 @@ from functools import cache
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import NamedTuple, Protocol
+from tempfile import TemporaryFile
+from typing import TYPE_CHECKING, BinaryIO, NamedTuple, Protocol, cast
 from uuid import UUID, uuid4
 
 import jwt
 import pytest
 import uvicorn
+from botocore.exceptions import ClientError
 from cryptography.hazmat.primitives.asymmetric import rsa
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from jwt.algorithms import RSAAlgorithm
 from pydantic import BaseModel, ConfigDict, SecretStr
@@ -42,26 +47,43 @@ from sqlalchemy import (
     create_engine,
     insert,
     make_url,
+    select,
     text,
 )
 from sqlalchemy.ext.asyncio import AsyncEngine
 from testcontainers.community.postgres import PostgresContainer
+from testcontainers.core.container import DockerContainer
+from testcontainers.core.wait_strategies import HttpWaitStrategy
 
 from src.api.app import create_app
 from src.auth.identity import AuthenticatedIdentity
 from src.auth.service import user_for
 from src.catalog.tables import accounts, assets
 from src.common.clock import FixedClock
+from src.common.errors import ObjectStoreUnavailable
 from src.common.ids import OwnerId, new_id
 from src.config import (
     ApiSettings,
     DatabaseDriver,
     DatabaseSettings,
+    ObjectStoreSettings,
     OidcSettings,
     ProcessSettings,
 )
 from src.db.engine import create_database_engine
 from src.db.uow import UnitOfWork
+from src.imports import service as imports
+from src.imports.object_store import (
+    ListedObject,
+    OpenedObject,
+    OriginalStore,
+    S3OriginalStore,
+    originals_prefix,
+    s3_client,
+)
+from src.imports.schemas import UploadForm
+from src.imports.tables import import_jobs, stored_files
+from src.imports.uploads import SpooledFile
 from src.ledger.tables import (
     balance_snapshots,
     idempotency_keys,
@@ -75,6 +97,9 @@ from src.ledger.tables import (
     operations,
 )
 from src.portfolio.tables import quotes
+
+if TYPE_CHECKING:
+    from mypy_boto3_s3.literals import BucketLocationConstraintType
 
 REPO_ROOT = Path(__file__).parents[1]
 BOOTSTRAP = REPO_ROOT / "deploy" / "postgres" / "bootstrap-roles.sql"
@@ -103,6 +128,10 @@ READ_THE_WORKER_ROLE = text(
 )
 ALEMBIC_INI = REPO_ROOT / "alembic.ini"
 SERVER_IMAGE = "postgres:18.7-trixie@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328"
+OBJECT_STORE_IMAGE = "dxflrs/garage:v2.6.0@sha256:4b5a318fc9fe2fbec5d3af590eeafe05d83492e6411266fa0b9e215c20264013"
+# The store's configuration in Compose, so the tests run the store as it runs there.
+OBJECT_STORE_CONFIG = REPO_ROOT / "deploy" / "objectstore" / "garage.toml"
+OBJECT_STORE_REGION = "garage"
 
 START = datetime(2026, 12, 1, 9, 0, tzinfo=UTC)
 AUDIENCE = "portled-api"
@@ -171,10 +200,24 @@ class SuperuserSettings(BaseModel):
     password: SecretStr
 
 
+class ObjectStoreServerSettings(BaseModel):
+    """A store the tests may create buckets in. The endpoint, key and secret have no
+    default, so a partial setup stops the run."""
+
+    model_config = ConfigDict(hide_input_in_errors=True)
+
+    endpoint_url: str
+    access_key_id: str
+    secret_access_key: SecretStr
+    region: str = OBJECT_STORE_REGION
+
+
 class PytestSettings(ProcessSettings):
-    """Its own prefix, so the app's settings never point tests at the app's database."""
+    """Its own prefix, so the app's settings never point tests at the app's database
+    or bucket."""
 
     test_database: SuperuserSettings | None = None
+    test_object_store: ObjectStoreServerSettings | None = None
 
 
 @dataclass(frozen=True)
@@ -443,6 +486,198 @@ async def single_connection_engine(
     )
     yield engine
     await engine.dispose()
+
+
+@pytest.fixture(scope="session")
+async def migrator_uow(worker_database: WorkerDatabase) -> AsyncIterator[UnitOfWork]:
+    """As the storage commands run: ``portled_migrator``, under each owner's context."""
+    engine = create_database_engine(worker_database.settings_for("portled_migrator"))
+    yield UnitOfWork(engine)
+    await engine.dispose()
+
+
+@contextmanager
+def object_store_running() -> Generator[ObjectStoreServerSettings]:
+    """The store ``PORTLED_TEST_OBJECT_STORE__*`` names, or the pinned Garage in a
+    container, whose key may create buckets."""
+    if server := PytestSettings().test_object_store:
+        yield server
+        return
+    key_id = f"GK{secrets.token_hex(12)}"
+    secret = secrets.token_hex(32)
+    container = (
+        DockerContainer(OBJECT_STORE_IMAGE)
+        .with_command(["/garage", "server", "--single-node", "--default-access-key"])
+        .with_envs(
+            GARAGE_RPC_SECRET=secrets.token_hex(32),
+            GARAGE_DEFAULT_ACCESS_KEY=key_id,
+            GARAGE_DEFAULT_SECRET_KEY=secret,
+        )
+        .with_copy_into_container(OBJECT_STORE_CONFIG, "/etc/garage.toml")
+        .with_exposed_ports(3900, 3903)
+        .waiting_for(HttpWaitStrategy(3903, "/health"))
+    )
+    with container:
+        host = container.get_container_host_ip()
+        yield ObjectStoreServerSettings(
+            endpoint_url=f"http://{host}:{container.get_exposed_port(3900)}",
+            access_key_id=key_id,
+            secret_access_key=SecretStr(secret),
+        )
+
+
+def empty_bucket(settings: ObjectStoreSettings) -> None:
+    client = s3_client(settings)
+    for page in client.get_paginator("list_objects_v2").paginate(
+        Bucket=settings.bucket
+    ):
+        for listed in page.get("Contents", []):
+            if (key := listed.get("Key")) is not None:
+                client.delete_object(Bucket=settings.bucket, Key=key)
+
+
+def create_bucket(settings: ObjectStoreSettings) -> None:
+    """In the store's region. S3's default region takes no location constraint."""
+    client = s3_client(settings)
+    if settings.region == "us-east-1":
+        client.create_bucket(Bucket=settings.bucket)
+        return
+    # The stubs name AWS's regions only, and another store has regions of its own.
+    region = cast("BucketLocationConstraintType", settings.region)
+    client.create_bucket(
+        Bucket=settings.bucket,
+        CreateBucketConfiguration={"LocationConstraint": region},
+    )
+
+
+@pytest.fixture(scope="session")
+def object_store(worker_id: str) -> Iterator[ObjectStoreSettings]:
+    """A bucket of this xdist worker's own, removed with what it holds at the end. A
+    bucket left behind by a crashed run is emptied first."""
+    with object_store_running() as server:
+        settings = ObjectStoreSettings(
+            endpoint_url=server.endpoint_url,
+            region=server.region,
+            bucket=f"portled-test-{worker_id}",
+            access_key_id=server.access_key_id,
+            secret_access_key=server.secret_access_key,
+        )
+        client = s3_client(settings)
+        try:
+            create_bucket(settings)
+        except ClientError as error:
+            if error.response.get("Error", {}).get("Code") != "BucketAlreadyOwnedByYou":
+                raise
+            empty_bucket(settings)
+
+        yield settings
+
+        empty_bucket(settings)
+        client.delete_bucket(Bucket=settings.bucket)
+
+
+@pytest.fixture(scope="session")
+def original_store(object_store: ObjectStoreSettings) -> OriginalStore:
+    """The store the app uses, for a test to look into or change behind its back."""
+    return S3OriginalStore(object_store)
+
+
+@dataclass(frozen=True)
+class OwnerStorage:
+    """What the database and the store hold of one owner's originals."""
+
+    uow: UnitOfWork
+    store: OriginalStore
+
+    async def files(self, owner: OwnerId) -> dict[UUID, str]:
+        """Each stored file's state, by its ID."""
+        async with self.uow.owner_transaction(owner) as session:
+            found = await session.execute(
+                select(stored_files.c.id, stored_files.c.storage_state)
+            )
+            return {file_id: state for file_id, state in found}
+
+    async def jobs(self, owner: OwnerId) -> list[tuple[UUID, UUID, str]]:
+        """Each import's ID, file and stage, oldest first."""
+        async with self.uow.owner_transaction(owner) as session:
+            found = await session.execute(
+                select(
+                    import_jobs.c.id, import_jobs.c.file_id, import_jobs.c.stage
+                ).order_by(import_jobs.c.id)
+            )
+            return [(job_id, file_id, stage) for job_id, file_id, stage in found]
+
+    async def objects(self, owner: OwnerId) -> list[ListedObject]:
+        return [listed async for listed in self.store.keys(originals_prefix(owner))]
+
+
+@pytest.fixture(scope="session")
+def owner_storage(api_uow: UnitOfWork, original_store: OriginalStore) -> OwnerStorage:
+    return OwnerStorage(api_uow, original_store)
+
+
+@dataclass(frozen=True)
+class PutFailingLate:
+    """The real store, except that a put raises after its bytes are in the store, as
+    when the connection drops before the store's answer arrives."""
+
+    store: OriginalStore
+
+    async def put(self, key: str, file: BinaryIO, size: int, sha256: bytes) -> None:
+        await self.store.put(key, file, size, sha256)
+        raise ObjectStoreUnavailable()
+
+    async def open(self, key: str) -> OpenedObject | None:
+        return await self.store.open(key)
+
+    async def head(self, key: str) -> int | None:
+        return await self.store.head(key)
+
+    async def delete(self, key: str) -> None:
+        await self.store.delete(key)
+
+    def keys(self, prefix: str) -> AsyncIterator[ListedObject]:
+        return self.store.keys(prefix)
+
+
+@pytest.fixture(scope="session")
+def put_failing_late(original_store: OriginalStore) -> OriginalStore:
+    return PutFailingLate(original_store)
+
+
+class UploadDirectly(Protocol):
+    async def __call__(
+        self, owner: OwnerId, content: bytes, store: OriginalStore | None = None
+    ) -> UUID: ...
+
+
+@pytest.fixture
+def upload_directly(
+    api_uow: UnitOfWork, original_store: OriginalStore, clock: FixedClock
+) -> UploadDirectly:
+    """``await upload_directly(owner, content)`` uploads as ``POST /imports`` does, on
+    the test's own loop, so a test can place another change in its middle. A
+    ``store`` of the test's own can place it."""
+
+    async def upload(
+        owner: OwnerId, content: bytes, store: OriginalStore | None = None
+    ) -> UUID:
+        with TemporaryFile() as file:
+            file.write(content)
+            file.seek(0)
+            spooled = SpooledFile(
+                file,
+                len(content),
+                hashlib.sha256(content).digest(),
+                "statement.csv",
+                "text/csv",
+            )
+            reply = await imports.upload(
+                api_uow, store or original_store, clock, owner, UploadForm(), spooled
+            )
+        return UUID(str(reply.body["import_id"]))
+
+    return upload
 
 
 @pytest.fixture
@@ -905,14 +1140,28 @@ def identity_provider(oidc_server: OidcServer) -> Iterator[IdentityProvider]:
 
 @pytest.fixture
 def api_settings(
-    worker_database: WorkerDatabase, identity_provider: IdentityProvider
+    worker_database: WorkerDatabase,
+    identity_provider: IdentityProvider,
+    object_store: ObjectStoreSettings,
 ) -> ApiSettings:
     """Give every setting the app reads, so the shell's ``PORTLED_*`` can't leak in."""
     return ApiSettings(
         database=worker_database.settings_for("portled_api"),
         oidc=OidcSettings(issuer=identity_provider.issuer),
+        object_store=object_store,
         public_url="https://ledger.example",
     )
+
+
+@pytest.fixture
+def store_down_settings(api_settings: ApiSettings) -> ApiSettings:
+    """The app's settings with the store at a port where nothing listens."""
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        port = listener.getsockname()[1]
+    unreachable = api_settings.object_store.model_copy(
+        update={"endpoint_url": f"http://127.0.0.1:{port}"}
+    )
+    return api_settings.model_copy(update={"object_store": unreachable})
 
 
 @pytest.fixture
@@ -926,17 +1175,24 @@ def clock() -> FixedClock:
 
 
 class OpenClient(Protocol):
-    def __call__(self, settings: ApiSettings | None = None) -> TestClient: ...
+    def __call__(
+        self,
+        settings: ApiSettings | None = None,
+        original_store: OriginalStore | None = None,
+    ) -> TestClient: ...
 
 
 @pytest.fixture
 def open_client(api_settings: ApiSettings, clock: FixedClock) -> Iterator[OpenClient]:
     with ExitStack() as clients:
 
-        def open_(settings: ApiSettings | None = None) -> TestClient:
+        def open_(
+            settings: ApiSettings | None = None,
+            original_store: OriginalStore | None = None,
+        ) -> TestClient:
             settings = settings or api_settings
             client = TestClient(
-                create_app(settings, clock),
+                create_app(settings, clock, original_store),
                 base_url=settings.public_url,
                 follow_redirects=False,
             )
@@ -950,15 +1206,16 @@ def client(open_client: OpenClient) -> TestClient:
     return open_client()
 
 
-@pytest.fixture
-def live_server(api_settings: ApiSettings) -> Iterator[str]:
-    """Uvicorn in a thread, for the parallel connections TestClient can't make.
+@contextmanager
+def serving(app: FastAPI) -> Generator[str]:
+    """Uvicorn in a thread, for the parallel connections TestClient can't make, and
+    for a request body that TestClient would send whole before the app runs.
 
     The socket listens before the thread starts, so nothing polls for startup.
     """
     with socket.create_server(("127.0.0.1", 0)) as listener:
         host, port = listener.getsockname()
-        config = uvicorn.Config(create_app(api_settings), log_config=None)
+        config = uvicorn.Config(app, log_config=None)
         server = uvicorn.Server(config)
         thread = threading.Thread(target=server.run, kwargs={"sockets": [listener]})
         thread.start()
@@ -967,3 +1224,18 @@ def live_server(api_settings: ApiSettings) -> Iterator[str]:
 
         server.should_exit = True
         thread.join()
+
+
+type Serve = Callable[[FastAPI], AbstractContextManager[str]]
+
+
+@pytest.fixture(scope="session")
+def serve() -> Serve:
+    """``with serve(app) as base_url``: the app over real HTTP."""
+    return serving
+
+
+@pytest.fixture
+def live_server(api_settings: ApiSettings) -> Iterator[str]:
+    with serving(create_app(api_settings)) as base_url:
+        yield base_url

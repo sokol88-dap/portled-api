@@ -35,10 +35,14 @@ from src.common.errors import (
     IdempotencyKeyReused,
     InvalidFields,
     NotFound,
+    ObjectStoreUnavailable,
+    OriginalUnavailable,
 )
 from src.config import ApiSettings, OidcSettings
 from src.db.engine import create_database_engine
 from src.db.uow import UnitOfWork
+from src.imports.object_store import OriginalStore, S3OriginalStore
+from src.imports.routes import imports_router
 from src.ledger.core.balances import OpeningExists
 from src.ledger.core.corrections import StaleRevision
 from src.ledger.core.invariants import (
@@ -55,14 +59,21 @@ OPENAPI_URL = "/openapi.json"
 
 
 def create_app(
-    settings: ApiSettings | None = None, clock: Clock | None = None
+    settings: ApiSettings | None = None,
+    clock: Clock | None = None,
+    original_store: OriginalStore | None = None,
 ) -> FastAPI:
-    """Without arguments, as uvicorn calls it, read the environment and log JSON."""
+    """Without arguments, as uvicorn calls it, read the environment and log JSON.
+
+    A test passes a store that fails where it needs a failure.
+    """
     if settings is None:
         log_as_json()
         settings = ApiSettings()
     if clock is None:
         clock = SystemClock()
+    if original_store is None:
+        original_store = S3OriginalStore(settings.object_store)
     engine = create_database_engine(settings.database)
     uow = UnitOfWork(engine)
     current_user = current_user_dependency(
@@ -96,6 +107,8 @@ def create_app(
             LotAllocationConflict: errors.lot_allocation_conflict,
             OpeningExists: errors.opening_exists,
             StaleRevision: errors.stale_revision,
+            OriginalUnavailable: errors.original_unavailable,
+            ObjectStoreUnavailable: errors.object_store_unavailable,
         },
     )
     app.include_router(readiness_router(engine))
@@ -116,6 +129,14 @@ def create_app(
                 catalog_router(current_user, uow, clock),
                 ledger_router(current_user, uow),
                 portfolio_router(current_user, uow),
+                imports_router(
+                    current_user,
+                    uow,
+                    original_store,
+                    clock,
+                    settings.max_upload_bytes,
+                    settings.public_path,
+                ),
             ],
         )
     )

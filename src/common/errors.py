@@ -18,6 +18,9 @@ LOT_NOT_AVAILABLE: Final = "lot_not_available"
 LOT_ALLOCATION_CONFLICT: Final = "lot_allocation_conflict"
 OPENING_EXISTS: Final = "opening_exists"
 STALE_REVISION: Final = "stale_revision"
+ORIGINAL_UNAVAILABLE: Final = "original_unavailable"
+FILE_TOO_LARGE: Final = "file_too_large"
+OBJECT_STORE_UNAVAILABLE: Final = "object_store_unavailable"
 
 MISSING: Final = "missing"
 EXTRA_FORBIDDEN: Final = "extra_forbidden"
@@ -53,6 +56,7 @@ BELOW_ZERO: Final = "below_zero"
 BREAKDOWN_MISMATCH: Final = "breakdown_mismatch"
 IN_TRANSIT_AT_ACCOUNT: Final = "in_transit_at_account"
 SAME_CURRENCY: Final = "same_currency"
+EMPTY_FILE: Final = "empty_file"
 
 
 class NotFound(Exception):
@@ -83,3 +87,17 @@ class IdempotencyKeyReused(Exception):
 
     def __init__(self) -> None:
         super().__init__(IDEMPOTENCY_KEY_REUSED)
+
+
+class ObjectStoreUnavailable(Exception):
+    """The object store can't be reached, or refused a call it should take."""
+
+    def __init__(self) -> None:
+        super().__init__(OBJECT_STORE_UNAVAILABLE)
+
+
+class OriginalUnavailable(Exception):
+    """The stored original is missing or damaged."""
+
+    def __init__(self) -> None:
+        super().__init__(ORIGINAL_UNAVAILABLE)

@@ -1,22 +1,23 @@
 """A12 (spec §8): isolation through the API and the extraction service.
 
-Covers the catalog and the ledger. Files (step 3.2) and imports (3.7, 3.9) are not
-covered yet.
+Covers the catalog, the ledger and uploaded files. Extraction (3.3–3.5) and import
+review (3.7, 3.9) are not covered yet.
 """
 
 from collections.abc import Callable
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
+from uuid import UUID
 
 import httpx2
 import pytest
 from fastapi.testclient import TestClient
 
-from src.common.ids import new_id
+from src.common.ids import OwnerId, new_id
 
 if TYPE_CHECKING:
-    from conftest import IdentityProvider
+    from conftest import IdentityProvider, OwnerStorage
 
 INSTITUTIONS = "/api/v1/institutions"
 ACCOUNTS = "/api/v1/accounts"
@@ -27,6 +28,9 @@ POSITIONS = "/api/v1/positions"
 LOTS = "/api/v1/lots"
 QUOTES = "/api/v1/quotes"
 SUMMARY = "/api/v1/portfolio/summary"
+IMPORTS = "/api/v1/imports"
+ME = "/api/v1/auth/me"
+STATEMENT = b"date,description,amount,currency\n2026-10-02,Deposit,2000.00,GEL\n"
 AS_OF = "2026-10-31"
 BANK_A = {"name": "Bank A", "type": "bank", "country": "GE"}
 DEPOSIT = {"kind": "term_deposit", "label": "Deposit", "tracking_mode": "ledger"}
@@ -631,3 +635,83 @@ def test_boris_cannot_post_to_alices_ledger_by_naming_her(
     assert refused_owner_override(response)
     assert operation_ids(client, alices_ledger) == [alices_ledger.buy]
     assert operation_ids(client, boriss_ledger) == [boriss_ledger.buy]
+
+
+def upload(
+    client: TestClient, headers: dict[str, str], key: str = "statement-1"
+) -> str:
+    response = client.post(
+        IMPORTS,
+        files={"file": ("statement.csv", STATEMENT, "text/csv")},
+        headers={**headers, "Idempotency-Key": key},
+    )
+    assert response.status_code == 202, response.text
+    import_id: str = response.json()["import_id"]
+    return import_id
+
+
+def owner_of(client: TestClient, headers: dict[str, str]) -> OwnerId:
+    return OwnerId(UUID(client.get(ME, headers=headers).json()["id"]))
+
+
+async def test_identical_bytes_and_keys_from_alice_and_boris_make_independent_imports(
+    client: TestClient,
+    alice: dict[str, str],
+    boris: dict[str, str],
+    owner_storage: OwnerStorage,
+) -> None:
+    alices = upload(client, alice)
+
+    boriss = upload(client, boris)
+
+    assert alices != boriss
+    for headers, own in ((alice, alices), (boris, boriss)):
+        listed = client.get(IMPORTS, headers=headers).json()["items"]
+        original = client.get(f"{IMPORTS}/{own}/file", headers=headers)
+        assert ([found["id"] for found in listed], original.content) == (
+            [own],
+            STATEMENT,
+        )
+    alice_id, boris_id = owner_of(client, alice), owner_of(client, boris)
+    alices_files, boriss_files = (
+        await owner_storage.files(alice_id),
+        await owner_storage.files(boris_id),
+    )
+    assert len(alices_files) == len(boriss_files) == 1
+    assert set(alices_files).isdisjoint(boriss_files)
+    alices_objects = [found.key for found in await owner_storage.objects(alice_id)]
+    boriss_objects = [found.key for found in await owner_storage.objects(boris_id)]
+    assert len(alices_objects) == len(boriss_objects) == 1
+    assert alices_objects != boriss_objects
+
+
+def test_boris_gets_for_alices_import_and_original_the_404_of_a_missing_one(
+    client: TestClient, alice: dict[str, str], boris: dict[str, str]
+) -> None:
+    alices = upload(client, alice)
+    missing = new_id()
+
+    for path in ("{}", "{}/file"):
+        foreign = client.get(f"{IMPORTS}/{path.format(alices)}", headers=boris)
+        absent = client.get(f"{IMPORTS}/{path.format(missing)}", headers=boris)
+
+        assert (foreign.status_code, foreign.json()) == (
+            absent.status_code,
+            absent.json(),
+        )
+        assert foreign.status_code == 404
+
+
+def test_boris_cannot_upload_into_alices_files_by_naming_her(
+    client: TestClient, alice: dict[str, str], boris: dict[str, str], alice_id: str
+) -> None:
+    response = client.post(
+        IMPORTS,
+        files={"file": ("statement.csv", STATEMENT)},
+        data={"owner_id": alice_id},
+        headers=boris,
+    )
+
+    assert refused_owner_override(response)
+    assert client.get(IMPORTS, headers=alice).json()["items"] == []
+    assert client.get(IMPORTS, headers=boris).json()["items"] == []

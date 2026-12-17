@@ -11,6 +11,7 @@ from src.config import (
     MigrationSettings,
     OidcSettings,
     ProcessSettings,
+    StorageSettings,
 )
 
 DATABASE_VARIABLES = [
@@ -32,32 +33,52 @@ OIDC_VARIABLES = [
     "PORTLED_OIDC__HTTP_TIMEOUT_SECONDS",
     "PORTLED_OIDC__SWAGGER_CLIENT_ID",
 ]
+OBJECT_STORE_VARIABLES = [
+    "PORTLED_OBJECT_STORE__ENDPOINT_URL",
+    "PORTLED_OBJECT_STORE__REGION",
+    "PORTLED_OBJECT_STORE__BUCKET",
+    "PORTLED_OBJECT_STORE__ACCESS_KEY_ID",
+    "PORTLED_OBJECT_STORE__SECRET_ACCESS_KEY",
+]
 DOCUMENTED_VARIABLES: dict[type[ProcessSettings], list[str]] = {
     MigrationSettings: DATABASE_VARIABLES,
     CliSettings: [*DATABASE_VARIABLES, *OIDC_VARIABLES],
+    StorageSettings: [*DATABASE_VARIABLES, *OBJECT_STORE_VARIABLES],
     ApiSettings: [
         *DATABASE_VARIABLES,
         *OIDC_VARIABLES,
+        *OBJECT_STORE_VARIABLES,
         "PORTLED_PUBLIC_URL",
         "PORTLED_MAX_UPLOAD_BYTES",
     ],
 }
-type ProcessWithADatabase = MigrationSettings | CliSettings | ApiSettings
+type ProcessWithADatabase = (
+    MigrationSettings | CliSettings | StorageSettings | ApiSettings
+)
 PROCESSES_WITH_A_DATABASE: list[type[ProcessWithADatabase]] = [
     MigrationSettings,
     CliSettings,
+    StorageSettings,
     ApiSettings,
 ]
+type ProcessWithAStore = StorageSettings | ApiSettings
+PROCESSES_WITH_A_STORE: list[type[ProcessWithAStore]] = [StorageSettings, ApiSettings]
 POSITIVE_VARIABLES = [
     "PORTLED_OIDC__JWKS_CACHE_SECONDS",
     "PORTLED_OIDC__HTTP_TIMEOUT_SECONDS",
 ]
 NOT_A_REAL_SECRET = "not-a-real-secret"
 ISSUER = "https://auth.portled.example/realms/portled"
+STORE_SECRET = "not-a-real-store-secret"
 ROLE = {
     "PORTLED_DATABASE__USER": "portled_api",
     "PORTLED_DATABASE__PASSWORD": NOT_A_REAL_SECRET,
     "PORTLED_OIDC__ISSUER": ISSUER,
+    "PORTLED_OBJECT_STORE__ENDPOINT_URL": "http://portled-objectstore:3900",
+    "PORTLED_OBJECT_STORE__REGION": "garage",
+    "PORTLED_OBJECT_STORE__BUCKET": "portled-originals",
+    "PORTLED_OBJECT_STORE__ACCESS_KEY_ID": "portled-api",
+    "PORTLED_OBJECT_STORE__SECRET_ACCESS_KEY": STORE_SECRET,
 }
 
 
@@ -226,6 +247,78 @@ def test_process_without_its_role_stops_at_start(
 
     with pytest.raises(ValidationError, match=f"database.{missing}"):
         settings_class()
+
+
+@pytest.mark.parametrize("settings_class", PROCESSES_WITH_A_STORE)
+def test_the_object_store_is_read_and_its_secret_hidden(
+    monkeypatch: pytest.MonkeyPatch, settings_class: type[ProcessWithAStore]
+) -> None:
+    set_environment(monkeypatch, ROLE)
+
+    store = settings_class().object_store
+
+    assert (store.endpoint_url, store.region, store.bucket, store.access_key_id) == (
+        "http://portled-objectstore:3900",
+        "garage",
+        "portled-originals",
+        "portled-api",
+    )
+    assert store.secret_access_key.get_secret_value() == STORE_SECRET
+    assert STORE_SECRET not in repr(settings_class())
+
+
+@pytest.mark.parametrize("settings_class", PROCESSES_WITH_A_STORE)
+@pytest.mark.parametrize(
+    "missing",
+    [
+        name.lower()
+        for name in (
+            "ENDPOINT_URL",
+            "REGION",
+            "BUCKET",
+            "ACCESS_KEY_ID",
+            "SECRET_ACCESS_KEY",
+        )
+    ],
+)
+def test_a_process_without_its_object_store_stops_at_start(
+    monkeypatch: pytest.MonkeyPatch,
+    settings_class: type[ProcessWithAStore],
+    missing: str,
+) -> None:
+    """Every store setting is given: the region and bucket are the store's own."""
+    set_environment(monkeypatch, ROLE)
+    monkeypatch.delenv(f"PORTLED_OBJECT_STORE__{missing.upper()}")
+
+    with pytest.raises(ValidationError, match=f"object_store.{missing}"):
+        settings_class()
+
+
+@pytest.mark.parametrize(
+    "endpoint_url",
+    ["ftp://portled-objectstore:3900", "portled-objectstore:3900", "http://"],
+    ids=["not-http", "no-scheme", "no-host"],
+)
+def test_an_object_store_endpoint_that_is_not_http_stops_at_start(
+    monkeypatch: pytest.MonkeyPatch, endpoint_url: str
+) -> None:
+    set_environment(
+        monkeypatch, {**ROLE, "PORTLED_OBJECT_STORE__ENDPOINT_URL": endpoint_url}
+    )
+
+    with pytest.raises(ValidationError, match="object_store.endpoint_url"):
+        ApiSettings()
+
+
+def test_an_object_store_error_never_shows_its_secret(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    set_environment(monkeypatch, {**ROLE, "PORTLED_OBJECT_STORE__BUCKET": ""})
+
+    with pytest.raises(ValidationError) as error:
+        ApiSettings()
+
+    assert STORE_SECRET not in str(error.value)
 
 
 def test_empty_password_counts_as_not_given(

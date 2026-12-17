@@ -37,6 +37,13 @@ ASYMMETRIC_ALGORITHMS = frozenset(
 type DatabaseDriver = Literal["asyncpg", "psycopg"]
 
 
+def http_or_https(url: str) -> str:
+    parts = urlsplit(url)
+    if parts.scheme not in {"http", "https"} or not parts.hostname:
+        raise ValueError("must be an http:// or https:// URL that names a host")
+    return url
+
+
 def https_or_loopback_http(url: str) -> str:
     parts = urlsplit(url)
     try:
@@ -91,12 +98,7 @@ class OidcSettings(BaseModel):
     @classmethod
     def _discovery_url_is_http_or_https(cls, url: str | None) -> str | None:
         """Plain HTTP is allowed on a private network, such as Compose's."""
-        if url is None:
-            return None
-        parts = urlsplit(url)
-        if parts.scheme not in {"http", "https"} or not parts.hostname:
-            raise ValueError("must be an http:// or https:// URL that names a host")
-        return url
+        return None if url is None else http_or_https(url)
 
     @field_validator("algorithms")
     @classmethod
@@ -121,6 +123,26 @@ class OidcSettings(BaseModel):
         )
 
 
+class ObjectStoreSettings(BaseModel):
+    """The private bucket of originals, and the API's key to it, which may use that
+    bucket only (docs/operations.md#object-storage)."""
+
+    # Validation errors would otherwise quote the secret.
+    model_config = ConfigDict(hide_input_in_errors=True)
+
+    endpoint_url: str
+    region: str
+    bucket: str
+    access_key_id: str
+    secret_access_key: SecretStr
+
+    @field_validator("endpoint_url")
+    @classmethod
+    def _endpoint_is_http_or_https(cls, url: str) -> str:
+        """Plain HTTP is allowed on a private network, such as Compose's."""
+        return http_or_https(url)
+
+
 class ProcessSettings(BaseSettings):
     """``PORTLED_<FIELD>``, plus ``__<FIELD>`` in a group. Empty means not given.
 
@@ -142,6 +164,14 @@ class MigrationSettings(ProcessSettings):
     database: DatabaseSettings = Field(default=...)
 
 
+class StorageSettings(ProcessSettings):
+    """``storage sweep`` and ``storage verify``, as ``portled_migrator``, which alone
+    may list users."""
+
+    database: DatabaseSettings = Field(default=...)
+    object_store: ObjectStoreSettings = Field(default=...)
+
+
 class CliSettings(ProcessSettings):
     """``users disable`` and ``users link``, as ``portled_api``."""
 
@@ -154,6 +184,7 @@ class ApiSettings(ProcessSettings):
 
     database: DatabaseSettings = Field(default=...)
     oidc: OidcSettings = Field(default=...)
+    object_store: ObjectStoreSettings = Field(default=...)
     public_url: str = "http://127.0.0.1:8000"
     max_upload_bytes: int = 26_214_400
 

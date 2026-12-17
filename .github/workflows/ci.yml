@@ -89,6 +89,11 @@ jobs:
             started="$(docker run --rm --env PORTLED_DATABASE__USER=portled_api \
               --env PORTLED_DATABASE__PASSWORD=unused \
               --env PORTLED_OIDC__ISSUER=https://identity.example/realms/portled \
+              --env PORTLED_OBJECT_STORE__ENDPOINT_URL=http://objectstore.example:3900 \
+              --env PORTLED_OBJECT_STORE__REGION=garage \
+              --env PORTLED_OBJECT_STORE__BUCKET=portled-originals \
+              --env PORTLED_OBJECT_STORE__ACCESS_KEY_ID=unused \
+              --env PORTLED_OBJECT_STORE__SECRET_ACCESS_KEY=unused \
               "$1" python -c "$start")"
             if [ "$started" != "$2" ]; then
               echo "::error::$1 started on '$started', not $2."
@@ -149,8 +154,9 @@ jobs:
               echo '```'
             } >> "$GITHUB_STEP_SUMMARY"
           done
-          for image in portfolio-ledger:local portfolio-ledger:psycopg \
-            "$(docker compose config --images | grep '^quay.io/keycloak/')"; do
+          # Every image the repository builds or adds. PostgreSQL's is only reported.
+          for image in $( (docker compose config --images | grep -v '^postgres:'
+                           echo portfolio-ledger:psycopg) | sort -u); do
             "${trivy[@]}" --severity CRITICAL --exit-code 1 "$image"
           done
       - name: Record the tested commit and image

@@ -11,6 +11,14 @@ x-app: &app
       DATABASE_DRIVER: ${PORTLED_DATABASE__DRIVER:-asyncpg}
   image: portfolio-ledger:local
 
+# The API's view of the bucket of originals (docs/operations.md#object-storage).
+x-object-store: &object-store
+  PORTLED_OBJECT_STORE__ENDPOINT_URL: http://portled-objectstore:3900
+  PORTLED_OBJECT_STORE__REGION: garage
+  PORTLED_OBJECT_STORE__BUCKET: portled-originals
+  PORTLED_OBJECT_STORE__ACCESS_KEY_ID: ${PORTLED_OBJECT_STORE__ACCESS_KEY_ID:?see .env.example}
+  PORTLED_OBJECT_STORE__SECRET_ACCESS_KEY: ${PORTLED_OBJECT_STORE__SECRET_ACCESS_KEY:?see .env.example}
+
 services:
   db:
     image: postgres:18.7-trixie@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
@@ -66,12 +74,56 @@ services:
         condition: service_healthy
     restart: unless-stopped
 
+  objectstore:
+    image: dxflrs/garage:v2.6.0@sha256:4b5a318fc9fe2fbec5d3af590eeafe05d83492e6411266fa0b9e215c20264013
+    # Garage sets up its single-node layout itself on the first start.
+    command: ["/garage", "server", "--single-node"]
+    environment:
+      GARAGE_RPC_SECRET: ${GARAGE_RPC_SECRET:?see .env.example}
+      GARAGE_ADMIN_TOKEN: ${GARAGE_ADMIN_TOKEN:?see .env.example}
+    volumes:
+      - objectstore:/var/lib/garage
+      - ../objectstore/garage.toml:/etc/garage.toml:ro
+    ports:
+      - "127.0.0.1:3900:3900"
+    networks:
+      default:
+      portled-link:
+        aliases: [portled-objectstore]
+    # The image has no shell, so the check is Garage's own.
+    healthcheck:
+      test: ["CMD", "/garage", "health", "--quiet"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+    restart: unless-stopped
+
+  objectstore-init:
+    # The Python image the project's image is built on: Garage's has no shell.
+    image: python:3.14.10-slim-trixie@sha256:f57c4c23b985d95deea5bc5249e2f9c8a512b4cc9d5d3fd31900cbd2f5f0a604
+    command: ["python", "-I", "/opt/portled/objectstore-init.py"]
+    user: "65534:65534"
+    environment:
+      <<: *object-store
+      GARAGE_ADMIN_URL: http://objectstore:3903
+      GARAGE_ADMIN_TOKEN: ${GARAGE_ADMIN_TOKEN:?see .env.example}
+    volumes:
+      - ../objectstore/init.py:/opt/portled/objectstore-init.py:ro
+    depends_on:
+      objectstore:
+        condition: service_healthy
+
   migrate:
     <<: *app
     command: ["alembic", "upgrade", "head"]
     environment:
+      <<: *object-store
       PORTLED_DATABASE__USER: portled_migrator
       PORTLED_DATABASE__PASSWORD: ${PORTLED_DB_PASSWORD:?see .env.example}
+    # Also runs the storage commands, which reach the store.
+    networks:
+      default:
+      portled-link:
     depends_on:
       db:
         condition: service_healthy
@@ -79,11 +131,13 @@ services:
   api:
     <<: *app
     environment:
+      <<: *object-store
       PORTLED_DATABASE__USER: portled_api
       PORTLED_DATABASE__PASSWORD: ${PORTLED_DB_PASSWORD:?see .env.example}
       PORTLED_OIDC__ISSUER: ${KEYCLOAK_PUBLIC_URL:-http://localhost:8080}/realms/portled
       PORTLED_OIDC__DISCOVERY_URL: http://keycloak:8080/realms/portled/.well-known/openid-configuration
       PORTLED_PUBLIC_URL: ${PORTLED_PUBLIC_URL:-}
+      PORTLED_MAX_UPLOAD_BYTES: ${PORTLED_MAX_UPLOAD_BYTES:-}
       PORTLED_OIDC__AUDIENCE: ${PORTLED_OIDC__AUDIENCE:-}
       PORTLED_OIDC__ALGORITHMS: ${PORTLED_OIDC__ALGORITHMS:-}
       PORTLED_OIDC__REQUIRED_ROLE: ${PORTLED_OIDC__REQUIRED_ROLE:-}
@@ -93,10 +147,21 @@ services:
       PORTLED_OIDC__SWAGGER_CLIENT_ID: ${PORTLED_OIDC__SWAGGER_CLIENT_ID:-}
     ports:
       - "127.0.0.1:8000:8000"
+    networks:
+      default:
+      portled-link:
     depends_on:
       migrate:
+        condition: service_completed_successfully
+      objectstore-init:
         condition: service_completed_successfully
     restart: unless-stopped
 
 volumes:
   pgdata:
+  objectstore:
+
+networks:
+  # Shared with the extraction service's own Compose project.
+  portled-link:
+    name: portled-link

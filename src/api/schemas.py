@@ -2,12 +2,14 @@
 
 import re
 from collections.abc import Callable
-from datetime import date
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Annotated, Final, Literal, LiteralString
 from uuid import UUID
 
 from pydantic import (
+    AfterValidator,
+    AwareDatetime,
     BaseModel,
     BeforeValidator,
     ConfigDict,
@@ -116,6 +118,16 @@ _STORABLE_TEXT: Final = r"^[^\x00]*$"
 
 Text = Annotated[str, StringConstraints(min_length=1, pattern=_STORABLE_TEXT)]
 # docs/api.md#idempotency: 1–255 printable ASCII characters.
+
+
+def _in_utc(moment: datetime) -> datetime:
+    if moment.utcoffset() != timedelta(0):
+        raise ValueError("must be in UTC")
+    return moment
+
+
+# RFC 3339 in UTC, as every timestamp the API writes is.
+UtcTimestamp = Annotated[AwareDatetime, AfterValidator(_in_utc)]
 IdempotencyKey = Annotated[
     str, StringConstraints(min_length=1, max_length=255, pattern=r"^[\x20-\x7E]*$")
 ]
