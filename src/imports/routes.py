@@ -1,0 +1,241 @@
+"""The caller's uploads, imports and originals (docs/api.md#documents-and-review)."""
+
+from http import HTTPStatus
+from typing import Annotated, Any
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, Header, Query, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import TypeAdapter, ValidationError
+
+from src.api.openapi import (
+    ACCESS_TOKEN,
+    conflict_responses,
+    error_responses,
+    object_store_responses,
+)
+from src.api.pagination import CursorPagination, Page
+from src.api.schemas import IdempotencyKey, UtcTimestamp
+from src.auth.dependencies import CurrentUserDependency
+from src.auth.identity import CurrentUser
+from src.common.clock import Clock
+from src.common.errors import (
+    EMPTY_FILE,
+    IDEMPOTENCY_KEY_REUSED,
+    MISSING,
+    ORIGINAL_UNAVAILABLE,
+)
+from src.db.uow import UnitOfWork
+from src.imports import schemas, service
+from src.imports.object_store import OriginalStore
+from src.imports.repository import Import
+from src.imports.uploads import (
+    FILE_FIELD,
+    OCTET_STREAM,
+    SpooledFile,
+    SpooledForm,
+    spooled_form,
+)
+
+_AUTHENTICATED = error_responses(
+    HTTPStatus.UNAUTHORIZED, HTTPStatus.FORBIDDEN, HTTPStatus.SERVICE_UNAVAILABLE
+)
+_ABOUT_A_RECORD = error_responses(
+    HTTPStatus.UNAUTHORIZED,
+    HTTPStatus.FORBIDDEN,
+    HTTPStatus.NOT_FOUND,
+    HTTPStatus.SERVICE_UNAVAILABLE,
+)
+_REPLAYED_HEADER = "Idempotent-Replayed"
+_UPLOADED: dict[int | str, dict[str, object]] = {
+    **error_responses(
+        HTTPStatus.BAD_REQUEST,
+        HTTPStatus.UNAUTHORIZED,
+        HTTPStatus.FORBIDDEN,
+        HTTPStatus.NOT_FOUND,
+        HTTPStatus.CONTENT_TOO_LARGE,
+    ),
+    **conflict_responses(IDEMPOTENCY_KEY_REUSED),
+    **object_store_responses(),
+    service.ACCEPTED.value: {
+        "description": "The import made for the upload, or the one first made for"
+        " this Idempotency-Key.",
+        "headers": {
+            "Location": {
+                "description": "The import's address.",
+                "schema": {"type": "string"},
+            },
+            _REPLAYED_HEADER: {
+                "description": "Sent only when an Idempotency-Key replays the first"
+                " response.",
+                "schema": {"type": "string", "enum": ["true"]},
+            },
+        },
+    },
+}
+_DOWNLOADED: dict[int | str, dict[str, object]] = {
+    **_ABOUT_A_RECORD,
+    **conflict_responses(ORIGINAL_UNAVAILABLE),
+    **object_store_responses(),
+    HTTPStatus.OK.value: {
+        "description": "The original bytes, as they were uploaded.",
+        "content": {OCTET_STREAM: {"schema": {"type": "string", "format": "binary"}}},
+    },
+}
+_UPLOAD_BODY = {
+    "required": True,
+    "content": {
+        "multipart/form-data": {
+            "schema": {
+                "type": "object",
+                "required": [FILE_FIELD],
+                "properties": {
+                    FILE_FIELD: {"type": "string", "format": "binary"},
+                    **schemas.UploadForm.model_json_schema()["properties"],
+                },
+            }
+        }
+    },
+}
+# A download names the file only as an attachment: a browser never renders it.
+_ORIGINAL_HEADERS = {
+    "Content-Disposition": "attachment",
+    "Cache-Control": "private, no-store",
+}
+
+
+def imports_router(
+    current_user: CurrentUserDependency,
+    uow: UnitOfWork,
+    store: OriginalStore,
+    clock: Clock,
+    max_upload_bytes: int,
+    public_path: str,
+) -> APIRouter:
+    """``public_path`` is the prefix a proxy serves the API under, which the links to
+    an import name."""
+    router = APIRouter(prefix="/api/v1", tags=["imports"])
+    caller = Depends(current_user)
+    # A cursor holds a time as the API writes one: in UTC.
+    pagination = CursorPagination(TypeAdapter(tuple[UtcTimestamp, UUID]))
+    imports_url = f"{public_path}/api/v1/imports"
+
+    def shown(found: Import) -> schemas.Import:
+        return schemas.Import(
+            id=found.id,
+            stage=found.stage,
+            account_id=found.account_id,
+            language=found.language,
+            original_filename=found.original_filename,
+            size_bytes=found.file.size_bytes,
+            duplicate_of_id=found.duplicate_of_id,
+            failure_reason=found.failure_reason,
+            failure_detail=found.failure_detail,
+            queued_at=found.queued_at,
+            file_url=f"{imports_url}/{found.id}/file",
+        )
+
+    @router.post(
+        "/imports",
+        status_code=service.ACCEPTED,
+        response_model=schemas.ImportAccepted,
+        openapi_extra={**ACCESS_TOKEN, "requestBody": _UPLOAD_BODY},
+        responses=_UPLOADED,
+    )
+    async def upload(
+        request: Request,
+        user: Annotated[CurrentUser, caller],
+        idempotency_key: Annotated[
+            IdempotencyKey | None, Header(alias="Idempotency-Key")
+        ] = None,
+    ) -> JSONResponse:
+        """Upload a statement as the multipart part ``file``, with an optional
+        ``account_id`` and ``language`` (ISO 639-1) as hints. The answer comes once
+        the original is stored and its import is queued, whether or not the
+        extraction service runs. A file over the size limit is refused as it
+        arrives. A retry with the same ``Idempotency-Key`` and the same file and
+        fields gets the first response again, with ``Idempotent-Replayed: true``."""
+        async with spooled_form(
+            request.headers.get("content-type", ""), request.stream(), max_upload_bytes
+        ) as form:
+            fields, spooled = _upload_form(form)
+            reply = await service.upload(
+                uow, store, clock, user.owner_id, fields, spooled, idempotency_key
+            )
+        headers = {"Location": f"{imports_url}/{reply.body['import_id']}"}
+        if reply.replayed:
+            headers[_REPLAYED_HEADER] = "true"
+        return JSONResponse(reply.body, status_code=reply.status_code, headers=headers)
+
+    @router.get("/imports", openapi_extra=ACCESS_TOKEN, responses=_AUTHENTICATED)
+    async def list_imports(
+        user: Annotated[CurrentUser, caller],
+        filters: Annotated[schemas.ImportFilters, Query()],
+    ) -> Page[schemas.Import]:
+        """The caller's imports that match every filter sent, oldest first."""
+        after = None if filters.cursor is None else pagination.decode(filters.cursor)
+        found = await service.list_imports(uow, user.owner_id, filters, after)
+        page = pagination.page(
+            found, filters.limit, lambda item: (item.queued_at, item.id)
+        )
+        return Page(
+            items=[shown(item) for item in page.items], next_cursor=page.next_cursor
+        )
+
+    @router.get(
+        "/imports/{import_id}", openapi_extra=ACCESS_TOKEN, responses=_ABOUT_A_RECORD
+    )
+    async def get_import(
+        user: Annotated[CurrentUser, caller], import_id: UUID
+    ) -> schemas.Import:
+        """The import's stage, its hints, and its failure if it failed."""
+        return shown(await service.get_import(uow, user.owner_id, import_id))
+
+    @router.get(
+        "/imports/{import_id}/file",
+        response_class=StreamingResponse,
+        openapi_extra=ACCESS_TOKEN,
+        responses=_DOWNLOADED,
+    )
+    async def download_original(
+        user: Annotated[CurrentUser, caller], import_id: UUID
+    ) -> StreamingResponse:
+        """The import's original bytes, streamed from private storage as an
+        attachment. A missing or damaged original gets ``409
+        original_unavailable``."""
+        original = await service.original(uow, store, user.owner_id, import_id)
+        return StreamingResponse(
+            original.chunks,
+            media_type=OCTET_STREAM,
+            headers={**_ORIGINAL_HEADERS, "Content-Length": str(original.size)},
+        )
+
+    return router
+
+
+def _upload_form(form: SpooledForm) -> tuple[schemas.UploadForm, SpooledFile]:
+    """Refuse every invalid field and the file's problem together, as one 422."""
+    file_errors = _file_errors(form.file)
+    try:
+        fields = schemas.UploadForm.model_validate(form.fields)
+    except ValidationError as invalid:
+        in_body = [
+            {**error, "loc": ("body", *error["loc"])} for error in invalid.errors()
+        ]
+        raise RequestValidationError([*in_body, *file_errors]) from None
+    if form.file is None or file_errors:
+        raise RequestValidationError(file_errors)
+    return fields, form.file
+
+
+def _file_errors(file: SpooledFile | None) -> list[dict[str, Any]]:
+    if file is None:
+        return [_file_error(MISSING, "Send the statement as the part file.")]
+    if file.size == 0:
+        return [_file_error(EMPTY_FILE, "The file is empty.")]
+    return []
+
+
+def _file_error(reason: str, message: str) -> dict[str, Any]:
+    return {"type": reason, "loc": ("body", FILE_FIELD), "msg": message, "input": None}

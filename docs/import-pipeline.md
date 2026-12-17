@@ -95,39 +95,50 @@ An upload of the same bytes after a failure makes a new import of the same store
 
 ## Intake and object storage
 
-Originals live in one private bucket of an S3-compatible object store ([ADR-0020](decisions/0020-originals-in-s3-object-storage.md)). `imports/object_store.py` holds the narrow `OriginalStore` protocol and its S3 implementation. Only that module imports the S3 library.
+Originals live in one private bucket of an S3-compatible object store ([ADR-0020](decisions/0020-originals-in-s3-object-storage.md)). `imports/object_store.py` holds the narrow `OriginalStore` protocol and its S3 implementation, `S3OriginalStore`. Only that module imports the S3 library. boto3 blocks, so each call runs in a worker thread.
 
 | Method | Does |
 |---|---|
-| `put(key, file, size, sha256)` | `PutObject`, with the SHA-256 checksum when the store supports it |
-| `open(key)` | `GetObject`, as a stream for downloads |
-| `head(key)` | `HeadObject`: whether the object exists, and its size |
+| `put(key, file, size, sha256)` | `PutObject`, with the SHA-256 in `x-amz-checksum-sha256`, so the store refuses bytes that differ |
+| `open(key)` | `GetObject`: an `OpenedObject`, the bytes in chunks with the length the store states, or `None` if there is no such object |
+| `head(key)` | `HeadObject`: the object's size, or `None` if there is no such object |
 | `delete(key)` | `DeleteObject` |
-| `keys(prefix)` | `ListObjectsV2` under a prefix, page by page |
-| `presign_get(key, expires_in)` | A presigned `GET` URL signed for `PORTLED_OBJECT_STORE__PRESIGN_ENDPOINT_URL`. No network call. |
+| `keys(prefix)` | `ListObjectsV2` under a prefix, page by page: each key with its last-modified time |
+| `presign_get(key, expires_in)` | From step 3.3. A presigned `GET` URL signed for `PORTLED_OBJECT_STORE__PRESIGN_ENDPOINT_URL`. No network call. |
 
-The key of each original is `owners/<owner_id>/originals/<file_id>`.
+Any error but a missing object is `ObjectStoreUnavailable`, which the API answers with `503 object_store_unavailable`. Only a lookup, `open` or `head`, takes a `404` to mean that the object is missing: to a put, a listing or a delete it means the store can't do it now. A missing bucket is unavailable too: a `HEAD` can answer it with the same bare `404` as a missing object, so `open` and `head` check the bucket before they answer `None`. A put reads the file from its start, so a second put of one spool sends the same bytes. Its log line `object_store.unavailable` names the operation and the store's error code, never a key. The client uses signature version 4 and path-style addressing, gives up connecting after 5 seconds, and makes two attempts at each call in all.
+
+The key of each original is `owners/<owner_id>/originals/<file_id>`, built by `original_key(owner_id, file_id)`. A CHECK on `stored_files` refuses any other key.
 
 **Intake sequence** in `POST /imports`:
 
-1. Stream the upload to a temporary file, computing its SHA-256 and size on the way.
-   - Over `PORTLED_MAX_UPLOAD_BYTES` (default 25 MB): `413 file_too_large`, while streaming.
-   - Zero bytes: `422 empty_file`.
-   - A broken or interrupted upload ends here. The temporary file is deleted in every case.
+1. Stream the upload to a temporary file, computing its SHA-256 and size on the way (`imports/uploads.py`). Starlette's own form parser would write the whole file before the route ran.
+   - Over `PORTLED_MAX_UPLOAD_BYTES` (default 25 MB): `413 file_too_large`, while streaming, before the rest of the body is read. Everything else the body holds, boundaries, part headers, field names and values, and any file sent under another name, may take 64 KB in all, and gets the same `413` past that. Only the file is kept on disk.
+   - Zero bytes: `422 empty_file`. No part `file`: `422 missing`. A field other than `account_id` and `language`, `owner_id` included, is refused as in every request body. A malformed or truncated body, or a multipart one without a boundary: `400 bad_request`.
+   - An `account_id` that isn't the owner's gets `404` here, in the first transaction, before anything is stored.
+   - A broken or interrupted upload ends here. The temporary file is unlinked as it is made, and closed, so deleted, in every case.
 2. In one owner transaction, upsert `stored_files` on `(owner_id, sha256)`:
    - a new row gets a new `file_id`, its key and `storage_state = 'pending'`
-   - an existing row gets `updated_at = now()`, so a running sweep leaves it alone
-3. Unless the row is `stored`, put the object at the row's key. The store is down: `503 object_store_unavailable`.
+   - an existing row gets `updated_at = clock_timestamp()`, so a running sweep leaves it alone
+3. Unless the row is `stored` and the store holds its object at the right size (`head`), put the object at the row's key. So the same bytes uploaded again put back an object lost while its row still says `stored`. The store is down: `503 object_store_unavailable`.
 4. In a second owner transaction:
    - set the row to `stored`, checking that it still exists
-   - insert `import_jobs` with stage `queued`, `job_type = 'document_extraction'` and `next_claim_at = now()`
+   - insert `import_jobs` with stage `queued`, `job_type = 'document_extraction'`, and `queued_at` and `next_claim_at` from the API's `Clock`, which the claim compares them with
    - set `duplicate_of_id` to the owner's earliest other import of the same file, if there is one
    - store the idempotency response, if the request had an `Idempotency-Key`
-5. Return `202`.
+5. Return `202`, with `Location` under the path prefix of `PORTLED_PUBLIC_URL`, if it has one.
+
+Setting the row to `stored` locks it, so of two uploads of one file at once, the second finds the first one's import as the earlier one, and takes its `queued_at` after it. An upload that put nothing sets the row in step 4 only while it still is `stored`: a download or `storage verify` may have found the object gone meanwhile. One that put its bytes sets it only while the row is still there: a sweep with no grace period may have removed it. If either has happened, the upload starts once more from step 2.
+
+An `Idempotency-Key` is claimed in the second transaction, after the row is set ([ADR-0013](decisions/0013-idempotency-in-write-transaction.md)). So a retry that replays the first `202` still stores a `missing` or `corrupt` file whose bytes it put again, and makes no job. The same key sent with another file gets `409 idempotency_key_reused` there, after that file was put: its `pending` row is the sweep's to remove.
 
 A job row is inserted only together with a `stored` file, so the extractor never gets a lease on an original that isn't there. **The API never sends original bytes over the internal API.**
 
-**Downloads.** `GET /imports/{id}/file` loads the import and its file under the owner's row policies, so a missing or foreign ID gets `404` before any storage call. It streams the object with the headers in [security.md](security.md#file-privacy). The content type follows `detected_format`, which the extractor reports at completion, and is `application/octet-stream` until then. A file in state `missing` or `corrupt` gets `409 original_unavailable`. A `404` from the store marks the file `missing` first.
+**Downloads.** `GET /imports/{id}/file` loads the import and its file under the owner's row policies, so a missing or foreign ID gets `404` before any storage call. It streams the object with the headers in [security.md](security.md#file-privacy). The content type follows `detected_format`, which the extractor reports at completion, and is `application/octet-stream` until then. A file in state `missing` or `corrupt` gets `409 original_unavailable`. A `404` from the store marks the file `missing` first, and an object whose length isn't the file's marks it `corrupt`, before a response could promise a length the stream can't keep.
+
+The bytes are checked against the file's SHA-256 as they are sent. The first two chunks of 64 KB are read before the response starts, so a store that fails at once gets `503`, and an object that ends within them is checked whole: a different one marks the file `corrupt` and gets `409`. A longer one is sent with its last chunk held back until its SHA-256 is known. A different one is cut off there and marks the file `corrupt`, so a client never receives a whole wrong file, and the next download gets `409`.
+
+**Marking a file.** A download and `storage verify` mark a file `missing` or `corrupt`, and fail its open jobs, only if nothing changed the row since they read it (`updated_at` serves as its version). An upload that stored it again meanwhile keeps it `stored` with its new import, and the next `verify` looks again.
 
 ### Reuploads and duplicates
 
@@ -152,7 +163,7 @@ A job row is inserted only together with a `stored` file, so the extractor never
 
 - `portfolio-ledger storage sweep [--older-than 1h]`
   - deletes each `pending` row not touched within the grace period, then its object
-  - deletes each object under `owners/<owner_id>/originals/` that has no row and is older than the grace period
+  - deletes each object under `owners/<owner_id>/originals/` that has no row and is older than the grace period, for every `<owner_id>` the bucket holds, also one the database lacks, as after restoring a database older than the bucket. It reads the rows after it lists the objects: an upload writes its row before its object, so a row of any object listed is already there.
   - deletes a row only under the condition on `updated_at`, and the object only after the row, so an upload that touched the row in the meantime keeps both
 - `portfolio-ledger storage verify [--deep]`
   - checks that each `stored` object exists with its size, and with `--deep` that its SHA-256 matches

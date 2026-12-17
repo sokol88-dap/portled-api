@@ -31,13 +31,14 @@ This document covers configuration, local runtime, the Docker image, upgrades an
 | `PORTLED_OIDC__USER_CLIENTS` | `api`, CLI | `["portled-swagger", "portled-cli"]`, a JSON list. The clients whose tokens act for a person, by the token's `client_id` or `azp`. Only their tokens reach or provision a user ([security.md](security.md#local-users)). It must include `PORTLED_OIDC__SWAGGER_CLIENT_ID`, or the process stops at start. A future web client's BFF joins the list. | no |
 | `PORTLED_OIDC__JWKS_CACHE_SECONDS` / `__HTTP_TIMEOUT_SECONDS` | `api`, CLI | `300` / `5`. How long the signing keys are used before they are fetched again, and the longest one request to the provider may take, from connecting to its last byte. Zero or less stops the process at start. | no |
 | `PORTLED_OIDC__SWAGGER_CLIENT_ID` | `api`, CLI | `portled-swagger`. The public client that `/docs` signs in as. | no |
-| `PORTLED_MAX_UPLOAD_BYTES` | `api` | `26214400` (25 MB) | no |
+| `PORTLED_MAX_UPLOAD_BYTES` | `api` | `26214400` (25 MB). The largest file `POST /imports` takes. Compose passes it as optional, so an empty value keeps the default. | no |
 | `PORTLED_LOCAL_HOST_ALIASES` | `api` | Empty, a JSON list. Extra host names that local HTTP mode accepts, each one DNS label with no dot. Compose sets `["portled-api"]`, the API's name on the shared network ([security.md](security.md#local-http-mode)). From step 3.3. | no |
-| `PORTLED_OBJECT_STORE__ENDPOINT_URL` | `api`, `migrate` (storage commands) | No default. Where the API reaches the object store. Compose: `http://portled-objectstore:3900`. From step 3.2. | no |
-| `PORTLED_OBJECT_STORE__PRESIGN_ENDPOINT_URL` | `api` | The endpoint URL. Where the extractor reaches the store: presigned URLs are signed for this host. On separate PCs, the store's `https://` address as the extractor's PC sees it. | no |
-| `PORTLED_OBJECT_STORE__REGION` / `__BUCKET` | `api`, `migrate` | `garage` / `portled-originals` in Compose. The region must be the one the store signs with. | no |
-| `PORTLED_OBJECT_STORE__ACCESS_KEY_ID` / `__SECRET_ACCESS_KEY` | `api`, `migrate` | No default. The API's key, limited to the bucket ([Object storage](#object-storage)). | the secret is |
-| `PORTLED_OBJECT_STORE__PRESIGN_SECONDS` | `api` | `300`. The longest life of a presigned URL. A URL never outlives its lease either. | no |
+| `PORTLED_OBJECT_STORE__ENDPOINT_URL` | `api`, `migrate` (storage commands) | No default. Where the API reaches the object store, an `http://` or `https://` URL. Compose: `http://portled-objectstore:3900`. From step 3.2. | no |
+| `PORTLED_OBJECT_STORE__PRESIGN_ENDPOINT_URL` | `api` | The endpoint URL. Where the extractor reaches the store: presigned URLs are signed for this host. On separate PCs, the store's `https://` address as the extractor's PC sees it. From step 3.3. | no |
+| `PORTLED_OBJECT_STORE__REGION` / `__BUCKET` | `api`, `migrate` | No default. Compose sets `garage` / `portled-originals`. The region must be the one the store signs with. From step 3.2. | no |
+| `PORTLED_OBJECT_STORE__ACCESS_KEY_ID` / `__SECRET_ACCESS_KEY` | `api`, `migrate`, `objectstore-init` | No default. The API's key, limited to the bucket ([Object storage](#object-storage)). `.env.example` names the key `portled-api`. `objectstore-init` imports it into a new store. From step 3.2. | the secret is |
+| `PORTLED_OBJECT_STORE__PRESIGN_SECONDS` | `api` | `300`. The longest life of a presigned URL. A URL never outlives its lease either. From step 3.3. | no |
+| `GARAGE_RPC_SECRET` / `GARAGE_ADMIN_TOKEN` | `objectstore`; the token also `objectstore-init` | No default. Garage's own secrets ([Local object store](#local-object-store)). The RPC secret is 64 hex characters. From step 3.2. | yes |
 | `PORTLED_JOBS__LEASE_SECONDS` | `api` | `120`. How long a lease lasts after a claim, heartbeat, saved chunk or URL renewal. The extractor sends a heartbeat every third of it. From step 3.3. | no |
 | `PORTLED_JOBS__MAX_TECHNICAL_FAILURES` | `api` | `5`. Consecutive technical failures before a job fails with `extraction_retries_exhausted`. From step 3.4. | no |
 | `PORTLED_JOBS__RETRY_BASE_SECONDS` / `__RETRY_MAX_SECONDS` | `api` | `30` / `3600`. The backoff after a technical failure doubles from the base, up to the maximum. From step 3.4. | no |
@@ -45,7 +46,7 @@ This document covers configuration, local runtime, the Docker image, upgrades an
 | `PORTLED_EXTRACTOR__REQUIRED_ROLE` | `api` | `portled-extractor`. The role a service token must carry. | no |
 | `PORTLED_LOG_LEVEL` | all | `INFO` | no |
 
-The object store's own secrets (for Garage, its RPC secret and admin token) join `.env.example` in step 3.2, for the `objectstore` and `objectstore-init` services only.
+The object store's own secrets, Garage's RPC secret and admin token, reach only the `objectstore` and `objectstore-init` services.
 
 The extraction service's variables, including its client secret and the model provider's key, belong to its own project and its own `.env` ([The extraction service](#the-extraction-service)). Until step 3.1, this table also listed the bundled worker's: `PORTLED_FILES_DIR`, `PORTLED_EXTRACTION__*`, `PORTLED_CONTROLLED_RESPONSES_DIR`, `ANTHROPIC_API_KEY`, `PORTLED_OCR_LANGUAGES` and `PORTLED_JOBS__POLL_SECONDS` / `__MAX_ATTEMPTS`. None was ever read by the code.
 
@@ -58,7 +59,7 @@ Every process reads the same `PORTLED_DATABASE__*` variables, and each one signs
 
 Options such as `sslmode` come from libpq's own variables, for example `PGSSLMODE`. psycopg reads all of them, through libpq. asyncpg, the default driver, reads only some: the `PGSSL*` TLS variables and `PGTARGETSESSIONATTRS` among them ([TLS to the database](#tls-to-the-database)). It ignores the others, such as `PGOPTIONS`, `PGCONNECT_TIMEOUT` and `PGAPPNAME`, so a server setting like `statement_timeout` given through `PGOPTIONS` takes effect only with psycopg.
 
-Each process reads its own settings class in `src.config`: `MigrationSettings`, `ApiSettings`, or `CliSettings` for `users disable` and `users link`, which need the database and the issuer of the identities they name. Step 3.1 removes `WorkerSettings`. Step 3.2 adds a class for the storage commands, which need the database as `portled_migrator` and the object store.
+Each process reads its own settings class in `src.config`: `MigrationSettings`, `ApiSettings`, `CliSettings` for `users disable` and `users link`, which need the database and the issuer of the identities they name, or `StorageSettings` for the storage commands, which need the database as `portled_migrator` and the object store (`ObjectStoreSettings`). Step 3.1 removes `WorkerSettings`.
 - An optional variable that Compose passes as `${VAR:-}` arrives empty when `.env` leaves it empty, and an empty value counts as not given, so the default applies.
 - A class is made of groups, and each group is a class of its own, such as `DatabaseSettings`. A group's variables are named `PORTLED_<GROUP>__<FIELD>` ([ADR-0016](decisions/0016-settings-groups.md)).
   - **Two or more settings of one concern form a group.** The group is a model named `<Concern>Settings`, and the process's class has a field named after the concern. For example, the identity provider's settings are `ApiSettings.oidc`, an `OidcSettings`, read from `PORTLED_OIDC__ISSUER`, `PORTLED_OIDC__AUDIENCE` and the rest.
@@ -132,15 +133,15 @@ flowchart LR
 | `db` | `postgres:18` (pinned by digest) | default | `pgdata:/var/lib/postgresql`, `deploy/postgres/initdb:/docker-entrypoint-initdb.d:ro`, `deploy/postgres/bootstrap-roles.sql:/opt/portled/bootstrap-roles.sql:ro` | none published |
 | `keycloak` | `quay.io/keycloak/keycloak` (pinned by digest) | `start --import-realm` | `deploy/keycloak/import:/opt/keycloak/data/import:ro` | `127.0.0.1:8080:8080` |
 | `migrate` | project image | `alembic upgrade head` | — | — |
-| `objectstore` | Garage (pinned by digest, from step 3.2) | the store's own | `objectstore:<its data directory>` | `127.0.0.1:3900:3900` |
-| `objectstore-init` | the same image | a script that creates the bucket and the API's key once | — | — |
+| `objectstore` | Garage (pinned by digest, from step 3.2) | `/garage server --single-node` | `objectstore:/var/lib/garage`, `deploy/objectstore/garage.toml:/etc/garage.toml:ro` | `127.0.0.1:3900:3900` |
+| `objectstore-init` | the Python image the project image is built on (pinned by digest). Garage's image has no shell. | `python -I /opt/portled/objectstore-init.py`, as user 65534 | `deploy/objectstore/init.py:/opt/portled/objectstore-init.py:ro` | — |
 | `api` | project image | the image's default: `uvicorn src.api.app:create_app --factory --host 0.0.0.0 --port 8000 --no-proxy-headers` | — | `127.0.0.1:8000:8000` |
 
 Until step 3.1 the stack also had a `worker` service, running `sleep infinity`, and an `originals` volume mounted in `api` and `worker`. Step 3.1 removes both ([Upgrading past the bundled worker](#upgrading-past-the-bundled-worker)).
 
 - **Files.** The stack is `deploy/docker/compose.yaml`. Its relative paths start from its own folder, so it writes the mounts above as `../postgres/…` and the build context as `../..`, the repository root.
 - **Project and image names.** `deploy/docker/compose.yaml` sets `name: portled`, so the volumes are `portled_pgdata` and, from step 3.2, `portled_objectstore`. The project image is `portfolio-ledger:local`, built from `deploy/docker/Dockerfile`.
-- **The shared network.** From step 3.2 the stack creates the network `portled-link`, named so other projects can join it. `api`, `keycloak` and `objectstore` join it with the aliases `portled-api`, `portled-keycloak` and `portled-objectstore`. The extractor's project joins it as an external network ([The extraction service](#the-extraction-service)).
+- **The shared network.** From step 3.2 the stack creates the network `portled-link`, named so other projects can join it. `objectstore` joins it as `portled-objectstore`, and `api` and `migrate` join it to reach the store there. From step 3.3 `api` and `keycloak` join it as `portled-api` and `portled-keycloak`. The extractor's project joins it as an external network ([The extraction service](#the-extraction-service)).
 
 - **PostgreSQL 18 volume path.** Mount the volume at `/var/lib/postgresql`, not `/var/lib/postgresql/data`. The PG 18 image keeps its data in a versioned subdirectory. Mounting the old path silently creates an empty cluster.
 - **Start order.**
@@ -153,6 +154,7 @@ Until step 3.1 the stack also had a `worker` service, running `sleep infinity`, 
 - **Health checks.**
   - `db` runs `pg_isready` over TCP (`--host=127.0.0.1`). While the initdb script runs, the server listens only on its socket, so `db` turns healthy only after the roles exist.
   - `keycloak` checks `/health/ready` on its management port, 9000, with bash, because the image has no curl. The port is never published.
+  - `objectstore` runs `/garage health --quiet`, Garage's own check, because the image has no shell.
   - `api` has a container healthcheck that calls `/health/ready`.
 - **Extractor override.** From step 4.2, `deploy/docker/compose.extractor.yaml` adds one service: the extractor's published image, pinned by digest, with its controlled model and the synthetic fixtures mounted read-only, in drain mode. CI uses it. Locally it is optional, and the extractor's own Compose project is the normal way to run it.
 
@@ -165,7 +167,7 @@ The final wording lives in the README (step 4.4). The sequence is:
 ```bash
 cp .env.example .env            # fill in every "change-me"
 docker compose up --build -d
-docker compose ps               # db, keycloak and objectstore healthy, api running
+docker compose ps -a            # db, keycloak and objectstore healthy, migrate and objectstore-init exited 0, api running
 ```
 
 Then:
@@ -208,10 +210,14 @@ Originals live in one private bucket of an S3-compatible object store ([ADR-0020
 
 ### Local object store
 
-Compose runs **Garage**, a single-binary S3-compatible store, as `objectstore`, in a single-node layout with its data on the `objectstore` volume. Why Garage, and the fallback, are in [ADR-0020](decisions/0020-originals-in-s3-object-storage.md). Step 3.2 pins its image by digest and proves presigned `GET`, expiry and path-style addressing before anything depends on them.
+Compose runs **Garage**, a single-binary S3-compatible store, as `objectstore`, in a single-node layout with its data on the `objectstore` volume. Why Garage, and the fallback, are in [ADR-0020](decisions/0020-originals-in-s3-object-storage.md). Its image is pinned by digest ([Pinned tool versions](#pinned-tool-versions)).
 
-- `objectstore-init`, a one-shot service, applies the single-node layout, creates the bucket, imports the API's key from `.env` and allows it on the bucket. It does nothing on a store that already has them.
-- The S3 port, 3900, is published on `127.0.0.1` only, for backups and maintenance. The API and the extractor reach it on the shared network as `portled-objectstore`.
+- **Configuration.** `deploy/objectstore/garage.toml` holds no secret. The RPC secret and the admin token come from `GARAGE_RPC_SECRET` and `GARAGE_ADMIN_TOKEN` in `.env`. The RPC secret is 32 bytes in hex, from `openssl rand -hex 32`.
+- **Layout.** `garage server --single-node` applies the single-node layout on the first start, which Garage does since 2.3.0.
+- **`objectstore-init`**, a one-shot service, runs `deploy/objectstore/init.py` against Garage's admin API. It imports the API's key from `.env`, creates the bucket and allows the key to read and write it. The key gets no owner rights on the bucket and may create no bucket, so it can't change CORS rules or delete the bucket. On a store that already has them it changes nothing. It stops with an error, before it allows the key on the bucket, if the store holds the key with another secret, or a key that may already create buckets, use another bucket or own this one.
+  - Garage's `--default-bucket` would make the key and the bucket itself, but it gives the key owner rights and the right to create buckets.
+- **Ports.** The S3 port, 3900, is published on `127.0.0.1` only, for backups and maintenance. The API and the extractor reach it on the shared network as `portled-objectstore`. The admin port, 3903, is never published.
+- **What step 3.2 proved of it**, in `tests/integration/imports/test_object_store_capabilities.py`: a presigned `GET` with path-style addressing reads its object, is refused for another key, and is refused once it expires; a put whose SHA-256 differs from its `x-amz-checksum-sha256` is refused. Garage answers an expired URL with `400 InvalidRequest`, where S3 answers `403`.
 
 ### Storage commands
 
@@ -226,8 +232,8 @@ docker compose run --rm migrate portfolio-ledger storage verify --deep      # an
 
 | Command | What it does |
 |---|---|
-| `storage sweep` | Deletes `pending` rows untouched for the grace period, then their objects, and objects with no row older than the grace period. It prints the counts, never a file name. |
-| `storage verify` | Marks each `stored` file whose object is missing as `missing`, and with `--deep` each one whose SHA-256 differs as `corrupt`, then fails their open jobs with `original_unavailable`. It sets a file whose object is back and correct to `stored` again. |
+| `storage sweep` | Deletes `pending` rows untouched for the grace period, then their objects, and objects with no row older than the grace period, under every owner's prefix in the bucket, also an owner the database lacks. `--older-than` takes a number and a unit, `s`, `m`, `h` or `d`. The grace period is measured on the database's clock. It prints the counts, never a file name. |
+| `storage verify` | Marks each `stored` file whose object is missing as `missing`, each one whose object has another size as `corrupt`, and with `--deep` each one whose SHA-256 differs as `corrupt`, then fails their open jobs with `original_unavailable`. It sets a file whose object is back and correct to `stored` again, after checking its SHA-256 even without `--deep`, so a corrupt file never goes back on its size alone. A file an upload changed while it looked is left to the next run. With the bucket missing it changes nothing and fails. It prints the counts: the files missing or corrupt now, those an earlier run or a download marked included, and those it stored again. |
 
 Run `storage sweep` daily, for example from cron or a systemd timer on the host, and `storage verify` after every restore. Neither deletes an original that an import uses.
 
@@ -498,6 +504,14 @@ Step 3.1 removes the bundled worker ([ADR-0019](decisions/0019-document-extracti
 
 On a clean installation, the bootstrap creates the role NOLOGIN from the start and the migrations leave it with nothing.
 
+### Upgrading to object storage
+
+Step 3.2 adds the object store, `objectstore-init` and the network `portled-link` to the stack ([Local object store](#local-object-store)). Revision 0017 adds the empty tables `stored_files` and `import_jobs`.
+
+1. Add the four variables `.env.example` gains, each with a value of its own: `GARAGE_RPC_SECRET` (from `openssl rand -hex 32`), `GARAGE_ADMIN_TOKEN`, `PORTLED_OBJECT_STORE__ACCESS_KEY_ID` (`portled-api`) and `PORTLED_OBJECT_STORE__SECRET_ACCESS_KEY`.
+2. Run the usual steps. In the last one, `docker compose up -d api` also starts `objectstore` and runs `objectstore-init`, which `api` now waits for.
+3. Check the store: `docker compose ps -a` shows `objectstore` healthy and `objectstore-init` exited with 0.
+
 ### Upgrading to the account rules
 
 Revision 0008 adds two checks to `accounts`. An account created under revision 0007 that breaks one stops the upgrade, which then changes nothing:
@@ -662,10 +676,10 @@ flowchart LR
 | What | Tool | Fails the build on |
 |---|---|---|
 | The runtime dependencies in `uv.lock`, with both drivers | `pip-audit`, run with `uvx`, on `uv export --no-dev --all-extras` with hashes | Any known vulnerability |
-| `portfolio-ledger:local`, `portfolio-ledger:psycopg` and the Keycloak image | Trivy, from its pinned image | A critical vulnerability that has a fix |
+| `portfolio-ledger:local`, `portfolio-ledger:psycopg`, and every other image the stack runs but PostgreSQL's: Keycloak, Garage and the Python image of `objectstore-init` | Trivy, from its pinned image | A critical vulnerability that has a fix |
 | Every image the stack runs, and `portfolio-ledger:psycopg` | Trivy | Nothing: the high and critical ones that have a fix go to the job summary |
 
-- The images this repository builds or adds are a gate. The PostgreSQL image is only reported: on 2026-12-04 its only critical finding is in the Go runtime of its `gosu` binary. Move its pin when a newer image fixes it.
+- The images this repository builds or adds are a gate. On 2026-12-17 Garage's has no finding, and the Python image's are high ones only. The PostgreSQL image is only reported: on 2026-12-04 its only critical finding is in the Go runtime of its `gosu` binary. Move its pin when a newer image fixes it.
 - On 2026-12-04 the gate passes. The high findings are in the base images' own packages (`pip`'s bundled libraries and Debian's in the Python image; `guava` and `sqlite-libs` in Keycloak's), not in Portled's dependencies.
 - Run the same locally:
 
@@ -682,7 +696,7 @@ Pin these at step 0.1, 0.6 or 0.7, using the release that is current at that tim
 
 | Tool | Where pinned | Version |
 |---|---|---|
-| Python | `.python-version`, `requires-python` in `pyproject.toml`, the Ruff and mypy targets, Docker base image | 3.14. Image `python:3.14.10-slim-trixie@sha256:f57c4c23b985d95deea5bc5249e2f9c8a512b4cc9d5d3fd31900cbd2f5f0a604` (looked up 2026-12-02) |
+| Python | `.python-version`, `requires-python` in `pyproject.toml`, the Ruff and mypy targets, Docker base image, Compose `objectstore-init` | 3.14. Image `python:3.14.10-slim-trixie@sha256:f57c4c23b985d95deea5bc5249e2f9c8a512b4cc9d5d3fd31900cbd2f5f0a604` (looked up 2026-12-02) |
 | uv | `[tool.uv] required-version`, the `uv_build` pin in `[build-system]`, `astral-sh/setup-uv` `version:`, `deploy/docker/Dockerfile` `COPY --from=ghcr.io/astral-sh/uv:<x.y.z>@<digest>` | 0.13.10 (released 2026-11-24). Image `ghcr.io/astral-sh/uv:0.13.10@sha256:a3ea1357342c1a4bf9a0c53a3deb1b55379aefa037338d8113d5771efa01774f` |
 | PostgreSQL | Compose `db` image, CI service image, `SERVER_IMAGE` in `tests/conftest.py` | 18.7. Image `postgres:18.7-trixie@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328` (looked up 2026-12-02) |
 | Keycloak | Compose `keycloak` image | 26.8.2 (released 2026-11-05, the latest release on 2026-12-04). Image `quay.io/keycloak/keycloak:26.8.2@sha256:7e66a96e4739239070aeaf72e4c5decf0f7f682cfc725b9f7ea2b336eaba38b3` (looked up 2026-12-04) |
@@ -695,13 +709,14 @@ Pin these at step 0.1, 0.6 or 0.7, using the release that is current at that tim
 | coverage, pytest-cov | `dev` group of `pyproject.toml`, locked in `uv.lock` | coverage 7.18.0 (released 2026-11-29) and pytest-cov 7.1.0 (released 2026-03-21), both looked up 2026-12-03. coverage ships wheels for CPython 3.14, and pytest-cov is pure Python. |
 | pydantic-core | `dependencies` in `pyproject.toml`, locked in `uv.lock` | 2.50.5, the exact version that `pydantic==2.14.4` requires (read from its metadata on 2026-12-04). The API imports `PydanticCustomError` from it, so it is a direct dependency. The two pins move together. |
 | Hypothesis | `dev` group of `pyproject.toml`, locked in `uv.lock` | 6.170.28 (released 2026-12-04, looked up 2026-12-04). It ships wheels for CPython 3.14. The property tests over decimal strings and cursors use it. |
-| python-multipart | `dev` group of `pyproject.toml`, locked in `uv.lock` | 0.0.34 (released 2026-11-16, looked up 2026-12-04). Pure Python. FastAPI needs it for any route that takes a form. So far only the owner-override tests declare one ([security.md](security.md#owner-override)). An application route that takes a form needs it in `dependencies`. |
+| python-multipart | `dependencies` in `pyproject.toml`, locked in `uv.lock` | 0.0.34 (released 2026-11-16, looked up 2026-12-04). Pure Python. `POST /imports` parses its body with it as the body streams in (`imports/uploads.py`), so from step 3.2 it is a runtime dependency. Until then only the owner-override tests declared a form, and it was in the `dev` group. |
 | Pyright | `pyright[nodejs]` in the `dev` group of `pyproject.toml`, locked in `uv.lock` | 1.1.414 (released 2026-09-10, looked up 2026-12-02). The `nodejs` extra installs Node.js from `nodejs-wheel-binaries` 24.19.0, so no system Node.js is needed. Pylance 2026.4.1 bundles its own, older copy. |
 | GitHub runner | `runs-on` of both jobs in `ci.yml`, `self-hosted-runner.labels` in `.github/actionlint.yaml` | `ubuntu-26.04`. Image version 20261122.9.1 ships PostgreSQL 18.7 (looked up 2026-12-02). |
 | actionlint | `ci.yml`, `checks` job | 1.7.12 (released 2026-03-30). Image `rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667` (looked up 2026-12-02) |
 | hadolint | `ci.yml`, `checks` job | 2.15.1 (released 2026-07-31). Image `hadolint/hadolint:v2.15.1@sha256:32dac94127fd60b7b7e3fbfc65e1383b9b5e25c9bfd7b8536de7a539fe68a12d` (looked up 2026-12-02). The image is amd64 only, so on an Apple silicon Mac add `--platform linux/amd64`. |
-| Object store (Garage) | Compose `objectstore` and `objectstore-init`, `OBJECT_STORE_IMAGE` in `tests/conftest.py` | Not pinned yet. Step 3.2 looks up the release and its digest. |
-| boto3 | `dependencies` in `pyproject.toml`, locked in `uv.lock` | Not pinned yet. Step 3.2 looks it up and checks it installs on Python 3.14. |
+| Object store (Garage) | Compose `objectstore`, `OBJECT_STORE_IMAGE` in `tests/conftest.py` | 2.6.0 (released 2026-11-24, the latest stable release on 2026-12-16; 3.0.0-beta1 is a pre-release). Image `dxflrs/garage:v2.6.0@sha256:4b5a318fc9fe2fbec5d3af590eeafe05d83492e6411266fa0b9e215c20264013` (looked up 2026-12-16). `tests/integration/imports/test_object_store_capabilities.py` proves what the API needs of it ([Local object store](#local-object-store)). |
+| boto3 | `dependencies` in `pyproject.toml`, locked in `uv.lock` | 1.45.1 (released 2026-12-15, looked up 2026-12-16), with botocore 1.45.1 and s3transfer 0.19.4. All three are pure-Python wheels that declare Python 3.14. |
+| boto3-stubs-lite | `boto3-stubs-lite[s3]` in the `dev` group, locked in `uv.lock` | 1.45.1 (released 2026-12-16, looked up 2026-12-16), with mypy-boto3-s3 1.45.0. boto3 ships no types. The full `boto3-stubs` types `boto3.client` with an overload per AWS service, and Pyright reports the overloads of services whose stubs aren't installed as unknown. The lite stubs leave those out, so `s3_client` annotates its client as `S3Client`. |
 | PyYAML, jsonschema | `dev` group, for the contract tests | Not pinned yet. Step 3.3 looks them up. |
 | portled-doc-extractor | `deploy/docker/compose.extractor.yaml`, by digest | Not pinned yet. Step 4.2 pins the first published image, with the contract version it was built with. |
 | GitHub Actions | `ci.yml`, pinned by commit SHA | `actions/checkout` v7.0.1 at `3d3c42e5aac5ba805825da76410c181273ba90b1`. `astral-sh/setup-uv` v10.4.1 at `2a39bcff78b189a5800d31cfcf0205c7a3e8381e`. Both looked up 2026-12-02. |

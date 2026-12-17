@@ -1,9 +1,10 @@
 """The ``portfolio-ledger`` admin command line."""
 
 import asyncio
+import re
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Annotated, NoReturn
 from uuid import UUID
 
@@ -12,14 +13,24 @@ import typer
 from src import __version__
 from src.auth.repository import UserSummary
 from src.auth.service import (
+    ListingNotAllowed,
     UserAdministrationError,
     disable_user,
     link_identity,
     list_users,
 )
-from src.config import CliSettings, DatabaseSettings, MigrationSettings
+from src.common.errors import ObjectStoreUnavailable
+from src.config import CliSettings, DatabaseSettings, MigrationSettings, StorageSettings
 from src.db.engine import create_database_engine
 from src.db.uow import UnitOfWork
+from src.imports.object_store import S3OriginalStore
+from src.imports.storage_maintenance import (
+    SweepCounts,
+    VerifyCounts,
+    grace_cutoff,
+    sweep,
+    verify,
+)
 
 # Never show locals: the settings hold the database password.
 app = typer.Typer(no_args_is_help=True, pretty_exceptions_show_locals=False)
@@ -31,8 +42,18 @@ users_app = typer.Typer(
     ),
 )
 app.add_typer(users_app, name="users")
+storage_app = typer.Typer(
+    no_args_is_help=True,
+    help=(
+        "Keep the stored originals and the database in step. Run in the migrate"
+        " service (docs/operations.md#storage-commands)."
+    ),
+)
+app.add_typer(storage_app, name="storage")
 
 SUBJECT_HELP = "The identity's subject: its user ID in the identity provider."
+_DURATION = re.compile(r"([0-9]+)([smhd])")
+_DURATION_UNITS = {"s": "seconds", "m": "minutes", "h": "hours", "d": "days"}
 
 
 def _print_version(value: bool) -> None:
@@ -143,3 +164,76 @@ def users_list() -> None:
 
 def _utc(moment: datetime) -> str:
     return moment.astimezone(UTC).isoformat(timespec="seconds")
+
+
+def _grace_period(value: str) -> timedelta:
+    match = _DURATION.fullmatch(value)
+    if match is None:
+        raise typer.BadParameter(
+            "give a number and a unit, s, m, h or d, such as 24h.",
+            param_hint="--older-than",
+        )
+    return timedelta(**{_DURATION_UNITS[match[2]]: int(match[1])})
+
+
+async def _sweep(settings: StorageSettings, older_than: timedelta) -> SweepCounts:
+    async with _unit_of_work(settings.database) as uow:
+        cutoff = await grace_cutoff(uow, older_than)
+        return await sweep(uow, S3OriginalStore(settings.object_store), cutoff)
+
+
+async def _verify(settings: StorageSettings, deep: bool) -> VerifyCounts:
+    async with _unit_of_work(settings.database) as uow:
+        return await verify(uow, S3OriginalStore(settings.object_store), deep=deep)
+
+
+def _storage_failure(error: Exception) -> NoReturn:
+    if isinstance(error, ListingNotAllowed):
+        _fail(
+            "only portled_migrator may run the storage commands. Run them in the"
+            " migrate service."
+        )
+    _fail("the object store can't be reached.")
+
+
+@storage_app.command("sweep")
+def storage_sweep(
+    older_than: Annotated[
+        str,
+        typer.Option(
+            "--older-than",
+            help="The grace period: a number and a unit, s, m, h or d.",
+        ),
+    ] = "1h",
+) -> None:
+    """Delete the pending files untouched for the grace period, then their objects,
+    and the objects without a file that are older than it. Prints the counts."""
+    grace = _grace_period(older_than)
+    try:
+        counts = asyncio.run(_sweep(StorageSettings(), grace))
+    except (ListingNotAllowed, ObjectStoreUnavailable) as error:
+        _storage_failure(error)
+    typer.echo(
+        f"Removed {counts.pending_files} pending files and"
+        f" {counts.objects_without_a_file} objects without a file."
+    )
+
+
+@storage_app.command("verify")
+def storage_verify(
+    deep: Annotated[
+        bool,
+        typer.Option("--deep", help="Also read every object and check its SHA-256."),
+    ] = False,
+) -> None:
+    """Mark each stored file whose object is missing or of another size, and fail
+    its open imports. Store again each file whose object is back. Prints the
+    counts."""
+    try:
+        counts = asyncio.run(_verify(StorageSettings(), deep))
+    except (ListingNotAllowed, ObjectStoreUnavailable) as error:
+        _storage_failure(error)
+    typer.echo(
+        f"Checked {counts.checked} files: {counts.missing} missing,"
+        f" {counts.corrupt} corrupt, {counts.restored} stored again."
+    )

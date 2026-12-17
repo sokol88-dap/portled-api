@@ -37,7 +37,7 @@ flowchart LR
 
 ## Runtime processes
 
-This repository's processes run from **one Docker image**. They differ only in the command they start with. Keycloak, the object store and the extractor each run from their own image.
+This repository's processes run from **one Docker image**. They differ only in the command they start with. Keycloak, the object store and the extractor each run from their own image. `objectstore-init` runs this repository's script in the Python image the project image is built on, because the store's image has no shell.
 
 | Process | Command | Database role | Responsibility |
 |---|---|---|---|
@@ -46,7 +46,7 @@ This repository's processes run from **one Docker image**. They differ only in t
 | CLI | `portfolio-ledger …` | `portled_api`; `portled_migrator` for `users list` and `storage …` | Runs admin tasks: `users list`, `users disable`, `users link`, `storage sweep`, `storage verify` and `db check`. `users list` and the `storage` commands run in the `migrate` service ([ADR-0015](decisions/0015-user-administration-lookups.md), [operations.md](operations.md#object-storage)). |
 | `keycloak` | `start --import-realm` | its own role `keycloak`, in database `keycloak` | Signs people and the extractor in, and issues tokens. Keeps every credential, session and token. Imports `deploy/keycloak/import/portled-realm.json` when the realm doesn't exist. |
 | `objectstore` | the store's own | — | Holds the originals ([operations.md](operations.md#local-object-store)). |
-| `objectstore-init` (one-shot) | a script | — | Creates the bucket and the API's key on a new store, and does nothing on an existing one. |
+| `objectstore-init` (one-shot) | `python -I /opt/portled/objectstore-init.py` (`deploy/objectstore/init.py`) | — | Imports the API's key into a new store, creates the bucket and lets the key read and write it, through Garage's admin API. Does nothing on a store that already has them. |
 | portled-doc-extractor | `--drain` or `--daemon` | none | Its own Compose project, image and settings ([operations.md](operations.md#the-extraction-service)). |
 
 Until step 3.1 the image also had a `document-import-worker` stub, run as a `worker` service that did nothing. Step 3.1 removes both ([ADR-0019](decisions/0019-document-extraction-service.md)).

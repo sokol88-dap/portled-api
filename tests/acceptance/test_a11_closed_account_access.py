@@ -1,7 +1,5 @@
-"""A11 (spec §8): a closed account's history and who can reach it. Today is
-1 December 2026.
-
-Covers the ledger. Original files (step 3.1) are not covered yet.
+"""A11 (spec §8): a closed account's history, the original of its statement, and who
+can reach them. Today is 1 December 2026.
 """
 
 from dataclasses import dataclass
@@ -25,6 +23,8 @@ POSITIONS = f"{API}/positions"
 LOTS = f"{API}/lots"
 QUOTES = f"{API}/quotes"
 SUMMARY = f"{API}/portfolio/summary"
+IMPORTS = f"{API}/imports"
+STATEMENT = b"date,description,amount,currency\n2026-09-30,Withdrawal,-1050.00,CAD\n"
 CLOSED_ON = "2026-09-30"
 EARLIER = "2026-08-31"
 TODAY = "2026-12-01"
@@ -54,6 +54,7 @@ class ClosedAccount:
     cad: str
     share: str
     operations: list[str]
+    statement_import: str
 
     def get(self, path: str, **params: str) -> Any:
         return ok(self.client.get(path, params=params, headers=self.headers))
@@ -183,6 +184,13 @@ def closed(client: TestClient, alice: dict[str, str]) -> ClosedAccount:
             "source": "Exchange close",
         },
     )
+    uploaded = client.post(
+        IMPORTS,
+        files={"file": ("broker-b-september.csv", STATEMENT, "text/csv")},
+        data={"account_id": account["id"]},
+        headers=alice,
+    )
+    assert uploaded.status_code == 202, uploaded.text
     return ClosedAccount(
         client,
         alice,
@@ -190,6 +198,7 @@ def closed(client: TestClient, alice: dict[str, str]) -> ClosedAccount:
         cad["id"],
         share["id"],
         [bought["id"], sold["id"], withdrawn["id"]],
+        uploaded.json()["import_id"],
     )
 
 
@@ -289,6 +298,18 @@ def test_nothing_dated_after_the_closing_day_is_added(closed: ClosedAccount) -> 
     assert [operation["id"] for operation in listed["items"]] == closed.operations
 
 
+def test_the_owner_downloads_the_original_of_the_closed_accounts_statement(
+    closed: ClosedAccount,
+) -> None:
+    path = f"{IMPORTS}/{closed.statement_import}"
+
+    statement = closed.get(path)
+    original = closed.client.get(f"{path}/file", headers=closed.headers)
+
+    assert statement["account_id"] == closed.account["id"]
+    assert (original.status_code, original.content) == (200, STATEMENT)
+
+
 def history_requests(closed: ClosedAccount) -> list[tuple[str, dict[str, str]]]:
     account_id = closed.account["id"]
     return [
@@ -297,6 +318,8 @@ def history_requests(closed: ClosedAccount) -> list[tuple[str, dict[str, str]]]:
         (f"{OPERATIONS}/{closed.operations[0]}", {}),
         (POSITIONS, {"as_of": EARLIER, "account_id": account_id}),
         (SNAPSHOTS, {"account_id": account_id}),
+        (f"{IMPORTS}/{closed.statement_import}", {}),
+        (f"{IMPORTS}/{closed.statement_import}/file", {}),
     ]
 
 
@@ -310,12 +333,14 @@ def test_a_request_without_credentials_gets_401(
         assert response.json()["error"]["reason"] == "not_authenticated"
 
 
-def test_another_owner_gets_404_for_the_closed_account_and_its_operations(
+def test_another_owner_gets_404_for_the_closed_account_its_operations_and_original(
     client: TestClient, boris: dict[str, str], closed: ClosedAccount
 ) -> None:
     for path in (
         f"{ACCOUNTS}/{closed.account['id']}",
         *(f"{OPERATIONS}/{operation}" for operation in closed.operations),
+        f"{IMPORTS}/{closed.statement_import}",
+        f"{IMPORTS}/{closed.statement_import}/file",
     ):
         response = client.get(path, headers=boris)
 
@@ -341,4 +366,5 @@ def test_another_owner_finds_nothing_of_the_closed_accounts_contents(
     assert get(SNAPSHOTS, account_id=account_id) == []
     assert get(LOTS, as_of=EARLIER, asset_id=closed.share)["items"] == []
     assert get(QUOTES, asset_id=closed.share) == []
+    assert get(IMPORTS, account_id=account_id)["items"] == []
     assert (summary["known_total"], summary["quotes_used"]) == ("0.00", [])

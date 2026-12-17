@@ -121,10 +121,21 @@ The administrator's password works only until a permanent administrator replaces
 
 From step 3.2, originals go to a real S3-compatible store in every integration and acceptance test, never to a mock or a temporary directory.
 
-- **`object_store_server`** (session) uses the store that `PORTLED_TEST_OBJECT_STORE__*` names, or starts the pinned store's image through testcontainers, as the database fixture does. Setting any of the variables selects the first mode, and the endpoint, key and secret are then required.
-- **`object_store`** gives each xdist worker a bucket of its own, `portled-test-<worker>`, emptied and removed at the end of the session.
-- The app's settings point `PORTLED_OBJECT_STORE__ENDPOINT_URL` and `__PRESIGN_ENDPOINT_URL` at the store's address as the test process sees it, so a presigned URL can be fetched from the test.
-- A test that needs the store to fail, such as an outage after the object is put, wraps the app's `OriginalStore` in a test double that raises on a named call. The bytes that do get through land in the real store.
+- **The server.** The session uses the store that `PORTLED_TEST_OBJECT_STORE__*` names, or starts the pinned Garage image (`OBJECT_STORE_IMAGE`) through testcontainers, as the database fixture does. Setting any of the variables selects the first mode, and the endpoint, key and secret are then required: `PORTLED_TEST_OBJECT_STORE__ENDPOINT_URL`, `__ACCESS_KEY_ID`, `__SECRET_ACCESS_KEY`, and `__REGION`, which defaults to `garage`. The key must be allowed to create buckets.
+  - The container runs `deploy/objectstore/garage.toml`, the configuration Compose runs, with `garage server --single-node --default-access-key`, so its key may create buckets.
+- **`object_store`** (session) gives each xdist worker a bucket of its own, `portled-test-<worker>`, in the store's region, and returns its `ObjectStoreSettings`. The bucket is emptied and removed at the end of the session. A bucket left behind by a crashed run is emptied first. Like the test databases, the names assume one run at a time on a store.
+- **`api_settings`** points `PORTLED_OBJECT_STORE__ENDPOINT_URL` at the store's address as the test process sees it, so a test can fetch what the app stored. From step 3.3 `__PRESIGN_ENDPOINT_URL` does too, so a presigned URL can be fetched from the test.
+- **`original_store`** is an `S3OriginalStore` on that bucket, for a test to look into the store or change it behind the app's back, such as deleting an object. **`owner_storage`** reads one owner's files and imports from the database, and objects from the store.
+- **Failures.**
+  - `store_down_settings` are the app's settings with the store at a port where nothing listens: every call to it fails as in an outage.
+  - `put_failing_late` is the real store, except that a put raises after its bytes are in the store. `open_client(original_store=...)` gives an app that store, through `create_app(settings, clock, original_store)`.
+  - A failure in the database after the put comes from a test that monkeypatches `imports.repository.insert_job` to raise.
+- **`migrator_uow`** (session) is a unit of work as `portled_migrator`, which the storage commands run as.
+- **`upload_directly(owner, content)`** uploads as `POST /imports` does, through the service, on the test's own event loop. A test that places a download or a `verify` in the middle of an upload uses it, with the call it interrupts monkeypatched on the service's repository or on a store of its own.
+- **Expiry.** The test of a presigned URL's expiry signs it an hour in the past, through botocore's clock, so the store refuses it with no wait.
+- **Presigned URLs stay out of logs.** httpx2 logs each request's URL at `INFO`, so the capability tests set its logger to `WARNING`.
+- **A failing store.** `tests/integration/imports/test_object_store_failures.py` points the S3 client at a local HTTP server that answers every request with a bare `404`.
+- **`serve(app)`** serves an app over real HTTP, as `live_server` does. The `413` test uses it to stop sending a body halfway, which `TestClient` can't: it reads the whole body before the app runs.
 
 ## Controlled extractor
 
@@ -232,7 +243,7 @@ A change committed in the middle of a read is placed exactly, not raced. `after_
   - the chunk rows, and evidence counts equal to an uninterrupted run
   - no duplicate draft items
 - **Lost responses.** The controlled extractor drops the response of a chunk, of `complete` and of `fail`, then repeats the request. The test checks the replayed status, the `Idempotent-Replayed` header and the unchanged row counts.
-- **Storage.** An `OriginalStore` double that raises after `put`, or a transaction that fails after the object is stored, leaves a `pending` row. The test checks the retry and the sweep ([import-pipeline.md](import-pipeline.md#storage-recovery)).
+- **Storage.** An outage, an `OriginalStore` double that raises after `put`, or a transaction that fails after the object is stored, leaves a `pending` row. `tests/integration/imports/test_intake_recovery.py` checks the retries, and `test_storage_maintenance.py` the sweep ([import-pipeline.md](import-pipeline.md#storage-recovery)).
 
 ## Fixtures
 
