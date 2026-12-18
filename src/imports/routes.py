@@ -1,5 +1,6 @@
 """The caller's uploads, imports and originals (docs/api.md#documents-and-review)."""
 
+from datetime import datetime
 from http import HTTPStatus
 from typing import Annotated, Any
 from uuid import UUID
@@ -28,6 +29,7 @@ from src.common.errors import (
 )
 from src.db.uow import UnitOfWork
 from src.imports import schemas, service
+from src.imports.core.stages import public_stage
 from src.imports.object_store import OriginalStore
 from src.imports.repository import Import
 from src.imports.uploads import (
@@ -121,10 +123,10 @@ def imports_router(
     pagination = CursorPagination(TypeAdapter(tuple[UtcTimestamp, UUID]))
     imports_url = f"{public_path}/api/v1/imports"
 
-    def shown(found: Import) -> schemas.Import:
+    def shown(found: Import, now: datetime) -> schemas.Import:
         return schemas.Import(
             id=found.id,
-            stage=found.stage,
+            stage=public_stage(found.stage, found.lease_expires_at, now),
             account_id=found.account_id,
             language=found.language,
             original_filename=found.original_filename,
@@ -175,12 +177,14 @@ def imports_router(
     ) -> Page[schemas.Import]:
         """The caller's imports that match every filter sent, oldest first."""
         after = None if filters.cursor is None else pagination.decode(filters.cursor)
-        found = await service.list_imports(uow, user.owner_id, filters, after)
+        now = clock.now()
+        found = await service.list_imports(uow, user.owner_id, filters, after, now)
         page = pagination.page(
             found, filters.limit, lambda item: (item.queued_at, item.id)
         )
         return Page(
-            items=[shown(item) for item in page.items], next_cursor=page.next_cursor
+            items=[shown(item, now) for item in page.items],
+            next_cursor=page.next_cursor,
         )
 
     @router.get(
@@ -189,8 +193,11 @@ def imports_router(
     async def get_import(
         user: Annotated[CurrentUser, caller], import_id: UUID
     ) -> schemas.Import:
-        """The import's stage, its hints, and its failure if it failed."""
-        return shown(await service.get_import(uow, user.owner_id, import_id))
+        """The import's stage, its hints, and its failure if it failed. A job that no
+        extraction service holds now is shown as queued."""
+        return shown(
+            await service.get_import(uow, user.owner_id, import_id), clock.now()
+        )
 
     @router.get(
         "/imports/{import_id}/file",

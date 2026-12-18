@@ -1,17 +1,30 @@
 """Queries on stored files and import jobs, in the caller's owner transaction."""
 
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Any, Literal
 from uuid import UUID
 
-from sqlalchemy import Row, Select, delete, func, select, tuple_, update
+from sqlalchemy import (
+    ColumnElement,
+    Row,
+    Select,
+    and_,
+    delete,
+    func,
+    not_,
+    or_,
+    select,
+    tuple_,
+    update,
+)
 from sqlalchemy.dialects.postgresql import insert as upsert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.common import errors
 from src.common.ids import OwnerId, new_id
+from src.imports.core.stages import LEASED_STAGES, OPEN_STAGES, ImportStage
 from src.imports.tables import import_attempts, import_jobs, job_leases, stored_files
 
 
@@ -23,32 +36,22 @@ class StorageState(StrEnum):
     CORRUPT = "corrupt"
 
 
-class ImportStage(StrEnum):
-    QUEUED = "queued"
-    READING = "reading"
-    EXTRACTING = "extracting"
-    CHECKING = "checking"
-    REVIEW = "review"
-    COMMITTED = "committed"
-    FAILED = "failed"
-
-
 class AttemptStatus(StrEnum):
     OPEN = "open"
+    SUPERSEDED = "superseded"
     FAILED = "failed"
 
 
 class LeaseEnd(StrEnum):
+    """How a lease ended. A request whose job has another lease now hears that it
+    was ``SUPERSEDED``, however its own lease ended."""
+
+    EXPIRED = "expired"
+    SUPERSEDED = "superseded"
+    RELEASED = "released"
     FAILED = "failed"
 
 
-# The stages of a job whose extraction hasn't finished.
-OPEN_STAGES = (
-    ImportStage.QUEUED,
-    ImportStage.READING,
-    ImportStage.EXTRACTING,
-    ImportStage.CHECKING,
-)
 DOCUMENT_EXTRACTION = "document_extraction"
 type JobType = Literal["document_extraction"]
 
@@ -104,6 +107,36 @@ class Attempt:
 
 
 @dataclass(frozen=True, slots=True)
+class HeldJob:
+    """A job locked for a request of its lease's holder, with its file."""
+
+    id: UUID
+    owner_id: OwnerId
+    stage: ImportStage
+    current_lease_id: UUID | None
+    next_claim_at: datetime
+    technical_failures: int
+    account_hint_id: UUID | None
+    language: str | None
+    file: StoredFile
+
+
+@dataclass(frozen=True, slots=True)
+class Lease:
+    """``end_digest`` and ``end_response`` are the stored end of a ``complete``,
+    ``fail`` or ``release``."""
+
+    id: UUID
+    attempt_id: UUID | None
+    inference_location: str | None
+    expires_at: datetime
+    duration: timedelta
+    end_reason: str | None
+    end_digest: bytes | None
+    end_response: dict[str, object] | None
+
+
+@dataclass(frozen=True, slots=True)
 class Import:
     id: UUID
     stage: ImportStage
@@ -114,6 +147,7 @@ class Import:
     failure_reason: str | None
     failure_detail: str | None
     queued_at: datetime
+    lease_expires_at: datetime | None
     file: StoredFile
 
 
@@ -125,18 +159,27 @@ _FILE_COLUMNS = (
     stored_files.c.size_bytes,
     stored_files.c.updated_at,
 )
-_IMPORTS = select(
-    import_jobs.c.id,
-    import_jobs.c.stage,
-    import_jobs.c.account_hint_id,
-    import_jobs.c.language,
-    stored_files.c.original_filename,
-    import_jobs.c.duplicate_of_id,
-    import_jobs.c.failure_reason,
-    import_jobs.c.failure_detail,
-    import_jobs.c.queued_at,
-    *(column.label(f"file_{column.name}") for column in _FILE_COLUMNS),
-).join(stored_files, stored_files.c.id == import_jobs.c.file_id)
+_LABELLED_FILE_COLUMNS = tuple(
+    column.label(f"file_{column.name}") for column in _FILE_COLUMNS
+)
+# With the job's lease, which says whether an extractor holds the job now.
+_IMPORTS = (
+    select(
+        import_jobs.c.id,
+        import_jobs.c.stage,
+        import_jobs.c.account_hint_id,
+        import_jobs.c.language,
+        stored_files.c.original_filename,
+        import_jobs.c.duplicate_of_id,
+        import_jobs.c.failure_reason,
+        import_jobs.c.failure_detail,
+        import_jobs.c.queued_at,
+        job_leases.c.expires_at.label("lease_expires_at"),
+        *_LABELLED_FILE_COLUMNS,
+    )
+    .join(stored_files, stored_files.c.id == import_jobs.c.file_id)
+    .outerjoin(job_leases, job_leases.c.id == import_jobs.c.current_lease_id)
+)
 
 
 async def upsert_file(
@@ -310,8 +353,18 @@ async def start_attempt(
     file_id: UUID,
     lease_id: UUID,
     started_at: datetime,
+    inference_location: str,
 ) -> Attempt:
-    """A new open attempt of the job, which the job and the lease then name."""
+    """A new open attempt of the job, which the job and the lease then name. The
+    open attempt of an earlier lease is superseded: none is resumed yet."""
+    await session.execute(
+        update(import_attempts)
+        .where(
+            import_attempts.c.job_id == job_id,
+            import_attempts.c.status == AttemptStatus.OPEN,
+        )
+        .values(status=AttemptStatus.SUPERSEDED)
+    )
     latest: int = (
         await session.execute(
             select(func.coalesce(func.max(import_attempts.c.attempt_no), 0)).where(
@@ -329,6 +382,7 @@ async def start_attempt(
             file_id=file_id,
             status=AttemptStatus.OPEN,
             started_at=started_at,
+            inference_location=inference_location,
         )
     )
     await session.execute(
@@ -352,12 +406,8 @@ async def fail_leased_job(
     reason: str,
     detail: str,
 ) -> None:
-    """End the job's lease as failed, and fail the job."""
-    await session.execute(
-        update(job_leases)
-        .where(job_leases.c.id == lease_id)
-        .values(ended_at=ended_at, end_reason=LeaseEnd.FAILED)
-    )
+    """End the job's lease as failed, and fail the job and its open attempt."""
+    await end_lease(session, lease_id, ended_at, LeaseEnd.FAILED)
     await session.execute(
         update(import_jobs)
         .where(import_jobs.c.id == job_id)
@@ -366,6 +416,152 @@ async def fail_leased_job(
             failure_reason=reason,
             failure_detail=detail,
             current_lease_id=None,
+        )
+    )
+    await session.execute(
+        update(import_attempts)
+        .where(
+            import_attempts.c.job_id == job_id,
+            import_attempts.c.status == AttemptStatus.OPEN,
+        )
+        .values(status=AttemptStatus.FAILED)
+    )
+
+
+async def lock_file(session: AsyncSession, file_id: UUID) -> None:
+    """Lock the file before any of its jobs: marking it missing or corrupt locks the
+    file, then every open job of it."""
+    await session.execute(
+        select(stored_files.c.id)
+        .where(stored_files.c.id == file_id)
+        .with_for_update(key_share=True)
+    )
+
+
+async def lock_job(session: AsyncSession, job_id: UUID) -> HeldJob:
+    """Lock the job before its lease is read, so the lease can't change between the
+    read and the request's writes. Its lease names it, so it exists."""
+    found = (
+        await session.execute(
+            select(
+                import_jobs.c.id,
+                import_jobs.c.owner_id,
+                import_jobs.c.stage,
+                import_jobs.c.current_lease_id,
+                import_jobs.c.next_claim_at,
+                import_jobs.c.technical_failures,
+                import_jobs.c.account_hint_id,
+                import_jobs.c.language,
+                *_LABELLED_FILE_COLUMNS,
+            )
+            .join(stored_files, stored_files.c.id == import_jobs.c.file_id)
+            .where(import_jobs.c.id == job_id)
+            .with_for_update(of=import_jobs, key_share=True)
+        )
+    ).one()
+    return HeldJob(
+        id=job_id,
+        owner_id=OwnerId(found.owner_id),
+        stage=ImportStage(found.stage),
+        current_lease_id=found.current_lease_id,
+        next_claim_at=found.next_claim_at,
+        technical_failures=found.technical_failures,
+        account_hint_id=found.account_hint_id,
+        language=found.language,
+        file=_labelled_file(found),
+    )
+
+
+async def find_lease(session: AsyncSession, lease_id: UUID) -> Lease:
+    found = (
+        await session.execute(
+            select(
+                job_leases.c.attempt_id,
+                import_attempts.c.inference_location,
+                job_leases.c.expires_at,
+                job_leases.c.duration_seconds,
+                job_leases.c.end_reason,
+                job_leases.c.end_digest,
+                job_leases.c.end_response,
+            )
+            .outerjoin(import_attempts, import_attempts.c.id == job_leases.c.attempt_id)
+            .where(job_leases.c.id == lease_id)
+        )
+    ).one()
+    return Lease(
+        id=lease_id,
+        attempt_id=found.attempt_id,
+        inference_location=found.inference_location,
+        expires_at=found.expires_at,
+        duration=timedelta(seconds=found.duration_seconds),
+        end_reason=found.end_reason,
+        end_digest=found.end_digest,
+        end_response=found.end_response,
+    )
+
+
+async def extend_lease(
+    session: AsyncSession, lease_id: UUID, expires_at: datetime
+) -> None:
+    await session.execute(
+        update(job_leases)
+        .where(job_leases.c.id == lease_id)
+        .values(expires_at=expires_at)
+    )
+
+
+async def end_lease(
+    session: AsyncSession, lease_id: UUID, ended_at: datetime, reason: LeaseEnd
+) -> None:
+    """A lease ends once: one that has ended keeps its end."""
+    await session.execute(
+        update(job_leases)
+        .where(job_leases.c.id == lease_id, job_leases.c.ended_at.is_(None))
+        .values(ended_at=ended_at, end_reason=reason)
+    )
+
+
+async def store_end(
+    session: AsyncSession, lease_id: UUID, digest: bytes, response: dict[str, object]
+) -> None:
+    """The request that ended the lease and its answer, for a repeat to get again."""
+    await session.execute(
+        update(job_leases)
+        .where(job_leases.c.id == lease_id)
+        .values(end_digest=digest, end_response=response)
+    )
+
+
+async def advance_stage(
+    session: AsyncSession, job_id: UUID, stage: ImportStage
+) -> None:
+    await session.execute(
+        update(import_jobs).where(import_jobs.c.id == job_id).values(stage=stage)
+    )
+
+
+async def record_technical_failure(
+    session: AsyncSession, job_id: UUID, failures: int, code: str
+) -> None:
+    await session.execute(
+        update(import_jobs)
+        .where(import_jobs.c.id == job_id)
+        .values(technical_failures=failures, last_failure_code=code)
+    )
+
+
+async def requeue_job(
+    session: AsyncSession, job_id: UUID, next_claim_at: datetime
+) -> None:
+    """Back in the queue, with no lease, claimable from ``next_claim_at``. Its open
+    attempt stays, with whatever it saved."""
+    await session.execute(
+        update(import_jobs)
+        .where(import_jobs.c.id == job_id)
+        .values(
+            stage=ImportStage.QUEUED,
+            current_lease_id=None,
+            next_claim_at=next_claim_at,
         )
     )
 
@@ -384,19 +580,33 @@ async def list_imports(
     stage: ImportStage | None,
     after: tuple[datetime, UUID] | None,
     limit: int,
+    now: datetime,
 ) -> list[Import]:
-    """Up to ``limit + 1`` imports after ``after``, in (queued_at, id) order."""
+    """Up to ``limit + 1`` imports after ``after``, in (queued_at, id) order. A
+    ``stage`` matches the stage an owner sees at ``now``."""
     query: Select[*tuple[Any, ...]] = _IMPORTS
     if account_id is not None:
         query = query.where(import_jobs.c.account_hint_id == account_id)
     if stage is not None:
-        query = query.where(import_jobs.c.stage == stage)
+        query = query.where(_shown_as(stage, now))
     if after is not None:
         query = query.where(
             tuple_(import_jobs.c.queued_at, import_jobs.c.id) > tuple_(*after)
         )
     query = query.order_by(import_jobs.c.queued_at, import_jobs.c.id).limit(limit + 1)
     return [_import(row) for row in await session.execute(query)]
+
+
+def _shown_as(stage: ImportStage, now: datetime) -> ColumnElement[bool]:
+    """``core.stages.public_stage``, as a condition: a job in a leased stage that no
+    live lease holds is shown as queued."""
+    unheld = and_(
+        import_jobs.c.stage.in_(LEASED_STAGES),
+        or_(job_leases.c.expires_at.is_(None), job_leases.c.expires_at <= now),
+    )
+    if stage == ImportStage.QUEUED:
+        return or_(import_jobs.c.stage == stage, unheld)
+    return and_(import_jobs.c.stage == stage, not_(unheld))
 
 
 async def delete_stale_pending(session: AsyncSession, cutoff: datetime) -> list[str]:
@@ -450,12 +660,17 @@ def _import(row: Row[*tuple[Any, ...]]) -> Import:
         failure_detail=row.failure_detail,
         # psycopg reads it in the session's time zone. The API writes UTC.
         queued_at=row.queued_at.astimezone(UTC),
-        file=StoredFile(
-            id=row.file_id,
-            storage_key=row.file_storage_key,
-            storage_state=StorageState(row.file_storage_state),
-            sha256=row.file_sha256,
-            size_bytes=row.file_size_bytes,
-            updated_at=row.file_updated_at,
-        ),
+        lease_expires_at=row.lease_expires_at,
+        file=_labelled_file(row),
+    )
+
+
+def _labelled_file(row: Row[*tuple[Any, ...]]) -> StoredFile:
+    return StoredFile(
+        id=row.file_id,
+        storage_key=row.file_storage_key,
+        storage_state=StorageState(row.file_storage_state),
+        sha256=row.file_sha256,
+        size_bytes=row.file_size_bytes,
+        updated_at=row.file_updated_at,
     )

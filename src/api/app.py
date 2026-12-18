@@ -36,8 +36,11 @@ from src.catalog.routes import catalog_router
 from src.common.clock import Clock, SystemClock
 from src.common.errors import (
     AssetIdentifierExists,
+    AttemptMismatch,
+    CloudProcessingDisabled,
     IdempotencyKeyReused,
     InvalidFields,
+    LeaseLost,
     NotFound,
     ObjectStoreUnavailable,
     OriginalUnavailable,
@@ -45,8 +48,9 @@ from src.common.errors import (
 from src.config import ApiSettings, OidcSettings
 from src.db.engine import create_database_engine
 from src.db.uow import UnitOfWork
+from src.imports.core.retries import RetryPolicy
 from src.imports.internal_routes import imports_internal_router, stamp_contract_version
-from src.imports.jobs import LeaseTerms
+from src.imports.jobs import JobQueue, LeaseTerms
 from src.imports.object_store import OriginalStore, S3OriginalStore
 from src.imports.routes import imports_router
 from src.ledger.core.balances import OpeningExists
@@ -117,6 +121,9 @@ def create_app(
             StaleRevision: errors.stale_revision,
             OriginalUnavailable: errors.original_unavailable,
             ObjectStoreUnavailable: errors.object_store_unavailable,
+            LeaseLost: errors.lease_lost,
+            AttemptMismatch: errors.attempt_mismatch,
+            CloudProcessingDisabled: errors.cloud_processing_disabled,
         },
     )
     app.include_router(readiness_router(engine))
@@ -151,12 +158,21 @@ def create_app(
     app.include_router(
         imports_internal_router(
             service_caller,
-            uow,
-            original_store,
-            clock,
-            LeaseTerms(
-                lease=timedelta(seconds=settings.jobs.lease_seconds),
-                presign_limit=timedelta(seconds=settings.object_store.presign_seconds),
+            JobQueue(
+                uow,
+                original_store,
+                clock,
+                LeaseTerms(
+                    lease=timedelta(seconds=settings.jobs.lease_seconds),
+                    presign_limit=timedelta(
+                        seconds=settings.object_store.presign_seconds
+                    ),
+                ),
+                RetryPolicy(
+                    max_technical_failures=settings.jobs.max_technical_failures,
+                    base_seconds=settings.jobs.retry_base_seconds,
+                    max_seconds=settings.jobs.retry_max_seconds,
+                ),
             ),
         )
     )

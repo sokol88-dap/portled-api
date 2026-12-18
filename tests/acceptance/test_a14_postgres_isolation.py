@@ -19,8 +19,9 @@ from src.common.ids import new_id
 from src.db.errors import violated_constraint
 from src.db.uow import UnitOfWork
 from src.imports import jobs
+from src.imports.core.retries import RetryPolicy
 from src.imports.internal_schemas import ClaimRequest
-from src.imports.jobs import LeaseTerms
+from src.imports.jobs import JobQueue, LeaseTerms
 from src.imports.object_store import OriginalStore
 from src.imports.tables import import_attempts, import_jobs, job_leases
 from src.ledger.tables import (
@@ -144,6 +145,7 @@ async def test_a_pooled_connection_serves_alice_boris_and_no_owner_without_leaki
 CLAIM_TERMS = LeaseTerms(
     lease=timedelta(seconds=120), presign_limit=timedelta(seconds=300)
 )
+RETRIES = RetryPolicy(max_technical_failures=5, base_seconds=30, max_seconds=3600)
 EXTRACTOR = ServiceCaller(client_id="portled-doc-extractor")
 CLAIM_REQUEST = ClaimRequest.model_validate(
     {
@@ -187,7 +189,9 @@ async def test_claims_of_alices_and_boriss_jobs_share_a_pooled_connection_safely
 
     claimed = [
         await jobs.claim(
-            uow, original_store, clock, CLAIM_TERMS, EXTRACTOR, CLAIM_REQUEST
+            JobQueue(uow, original_store, clock, CLAIM_TERMS, RETRIES),
+            EXTRACTOR,
+            CLAIM_REQUEST,
         )
         for _ in range(2)
     ]

@@ -1,11 +1,14 @@
-"""Cloud processing consent at the claim: an extractor with an external model never
-gets a job whose owner hasn't allowed it, and no URL is made for one
+"""Cloud processing consent at the claim, the heartbeat and the URL renewal: an
+extractor with an external model never gets, or goes on with, a job whose owner
+hasn't allowed it, and no URL is made for one
 (docs/import-pipeline.md#cloud-processing-consent)."""
 
+from collections.abc import Callable
 from datetime import timedelta
 from typing import TYPE_CHECKING
 from uuid import UUID
 
+import httpx2
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
@@ -20,6 +23,7 @@ from src.imports.object_store import (
     originals_prefix,
 )
 from src.imports.tables import import_attempts, job_leases
+from support.contract import response_violations
 from support.controlled_extractor import ControlledExtractor
 
 if TYPE_CHECKING:
@@ -210,3 +214,97 @@ def test_a_refusal_is_logged_with_its_job_only(
         for record in caplog.records
         if record.getMessage().startswith("job.")
     ] == [("job.consent_refused", import_id), ("job.claim_empty", "None")]
+
+
+def set_cloud_processing(
+    client: TestClient, headers: dict[str, str], *, allowed: bool
+) -> None:
+    response = client.patch(
+        SETTINGS, json={"allow_cloud_processing": allowed}, headers=headers
+    )
+    assert response.status_code == 200, response.text
+
+
+WORK_GOING_ON: dict[
+    str, tuple[Callable[[ControlledExtractor], httpx2.Response], str]
+] = {
+    "heartbeat": (lambda x: x.heartbeat(), "/jobs/{job_id}/heartbeat"),
+    "renewal": (lambda x: x.renew_url(), "/jobs/{job_id}/download-url"),
+}
+
+
+@pytest.mark.parametrize(
+    ("send", "path"), WORK_GOING_ON.values(), ids=WORK_GOING_ON.keys()
+)
+async def test_a_withdrawal_during_an_external_lease_fails_the_job_at_its_next_request(
+    client: TestClient,
+    identity_provider: IdentityProvider,
+    alice: dict[str, str],
+    api_uow: UnitOfWork,
+    caplog: pytest.LogCaptureFixture,
+    send: Callable[[ControlledExtractor], httpx2.Response],
+    path: str,
+) -> None:
+    import_id = uploaded(client, alice)
+    allow_cloud_processing(client, alice)
+    extractor = external(client, identity_provider)
+    extractor.claim()
+    set_cloud_processing(client, alice, allowed=False)
+
+    with caplog.at_level("INFO", logger="src.imports"):
+        response = send(extractor)
+
+    assert (response.status_code, response.json()["error"]["reason"]) == (
+        409,
+        "cloud_processing_disabled",
+    )
+    assert response_violations(path, "post", response) == []
+    assert import_of(client, alice, import_id) == (
+        "failed",
+        "cloud_processing_disabled",
+    )
+    async with api_uow.owner_transaction(owner_of(client, alice)) as session:
+        lease = (
+            await session.execute(
+                select(job_leases.c.end_reason).where(
+                    job_leases.c.job_id == UUID(import_id)
+                )
+            )
+        ).scalar_one()
+        attempt = (
+            await session.execute(
+                select(import_attempts.c.status).where(
+                    import_attempts.c.job_id == UUID(import_id)
+                )
+            )
+        ).scalar_one()
+    assert (lease, attempt) == ("failed", "failed")
+    after = extractor.heartbeat().json()["error"]
+    assert (after["reason"], after["lease_status"]) == ("lease_lost", "failed")
+    assert [
+        (record.getMessage(), str(getattr(record, "job_id", None)))
+        for record in caplog.records
+        if record.getMessage().startswith("job.")
+    ] == [("job.consent_refused", import_id)]
+
+
+def test_a_local_extractor_goes_on_and_hears_the_owners_current_consent(
+    client: TestClient, identity_provider: IdentityProvider, alice: dict[str, str]
+) -> None:
+    uploaded(client, alice)
+    extractor = ControlledExtractor(client, identity_provider.service_token())
+    extractor.claim()
+
+    before = extractor.heartbeat().json()["external_inference_allowed"]
+    set_cloud_processing(client, alice, allowed=True)
+    allowed = extractor.heartbeat().json()["external_inference_allowed"]
+    set_cloud_processing(client, alice, allowed=False)
+    withdrawn = extractor.heartbeat()
+    renewed = extractor.renew_url()
+
+    assert (before, allowed) == (False, True)
+    assert (withdrawn.status_code, withdrawn.json()["external_inference_allowed"]) == (
+        200,
+        False,
+    )
+    assert renewed.status_code == 200

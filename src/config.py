@@ -168,6 +168,9 @@ class ExtractorAccessSettings(BaseModel):
 class JobSettings(BaseModel):
     # The contract's LeaseGrant promises at least 10 seconds.
     lease_seconds: int = Field(default=120, ge=10)
+    max_technical_failures: int = Field(default=5, ge=1)
+    retry_base_seconds: int = Field(default=30, ge=1)
+    retry_max_seconds: int = Field(default=3600, ge=1)
 
 
 class ProcessSettings(BaseSettings):

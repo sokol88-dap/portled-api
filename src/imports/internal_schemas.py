@@ -1,17 +1,24 @@
 """Wire models of the internal job API, as docs/contracts/document-extraction-v1.yaml
 defines them. The contract tests check that the two agree."""
 
+from datetime import date
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import AfterValidator, BaseModel, Field, StringConstraints
+from pydantic import AfterValidator, BaseModel, Field, StrictInt, StringConstraints
 from pydantic_core import PydanticCustomError
 
 from src.api.schemas import RequestModel, UtcTimestamp
 from src.common.errors import DUPLICATE_JOB_TYPE
+from src.imports.core.retries import FailureReason
 from src.imports.repository import JobType
 
 type InferenceLocation = Literal["local", "external"]
+type Phase = Literal["reading", "extracting", "checking"]
+# A lease's token: 32 random bytes, base64url without padding.
+LEASE_TOKEN_PATTERN = r"^[A-Za-z0-9_-]{43}$"
+# A short machine-readable detail, never a message or document text.
+DetailCode = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9_]{0,63}$")]
 
 
 def _each_once(job_types: list[JobType]) -> list[JobType]:
@@ -103,3 +110,90 @@ class ClaimResponse(BaseModel):
     processing: Processing
     checkpoint: Checkpoint
     limits: Limits
+
+
+class AttemptRef(RequestModel):
+    attempt_id: UUID
+
+
+class HeartbeatRequest(RequestModel):
+    """``chunks_total`` is the number of chunks reading found, once it knows."""
+
+    attempt_id: UUID
+    phase: Phase
+    # Strict: the contract's integer is neither a boolean nor a numeric string.
+    chunks_total: Annotated[StrictInt, Field(ge=1, le=1000)] | None = None
+
+
+class HeartbeatResponse(BaseModel):
+    lease_expires_at: UtcTimestamp
+    external_inference_allowed: bool
+
+
+class CatalogInstitution(BaseModel):
+    institution_id: UUID
+    name: str
+    type: str
+    country: str
+
+
+class CatalogAccount(BaseModel):
+    account_id: UUID
+    label: str
+    kind: str
+    institution_id: UUID | None
+    currencies: list[str]
+    closed_on: date | None
+
+
+class CatalogIdentifier(BaseModel):
+    scheme: str
+    value: str
+    exchange: str | None
+    network: str | None
+
+
+class CatalogAsset(BaseModel):
+    asset_id: UUID
+    asset_class: str
+    name: str
+    identifiers: list[CatalogIdentifier]
+
+
+class Catalog(BaseModel):
+    institutions: list[CatalogInstitution]
+    accounts: list[CatalogAccount]
+    assets: list[CatalogAsset]
+
+
+class Hints(BaseModel):
+    """What the owner named at upload."""
+
+    account_id: UUID | None
+    language: str | None
+
+
+class JobContext(BaseModel):
+    """The owner's catalog, with no balances or operations."""
+
+    catalog: Catalog
+    hints: Hints
+
+
+class FailRequest(RequestModel):
+    attempt_id: UUID
+    reason: FailureReason
+    detail_code: DetailCode | None = None
+
+
+class FailResponse(BaseModel):
+    job_id: UUID
+    outcome: Literal["requeued", "failed"]
+    stage: Literal["queued", "failed"]
+    failure_reason: str | None
+    next_claim_at: UtcTimestamp | None
+
+
+class ReleaseResponse(BaseModel):
+    job_id: UUID
+    stage: Literal["queued"] = "queued"

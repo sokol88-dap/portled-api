@@ -20,6 +20,8 @@ CONTRACT_FILE = (
     Path(__file__).parents[2] / "docs" / "contracts" / "document-extraction-v1.yaml"
 )
 VERSION_HEADER = "Portled-Contract-Version"
+# Sent only with a stored response, as the contract's IdempotentReplayed says.
+REPLAYED_HEADER = "Idempotent-Replayed"
 # jsonschema checks uri and date-time only with extras this project doesn't install,
 # and would pass any string for them. These two are what the contract needs.
 FORMATS = FormatChecker()
@@ -80,7 +82,8 @@ def violations(reference: str, instance: Any) -> list[str]:
 
 
 def response_violations(path: str, method: str, response: httpx2.Response) -> list[str]:
-    """What in ``response`` the contract doesn't allow for this operation."""
+    """What in ``response`` the contract doesn't allow for this operation, headers
+    included."""
     responses: dict[str, Any] = operation(path, method)["responses"]
     declared = responses.get(str(response.status_code))
     if declared is None:
@@ -89,12 +92,16 @@ def response_violations(path: str, method: str, response: httpx2.Response) -> li
         name = str(declared["$ref"]).rpartition("/")[2]
         declared = contract()["components"]["responses"][name]
     problems: list[str] = []
-    if "headers" in declared:
-        problems += [
-            f"header {name} is missing"
-            for name in declared["headers"]
-            if name not in response.headers
-        ]
+    for name, header in declared.get("headers", {}).items():
+        if name not in response.headers:
+            if name != REPLAYED_HEADER:
+                problems.append(f"header {name} is missing")
+        elif "$ref" in header:
+            schema_of_header = f"{header['$ref']}/schema"
+            problems += [
+                f"header {name} {problem}"
+                for problem in violations(schema_of_header, response.headers[name])
+            ]
     content = declared.get("content")
     if content is None:
         if response.content:

@@ -23,6 +23,7 @@ from src.common.errors import ORIGINAL_UNAVAILABLE, NotFound, OriginalUnavailabl
 from src.common.ids import OwnerId, new_id
 from src.db.uow import UnitOfWork
 from src.imports import repository, schemas
+from src.imports.core.stages import ImportStage
 from src.imports.object_store import (
     CHUNK_BYTES,
     OriginalStore,
@@ -31,7 +32,6 @@ from src.imports.object_store import (
 )
 from src.imports.repository import (
     Import,
-    ImportStage,
     NewFile,
     NewJob,
     StorageState,
@@ -186,8 +186,10 @@ async def list_imports(
     owner: OwnerId,
     filters: schemas.ImportFilters,
     after: tuple[datetime, UUID] | None,
+    now: datetime,
 ) -> list[Import]:
-    """Up to ``filters.limit + 1`` imports, so the caller can tell if more follow."""
+    """Up to ``filters.limit + 1`` imports, so the caller can tell if more follow.
+    The stage filter matches the stage shown at ``now``."""
     async with uow.owner_transaction(owner) as session:
         return await repository.list_imports(
             session,
@@ -195,6 +197,7 @@ async def list_imports(
             stage=filters.stage,
             after=after,
             limit=filters.limit,
+            now=now,
         )
 
 
@@ -248,6 +251,29 @@ async def _unavailable(
     async with uow.owner_transaction(owner) as session:
         await mark_unavailable(session, seen, state)
     raise OriginalUnavailable()
+
+
+async def object_state(
+    store: OriginalStore, stored: StoredFile, *, read_bytes: bool
+) -> StorageState:
+    """What the store holds of the file: nothing, other bytes, or the right ones.
+    Without ``read_bytes`` only the object's size is compared."""
+    found = await store.head(stored.storage_key)
+    if found is None:
+        return StorageState.MISSING
+    if found.size != stored.size_bytes:
+        return StorageState.CORRUPT
+    if not read_bytes:
+        return StorageState.STORED
+    opened = await store.open(stored.storage_key)
+    if opened is None:
+        return StorageState.MISSING
+    digest = hashlib.sha256()
+    async for chunk in opened:
+        digest.update(chunk)
+    if digest.digest() != stored.sha256:
+        return StorageState.CORRUPT
+    return StorageState.STORED
 
 
 async def mark_unavailable(
