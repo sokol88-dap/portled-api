@@ -12,6 +12,7 @@ import json
 import os
 import re
 import secrets
+import subprocess
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from http.cookies import SimpleCookie
@@ -23,9 +24,15 @@ import pytest
 pytestmark = pytest.mark.smoke
 
 ME = "/api/v1/auth/me"
+IMPORTS = "/api/v1/imports"
 REALM = "portled"
 SWAGGER_CLIENT = "portled-swagger"
 USER_ROLE = "portled-user"
+EXTRACTOR_CLIENT = "portled-doc-extractor"
+EXTRACTOR_ROLE = "portled-extractor"
+# The image objectstore-init runs, so the stack has already pulled it.
+PROBE_IMAGE = "python:3.14.10-slim-trixie@sha256:f57c4c23b985d95deea5bc5249e2f9c8a512b4cc9d5d3fd31900cbd2f5f0a604"
+STATEMENT = b"date,amount\n2026-11-30,20.00\n"
 LOGIN_FORM = re.compile(r'<form[^>]*id="kc-form-login"[^>]*action="([^"]+)"')
 
 
@@ -40,6 +47,8 @@ def required(variable: str) -> str:
 class Stack:
     api_url: str
     keycloak_url: str
+    # The Docker network the extractor shares with the API, Keycloak and the store.
+    link_network: str
 
     @property
     def issuer(self) -> str:
@@ -166,6 +175,23 @@ class KeycloakAdmin:
         secret = self._http.get(f"/clients/{internal_id}/client-secret").json()
         return client_id, secret["value"]
 
+    def client(self, client_id: str) -> dict[str, object]:
+        [found] = self._http.get("/clients", params={"clientId": client_id}).json()
+        client: dict[str, object] = found
+        return client
+
+    def client_secret(self, client_id: str) -> str:
+        internal_id = self.client(client_id)["id"]
+        secret = self._http.get(f"/clients/{internal_id}/client-secret").json()
+        value: str = secret["value"]
+        return value
+
+    def service_account_roles(self, client_id: str) -> list[str]:
+        internal_id = self.client(client_id)["id"]
+        account = self._http.get(f"/clients/{internal_id}/service-account-user").json()
+        mappings = self._http.get(f"/users/{account['id']}/role-mappings/realm").json()
+        return sorted(role["name"] for role in mappings)
+
     def clean_up(self) -> None:
         for path in reversed(self._made):
             self._http.delete(path)
@@ -177,6 +203,7 @@ def stack() -> Stack:
     return Stack(
         api_url=required("PORTLED_SMOKE_BASE_URL").rstrip("/"),
         keycloak_url=required("PORTLED_SMOKE_KEYCLOAK_URL").rstrip("/"),
+        link_network=os.environ.get("PORTLED_SMOKE_LINK_NETWORK") or "portled-link",
     )
 
 
@@ -467,3 +494,177 @@ def test_the_documentation_can_sign_in_from_its_own_origin(stack: Stack) -> None
 
     assert f'"clientId": "{SWAGGER_CLIENT}"' in page.text
     assert discovery.headers["access-control-allow-origin"] == stack.api_url
+
+
+def test_the_realm_gives_the_extractor_a_confidential_client_and_only_its_role(
+    admin: KeycloakAdmin,
+) -> None:
+    """The import holds no secret: Keycloak generated the one it has."""
+    client = admin.client(EXTRACTOR_CLIENT)
+    grants = {
+        name: client[name]
+        for name in (
+            "publicClient",
+            "serviceAccountsEnabled",
+            "standardFlowEnabled",
+            "implicitFlowEnabled",
+            "directAccessGrantsEnabled",
+        )
+    }
+
+    assert grants == {
+        "publicClient": False,
+        "serviceAccountsEnabled": True,
+        "standardFlowEnabled": False,
+        "implicitFlowEnabled": False,
+        "directAccessGrantsEnabled": False,
+    }
+    assert admin.service_account_roles(EXTRACTOR_CLIENT) == [EXTRACTOR_ROLE]
+    # A boolean, so a failure never prints the secret.
+    long_enough = len(admin.client_secret(EXTRACTOR_CLIENT)) >= 32
+    assert long_enough
+
+
+def test_a_wrong_extractor_secret_gets_no_token(stack: Stack) -> None:
+    response = httpx2.post(
+        f"{stack.issuer}/protocol/openid-connect/token",
+        data={
+            "grant_type": "client_credentials",
+            "client_id": EXTRACTOR_CLIENT,
+            "client_secret": secrets.token_urlsafe(32),
+        },
+    )
+
+    assert response.status_code == 401
+
+
+# Runs in a container on the shared network, as the extractor does. Its input, the
+# secret among it, arrives on stdin. It prints statuses and claims, never a token,
+# the secret or a presigned URL.
+PROBE = r"""
+import base64, hashlib, json, sys, urllib.error, urllib.parse, urllib.request
+
+given = json.load(sys.stdin)
+
+
+def call(method, url, headers=None, data=None):
+    request = urllib.request.Request(url, data=data, method=method, headers=headers or {})
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return response.status, response.read()
+    except urllib.error.HTTPError as error:
+        return error.code, error.read()
+
+
+def part(token, index):
+    piece = token.split(".")[index]
+    return json.loads(base64.urlsafe_b64decode(piece + "=" * (-len(piece) % 4)))
+
+
+form = urllib.parse.urlencode({
+    "grant_type": "client_credentials",
+    "client_id": given["client_id"],
+    "client_secret": given["client_secret"],
+}).encode()
+status, body = call(
+    "POST",
+    "http://portled-keycloak:8080/realms/portled/protocol/openid-connect/token",
+    {"Content-Type": "application/x-www-form-urlencoded"},
+    form,
+)
+result = {"token": status}
+if status == 200:
+    token = json.loads(body)["access_token"]
+    result["typ"] = part(token, 0)["typ"]
+    claims = part(token, 1)
+    result["claims"] = {name: claims.get(name) for name in ("azp", "aud", "roles")}
+    bearer = {"Authorization": "Bearer " + token}
+    status, body = call(
+        "POST",
+        "http://portled-api:8000/internal/v1/jobs/claim",
+        {**bearer, "Content-Type": "application/json", "Portled-Contract-Version": "1.0"},
+        json.dumps(given["claim"]).encode(),
+    )
+    result["claim"] = status
+    if status == 200:
+        document = json.loads(body)["document"]
+        status, original = call("GET", document["download"]["url"])
+        result["download"] = status
+        result["original_matches"] = (
+            len(original) == document["size_bytes"]
+            and hashlib.sha256(original).hexdigest() == document["sha256"]
+        )
+    status, body = call("GET", "http://portled-api:8000/api/v1/auth/me", bearer)
+    result["me"] = [status, json.loads(body).get("error", {}).get("reason")]
+print(json.dumps(result))
+"""
+
+
+def on_the_link_network(stack: Stack, given: dict[str, object]) -> dict[str, object]:
+    ran = subprocess.run(
+        [
+            "docker",
+            "run",
+            "--rm",
+            "--interactive",
+            f"--network={stack.link_network}",
+            PROBE_IMAGE,
+            "python",
+            "-I",
+            "-c",
+            PROBE,
+        ],
+        input=json.dumps(given).encode(),
+        capture_output=True,
+        timeout=120,
+        check=False,
+    )
+    assert ran.returncode == 0, ran.stderr.decode()
+    result: dict[str, object] = json.loads(ran.stdout)
+    return result
+
+
+def test_the_extractor_claims_over_the_shared_network_and_reaches_no_user(
+    stack: Stack, admin: KeycloakAdmin, alice: Person
+) -> None:
+    """As on one PC: Keycloak, the API and the store by their names on the shared
+    network, over local HTTP."""
+    upload = httpx2.post(
+        f"{stack.api_url}{IMPORTS}",
+        files={"file": ("statement.csv", STATEMENT)},
+        headers={"Authorization": f"Bearer {sign_in(stack, alice).access_token}"},
+    )
+    assert upload.status_code == 202, upload.text
+    given: dict[str, object] = {
+        "client_id": EXTRACTOR_CLIENT,
+        "client_secret": admin.client_secret(EXTRACTOR_CLIENT),
+        "claim": {
+            "job_types": ["document_extraction"],
+            "extractor": {
+                "instance_id": "smoke-probe",
+                "extractor_version": "1.0.0",
+                "reader_version": "1",
+                "chunking_version": "1",
+                "schema_version": "1",
+                "instruction_version": "1",
+                "model_identifier": "controlled",
+                "inference_location": "local",
+            },
+        },
+    }
+
+    result = on_the_link_network(stack, given)
+
+    assert result == {
+        "token": 200,
+        "typ": "at+jwt",
+        "claims": {
+            "azp": EXTRACTOR_CLIENT,
+            "aud": "portled-api",
+            "roles": [EXTRACTOR_ROLE],
+        },
+        "claim": 200,
+        "download": 200,
+        "original_matches": True,
+        "me": [403, "access_denied"],
+    }

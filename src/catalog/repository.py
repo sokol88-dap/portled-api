@@ -248,6 +248,19 @@ async def find_owner_settings(session: AsyncSession, owner: OwnerId) -> OwnerSet
     )
 
 
+async def lock_cloud_consent(session: AsyncSession, owner: OwnerId) -> bool:
+    """The owner's ``allow_cloud_processing``, share-locked until the transaction
+    ends: a change waits until what is decided on it has committed."""
+    allowed: bool = (
+        await session.execute(
+            select(owner_settings.c.allow_cloud_processing)
+            .where(owner_settings.c.owner_id == owner)
+            .with_for_update(read=True)
+        )
+    ).scalar_one()
+    return allowed
+
+
 async def update_owner_settings(
     session: AsyncSession, owner: OwnerId, changes: SettingsChanges
 ) -> OwnerSettings:

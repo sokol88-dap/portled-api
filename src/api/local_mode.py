@@ -1,6 +1,7 @@
-"""Local HTTP mode serves only loopback host names."""
+"""Local HTTP mode serves only loopback host names, and the aliases it is given."""
 
 import re
+from collections.abc import Collection
 from http import HTTPStatus
 
 from fastapi.responses import JSONResponse
@@ -11,24 +12,32 @@ from src.api.errors import envelope
 from src.common.errors import INVALID_HOST
 from src.config import LOOPBACK_HOSTS
 
-_LOOPBACK_HOST_HEADER = re.compile(
-    "(?:{})(?::[0-9]{{1,5}})?".format(
-        "|".join(
-            re.escape(f"[{host}]" if ":" in host else host)
-            for host in sorted(LOOPBACK_HOSTS)
-        )
-    ),
-    re.IGNORECASE,
-)
+
+def host_header(names: Collection[str]) -> re.Pattern[str]:
+    """A whole ``Host`` header: one of ``names``, and an optional numeric port."""
+    return re.compile(
+        "(?:{})(?::[0-9]{{1,5}})?".format(
+            "|".join(
+                re.escape(f"[{name}]" if ":" in name else name)
+                for name in sorted(names)
+            )
+        ),
+        re.IGNORECASE,
+    )
 
 
-def loopback_hosts_only(app: ASGIApp) -> ASGIApp:
-    """Refuse a non-loopback Host: behind Docker's NAT the client can't be checked."""
+def loopback_hosts_only(app: ASGIApp, aliases: Collection[str] = ()) -> ASGIApp:
+    """Refuse any other Host: behind Docker's NAT the client can't be checked.
+    An alias is one DNS label, which no browser resolves to this host."""
+    served = host_header(LOOPBACK_HOSTS | set(aliases))
+
+    def is_served(host: str | None) -> bool:
+        return host is not None and served.fullmatch(host) is not None
 
     async def with_loopback_hosts_only(
         scope: Scope, receive: Receive, send: Send
     ) -> None:
-        if scope["type"] != "http" or is_loopback(Headers(scope=scope).get("host")):
+        if scope["type"] != "http" or is_served(Headers(scope=scope).get("host")):
             await app(scope, receive, send)
             return
         refusal = JSONResponse(
@@ -38,7 +47,3 @@ def loopback_hosts_only(app: ASGIApp) -> ASGIApp:
         await refusal(scope, receive, send)
 
     return with_loopback_hosts_only
-
-
-def is_loopback(host: str | None) -> bool:
-    return host is not None and _LOOPBACK_HOST_HEADER.fullmatch(host) is not None

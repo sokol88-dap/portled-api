@@ -192,7 +192,7 @@ Step 3.2 adds `boto3` and `botocore` to that list. The extractor's libraries sta
 The same test enforces more rules:
 - Only `db/uow.py` opens sessions or names `app.owner_id` ([data-model.md](data-model.md#owner-context-per-transaction)).
 - The pre-authentication lookup functions (`auth_find_identity`, `auth_list_users`) are referenced only in `auth/repository.py`.
-- The job functions `claim_extraction_job` and `job_lease_for_token` are referenced only in `imports/jobs.py` (from step 3.3).
+- The job functions `claim_extraction_job` (from step 3.3) and `job_lease_for_token` (from step 3.4) are referenced only in `imports/jobs.py`.
 - Only `imports/object_store.py` imports `boto3` or `botocore` (from step 3.2).
 
 ## Request lifecycle

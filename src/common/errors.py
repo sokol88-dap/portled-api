@@ -21,6 +21,8 @@ STALE_REVISION: Final = "stale_revision"
 ORIGINAL_UNAVAILABLE: Final = "original_unavailable"
 FILE_TOO_LARGE: Final = "file_too_large"
 OBJECT_STORE_UNAVAILABLE: Final = "object_store_unavailable"
+UNSUPPORTED_CONTRACT_VERSION: Final = "unsupported_contract_version"
+CLOUD_PROCESSING_DISABLED: Final = "cloud_processing_disabled"
 
 MISSING: Final = "missing"
 EXTRA_FORBIDDEN: Final = "extra_forbidden"
@@ -57,6 +59,7 @@ BREAKDOWN_MISMATCH: Final = "breakdown_mismatch"
 IN_TRANSIT_AT_ACCOUNT: Final = "in_transit_at_account"
 SAME_CURRENCY: Final = "same_currency"
 EMPTY_FILE: Final = "empty_file"
+DUPLICATE_JOB_TYPE: Final = "duplicate_job_type"
 
 
 class NotFound(Exception):

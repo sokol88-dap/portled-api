@@ -56,6 +56,13 @@ def write_log(
         pytest.param("refresh_token", "eyJnot-a-real-token", id="refresh-token"),
         pytest.param("id_token", "eyJnot-a-real-token", id="id-token"),
         pytest.param("client_secret", "not-a-real-secret", id="client-secret"),
+        pytest.param("Lease-Token", "not-a-real-lease-token", id="lease-token-header"),
+        pytest.param("lease_token", "not-a-real-lease-token", id="lease-token-field"),
+        pytest.param(
+            "url",
+            "http://portled-objectstore:3900/portled-originals/key?X-Amz-Signature=x",
+            id="presigned-url",
+        ),
     ],
 )
 def test_sensitive_field_is_redacted(field: str, value: str) -> None:
@@ -101,6 +108,24 @@ def test_nested_values_are_redacted() -> None:
         "fields": [{"login": "alice", "password": REDACTED}],
         "fragments": [REDACTED],
     }
+
+
+def test_a_job_events_lease_token_and_url_are_redacted_at_any_depth() -> None:
+    line = write_log(
+        "job.claimed",
+        extra={
+            "job_id": "0193b0aa-6c41-7a3e-9c1d-1f2e3d4c5b6a",
+            "lease": {"lease_token": "not-a-real-lease-token"},
+            "document": {"download": {"URL": "http://portled-objectstore:3900/x?sig"}},
+            "headers": [{"lease-token": "not-a-real-lease-token"}],
+        },
+    )
+
+    fields = json.loads(line)
+    assert fields["job_id"] == "0193b0aa-6c41-7a3e-9c1d-1f2e3d4c5b6a"
+    assert fields["lease"] == {"lease_token": REDACTED}
+    assert fields["document"] == {"download": {"URL": REDACTED}}
+    assert fields["headers"] == [{"lease-token": REDACTED}]
 
 
 def test_field_names_match_without_regard_to_case() -> None:
@@ -191,3 +216,25 @@ def test_a_process_logs_its_events_to_stdout_as_redacted_json() -> None:
     )
     assert fields["authorization"] == REDACTED
     assert "eyJnot-a-token" not in result.stdout + result.stderr
+
+
+def test_a_process_never_logs_what_botocore_signs_even_at_debug() -> None:
+    """A root logger set up at DEBUG before the app, which ``basicConfig`` leaves as
+    it is: botocore.auth would write the signature into the message."""
+    script = (
+        "import logging, sys; logging.basicConfig(level=logging.DEBUG, stream=sys.stdout);"
+        " from src.logging import log_as_json; log_as_json();"
+        " logging.getLogger('botocore.auth').debug('Signature:\\n%s', 'not-a-signature');"
+        " logging.getLogger('botocore.endpoint').info('Sending a signed request');"
+        " logging.getLogger('botocore.auth').warning('botocore.warning');"
+        " logging.getLogger('src.imports.jobs').debug('job.debug')"
+    )
+
+    result = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, check=True
+    )
+
+    output = result.stdout + result.stderr
+    assert "not-a-signature" not in output
+    assert "Sending a signed request" not in output
+    assert ("botocore.warning" in output, "job.debug" in output) == (True, True)

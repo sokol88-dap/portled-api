@@ -95,16 +95,16 @@ An upload of the same bytes after a failure makes a new import of the same store
 
 ## Intake and object storage
 
-Originals live in one private bucket of an S3-compatible object store ([ADR-0020](decisions/0020-originals-in-s3-object-storage.md)). `imports/object_store.py` holds the narrow `OriginalStore` protocol and its S3 implementation, `S3OriginalStore`. Only that module imports the S3 library. boto3 blocks, so each call runs in a worker thread.
+Originals live in one private bucket of an S3-compatible object store ([ADR-0020](decisions/0020-originals-in-s3-object-storage.md)). `imports/object_store.py` holds the narrow `OriginalStore` protocol and its S3 implementation, `S3OriginalStore`. Only that module imports the S3 library. boto3 blocks, so each call runs in a worker thread, one of the store's own 10, so a slow store never takes the threads other requests need ([operations.md](operations.md#object-storage)).
 
 | Method | Does |
 |---|---|
 | `put(key, file, size, sha256)` | `PutObject`, with the SHA-256 in `x-amz-checksum-sha256`, so the store refuses bytes that differ |
 | `open(key)` | `GetObject`: an `OpenedObject`, the bytes in chunks with the length the store states, or `None` if there is no such object |
-| `head(key)` | `HeadObject`: the object's size, or `None` if there is no such object |
+| `head(key)` | `HeadObject` with checksum mode on: a `StoredObject`, the object's size and the SHA-256 the store keeps for it, or `None` if there is no such object. Only an object put with a SHA-256 has one. |
 | `delete(key)` | `DeleteObject` |
 | `keys(prefix)` | `ListObjectsV2` under a prefix, page by page: each key with its last-modified time |
-| `presign_get(key, expires_in)` | From step 3.3. A presigned `GET` URL signed for `PORTLED_OBJECT_STORE__PRESIGN_ENDPOINT_URL`. No network call. |
+| `presign_get(key, expires_in)` | A `PresignedUrl`: a presigned `GET` URL signed for `PORTLED_OBJECT_STORE__PRESIGN_ENDPOINT_URL`, or the endpoint when that is empty, and its `expires_at`, the signature's own date (`X-Amz-Date`) plus `expires_in`, as the store judges it. No network call. From step 3.3. |
 
 Any error but a missing object is `ObjectStoreUnavailable`, which the API answers with `503 object_store_unavailable`. Only a lookup, `open` or `head`, takes a `404` to mean that the object is missing: to a put, a listing or a delete it means the store can't do it now. A missing bucket is unavailable too: a `HEAD` can answer it with the same bare `404` as a missing object, so `open` and `head` check the bucket before they answer `None`. A put reads the file from its start, so a second put of one spool sends the same bytes. Its log line `object_store.unavailable` names the operation and the store's error code, never a key. The client uses signature version 4 and path-style addressing, gives up connecting after 5 seconds, and makes two attempts at each call in all.
 
@@ -114,13 +114,13 @@ The key of each original is `owners/<owner_id>/originals/<file_id>`, built by `o
 
 1. Stream the upload to a temporary file, computing its SHA-256 and size on the way (`imports/uploads.py`). Starlette's own form parser would write the whole file before the route ran.
    - Over `PORTLED_MAX_UPLOAD_BYTES` (default 25 MB): `413 file_too_large`, while streaming, before the rest of the body is read. Everything else the body holds, boundaries, part headers, field names and values, and any file sent under another name, may take 64 KB in all, and gets the same `413` past that. Only the file is kept on disk.
-   - Zero bytes: `422 empty_file`. No part `file`: `422 missing`. A field other than `account_id` and `language`, `owner_id` included, is refused as in every request body. A malformed or truncated body, or a multipart one without a boundary: `400 bad_request`.
+   - The first part named `file` is the file, with a `filename` or without one, as RFC 7578 allows. Zero bytes: `422 empty_file`. No part `file`: `422 missing`. A field other than `account_id` and `language`, `owner_id` included, is refused as in every request body. A malformed or truncated body, or a multipart one without a boundary: `400 bad_request`.
    - An `account_id` that isn't the owner's gets `404` here, in the first transaction, before anything is stored.
    - A broken or interrupted upload ends here. The temporary file is unlinked as it is made, and closed, so deleted, in every case.
 2. In one owner transaction, upsert `stored_files` on `(owner_id, sha256)`:
    - a new row gets a new `file_id`, its key and `storage_state = 'pending'`
    - an existing row gets `updated_at = clock_timestamp()`, so a running sweep leaves it alone
-3. Unless the row is `stored` and the store holds its object at the right size (`head`), put the object at the row's key. So the same bytes uploaded again put back an object lost while its row still says `stored`. The store is down: `503 object_store_unavailable`.
+3. Unless the row is `stored` and the store holds its object with the right size and SHA-256 (`head`), put the object at the row's key. So the same bytes uploaded again put back an object lost while its row still says `stored`, and replace other bytes of the same size, as a bad restore can leave. The store is down: `503 object_store_unavailable`.
 4. In a second owner transaction:
    - set the row to `stored`, checking that it still exists
    - insert `import_jobs` with stage `queued`, `job_type = 'document_extraction'`, and `queued_at` and `next_claim_at` from the API's `Clock`, which the claim compares them with
@@ -136,9 +136,9 @@ A job row is inserted only together with a `stored` file, so the extractor never
 
 **Downloads.** `GET /imports/{id}/file` loads the import and its file under the owner's row policies, so a missing or foreign ID gets `404` before any storage call. It streams the object with the headers in [security.md](security.md#file-privacy). The content type follows `detected_format`, which the extractor reports at completion, and is `application/octet-stream` until then. A file in state `missing` or `corrupt` gets `409 original_unavailable`. A `404` from the store marks the file `missing` first, and an object whose length isn't the file's marks it `corrupt`, before a response could promise a length the stream can't keep.
 
-The bytes are checked against the file's SHA-256 as they are sent. The first two chunks of 64 KB are read before the response starts, so a store that fails at once gets `503`, and an object that ends within them is checked whole: a different one marks the file `corrupt` and gets `409`. A longer one is sent with its last chunk held back until its SHA-256 is known. A different one is cut off there and marks the file `corrupt`, so a client never receives a whole wrong file, and the next download gets `409`.
+The bytes are checked before any of them is sent. The API reads the whole object into a temporary file, unlinked as it is made, and checks its SHA-256 before the response starts. So a store that fails while it sends gets `503`, a different object marks the file `corrupt` and gets `409`, and a client never receives a byte of a wrong one. The response then streams the temporary file, which is deleted once it is read or the client goes away. An original is at most `PORTLED_MAX_UPLOAD_BYTES`, so the file is at most that size.
 
-**Marking a file.** A download and `storage verify` mark a file `missing` or `corrupt`, and fail its open jobs, only if nothing changed the row since they read it (`updated_at` serves as its version). An upload that stored it again meanwhile keeps it `stored` with its new import, and the next `verify` looks again.
+**Marking a file.** A download and `storage verify` mark a file `missing` or `corrupt`, and fail its open jobs, only if nothing changed the row since they read it (`updated_at` serves as its version). Failing a job also ends its lease as `failed`, at the database's time, and fails its open attempt, so no extractor goes on with it. An upload that stored it again meanwhile keeps it `stored` with its new import, and the next `verify` looks again.
 
 ### Reuploads and duplicates
 
@@ -184,16 +184,19 @@ PostgreSQL is the queue, and only the API touches it ([ADR-0021](decisions/0021-
    - its `next_claim_at` has passed
 
    If the job's lease has expired, the function ends it as `expired`. If that lease saved no chunk, it adds one technical failure with the code `lease_expired`, and fails the job with `extraction_retries_exhausted` once the limit is reached, then takes the next job. Otherwise it creates the new lease and moves the job to `reading`. It returns the job ID, the owner ID and the lease ID.
-2. Then, in `owner_transaction(owner_id)` with the owner from the job row:
-   - **Consent.** If the extractor declared `inference_location: external` and the owner's `allow_cloud_processing` is false, the job fails with `cloud_processing_disabled`, the lease ends, and the API goes back to step 1, at most 10 times per request.
+2. Then, in `owner_transaction(owner_id)` with the owner from the job row. Everything below happens in that one transaction, the URL's signing included, and the response leaves only once it has committed:
+   - **Still claimable?** It locks the job, and goes back to step 1 unless the job is still open, still under this lease, and its original still `stored`. Between the two transactions a download or `storage verify` may have found the original gone and failed the job ([Marking a file](#intake-and-object-storage)). If the lease has run out meanwhile, by the API's `Clock`, the claim writes nothing and answers `204`.
+   - **Consent.** It reads `allow_cloud_processing` with a share lock, held until the transaction ends, so a withdrawal waits for the claim and is never acknowledged before a grant made on the old value. If the extractor declared `inference_location: external` and consent is off, the job fails with `cloud_processing_disabled`, the lease ends, and the API goes back to step 1, at most 10 times per request.
    - **Attempt.** It resumes the job's open attempt if the extractor's versions give the same `checkpoint_key`. Otherwise it marks the open attempt `superseded` and starts a new one.
-   - **Response.** It reads the checkpoint, signs the URL, and returns the job.
+   - **Response.** It reads the checkpoint, signs the URL with the job still locked, and returns the job. The URL lives for what is left of the lease when it is signed, less one second, and at most `PORTLED_OBJECT_STORE__PRESIGN_SECONDS`: the two transactions take some of the lease, and SigV4 dates a signature to the whole second. botocore dates the signature with its own reading of the time, which a pause can put later than the API's, so the claim checks the clock again once it has signed: if the URL could now outlive the lease, it signs once more for what is left. Its `expires_at` is the signature's date plus that life. If less than a second is left, or the second signature is late too, the transaction rolls back, the claim answers `204` and logs `job.lease_expired`, and the lease runs out unused, as after a lost response.
 3. No claimable job: `204`.
 
 Several extractor instances can claim at once. `SKIP LOCKED` gives each job to one of them.
 
+**What step 3.3 builds.** The function claims only jobs without a lease: taking over an expired lease, and counting it, arrive with step 3.4. A claim always starts a new attempt, `resumed: false`, with an empty checkpoint, until step 3.5 resumes attempts. Ending a lease clears the job's `current_lease_id`. After 10 jobs failed for consent or found failed, the claim answers `204`.
+
 **The lease.**
-- A claim returns a random 256-bit token once. The API stores only its SHA-256, in `job_leases.token_sha256`.
+- A claim returns a random 256-bit token once, as 43 base64url characters. The API stores only the SHA-256 of those characters, in `job_leases.token_sha256`.
 - Every later request sends it in `Lease-Token`. The API finds the lease with `job_lease_for_token`, then locks the job row in the owner's context. It accepts the request only if the lease is the job's current one, not ended, and `expires_at` is after now. Otherwise the answer is `409 lease_lost`, with `lease_status`.
 - A heartbeat, a saved chunk and a URL renewal each extend the lease to `PORTLED_JOBS__LEASE_SECONDS` (default 120) from now. The extractor sends a heartbeat every third of that.
 - Lease times come from the API's `Clock`. Tests move a `FixedClock` instead of sleeping.

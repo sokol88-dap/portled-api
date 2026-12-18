@@ -32,18 +32,18 @@ This document covers configuration, local runtime, the Docker image, upgrades an
 | `PORTLED_OIDC__JWKS_CACHE_SECONDS` / `__HTTP_TIMEOUT_SECONDS` | `api`, CLI | `300` / `5`. How long the signing keys are used before they are fetched again, and the longest one request to the provider may take, from connecting to its last byte. Zero or less stops the process at start. | no |
 | `PORTLED_OIDC__SWAGGER_CLIENT_ID` | `api`, CLI | `portled-swagger`. The public client that `/docs` signs in as. | no |
 | `PORTLED_MAX_UPLOAD_BYTES` | `api` | `26214400` (25 MB). The largest file `POST /imports` takes. Compose passes it as optional, so an empty value keeps the default. | no |
-| `PORTLED_LOCAL_HOST_ALIASES` | `api` | Empty, a JSON list. Extra host names that local HTTP mode accepts, each one DNS label with no dot. Compose sets `["portled-api"]`, the API's name on the shared network ([security.md](security.md#local-http-mode)). From step 3.3. | no |
+| `PORTLED_LOCAL_HOST_ALIASES` | `api` | Empty, a JSON list. Extra host names that local HTTP mode accepts, each one DNS label with no dot. Any other name stops the API at start. Compose sets `["portled-api"]`, the API's name on the shared network ([security.md](security.md#local-http-mode)). From step 3.3. | no |
 | `PORTLED_OBJECT_STORE__ENDPOINT_URL` | `api`, `migrate` (storage commands) | No default. Where the API reaches the object store, an `http://` or `https://` URL. Compose: `http://portled-objectstore:3900`. From step 3.2. | no |
 | `PORTLED_OBJECT_STORE__PRESIGN_ENDPOINT_URL` | `api` | The endpoint URL. Where the extractor reaches the store: presigned URLs are signed for this host. On separate PCs, the store's `https://` address as the extractor's PC sees it. From step 3.3. | no |
 | `PORTLED_OBJECT_STORE__REGION` / `__BUCKET` | `api`, `migrate` | No default. Compose sets `garage` / `portled-originals`. The region must be the one the store signs with. From step 3.2. | no |
 | `PORTLED_OBJECT_STORE__ACCESS_KEY_ID` / `__SECRET_ACCESS_KEY` | `api`, `migrate`, `objectstore-init` | No default. The API's key, limited to the bucket ([Object storage](#object-storage)). `.env.example` names the key `portled-api`. `objectstore-init` imports it into a new store. From step 3.2. | the secret is |
-| `PORTLED_OBJECT_STORE__PRESIGN_SECONDS` | `api` | `300`. The longest life of a presigned URL. A URL never outlives its lease either. From step 3.3. | no |
+| `PORTLED_OBJECT_STORE__PRESIGN_SECONDS` | `api` | `300`. The longest life of a presigned URL. A URL never outlives its lease either. Zero or less stops the API at start. From step 3.3. | no |
 | `GARAGE_RPC_SECRET` / `GARAGE_ADMIN_TOKEN` | `objectstore`; the token also `objectstore-init` | No default. Garage's own secrets ([Local object store](#local-object-store)). The RPC secret is 64 hex characters. From step 3.2. | yes |
-| `PORTLED_JOBS__LEASE_SECONDS` | `api` | `120`. How long a lease lasts after a claim, heartbeat, saved chunk or URL renewal. The extractor sends a heartbeat every third of it. From step 3.3. | no |
+| `PORTLED_JOBS__LEASE_SECONDS` | `api` | `120`. How long a lease lasts after a claim, heartbeat, saved chunk or URL renewal. The extractor sends a heartbeat every third of it. Under 10 stops the API at start, because the contract promises at least 10. From step 3.3. | no |
 | `PORTLED_JOBS__MAX_TECHNICAL_FAILURES` | `api` | `5`. Consecutive technical failures before a job fails with `extraction_retries_exhausted`. From step 3.4. | no |
 | `PORTLED_JOBS__RETRY_BASE_SECONDS` / `__RETRY_MAX_SECONDS` | `api` | `30` / `3600`. The backoff after a technical failure doubles from the base, up to the maximum. From step 3.4. | no |
 | `PORTLED_EXTRACTOR__CLIENT_IDS` | `api` | `["portled-doc-extractor"]`, a JSON list. The clients whose tokens may use `/internal/v1`, by `client_id` or `azp`. It must not share a client with `PORTLED_OIDC__USER_CLIENTS`, or the API stops at start. From step 3.3. | no |
-| `PORTLED_EXTRACTOR__REQUIRED_ROLE` | `api` | `portled-extractor`. The role a service token must carry. | no |
+| `PORTLED_EXTRACTOR__REQUIRED_ROLE` | `api` | `portled-extractor`. The role a service token must carry. From step 3.3. | no |
 | `PORTLED_LOG_LEVEL` | all | `INFO` | no |
 
 The object store's own secrets, Garage's RPC secret and admin token, reach only the `objectstore` and `objectstore-init` services.
@@ -206,6 +206,7 @@ Originals live in one private bucket of an S3-compatible object store ([ADR-0020
 - **The API's key** may put, get, head, delete and list in that bucket, and nothing else. The extractor has no key: it gets presigned URLs ([security.md](security.md#presigned-urls)).
 - **What the API needs of a store:** `PutObject`, `GetObject`, `HeadObject`, `DeleteObject`, `ListObjectsV2` and presigned `GetObject` (signature version 4, signed in the query string), with path-style addressing. Any store that has them works.
 - **Readiness** doesn't check the store. While it is down, uploads and downloads answer `503 object_store_unavailable`, and everything else works.
+- **Threads.** boto3 blocks, so each call to the store runs in a worker thread, one of 10 that only store calls use (`STORE_THREADS` in `imports/object_store.py`), as many as the client keeps connections. A slow store makes other store calls wait, never token validation or any other request. From step 3.3.
 - **Encryption at rest.** Use the store's own where it has one, or the disk's.
 
 ### Local object store
@@ -398,8 +399,8 @@ From step 3.3, the realm import declares the confidential client `portled-doc-ex
 |---|---|
 | Client authentication | On (a confidential client). The import holds no secret: Keycloak generates one. |
 | Grants | Client credentials only: no standard flow, no device grant, no direct access grant |
-| Service account | On. The import's only user entry is this service account, with the realm role `portled-extractor`. |
-| Mappers | `portled-api` audience, realm roles as `roles`, `at+jwt` access tokens, as on the other clients |
+| Service account | On. The import's only user entry is this service account, `service-account-portled-doc-extractor`, linked to the client by `serviceAccountClientId`, enabled, with the realm role `portled-extractor` only. An imported user gets no default roles, so its tokens carry no other role. |
+| Mappers | `portled-api` audience, realm roles as `roles`, `at+jwt` access tokens, as on the other clients. The import doesn't add Keycloak's `service_account` scope, so a token may lack the `client_id` claim. The API then reads the client from `azp`, which Keycloak always sets. |
 
 Read the secret after the import, in the admin console under **Clients → portled-doc-extractor → Credentials**, or with `kcadm.sh`:
 
@@ -703,7 +704,7 @@ Pin these at step 0.1, 0.6 or 0.7, using the release that is current at that tim
 | PyJWT, cryptography | `pyjwt[crypto]` in `dependencies`, `cryptography` in the `dev` group, both locked in `uv.lock` | PyJWT 2.15.1 (released 2026-09-28) and cryptography 51.0.0 (released 2026-12-02), both looked up 2026-12-04. PyJWT is pure Python. cryptography ships `cp311-abi3` wheels, which CPython 3.14 installs. The tests use cryptography directly to make RSA keys, so the `dev` group pins it too. |
 | asyncpg, greenlet | the extra `asyncpg` and `sqlalchemy[asyncio]` in `dependencies`, locked in `uv.lock` | asyncpg 0.32.0 (released 2026-10-06), the latest release on 2026-12-07. `sqlalchemy[asyncio]` brings greenlet 3.5.6 (released 2026-09-14). Both ship CPython 3.14 wheels for x86_64 and aarch64 Linux and for macOS ([ADR-0018](decisions/0018-async-sqlalchemy-with-asyncpg.md)). |
 | psycopg | the extra `psycopg` in `pyproject.toml`, locked in `uv.lock`. The `dev` group installs both drivers' extras. | 3.3.9 (released 2026-11-12, looked up 2026-12-07), with `psycopg-binary` 3.3.9, which ships CPython 3.14 wheels. |
-| anyio | `dev` group of `pyproject.toml`, locked in `uv.lock` | 4.16.0 (released 2026-11-01, looked up 2026-12-07), the version FastAPI's Starlette already brings. Pure Python. Its pytest plugin runs the async tests ([testing.md](testing.md#async-tests)). |
+| anyio | `dependencies` in `pyproject.toml`, locked in `uv.lock` | 4.16.0 (released 2026-11-01, looked up 2026-12-07), the version FastAPI's Starlette already brings. Pure Python. Its pytest plugin runs the async tests ([testing.md](testing.md#async-tests)). From step 3.3 it is a runtime dependency: `imports/object_store.py` runs store calls on a thread limiter of its own. Until then it was in the `dev` group. |
 | pip-audit | `ci.yml`, `checks` job, run with `uvx --from pip-audit==<x.y.z>` | 2.10.1 (released 2026-06-10, looked up 2026-12-04) |
 | Trivy | `ci.yml`, `image` job | 0.77.0 (released 2026-12-01). Image `aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36` (looked up 2026-12-04) |
 | coverage, pytest-cov | `dev` group of `pyproject.toml`, locked in `uv.lock` | coverage 7.18.0 (released 2026-11-29) and pytest-cov 7.1.0 (released 2026-03-21), both looked up 2026-12-03. coverage ships wheels for CPython 3.14, and pytest-cov is pure Python. |
@@ -717,7 +718,8 @@ Pin these at step 0.1, 0.6 or 0.7, using the release that is current at that tim
 | Object store (Garage) | Compose `objectstore`, `OBJECT_STORE_IMAGE` in `tests/conftest.py` | 2.6.0 (released 2026-11-24, the latest stable release on 2026-12-16; 3.0.0-beta1 is a pre-release). Image `dxflrs/garage:v2.6.0@sha256:4b5a318fc9fe2fbec5d3af590eeafe05d83492e6411266fa0b9e215c20264013` (looked up 2026-12-16). `tests/integration/imports/test_object_store_capabilities.py` proves what the API needs of it ([Local object store](#local-object-store)). |
 | boto3 | `dependencies` in `pyproject.toml`, locked in `uv.lock` | 1.45.1 (released 2026-12-15, looked up 2026-12-16), with botocore 1.45.1 and s3transfer 0.19.4. All three are pure-Python wheels that declare Python 3.14. |
 | boto3-stubs-lite | `boto3-stubs-lite[s3]` in the `dev` group, locked in `uv.lock` | 1.45.1 (released 2026-12-16, looked up 2026-12-16), with mypy-boto3-s3 1.45.0. boto3 ships no types. The full `boto3-stubs` types `boto3.client` with an overload per AWS service, and Pyright reports the overloads of services whose stubs aren't installed as unknown. The lite stubs leave those out, so `s3_client` annotates its client as `S3Client`. |
-| PyYAML, jsonschema | `dev` group, for the contract tests | Not pinned yet. Step 3.3 looks them up. |
+| PyYAML, jsonschema | `dev` group of `pyproject.toml`, locked in `uv.lock`. The contract tests read the YAML contract and validate against its schemas. | PyYAML 6.0.5 (released 2026-12-15), with CPython 3.14 wheels for Linux and macOS, and jsonschema 4.26.0 (released 2026-01-07), pure Python, both looked up 2026-12-17. jsonschema brings `rpds-py` 2026.9.1, which ships CPython 3.14 wheels, `referencing` 0.37.0, `jsonschema-specifications` 2025.9.1 and `attrs` 26.1.0. |
+| types-PyYAML, types-jsonschema | `dev` group of `pyproject.toml`, locked in `uv.lock` | types-PyYAML 6.0.12.20261217 (released 2026-12-17) and types-jsonschema 4.26.0.20261006 (released 2026-10-06), both looked up 2026-12-17. Neither library ships types, and mypy and Pyright run in strict mode on the tests. |
 | portled-doc-extractor | `deploy/docker/compose.extractor.yaml`, by digest | Not pinned yet. Step 4.2 pins the first published image, with the contract version it was built with. |
 | GitHub Actions | `ci.yml`, pinned by commit SHA | `actions/checkout` v7.0.1 at `3d3c42e5aac5ba805825da76410c181273ba90b1`. `astral-sh/setup-uv` v10.4.1 at `2a39bcff78b189a5800d31cfcf0205c7a3e8381e`. Both looked up 2026-12-02. |
 
@@ -767,7 +769,7 @@ SELECT end_reason, count(*) FROM portled.job_leases
 
 ## Observability
 
-- **Logs.** Structured JSON goes to stdout, and Docker collects it. `src.logging.log_as_json` sets it up: `create_app` calls it when uvicorn starts the API, and `migrations/env.py` when Alembic runs. Uvicorn's own lines, its startup and one access line per request with the path, keep uvicorn's plain format. The authorization code of `/docs` never appears in them: it travels in the URL's fragment ([security.md](security.md#browser-clients)).
+- **Logs.** Structured JSON goes to stdout, and Docker collects it. `src.logging.log_as_json` sets it up: `create_app` calls it when uvicorn starts the API, and `migrations/env.py` when Alembic runs. It also sets the `botocore` loggers to `WARNING`, even under a root logger set up before it: below that, botocore writes signatures into the message (`QUIET_LIBRARIES` in `logging.py`). Uvicorn's own lines, its startup and one access line per request with the path, keep uvicorn's plain format. The authorization code of `/docs` never appears in them: it travels in the URL's fragment ([security.md](security.md#browser-clients)).
 - **Sign-in events.** `auth.token_rejected` and `auth.access_denied` with their `reason`, `auth.user_provisioned` with the new `owner_id`, and `oidc.signing_keys_fetched` and `oidc.signing_keys_unavailable` with a `reason`. None carries a token or a claim value ([Troubleshooting sign-in](#troubleshooting-sign-in)).
 - **Job events** (from step 3.3): `job.claimed`, `job.claim_empty`, `job.lease_expired`, `job.chunk_saved`, `job.completed`, `job.failed`, `job.released` and `job.consent_refused`. None carries a lease token, a URL or document text ([Job queue metrics and scaling](#job-queue-metrics-and-scaling)).
 - **Fields.** `ts`, `level`, `event`, `request_id`, `route`, `status`, `duration_ms`, `owner_id`, `import_id`, `stage`, `reason`, `exception`, and for job events `job_id`, `attempt_id`, `lease_id`, `client_id`, `holder`, `chunk_no` and `usage`.

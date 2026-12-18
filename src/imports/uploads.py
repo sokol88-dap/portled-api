@@ -129,12 +129,9 @@ class _Spool:
             content_type=_text(content_type) or OCTET_STREAM,
             value=bytearray(),
         )
-        # Only the first file sent as ``file`` is kept. A second is a field to refuse.
-        self._spooling = (
-            self._part.name == FILE_FIELD
-            and self._part.filename is not None
-            and not self._file_seen
-        )
+        # Only the first part named ``file`` is kept, with a filename or without,
+        # as RFC 7578 allows. A second is a field to refuse.
+        self._spooling = self._part.name == FILE_FIELD and not self._file_seen
         self._file_seen |= self._spooling
 
     def _on_part_data(self, data: bytes, start: int, end: int) -> None:

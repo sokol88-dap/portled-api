@@ -27,6 +27,10 @@ SENSITIVE_KEYS = frozenset(
         "refresh_token",
         "id_token",
         "client_secret",
+        "lease-token",
+        "lease_token",
+        # A presigned URL reads an original until it expires.
+        "url",
     }
 )
 
@@ -91,8 +95,16 @@ def _extra_fields(record: logging.LogRecord) -> dict[str, object]:
     }
 
 
+# Below WARNING they write signatures and signed requests into the message text,
+# where no field name can redact them: a presigned URL could be rebuilt from it.
+QUIET_LIBRARIES = ("botocore",)
+
+
 def log_as_json() -> None:
-    """Log JSON to stdout from INFO up, unless the root logger is already set up."""
+    """Log JSON to stdout from INFO up, unless the root logger is already set up.
+    Either way, the libraries that log credentials log only from WARNING up."""
     handler = logging.StreamHandler(sys.stdout)
     handler.setFormatter(JsonFormatter())
     logging.basicConfig(level=logging.INFO, handlers=[handler])
+    for library in QUIET_LIBRARIES:
+        logging.getLogger(library).setLevel(logging.WARNING)

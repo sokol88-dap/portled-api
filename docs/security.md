@@ -143,7 +143,7 @@ sequenceDiagram
 ```
 
 - **The client.** `portled-doc-extractor` is a confidential client with the client credentials grant only and a service account. Its access tokens carry the `portled-api` audience, `typ` `at+jwt`, its `client_id`, and the realm role `portled-extractor`, which the realm import grants to its service account ([operations.md](operations.md#the-extractors-client)).
-- **The dependency.** `auth/dependencies.py::service_caller_dependency` validates the token with the same validator and keys as for people, then requires the client in `PORTLED_EXTRACTOR__CLIENT_IDS` and the role in `PORTLED_EXTRACTOR__REQUIRED_ROLE`. It returns a `ServiceCaller(client_id, subject, roles)`. It never finds or provisions a user. Every `/internal/v1` route depends on it, and no other route does.
+- **The dependency.** `auth/dependencies.py::service_caller_dependency` validates the token with the same validator and keys as for people, then requires the client in `PORTLED_EXTRACTOR__CLIENT_IDS` and the role in `PORTLED_EXTRACTOR__REQUIRED_ROLE`. It returns a `ServiceCaller` with the client's ID, which the job events log. [ADR-0022](decisions/0022-service-authentication-for-internal-endpoints.md) also names the subject and the roles: each joins it once code reads it. It never finds or provisions a user. Every `/internal/v1` route depends on it, and no other route does.
 
   | Refusal | Status | Log |
   |---|---|---|
@@ -164,8 +164,9 @@ sequenceDiagram
 A presigned URL lets whoever holds it read one original until it expires. It carries the API's access key ID and a signature, never the secret.
 
 - The API makes one only at a claim or a URL renewal, for the one object of the job, while the lease is valid, and after the [consent check](import-pipeline.md#cloud-processing-consent).
-- It expires at the earlier of `PORTLED_OBJECT_STORE__PRESIGN_SECONDS` (default 300) and the lease's expiry.
-- It is never stored in the database, never logged, and never returned by any other endpoint. The redaction filter removes `url` fields from job events, and the access log never sees one, because it travels in a response body.
+- It expires at the earlier of `PORTLED_OBJECT_STORE__PRESIGN_SECONDS` (default 300) and the lease's expiry, less one second: its life is what is left of the lease when it is signed, and SigV4 dates a signature to the whole second. The claim checks the clock again once it has signed, and signs once more, or hands out no URL, if a pause made the first one late ([import-pipeline.md](import-pipeline.md#jobs-leases-and-retries)).
+- It is signed in the claim's owner transaction, with the job locked, so a storage failure can't end the lease before the URL exists. The response leaves once that transaction has committed.
+- It is never stored in the database, never logged, and never returned by any other endpoint. The redaction filter removes `url` fields from job events, and the access log never sees one, because it travels in a response body. botocore writes the signature into its own `DEBUG` lines, which no field name can redact, so `log_as_json` sets the `botocore` loggers to `WARNING` whatever the root logger's level.
 - The extractor sends no `Authorization` header with it, checks the bytes' size and SHA-256, and keeps the URL out of its own logs ([extractor-requirements.md](extractor-requirements.md#security-and-privacy)).
 - Between PCs it travels only over HTTPS.
 - Owners never get one. They download through `GET /imports/{id}/file` ([File privacy](#file-privacy)).

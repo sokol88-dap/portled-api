@@ -1,5 +1,6 @@
 """Settings: one class per process, made of groups."""
 
+import json
 from collections.abc import Mapping
 
 import pytest
@@ -39,6 +40,12 @@ OBJECT_STORE_VARIABLES = [
     "PORTLED_OBJECT_STORE__BUCKET",
     "PORTLED_OBJECT_STORE__ACCESS_KEY_ID",
     "PORTLED_OBJECT_STORE__SECRET_ACCESS_KEY",
+    "PORTLED_OBJECT_STORE__PRESIGN_ENDPOINT_URL",
+    "PORTLED_OBJECT_STORE__PRESIGN_SECONDS",
+]
+EXTRACTOR_VARIABLES = [
+    "PORTLED_EXTRACTOR__CLIENT_IDS",
+    "PORTLED_EXTRACTOR__REQUIRED_ROLE",
 ]
 DOCUMENTED_VARIABLES: dict[type[ProcessSettings], list[str]] = {
     MigrationSettings: DATABASE_VARIABLES,
@@ -48,8 +55,11 @@ DOCUMENTED_VARIABLES: dict[type[ProcessSettings], list[str]] = {
         *DATABASE_VARIABLES,
         *OIDC_VARIABLES,
         *OBJECT_STORE_VARIABLES,
+        *EXTRACTOR_VARIABLES,
+        "PORTLED_JOBS__LEASE_SECONDS",
         "PORTLED_PUBLIC_URL",
         "PORTLED_MAX_UPLOAD_BYTES",
+        "PORTLED_LOCAL_HOST_ALIASES",
     ],
 }
 type ProcessWithADatabase = (
@@ -66,6 +76,7 @@ PROCESSES_WITH_A_STORE: list[type[ProcessWithAStore]] = [StorageSettings, ApiSet
 POSITIVE_VARIABLES = [
     "PORTLED_OIDC__JWKS_CACHE_SECONDS",
     "PORTLED_OIDC__HTTP_TIMEOUT_SECONDS",
+    "PORTLED_OBJECT_STORE__PRESIGN_SECONDS",
 ]
 NOT_A_REAL_SECRET = "not-a-real-secret"
 ISSUER = "https://auth.portled.example/realms/portled"
@@ -146,6 +157,12 @@ def test_defaults_match_operations_md(monkeypatch: pytest.MonkeyPatch) -> None:
     )
     assert oidc.user_clients == ["portled-swagger", "portled-cli"]
     assert (oidc.jwks_cache_seconds, oidc.http_timeout_seconds) == (300, 5)
+    store = settings.object_store
+    assert (store.presign_endpoint_url, store.presign_seconds) == (None, 300)
+    assert settings.extractor.client_ids == ["portled-doc-extractor"]
+    assert settings.extractor.required_role == "portled-extractor"
+    assert settings.jobs.lease_seconds == 120
+    assert settings.local_host_aliases == []
 
 
 def test_prefixed_variable_is_read(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -488,7 +505,7 @@ def test_only_asymmetric_algorithms_are_allowed(
 
 @pytest.mark.parametrize("variable", POSITIVE_VARIABLES)
 @pytest.mark.parametrize("value", ["0", "-1"])
-def test_a_cache_lifetime_or_timeout_that_is_not_positive_stops_the_api_at_start(
+def test_a_lifetime_or_timeout_that_is_not_positive_stops_the_api_at_start(
     monkeypatch: pytest.MonkeyPatch, variable: str, value: str
 ) -> None:
     set_environment(monkeypatch, {**ROLE, variable: value})
@@ -609,3 +626,128 @@ def test_the_public_path_is_the_prefix_the_api_is_served_under(
     set_environment(monkeypatch, {**ROLE, "PORTLED_PUBLIC_URL": public_url})
 
     assert ApiSettings().public_path == public_path
+
+
+def test_presigned_urls_are_signed_for_the_endpoint_unless_another_is_given(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    set_environment(monkeypatch, ROLE)
+    default = ApiSettings().object_store
+    set_environment(
+        monkeypatch,
+        {"PORTLED_OBJECT_STORE__PRESIGN_ENDPOINT_URL": "https://store.example"},
+    )
+    other = ApiSettings().object_store
+
+    assert (default.presign_endpoint, other.presign_endpoint) == (
+        "http://portled-objectstore:3900",
+        "https://store.example",
+    )
+
+
+def test_a_presign_endpoint_that_is_not_http_stops_at_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    set_environment(
+        monkeypatch,
+        {**ROLE, "PORTLED_OBJECT_STORE__PRESIGN_ENDPOINT_URL": "store.example:3900"},
+    )
+
+    with pytest.raises(ValidationError, match="object_store.presign_endpoint_url"):
+        ApiSettings()
+
+
+def test_the_extractor_clients_are_read_as_a_json_list(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    set_environment(
+        monkeypatch,
+        {**ROLE, "PORTLED_EXTRACTOR__CLIENT_IDS": '["extractor-a", "extractor-b"]'},
+    )
+
+    assert ApiSettings().extractor.client_ids == ["extractor-a", "extractor-b"]
+
+
+@pytest.mark.parametrize(
+    ("user_clients", "extractor_clients"),
+    [
+        ('["portled-swagger", "portled-cli"]', '["portled-cli"]'),
+        ('["portled-swagger", "portled-doc-extractor"]', '["portled-doc-extractor"]'),
+    ],
+    ids=["person-client-as-extractor", "extractor-as-person-client"],
+)
+def test_a_client_in_both_lists_stops_the_api_at_start(
+    monkeypatch: pytest.MonkeyPatch, user_clients: str, extractor_clients: str
+) -> None:
+    """A person would reach /internal/v1, or the extractor a user (ADR-0022)."""
+    set_environment(
+        monkeypatch,
+        {
+            **ROLE,
+            "PORTLED_OIDC__USER_CLIENTS": user_clients,
+            "PORTLED_EXTRACTOR__CLIENT_IDS": extractor_clients,
+        },
+    )
+
+    with pytest.raises(ValidationError, match="both a user client and an extractor"):
+        ApiSettings()
+
+
+@pytest.mark.parametrize("lease_seconds", ["9", "0", "-120"])
+def test_a_lease_shorter_than_the_contract_allows_stops_the_api_at_start(
+    monkeypatch: pytest.MonkeyPatch, lease_seconds: str
+) -> None:
+    """The contract's ``LeaseGrant`` promises at least 10 seconds."""
+    set_environment(monkeypatch, {**ROLE, "PORTLED_JOBS__LEASE_SECONDS": lease_seconds})
+
+    with pytest.raises(ValidationError, match="jobs.lease_seconds"):
+        ApiSettings()
+
+
+def test_the_local_host_aliases_are_read_as_a_json_list(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    set_environment(
+        monkeypatch, {**ROLE, "PORTLED_LOCAL_HOST_ALIASES": '["portled-api", "api2"]'}
+    )
+
+    assert ApiSettings().local_host_aliases == ["portled-api", "api2"]
+
+
+@pytest.mark.parametrize(
+    "alias",
+    [
+        "portled-api.example",
+        "portled-api.",
+        "",
+        "-portled",
+        "portled-",
+        "portled_api",
+        "portled api",
+        "a" * 64,
+        "[::2]",
+        "10.0.0.2",
+    ],
+    ids=[
+        "domain",
+        "trailing-dot",
+        "empty",
+        "leading-hyphen",
+        "trailing-hyphen",
+        "underscore",
+        "space",
+        "too-long",
+        "ipv6",
+        "ipv4",
+    ],
+)
+def test_a_local_host_alias_that_is_not_one_dns_label_stops_the_api_at_start(
+    monkeypatch: pytest.MonkeyPatch, alias: str
+) -> None:
+    """A name with a dot could be a domain a browser is sent to (ADR-0022)."""
+    set_environment(
+        monkeypatch, {**ROLE, "PORTLED_LOCAL_HOST_ALIASES": json.dumps([alias])}
+    )
+
+    with pytest.raises(ValidationError, match="local_host_aliases"):
+        ApiSettings()

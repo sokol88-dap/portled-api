@@ -8,6 +8,8 @@ license-files = ["LICENSE"]
 requires-python = ">=3.14,<3.15"
 dependencies = [
     "alembic==1.20.1",
+    # The object store's calls run in worker threads of a limiter of their own.
+    "anyio==4.16.0",
     "boto3==1.45.1",
     "fastapi==0.165.0",
     "pydantic==2.14.4",
@@ -30,8 +32,6 @@ portfolio-ledger = "src.cli.main:app"
 
 [dependency-groups]
 dev = [
-    # Its pytest plugin runs the async tests.
-    "anyio==4.16.0",
     # Types for boto3, which ships none. The lite stubs leave out the overloads of
     # boto3.client for every service, which Pyright can't resolve without them all.
     "boto3-stubs-lite[s3]==1.45.1",
@@ -39,13 +39,19 @@ dev = [
     "cryptography==51.0.0",
     "httpx2==2.17.0",
     "hypothesis==6.170.28",
+    # The contract tests read the YAML contract and validate against its schemas.
+    "jsonschema==4.26.0",
     "mypy==2.4.1",
     "pyright[nodejs]==1.1.414",
     "pytest==9.2.0",
     "pytest-cov==7.1.0",
     "pytest-xdist==3.8.0",
+    "pyyaml==6.0.5",
     "ruff==0.17.6",
     "testcontainers==4.15.0",
+    # Neither library ships types.
+    "types-jsonschema==4.26.0.20261006",
+    "types-pyyaml==6.0.12.20261217",
     # This project with both drivers. Unpinned: each extra pins its driver.
     "portfolio-ledger[asyncpg,psycopg]",
 ]

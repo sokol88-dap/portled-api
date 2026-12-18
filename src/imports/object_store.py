@@ -1,23 +1,27 @@
 """Originals in the private bucket (docs/import-pipeline.md#intake-and-object-storage).
 
 The only module that imports the S3 library (docs/architecture.md#layering-and-the-
-purity-rule). boto3 blocks, so each call runs in a worker thread.
+purity-rule). boto3 blocks, so each call runs in a worker thread, from a limiter of
+the store's own: a slow store can't take the threads other requests need.
 """
 
 import base64
 import logging
 import re
 from collections.abc import AsyncIterator, Callable
-from dataclasses import dataclass
-from datetime import datetime
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from typing import TYPE_CHECKING, BinaryIO, Protocol
+from urllib.parse import parse_qs, urlsplit
 from uuid import UUID
 
+import anyio.to_thread
 import boto3
+from anyio import CapacityLimiter
+from anyio.lowlevel import RunVar
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
-from fastapi.concurrency import run_in_threadpool
 
 from src.common.errors import ObjectStoreUnavailable
 from src.common.ids import OwnerId
@@ -34,6 +38,8 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 CHUNK_BYTES = 64 * 1024
+# As many threads as the client keeps connections: more would open and drop extras.
+STORE_THREADS = 10
 # Signature version 4 with path-style addressing, which any S3-compatible store
 # takes. A store that doesn't answer fails a request within seconds, not minutes.
 _CLIENT_CONFIG = Config(
@@ -43,7 +49,11 @@ _CLIENT_CONFIG = Config(
     read_timeout=30,
     # Two attempts in all, the first included.
     retries={"mode": "standard", "total_max_attempts": 2},
+    max_pool_connections=STORE_THREADS,
 )
+_SIGV4_DATE = "%Y%m%dT%H%M%SZ"
+# One limiter per event loop, as anyio keeps its default one.
+_STORE_THREADS: RunVar[CapacityLimiter] = RunVar("object_store_threads")
 # HEAD answers a missing object with a bare 404, GET with NoSuchKey.
 _NO_SUCH_OBJECT = frozenset({"404", "NoSuchKey", "NotFound"})
 ORIGINALS_ROOT = "owners/"
@@ -73,6 +83,25 @@ class ListedObject:
     last_modified: datetime
 
 
+@dataclass(frozen=True, slots=True)
+class PresignedUrl:
+    """A URL that reads one object until ``expires_at``, the signature's own date
+    plus its life, as the store judges it. Whoever holds the URL can read the
+    object: never store or log it."""
+
+    url: str = field(repr=False)
+    expires_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class StoredObject:
+    """An object's size, and the SHA-256 the store keeps for it: only an object put
+    with one has it."""
+
+    size: int
+    sha256: bytes | None
+
+
 class OpenedObject:
     """An object's bytes as the store sends them, and their length as it states it.
     Read them to the end, or close it."""
@@ -85,7 +114,7 @@ class OpenedObject:
         return self._chunks()
 
     async def aclose(self) -> None:
-        await run_in_threadpool(self._body.close)
+        await _in_store_thread(self._body.close)
 
     async def _chunks(self) -> AsyncIterator[bytes]:
         try:
@@ -105,8 +134,8 @@ class OriginalStore(Protocol):
         """The object's bytes in chunks, or ``None`` if there is no such object."""
         ...
 
-    async def head(self, key: str) -> int | None:
-        """The object's size, or ``None`` if there is no such object."""
+    async def head(self, key: str) -> StoredObject | None:
+        """The object's size and SHA-256, or ``None`` if there is no such object."""
         ...
 
     async def delete(self, key: str) -> None: ...
@@ -115,11 +144,18 @@ class OriginalStore(Protocol):
         """Every object under ``prefix``, a page at a time."""
         ...
 
+    def presign_get(self, key: str, expires_in: timedelta) -> PresignedUrl:
+        """A URL that reads the object for ``expires_in`` of whole seconds from its
+        signature's date, signed without a call to the store."""
+        ...
 
-def s3_client(settings: ObjectStoreSettings) -> S3Client:
+
+def s3_client(
+    settings: ObjectStoreSettings, endpoint_url: str | None = None
+) -> S3Client:
     client: S3Client = boto3.client(
         "s3",
-        endpoint_url=settings.endpoint_url,
+        endpoint_url=endpoint_url or settings.endpoint_url,
         region_name=settings.region,
         aws_access_key_id=settings.access_key_id,
         aws_secret_access_key=settings.secret_access_key.get_secret_value(),
@@ -135,6 +171,7 @@ class S3OriginalStore:
     def __init__(self, settings: ObjectStoreSettings) -> None:
         self._bucket = settings.bucket
         self._client = s3_client(settings)
+        self._presigner = s3_client(settings, settings.presign_endpoint)
 
     async def put(self, key: str, file: BinaryIO, size: int, sha256: bytes) -> None:
         def put_from_the_start() -> PutObjectOutputTypeDef:
@@ -159,14 +196,24 @@ class S3OriginalStore:
             return None
         return OpenedObject(found["Body"], found["ContentLength"])
 
-    async def head(self, key: str) -> int | None:
+    async def head(self, key: str) -> StoredObject | None:
         found = await _find(
-            "head", partial(self._client.head_object, Bucket=self._bucket, Key=key)
+            "head",
+            partial(
+                self._client.head_object,
+                Bucket=self._bucket,
+                Key=key,
+                ChecksumMode="ENABLED",
+            ),
         )
         if found is None:
             await self._require_bucket()
             return None
-        return found["ContentLength"]
+        # Absent for an object put without one, whatever the stubs say.
+        checksum = found.get("ChecksumSHA256", "")
+        return StoredObject(
+            found["ContentLength"], base64.b64decode(checksum) if checksum else None
+        )
 
     async def delete(self, key: str) -> None:
         await _call(
@@ -186,6 +233,17 @@ class S3OriginalStore:
                 return
             token = page["NextContinuationToken"]
 
+    def presign_get(self, key: str, expires_in: timedelta) -> PresignedUrl:
+        url = self._presigner.generate_presigned_url(
+            "get_object",
+            Params={"Bucket": self._bucket, "Key": key},
+            ExpiresIn=int(expires_in.total_seconds()),
+        )
+        # SigV4 dates the signature in the query, to the second.
+        [signed] = parse_qs(urlsplit(url).query)["X-Amz-Date"]
+        signed_at = datetime.strptime(signed, _SIGV4_DATE).replace(tzinfo=UTC)
+        return PresignedUrl(url, signed_at + expires_in)
+
     async def _require_bucket(self) -> None:
         """A missing bucket can get the same bare 404 as a missing object: it is
         never an answer about the object."""
@@ -203,10 +261,24 @@ class S3OriginalStore:
         )
 
 
+def store_threads() -> CapacityLimiter:
+    """The running event loop's limiter of store calls, made on its first use."""
+    try:
+        return _STORE_THREADS.get()
+    except LookupError:
+        limiter = CapacityLimiter(STORE_THREADS)
+        _STORE_THREADS.set(limiter)
+        return limiter
+
+
+async def _in_store_thread[T](call: Callable[[], T]) -> T:
+    return await anyio.to_thread.run_sync(call, limiter=store_threads())
+
+
 async def _call[T](operation: str, call: Callable[[], T]) -> T:
     """Every error, a 404 included, means the store can't do it now."""
     try:
-        return await run_in_threadpool(call)
+        return await _in_store_thread(call)
     except ClientError as error:
         raise _unavailable(operation, _code(error)) from None
     except BotoCoreError as error:
@@ -216,7 +288,7 @@ async def _call[T](operation: str, call: Callable[[], T]) -> T:
 async def _find[T](operation: str, call: Callable[[], T]) -> T | None:
     """A lookup: ``None`` when the store answers that there is no such thing."""
     try:
-        return await run_in_threadpool(call)
+        return await _in_store_thread(call)
     except ClientError as error:
         if _code(error) in _NO_SUCH_OBJECT:
             return None

@@ -1,6 +1,8 @@
 """Each storage failure an upload can meet, and its recovery, against the real store
 (docs/import-pipeline.md#storage-recovery)."""
 
+import hashlib
+import io
 from typing import TYPE_CHECKING
 from uuid import UUID
 
@@ -9,9 +11,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 from src.common.ids import OwnerId
-from src.config import ApiSettings
+from src.config import ApiSettings, ObjectStoreSettings
 from src.imports import repository
-from src.imports.object_store import OriginalStore
+from src.imports.object_store import OriginalStore, s3_client
 
 if TYPE_CHECKING:
     from conftest import IdentityProvider, OpenClient, OwnerStorage
@@ -252,6 +254,35 @@ async def test_a_reupload_puts_back_an_object_lost_while_its_file_says_stored(
     again = upload(client, alice).json()["import_id"]
 
     assert len(await owner_storage.objects(owner)) == 1
+    downloaded = client.get(f"{IMPORTS}/{again}/file", headers=alice)
+    assert (downloaded.status_code, downloaded.content) == (200, STATEMENT)
+
+
+@pytest.mark.parametrize("checksum", [True, False], ids=["own-checksum", "none"])
+async def test_a_reupload_puts_back_other_bytes_of_the_same_size(
+    client: TestClient,
+    alice: dict[str, str],
+    owner: OwnerId,
+    owner_storage: OwnerStorage,
+    object_store: ObjectStoreSettings,
+    checksum: bool,
+) -> None:
+    """As a bad restore leaves it: the size is right, the SHA-256 the store keeps
+    is the other bytes', or there is none."""
+    upload(client, alice)
+    [stored] = await owner_storage.objects(owner)
+    other = bytes(byte ^ 1 for byte in STATEMENT)
+    if checksum:
+        await owner_storage.store.put(
+            stored.key, io.BytesIO(other), len(other), hashlib.sha256(other).digest()
+        )
+    else:
+        s3_client(object_store).put_object(
+            Bucket=object_store.bucket, Key=stored.key, Body=other
+        )
+
+    again = upload(client, alice).json()["import_id"]
+
     downloaded = client.get(f"{IMPORTS}/{again}/file", headers=alice)
     assert (downloaded.status_code, downloaded.content) == (200, STATEMENT)
 

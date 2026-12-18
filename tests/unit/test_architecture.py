@@ -1,11 +1,12 @@
-"""The purity rule, and the only modules that set owner context, call auth_* or
-import the S3 library."""
+"""The purity rule, and the only modules that set owner context, call the definer
+functions or import the S3 library."""
 
 import ast
 import re
 import sys
 import textwrap
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
@@ -406,39 +407,68 @@ def test_allowed_uses_of_sessions_and_the_owner_context_pass(
     assert check_unit_of_work(package) == []
 
 
-AUTH_REPOSITORY = "src/auth/repository.py"
 MIGRATION_VERSIONS = "src/migrations/versions/"
-AUTH_FUNCTION_IN_SQL = re.compile(r"\bportled\.auth_\w+")
 
 
-def names_an_auth_function(node: ast.expr) -> bool:
-    match node:
-        case ast.Constant(value=str(value)):
-            return AUTH_FUNCTION_IN_SQL.search(value) is not None
-        case ast.Attribute(attr=name, value=ast.Attribute(attr="portled")):
-            return name.startswith("auth_")
-        case _:
-            return False
+@dataclass(frozen=True)
+class DefinerFunctions:
+    """SECURITY DEFINER functions that only one module may call
+    (docs/data-model.md#security-definer-functions)."""
+
+    caller: str
+    kind: str
+    in_sql: re.Pattern[str]
+    names: Callable[[str], bool]
+
+    def named_by(self, node: ast.expr) -> bool:
+        match node:
+            case ast.Constant(value=str(value)):
+                return self.in_sql.search(value) is not None
+            case ast.Attribute(attr=name, value=ast.Attribute(attr="portled")):
+                return self.names(name)
+            case _:
+                return False
 
 
-def auth_function_problems(package_root: Path, path: Path) -> list[str]:
+AUTH_FUNCTIONS = DefinerFunctions(
+    caller="src/auth/repository.py",
+    kind="an auth function",
+    in_sql=re.compile(r"\bportled\.auth_\w+"),
+    names=lambda name: name.startswith("auth_"),
+)
+JOB_FUNCTION_NAMES = frozenset({"claim_extraction_job"})
+JOB_FUNCTIONS = DefinerFunctions(
+    caller="src/imports/jobs.py",
+    kind="a job function",
+    in_sql=re.compile(rf"\bportled\.(?:{'|'.join(JOB_FUNCTION_NAMES)})\b"),
+    names=lambda name: name in JOB_FUNCTION_NAMES,
+)
+
+
+def definer_call_problems(
+    package_root: Path, path: Path, functions: DefinerFunctions
+) -> list[str]:
     where = path.relative_to(package_root.parent).as_posix()
-    if where == AUTH_REPOSITORY or where.startswith(MIGRATION_VERSIONS):
+    if where == functions.caller or where.startswith(MIGRATION_VERSIONS):
         return []
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
     return [
-        f"{where}:{node.lineno}: calls an auth function"
+        f"{where}:{node.lineno}: calls {functions.kind}"
         for node in ast.walk(tree)
-        if isinstance(node, ast.expr) and names_an_auth_function(node)
+        if isinstance(node, ast.expr) and functions.named_by(node)
+    ]
+
+
+def check_definer_calls(package_root: Path, functions: DefinerFunctions) -> list[str]:
+    return [
+        problem
+        for path in sorted(package_root.rglob("*.py"))
+        for problem in definer_call_problems(package_root, path, functions)
     ]
 
 
 def check_auth_functions(package_root: Path) -> list[str]:
-    return [
-        problem
-        for path in sorted(package_root.rglob("*.py"))
-        for problem in auth_function_problems(package_root, path)
-    ]
+    return check_definer_calls(package_root, AUTH_FUNCTIONS)
 
 
 def test_only_the_auth_repository_calls_the_auth_functions() -> None:
@@ -485,6 +515,45 @@ def test_other_names_that_start_with_auth_pass(package: Path) -> None:
         'ROLE = "portled_auth_lookup"\nPOLICY = "auth_lookup"\n',
     )
     assert check_auth_functions(package) == []
+
+
+def test_only_the_job_queue_calls_the_job_functions() -> None:
+    assert check_definer_calls(PACKAGE_ROOT, JOB_FUNCTIONS) == []
+
+
+@pytest.mark.parametrize(
+    "source, problem",
+    [
+        (
+            'CLAIM = "SELECT * FROM portled.claim_extraction_job(:types)"\n',
+            "1: calls a job function",
+        ),
+        (
+            "from sqlalchemy import func\n\nCLAIM = func.portled.claim_extraction_job\n",
+            "3: calls a job function",
+        ),
+    ],
+    ids=["sql-text", "sqlalchemy-func"],
+)
+def test_a_module_that_calls_a_job_function_fails(
+    package: Path, source: str, problem: str
+) -> None:
+    write(package, "imports/service.py", source)
+    assert check_definer_calls(package, JOB_FUNCTIONS) == [
+        f"src/imports/service.py:{problem}"
+    ]
+
+
+@pytest.mark.parametrize(
+    "relative",
+    ["imports/jobs.py", "migrations/versions/0018_job_leases.py"],
+    ids=["job-queue", "migration"],
+)
+def test_the_job_queue_and_the_migrations_may_name_job_functions(
+    package: Path, relative: str
+) -> None:
+    write(package, relative, 'SQL = "SELECT * FROM portled.claim_extraction_job()"\n')
+    assert check_definer_calls(package, JOB_FUNCTIONS) == []
 
 
 OBJECT_STORE = "src/imports/object_store.py"
