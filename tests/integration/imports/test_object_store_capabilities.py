@@ -7,7 +7,7 @@ import io
 import logging
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import botocore.auth
 import httpx2
@@ -16,15 +16,23 @@ import pytest
 from src.common.errors import ObjectStoreUnavailable
 from src.common.ids import new_id
 from src.config import ObjectStoreSettings
-from src.imports.object_store import OriginalStore, S3OriginalStore, s3_client
+from src.imports.object_store import (
+    OriginalStore,
+    S3OriginalStore,
+    StoredObject,
+    s3_client,
+)
 
 STATEMENT = b"date,amount\n2026-11-30,20.00\n"
 
 
 @pytest.fixture(autouse=True)
 def quiet_http_client(caplog: pytest.LogCaptureFixture) -> None:
-    """httpx2 logs each request's URL at INFO, and a presigned one is a credential."""
+    """A presigned URL is a credential. httpx2, the test's own client, logs each
+    URL at INFO, and botocore.auth the signature it computes at DEBUG, which the
+    API's ``log_as_json`` quiets (``test_logging_redaction.py``)."""
     caplog.set_level(logging.WARNING, logger="httpx2")
+    caplog.set_level(logging.WARNING, logger="botocore.auth")
 
 
 @pytest.fixture
@@ -114,7 +122,7 @@ async def test_a_put_with_its_sha256_stores_the_bytes(
     chunks = await original_store.open(key)
     assert chunks is not None
     assert b"".join([chunk async for chunk in chunks]) == STATEMENT
-    assert await original_store.head(key) == len(STATEMENT)
+    assert await original_store.head(key) == StoredObject(len(STATEMENT), digest)
     await original_store.delete(key)
     assert await original_store.open(key) is None
 
@@ -143,7 +151,47 @@ def test_no_log_shows_a_presigned_url(
 ) -> None:
     caplog.set_level(logging.DEBUG)
     url = presigned_get(object_store, two_objects[0], expires_in=60)
+    [signature] = parse_qs(urlsplit(url).query)["X-Amz-Signature"]
 
     httpx2.get(url)
 
-    assert "X-Amz-Signature" not in caplog.text
+    assert any(record.levelno == logging.DEBUG for record in caplog.records)
+    # Booleans only: a failing assert shows what it compares.
+    assert [part in caplog.text for part in (url, signature)] == [False, False]
+
+
+async def test_head_names_the_sha256_the_store_keeps_for_the_object(
+    original_store: OriginalStore, object_store: ObjectStoreSettings
+) -> None:
+    """Only a put that sent one: the store keeps no SHA-256 for other objects."""
+    with_checksum, without = f"capabilities/{new_id()}", f"capabilities/{new_id()}"
+    digest = hashlib.sha256(STATEMENT).digest()
+    await original_store.put(
+        with_checksum, io.BytesIO(STATEMENT), len(STATEMENT), digest
+    )
+    s3_client(object_store).put_object(
+        Bucket=object_store.bucket, Key=without, Body=STATEMENT
+    )
+
+    heads = [await original_store.head(key) for key in (with_checksum, without)]
+
+    assert heads == [
+        StoredObject(len(STATEMENT), digest),
+        StoredObject(len(STATEMENT), None),
+    ]
+    for key in (with_checksum, without):
+        await original_store.delete(key)
+
+
+def test_presign_get_signs_a_get_of_one_object_for_its_lifetime(
+    object_store: ObjectStoreSettings, two_objects: tuple[str, str]
+) -> None:
+    store = S3OriginalStore(object_store)
+
+    signed = store.presign_get(two_objects[0], timedelta(seconds=90))
+
+    query = parse_qs(urlsplit(signed.url).query)
+    signed_at = datetime.strptime(query["X-Amz-Date"][0], "%Y%m%dT%H%M%S%z")
+    assert query["X-Amz-Expires"] == ["90"]
+    assert signed.expires_at == signed_at + timedelta(seconds=90)
+    assert httpx2.get(signed.url).content == STATEMENT

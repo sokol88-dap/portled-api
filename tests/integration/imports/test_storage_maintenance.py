@@ -29,6 +29,7 @@ from src.imports.object_store import (
     ListedObject,
     OriginalStore,
     S3OriginalStore,
+    StoredObject,
     original_key,
     originals_prefix,
 )
@@ -238,13 +239,13 @@ async def test_a_stale_verify_result_fails_no_import_queued_after_a_repair(
     repaired: list[UUID] = []
     real_head = store.head
 
-    async def head_then_repair(key: str) -> int | None:
-        size = await real_head(key)
+    async def head_then_repair(key: str) -> StoredObject | None:
+        found = await real_head(key)
         if key == stored.key and not repaired:
             with pytest.raises(OriginalUnavailable):
                 await service.original(api_uow, store, owner, lost)
             repaired.append(await upload_directly(owner, STATEMENT))
-        return size
+        return found
 
     monkeypatch.setattr(store, "head", head_then_repair)
 

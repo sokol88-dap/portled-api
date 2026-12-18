@@ -37,6 +37,10 @@
       {
         "name": "portled-user",
         "description": "May use Portfolio Ledger. An administrator grants it to each person; no one has it by default."
+      },
+      {
+        "name": "portled-extractor",
+        "description": "May process document_extraction jobs at the API's /internal/v1. The import grants it to the portled-doc-extractor service account only."
       }
     ]
   },
@@ -138,6 +142,63 @@
           }
         }
       ]
+    },
+    {
+      "clientId": "portled-doc-extractor",
+      "name": "Portfolio Ledger document extraction",
+      "description": "portled-doc-extractor, a service. A confidential client: client credentials only. Keycloak generates its secret on import.",
+      "enabled": true,
+      "protocol": "openid-connect",
+      "publicClient": false,
+      "clientAuthenticatorType": "client-secret",
+      "standardFlowEnabled": false,
+      "implicitFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": true,
+      "frontchannelLogout": false,
+      "redirectUris": [],
+      "webOrigins": [],
+      "attributes": {
+        "access.token.header.type.rfc9068": "true",
+        "oauth2.device.authorization.grant.enabled": "false"
+      },
+      "protocolMappers": [
+        {
+          "name": "portled-api audience",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "consentRequired": false,
+          "config": {
+            "included.custom.audience": "portled-api",
+            "access.token.claim": "true",
+            "id.token.claim": "false",
+            "introspection.token.claim": "true"
+          }
+        },
+        {
+          "name": "realm roles",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-usermodel-realm-role-mapper",
+          "consentRequired": false,
+          "config": {
+            "claim.name": "roles",
+            "multivalued": "true",
+            "jsonType.label": "String",
+            "access.token.claim": "true",
+            "id.token.claim": "false",
+            "userinfo.token.claim": "false",
+            "introspection.token.claim": "true"
+          }
+        }
+      ]
+    }
+  ],
+  "users": [
+    {
+      "username": "service-account-portled-doc-extractor",
+      "enabled": true,
+      "serviceAccountClientId": "portled-doc-extractor",
+      "realmRoles": ["portled-extractor"]
     }
   ]
 }

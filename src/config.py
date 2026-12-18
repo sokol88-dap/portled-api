@@ -16,6 +16,8 @@ from pydantic import (
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+# One DNS label (RFC 1123): no dot, so never a name under a public domain.
+_DNS_LABEL = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
 _PATH_PREFIX = re.compile(r"(?:/(?!\.{1,2}(?:/|$))[A-Za-z0-9._~-]+)*")
 # A symmetric algorithm would need a secret shared with the provider.
 ASYMMETRIC_ALGORITHMS = frozenset(
@@ -135,12 +137,37 @@ class ObjectStoreSettings(BaseModel):
     bucket: str
     access_key_id: str
     secret_access_key: SecretStr
+    # Where the extractor reaches the store, if not at the endpoint.
+    presign_endpoint_url: str | None = None
+    presign_seconds: PositiveInt = 300
 
     @field_validator("endpoint_url")
     @classmethod
     def _endpoint_is_http_or_https(cls, url: str) -> str:
         """Plain HTTP is allowed on a private network, such as Compose's."""
         return http_or_https(url)
+
+    @field_validator("presign_endpoint_url")
+    @classmethod
+    def _presign_endpoint_is_http_or_https(cls, url: str | None) -> str | None:
+        return None if url is None else http_or_https(url)
+
+    @property
+    def presign_endpoint(self) -> str:
+        """The host a presigned URL is signed for, so the extractor must use it."""
+        return self.presign_endpoint_url or self.endpoint_url
+
+
+class ExtractorAccessSettings(BaseModel):
+    """Which clients' tokens reach ``/internal/v1`` (ADR-0022)."""
+
+    client_ids: list[str] = ["portled-doc-extractor"]
+    required_role: str = "portled-extractor"
+
+
+class JobSettings(BaseModel):
+    # The contract's LeaseGrant promises at least 10 seconds.
+    lease_seconds: int = Field(default=120, ge=10)
 
 
 class ProcessSettings(BaseSettings):
@@ -185,8 +212,12 @@ class ApiSettings(ProcessSettings):
     database: DatabaseSettings = Field(default=...)
     oidc: OidcSettings = Field(default=...)
     object_store: ObjectStoreSettings = Field(default=...)
+    extractor: ExtractorAccessSettings = Field(default_factory=ExtractorAccessSettings)
+    jobs: JobSettings = Field(default_factory=JobSettings)
     public_url: str = "http://127.0.0.1:8000"
     max_upload_bytes: int = 26_214_400
+    # Names local HTTP mode also serves, such as the API's on a Docker network.
+    local_host_aliases: list[str] = []
 
     @field_validator("public_url")
     @classmethod
@@ -212,6 +243,23 @@ class ApiSettings(ProcessSettings):
                 "but no query or fragment"
             )
         return public_url
+
+    @field_validator("local_host_aliases")
+    @classmethod
+    def _each_alias_is_one_dns_label(cls, aliases: list[str]) -> list[str]:
+        """A name with a dot could be a domain a browser is sent to (ADR-0022)."""
+        if any(_DNS_LABEL.fullmatch(alias) is None for alias in aliases):
+            raise ValueError("each alias must be one DNS label, with no dot")
+        return aliases
+
+    @model_validator(mode="after")
+    def _no_client_acts_both_for_a_person_and_as_the_extractor(self) -> Self:
+        """A person would reach /internal/v1, or the extractor a user."""
+        if both := sorted(set(self.oidc.user_clients) & set(self.extractor.client_ids)):
+            raise ValueError(
+                f"{both} may not be both a user client and an extractor client"
+            )
+        return self
 
     @property
     def local_http_mode(self) -> bool:

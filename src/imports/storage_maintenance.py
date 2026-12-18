@@ -131,10 +131,10 @@ async def _record(session: AsyncSession, seen: StoredFile, state: StorageState) 
 async def _object_state(
     store: OriginalStore, stored: StoredFile, *, read_bytes: bool
 ) -> StorageState:
-    size = await store.head(stored.storage_key)
-    if size is None:
+    found = await store.head(stored.storage_key)
+    if found is None:
         return StorageState.MISSING
-    if size != stored.size_bytes:
+    if found.size != stored.size_bytes:
         return StorageState.CORRUPT
     if not read_bytes:
         return StorageState.STORED

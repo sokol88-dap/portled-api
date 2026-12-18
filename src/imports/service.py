@@ -6,12 +6,15 @@ a stored file (docs/import-pipeline.md#intake-and-object-storage).
 
 import hashlib
 from collections.abc import AsyncIterator
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime
 from http import HTTPStatus
-from typing import NoReturn
+from tempfile import TemporaryFile
+from typing import BinaryIO, NoReturn
 from uuid import UUID
 
+import anyio.to_thread
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.catalog import repository as catalog
@@ -20,7 +23,12 @@ from src.common.errors import ORIGINAL_UNAVAILABLE, NotFound, OriginalUnavailabl
 from src.common.ids import OwnerId, new_id
 from src.db.uow import UnitOfWork
 from src.imports import repository, schemas
-from src.imports.object_store import OriginalStore, original_key
+from src.imports.object_store import (
+    CHUNK_BYTES,
+    OriginalStore,
+    StoredObject,
+    original_key,
+)
 from src.imports.repository import (
     Import,
     ImportStage,
@@ -49,7 +57,7 @@ class _FileChanged(Exception):
 
 @dataclass(frozen=True, slots=True)
 class Original:
-    """An original's length, and its bytes as far as they are known to be its own."""
+    """An original's length, and its bytes, already checked against its SHA-256."""
 
     size: int
     chunks: AsyncIterator[bytes]
@@ -76,11 +84,11 @@ async def upload(
 
     async def store_and_queue() -> Reply:
         stored = await _upsert_file(uow, owner, form, spooled)
-        # A file the database calls stored may have lost its object, unnoticed.
-        put = (
-            stored.storage_state != StorageState.STORED
-            or await store.head(stored.storage_key) != spooled.size
-        )
+        # A file the database calls stored may have lost its object, unnoticed, or
+        # got other bytes of the same size from a bad restore.
+        put = stored.storage_state != StorageState.STORED or await store.head(
+            stored.storage_key
+        ) != StoredObject(spooled.size, spooled.sha256)
         if put:
             await store.put(
                 stored.storage_key, spooled.file, spooled.size, spooled.sha256
@@ -197,10 +205,9 @@ async def original(
     so a foreign ID gets 404 (docs/security.md#file-privacy).
 
     An object the store doesn't have marks its file missing. One of another length
-    or SHA-256 marks it corrupt. The first two chunks are read before the response
-    starts, so a store that fails at once gets a 503, and an object that ends
-    within them is checked whole. A longer one is sent with its last chunk held
-    back until its SHA-256 is known, so a wrong one is cut off, never sent whole.
+    or SHA-256 marks it corrupt. The whole object is read into a temporary file and
+    checked before the response starts, so a store that fails gets a 503, a wrong
+    object a 409, and no byte of a wrong one is ever sent.
     """
     found = (await get_import(uow, owner, import_id)).file
     if found.storage_state in _UNAVAILABLE_STATES:
@@ -211,39 +218,28 @@ async def original(
             await opened.aclose()
         state = StorageState.MISSING if opened is None else StorageState.CORRUPT
         await _unavailable(uow, owner, found, state)
-    reader = aiter(opened)
-    ahead: list[bytes] = []
-    async for chunk in reader:
-        ahead.append(chunk)
-        if len(ahead) == 2:
-            break
-    digest = hashlib.sha256(b"".join(ahead))
-
-    async def checked_to_the_end() -> AsyncIterator[bytes]:
+    with ExitStack() as cleanup:
+        # Unlinked as it is made: closing it deletes it.
+        spool = cleanup.enter_context(TemporaryFile())
+        digest = hashlib.sha256()
         try:
-            held = ahead.pop()
-            for chunk in ahead:
-                yield chunk
-            async for chunk in reader:
-                yield held
+            async for chunk in opened:
                 digest.update(chunk)
-                held = chunk
-            if digest.digest() != found.sha256:
-                await _unavailable(uow, owner, found, StorageState.CORRUPT)
-            yield held
+                await anyio.to_thread.run_sync(spool.write, chunk)
         finally:
             await opened.aclose()
-
-    if len(ahead) == 2:
-        return Original(found.size_bytes, checked_to_the_end())
-    if digest.digest() != found.sha256:
-        await _unavailable(uow, owner, found, StorageState.CORRUPT)
-    return Original(found.size_bytes, _replay(ahead))
+        if digest.digest() != found.sha256:
+            await _unavailable(uow, owner, found, StorageState.CORRUPT)
+        await anyio.to_thread.run_sync(spool.seek, 0)
+        return Original(found.size_bytes, _read_out(cleanup.pop_all(), spool))
 
 
-async def _replay(chunks: list[bytes]) -> AsyncIterator[bytes]:
-    for chunk in chunks:
-        yield chunk
+async def _read_out(cleanup: ExitStack, spool: BinaryIO) -> AsyncIterator[bytes]:
+    """The checked bytes. The file is deleted once they are read, or the response
+    stops early."""
+    with cleanup:
+        while chunk := await anyio.to_thread.run_sync(spool.read, CHUNK_BYTES):
+            yield chunk
 
 
 async def _unavailable(

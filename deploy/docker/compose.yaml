@@ -59,6 +59,11 @@ services:
       - ../keycloak/import:/opt/keycloak/data/import:ro
     ports:
       - "127.0.0.1:8080:8080"
+    # The extractor fetches its tokens here. The issuer stays KEYCLOAK_PUBLIC_URL.
+    networks:
+      default:
+      portled-link:
+        aliases: [portled-keycloak]
     healthcheck:
       test:
         - CMD
@@ -145,11 +150,19 @@ services:
       PORTLED_OIDC__JWKS_CACHE_SECONDS: ${PORTLED_OIDC__JWKS_CACHE_SECONDS:-}
       PORTLED_OIDC__HTTP_TIMEOUT_SECONDS: ${PORTLED_OIDC__HTTP_TIMEOUT_SECONDS:-}
       PORTLED_OIDC__SWAGGER_CLIENT_ID: ${PORTLED_OIDC__SWAGGER_CLIENT_ID:-}
+      PORTLED_OBJECT_STORE__PRESIGN_ENDPOINT_URL: ${PORTLED_OBJECT_STORE__PRESIGN_ENDPOINT_URL:-}
+      PORTLED_OBJECT_STORE__PRESIGN_SECONDS: ${PORTLED_OBJECT_STORE__PRESIGN_SECONDS:-}
+      PORTLED_JOBS__LEASE_SECONDS: ${PORTLED_JOBS__LEASE_SECONDS:-}
+      PORTLED_EXTRACTOR__CLIENT_IDS: ${PORTLED_EXTRACTOR__CLIENT_IDS:-}
+      PORTLED_EXTRACTOR__REQUIRED_ROLE: ${PORTLED_EXTRACTOR__REQUIRED_ROLE:-}
+      # The extractor reaches the API by this name on portled-link, over local HTTP.
+      PORTLED_LOCAL_HOST_ALIASES: '["portled-api"]'
     ports:
       - "127.0.0.1:8000:8000"
     networks:
       default:
       portled-link:
+        aliases: [portled-api]
     depends_on:
       migrate:
         condition: service_completed_successfully

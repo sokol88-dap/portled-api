@@ -21,7 +21,7 @@ from collections.abc import (
 )
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass, field
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from functools import cache
 from http import HTTPStatus
@@ -66,6 +66,8 @@ from src.config import (
     ApiSettings,
     DatabaseDriver,
     DatabaseSettings,
+    ExtractorAccessSettings,
+    JobSettings,
     ObjectStoreSettings,
     OidcSettings,
     ProcessSettings,
@@ -77,7 +79,9 @@ from src.imports.object_store import (
     ListedObject,
     OpenedObject,
     OriginalStore,
+    PresignedUrl,
     S3OriginalStore,
+    StoredObject,
     originals_prefix,
     s3_client,
 )
@@ -127,6 +131,11 @@ READ_THE_WORKER_ROLE = text(
     " FROM pg_authid WHERE rolname = 'portled_worker'"
 )
 ALEMBIC_INI = REPO_ROOT / "alembic.ini"
+# Superusers bypass the row policies, so this reaches every owner's jobs.
+PARK_THE_QUEUE = text(
+    "UPDATE portled.import_jobs SET next_claim_at = '9999-12-31 00:00Z'"
+    " WHERE stage IN ('queued', 'reading', 'extracting', 'checking')"
+)
 SERVER_IMAGE = "postgres:18.7-trixie@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328"
 OBJECT_STORE_IMAGE = "dxflrs/garage:v2.6.0@sha256:4b5a318fc9fe2fbec5d3af590eeafe05d83492e6411266fa0b9e215c20264013"
 # The store's configuration in Compose, so the tests run the store as it runs there.
@@ -136,6 +145,8 @@ OBJECT_STORE_REGION = "garage"
 START = datetime(2026, 12, 1, 9, 0, tzinfo=UTC)
 AUDIENCE = "portled-api"
 USER_ROLE = "portled-user"
+EXTRACTOR_CLIENT = "portled-doc-extractor"
+EXTRACTOR_ROLE = "portled-extractor"
 TEST_ISSUER = "https://identity.example/realms/portled"
 
 type MakeUser = Callable[[str], Awaitable[OwnerId]]
@@ -321,6 +332,17 @@ class DatabaseServer:
             connection.execute(SHARE_THE_ROLES_LOCK)
             yield WorkerRole(*connection.execute(READ_THE_WORKER_ROLE).one())
 
+    def park_the_queue(self, database: WorkerDatabase) -> None:
+        """Move every open job in ``database`` past any time a test claims at. A
+        claim looks across owners, so it would take other tests' jobs."""
+        url = self._superuser.url.set(database=database.name)
+        engine = create_engine(url, hide_parameters=True)
+        try:
+            with engine.begin() as connection:
+                connection.execute(PARK_THE_QUEUE)
+        finally:
+            engine.dispose()
+
     @contextmanager
     def database(self, name: str) -> Generator[WorkerDatabase]:
         create_database(self._superuser, name)
@@ -427,6 +449,14 @@ def worker_database(
     with database_server.database(f"portled_test_{worker_id}") as database:
         database.migrate()
         yield database
+
+
+@pytest.fixture
+def empty_queue(
+    database_server: DatabaseServer, worker_database: WorkerDatabase
+) -> None:
+    """No job of an earlier test is claimable: only this test's own jobs are."""
+    database_server.park_the_queue(worker_database)
 
 
 @pytest.fixture
@@ -630,7 +660,7 @@ class PutFailingLate:
     async def open(self, key: str) -> OpenedObject | None:
         return await self.store.open(key)
 
-    async def head(self, key: str) -> int | None:
+    async def head(self, key: str) -> StoredObject | None:
         return await self.store.head(key)
 
     async def delete(self, key: str) -> None:
@@ -638,6 +668,9 @@ class PutFailingLate:
 
     def keys(self, prefix: str) -> AsyncIterator[ListedObject]:
         return self.store.keys(prefix)
+
+    def presign_get(self, key: str, expires_in: timedelta) -> PresignedUrl:
+        return self.store.presign_get(key, expires_in)
 
 
 @pytest.fixture(scope="session")
@@ -1005,6 +1038,18 @@ class IdentityProvider:
     ) -> dict[str, str]:
         return authorization(self.access_token(subject, roles=roles))
 
+    def service_token(
+        self,
+        client_id: str = EXTRACTOR_CLIENT,
+        *,
+        roles: Collection[str] = (EXTRACTOR_ROLE,),
+    ) -> str:
+        """As Keycloak issues one to a client's service account, with client
+        credentials: the subject is the account's, and the client is named twice."""
+        return self.access_token(
+            roles=roles, claims={"azp": client_id, "client_id": client_id}
+        )
+
     def access_token(
         self,
         subject: str | None = None,
@@ -1149,7 +1194,10 @@ def api_settings(
         database=worker_database.settings_for("portled_api"),
         oidc=OidcSettings(issuer=identity_provider.issuer),
         object_store=object_store,
+        extractor=ExtractorAccessSettings(),
+        jobs=JobSettings(),
         public_url="https://ledger.example",
+        local_host_aliases=[],
     )
 
 
@@ -1219,11 +1267,11 @@ def serving(app: FastAPI) -> Generator[str]:
         server = uvicorn.Server(config)
         thread = threading.Thread(target=server.run, kwargs={"sockets": [listener]})
         thread.start()
-
-        yield f"http://{host}:{port}"
-
-        server.should_exit = True
-        thread.join()
+        try:
+            yield f"http://{host}:{port}"
+        finally:
+            server.should_exit = True
+            thread.join()
 
 
 type Serve = Callable[[FastAPI], AbstractContextManager[str]]

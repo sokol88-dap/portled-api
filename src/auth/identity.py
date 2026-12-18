@@ -1,4 +1,5 @@
-"""Who a request comes from: the token's identity and its local user."""
+"""Who a request comes from: the token's identity, and its local user or its
+service."""
 
 from dataclasses import dataclass
 
@@ -25,3 +26,10 @@ class AuthenticatedIdentity:
 class CurrentUser:
     owner_id: OwnerId
     identity: AuthenticatedIdentity
+
+
+@dataclass(frozen=True, slots=True)
+class ServiceCaller:
+    """A service's client, signed in as itself: it is never a user (ADR-0022)."""
+
+    client_id: str

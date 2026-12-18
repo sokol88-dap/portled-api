@@ -1,7 +1,8 @@
 """A13 (spec §8): the access lifecycle, with access tokens from the identity provider.
 
 Each person queries positions with their access token. The token checks are also
-run against ``GET /auth/me``, which provisions the user.
+run against ``GET /auth/me``, which provisions the user. The extraction service's
+token reaches only the internal API, and a person's never does.
 """
 
 from typing import TYPE_CHECKING
@@ -18,9 +19,10 @@ from src.auth.tables import users
 from src.catalog.tables import owner_settings
 from src.common.ids import OwnerId
 from src.db.uow import UnitOfWork
+from support.controlled_extractor import ControlledExtractor
 
 if TYPE_CHECKING:
-    from conftest import IdentityProvider
+    from conftest import IdentityProvider, SigningKey
 
 ME = "/api/v1/auth/me"
 ACCOUNTS = "/api/v1/accounts"
@@ -219,3 +221,46 @@ async def test_disabling_alice_ends_her_access_and_leaves_boris_his(
         )
     assert owner_of(client, boris_token) == boris
     assert positions(client, boris_token) == [(boriss_wallet, "100.000000000000000000")]
+
+
+@PROTECTED
+async def test_the_extractors_service_token_gets_403_and_creates_no_user(
+    client: TestClient,
+    api_uow: UnitOfWork,
+    identity_provider: IdentityProvider,
+    resource: str,
+) -> None:
+    """Even with the user role: the client decides (ADR-0022)."""
+    token = identity_provider.access_token(
+        "service-account-subject",
+        roles=["portled-extractor", "portled-user"],
+        claims={"azp": "portled-doc-extractor", "client_id": "portled-doc-extractor"},
+    )
+
+    response = client.get(resource, headers=with_token(token))
+
+    assert reason(response) == (403, "access_denied")
+    assert not await is_provisioned(
+        api_uow, identity_provider.issuer, "service-account-subject"
+    )
+
+
+def test_alices_token_gets_403_at_an_internal_endpoint(
+    client: TestClient, alices_token: str
+) -> None:
+    response = ControlledExtractor(client, alices_token).claim()
+
+    assert reason(response) == (403, "access_denied")
+
+
+def test_invalid_service_credentials_get_401(
+    client: TestClient, identity_provider: IdentityProvider, unpublished_key: SigningKey
+) -> None:
+    forged = identity_provider.access_token(
+        claims={"azp": "portled-doc-extractor", "roles": ["portled-extractor"]},
+        key=unpublished_key,
+    )
+
+    response = ControlledExtractor(client, forged).claim()
+
+    assert reason(response) == (401, "invalid_token")

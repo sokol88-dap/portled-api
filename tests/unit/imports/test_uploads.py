@@ -179,6 +179,24 @@ async def test_only_the_part_named_file_is_spooled() -> None:
         assert form.fields == {"owner_id": ""}
 
 
+async def test_a_file_part_without_a_filename_is_the_file() -> None:
+    """RFC 7578 lets a file part leave out its filename."""
+    content = body(
+        f'--{BOUNDARY}\r\nContent-Disposition: form-data; name="file"\r\n\r\n'.encode()
+        + STATEMENT
+        + b"\r\n"
+    )
+
+    async with spooled_form(CONTENT_TYPE, in_chunks(content, 64), 1024) as form:
+        assert form.file is not None
+        assert read(form.file.file) == STATEMENT
+        assert (form.file.filename, form.file.content_type) == (
+            "",
+            "application/octet-stream",
+        )
+        assert form.fields == {}
+
+
 async def test_a_second_file_part_is_a_field_to_refuse() -> None:
     content = body(file_part(STATEMENT), file_part(b"second"))
 

@@ -90,9 +90,13 @@ async def test_the_api_has_exactly_the_documented_privileges(
         "portled.idempotency_keys": "INSERT, SELECT, UPDATE",
         "portled.stored_files": "INSERT, SELECT, UPDATE",
         "portled.import_jobs": "INSERT, SELECT, UPDATE",
+        "portled.job_leases": "INSERT, SELECT, UPDATE",
+        "portled.import_attempts": "INSERT, SELECT, UPDATE",
         "public.alembic_version": "SELECT",
         "portled.current_owner_id()": "EXECUTE",
         "portled.auth_find_identity(text, text)": "EXECUTE",
+        "portled.claim_extraction_job(text[], text, timestamp with time zone,"
+        " timestamp with time zone, bytea)": "EXECUTE",
     }
 
 

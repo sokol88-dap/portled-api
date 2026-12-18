@@ -18,7 +18,7 @@ Fast tests cover the accounting rules. Routes, RLS and concurrency always use re
 
 | Marker | Meaning | Default |
 |---|---|---|
-| `smoke` | Needs `PORTLED_SMOKE_BASE_URL` pointing at a running stack, and for the Keycloak tests `PORTLED_SMOKE_KEYCLOAK_URL` and `PORTLED_SMOKE_KEYCLOAK_ADMIN_PASSWORD` | Excluded by `addopts = "-m 'not smoke'"`. The CI `image` job runs these. |
+| `smoke` | Needs `PORTLED_SMOKE_BASE_URL` pointing at a running stack, and for the Keycloak tests `PORTLED_SMOKE_KEYCLOAK_URL` and `PORTLED_SMOKE_KEYCLOAK_ADMIN_PASSWORD`. The extractor's test runs a container on the stack's shared network, `PORTLED_SMOKE_LINK_NETWORK` (default `portled-link`), so it needs `docker` | Excluded by `addopts = "-m 'not smoke'"`. The CI `image` job runs these. |
 
 Until step 3.1 `pyproject.toml` also declared `ocr`, which no test used. The OCR tests belong to the extractor's repository.
 
@@ -52,12 +52,13 @@ Until step 3.1 `pyproject.toml` also declared `ocr`, which no test used. The OCR
    - `single_connection_engine` signs in as `portled_api` with a pool of one connection, so consecutive transactions share one server session. The pool-reuse tests use it. It comes from `create_database_engine(..., pool_size=1)`, so it reads and writes as every other engine does.
    - `await privileges_of(engine, role)` lists a role's effective privileges on schemas, tables, columns, sequences and functions, a grant through `PUBLIC` included. It asks the catalog by the role's name, so any engine can read any role. The role tests compare it with the [grant matrix](data-model.md#roles-bootstrap-and-grants), and the tests of revision 0016 with the grants before and after it.
 5. **Isolation by owner, not by truncation.** Every test creates fresh users for fresh identities. `await make_user("alice")` provisions the identity `alice-<random>` of `TEST_ISSUER` and returns its user's `OwnerId`. It calls `user_for` in `auth/service.py`, which provisions a user on an identity's first request, so test users are made as the API makes them. Row policies keep the users' data apart. xdist workers never collide, and tables are not truncated between tests.
+   - **The job queue is the exception.** A claim looks across owners, so it would take the jobs other tests queued. A test that claims uses `empty_queue`: `DatabaseServer.park_the_queue` sets, as superuser, the `next_claim_at` of every open job in the worker's database far in the future, so only the test's own jobs are claimable. Tests of one xdist worker run one after another, so no running test loses a job.
 6. **The app.** `api_settings` points the API at this worker's database as `portled_api`, trusts the test's own [identity provider](#identity-provider), and is served over HTTPS at `https://ledger.example`. `local_api_settings` is the same API in local HTTP mode at `http://127.0.0.1:8000`. A route test builds the app with `create_app(api_settings)` and calls it through `TestClient`.
    - **`clock`.** A `FixedClock` that starts at 2026-12-01 09:00 UTC. A test that needs time to pass calls `clock.advance(...)`, never `sleep`. It moves the signing keys' cache. Token lifetimes are checked by PyJWT against real time, so a test makes an expired token by giving it a past `exp`.
    - **`client` and `open_client`.** A `TestClient` on `create_app(settings, clock)` at the settings' public URL, which doesn't follow redirects. Each app has a key cache of its own. `open_client(local_api_settings)` opens one in local HTTP mode.
    - **`live_server`.** Concurrency tests need real parallel connections, so this fixture starts uvicorn in a background thread on a free port, and returns the base URL.
    - The socket listens before the thread starts. A request sent at once waits in the backlog until uvicorn accepts it, so nothing polls for startup.
-7. **Extraction.** From step 3.3, the [controlled extractor](#controlled-extractor) and `run_extractor_until(stage, job_id)` stand in for the extraction service. The [object store](#object-store) fixtures hold the originals.
+7. **Extraction.** From step 3.3, the [controlled extractor](#controlled-extractor) stands in for the extraction service, and later `run_extractor_until(stage, job_id)` too. The [object store](#object-store) fixtures hold the originals.
 
 **`worker_id` and `worker_database` are pytest-xdist's.** They name the xdist process a test runs in, and have nothing to do with the retired document worker. Step 3.1 keeps them.
 
@@ -80,6 +81,7 @@ A stand-in OpenID Connect provider replaces Keycloak in the unit, integration an
 - **`identity_provider`.** A provider of the test's own, at `http://127.0.0.1:<port>/realm-<random>`, served by a session-wide `ThreadingHTTPServer`. It publishes its discovery document and JWKS at Keycloak's paths.
   - `access_token(subject, roles=..., key=..., headers=..., claims=..., omit=...)` makes an access token as the realm's clients get one: `typ` `at+jwt`, audience `portled-api`, five minutes, role `portled-user`. A test changes headers or claims, or leaves claims out, to make each kind of invalid token.
   - `bearer(subject, roles=...)` is the `Authorization` header of a new token.
+  - `service_token(client_id="portled-doc-extractor", roles=("portled-extractor",))` is a token as Keycloak issues one to a client's service account, with the client in `azp` and `client_id`.
   - `rotate()` signs with a new key, of new RSA material, and publishes it beside the old ones. A test removes a key from `published` to retire it.
   - `available = False` answers `503`, `delay` slows every response, and `discovery_changes` changes fields of the discovery document. `raw_responses` serves a response as it is, by path, so a test can send a redirect, a body that isn't JSON, or a `Content-Length` longer than the body, which cuts it short. `drip` sends a raw body one byte at a time. `requests` lists the paths the API fetched, so a test can count fetches.
 - **`offline_identity_provider`.** The same provider without a server, for unit tests, which hand its documents to `SigningKeys` through its `fetch` parameter.
@@ -93,6 +95,7 @@ The RSA keys are made once per test process, because making one takes a while.
 
 - People sign in at Keycloak's own login page with the authorization code flow and PKCE, as `/docs` does: the test opens the authorization endpoint, posts the login form, takes the code from the redirect and exchanges it with the verifier. Keycloak's cookies are `Secure`; a browser sends them to `http://localhost`, a secure context, so the test sends them itself.
 - It covers: one user per person across sign-ins; two people, two users; a wrong password; no token, a tampered token, an ID token and a token of another realm (`401`); a person without the role, and a service account with client credentials, with or without `portled-user` (`403`, no user); refresh-token rotation and reuse; disabling a person in Keycloak; and the CORS that lets `/docs` sign in.
+- From step 3.3 it also covers the extractor: the realm's `portled-doc-extractor` client and its service account with only `portled-extractor`; no token for a wrong secret; and, from a container on the shared network as the extractor runs, a client-credentials token from `portled-keycloak`, a claim at `http://portled-api:8000` after an upload, the original from `portled-objectstore`, and `403` at `/api/v1/auth/me`. The container gets the secret on its standard input and prints only statuses and claims.
 - It makes its own people and clients through Keycloak's admin REST API as the bootstrap administrator, and deletes them at the end.
 - CI keeps its log, and a failing `assert` prints the arguments of every call inside it. So a call that takes a token or a code runs before the `assert`, which compares only the plain result.
 
@@ -117,6 +120,21 @@ docker compose start
 
 The administrator's password works only until a permanent administrator replaces the temporary one ([operations.md](operations.md#first-administrator)). Never run these tests against production.
 
+**Beside a running stack.** To leave your usual stack running, give the throwaway project ports, a shared network and an image tag of its own, with an override file and an env file kept outside the repository:
+
+```yaml
+# smoke.override.yaml
+services:
+  keycloak: {ports: !override ["127.0.0.1:18080:8080"]}
+  objectstore: {ports: !override ["127.0.0.1:13900:3900"]}
+  migrate: {image: "portfolio-ledger:smoke"}
+  api: {image: "portfolio-ledger:smoke", ports: !override ["127.0.0.1:18000:8000"]}
+networks:
+  portled-link: {name: portled-smoke-link}
+```
+
+The env file is a copy of `.env.example` with fresh secrets, `KEYCLOAK_PUBLIC_URL=http://localhost:18080` and `PORTLED_PUBLIC_URL=http://127.0.0.1:18000`. Then pass `-p portled-smoke --env-file smoke.env -f deploy/docker/compose.yaml -f smoke.override.yaml` to every `docker compose` call, the ports above to the two `curl` calls and the two URLs, and `PORTLED_SMOKE_LINK_NETWORK=portled-smoke-link` to pytest. Without the override, the project would join the usual stack's `portled-link` and retag its `portfolio-ledger:local` image.
+
 ## Object store
 
 From step 3.2, originals go to a real S3-compatible store in every integration and acceptance test, never to a mock or a temporary directory.
@@ -124,7 +142,7 @@ From step 3.2, originals go to a real S3-compatible store in every integration a
 - **The server.** The session uses the store that `PORTLED_TEST_OBJECT_STORE__*` names, or starts the pinned Garage image (`OBJECT_STORE_IMAGE`) through testcontainers, as the database fixture does. Setting any of the variables selects the first mode, and the endpoint, key and secret are then required: `PORTLED_TEST_OBJECT_STORE__ENDPOINT_URL`, `__ACCESS_KEY_ID`, `__SECRET_ACCESS_KEY`, and `__REGION`, which defaults to `garage`. The key must be allowed to create buckets.
   - The container runs `deploy/objectstore/garage.toml`, the configuration Compose runs, with `garage server --single-node --default-access-key`, so its key may create buckets.
 - **`object_store`** (session) gives each xdist worker a bucket of its own, `portled-test-<worker>`, in the store's region, and returns its `ObjectStoreSettings`. The bucket is emptied and removed at the end of the session. A bucket left behind by a crashed run is emptied first. Like the test databases, the names assume one run at a time on a store.
-- **`api_settings`** points `PORTLED_OBJECT_STORE__ENDPOINT_URL` at the store's address as the test process sees it, so a test can fetch what the app stored. From step 3.3 `__PRESIGN_ENDPOINT_URL` does too, so a presigned URL can be fetched from the test.
+- **`api_settings`** points `PORTLED_OBJECT_STORE__ENDPOINT_URL` at the store's address as the test process sees it, so a test can fetch what the app stored. `__PRESIGN_ENDPOINT_URL` is left empty, so presigned URLs name the same address and the test can fetch them too. `test_claim.py` sets it to another name of the store to check that a URL names it.
 - **`original_store`** is an `S3OriginalStore` on that bucket, for a test to look into the store or change it behind the app's back, such as deleting an object. **`owner_storage`** reads one owner's files and imports from the database, and objects from the store.
 - **Failures.**
   - `store_down_settings` are the app's settings with the store at a port where nothing listens: every call to it fails as in an outage.
@@ -133,17 +151,17 @@ From step 3.2, originals go to a real S3-compatible store in every integration a
 - **`migrator_uow`** (session) is a unit of work as `portled_migrator`, which the storage commands run as.
 - **`upload_directly(owner, content)`** uploads as `POST /imports` does, through the service, on the test's own event loop. A test that places a download or a `verify` in the middle of an upload uses it, with the call it interrupts monkeypatched on the service's repository or on a store of its own.
 - **Expiry.** The test of a presigned URL's expiry signs it an hour in the past, through botocore's clock, so the store refuses it with no wait.
-- **Presigned URLs stay out of logs.** httpx2 logs each request's URL at `INFO`, so the capability tests set its logger to `WARNING`.
+- **Presigned URLs stay out of logs.** httpx2 logs each request's URL at `INFO`, and botocore.auth logs the signature it computes at `DEBUG`, which the API's `log_as_json` quiets (`test_logging_redaction.py` checks it in a process of its own). So a test that fetches or signs one sets both loggers to `WARNING`, and the controlled extractor quiets httpx2 for its download. A test that captures every logger at `DEBUG` asserts that the signature's value and the URL appear in no record. `caplog.set_level` also sets the capturing handler's level, so it sets the two loggers first and `DEBUG` last, and asserts that `DEBUG` records were captured.
 - **A failing store.** `tests/integration/imports/test_object_store_failures.py` points the S3 client at a local HTTP server that answers every request with a bare `404`.
 - **`serve(app)`** serves an app over real HTTP, as `live_server` does. The `413` test uses it to stop sending a body halfway, which `TestClient` can't: it reads the whole body before the app runs.
 
 ## Controlled extractor
 
-The API's tests never run the real extractor ([ADR-0023](decisions/0023-controlled-extractor-in-ci.md)). From step 3.3, `tests/support/controlled_extractor.py` drives the real internal API instead, over `TestClient` or `live_server`.
+The API's tests never run the real extractor ([ADR-0023](decisions/0023-controlled-extractor-in-ci.md)). From step 3.3, `tests/support/controlled_extractor.py` drives the real internal API instead, over `TestClient` or `live_server`. It knows only the contract, never the API's code or its database.
 
-- It signs in with `identity_provider.service_token(...)`, a token of the client `portled-doc-extractor` with the role `portled-extractor`, made as Keycloak makes them. Other arguments give a person's token, a token without the role, or a token of another client, for the refusal tests.
-- `claim()`, `heartbeat()`, `renew_url()`, `context()`, `put_chunk(n)`, `complete()`, `fail(reason)` and `release()` send the contract's requests, each with `Portled-Contract-Version` and the lease token.
-- `download()` fetches the presigned URL from the real store, with no `Authorization` header, and checks the size and SHA-256.
+- It signs in with `identity_provider.service_token(...)`, a token of the client `portled-doc-extractor` with the role `portled-extractor`, made as Keycloak makes them. Other arguments give a token without the role, or a token of another client, and `access_token()` a person's, for the refusal tests.
+- `claim()` sends the contract's claim, with `Portled-Contract-Version`, and keeps the body of a `200` in `claimed`. Step 3.3 builds `claim()` and `download()`. The later steps add `heartbeat()`, `renew_url()`, `context()`, `put_chunk(n)`, `complete()`, `fail(reason)` and `release()`, each with the lease token.
+- `download()` fetches the presigned URL from the real store, with no `Authorization` header, and checks the size and SHA-256. A refusal raises `OriginalRefused` with the store's status only, never the URL.
 - It sends recorded results from `tests/fixtures/extraction_results/<fixture>/`, or results a test builds.
 - It can stop after any request, forget its token, repeat a request, drop a response, or wait for its lease to expire on the `FixedClock`. That is how every recovery case is injected.
 
@@ -153,9 +171,10 @@ The API's tests never run the real extractor ([ADR-0023](decisions/0023-controll
 
 `tests/contract/` checks that the API and [`contracts/document-extraction-v1.yaml`](contracts/document-extraction-v1.yaml) agree. It arrives with step 3.3 and grows with each step that adds an endpoint.
 
-- **Routes.** Every path and method in the YAML file is routed under `/internal/v1`, and no other route is.
+- **Routes.** Every path and method in the YAML file is routed under `/internal/v1`, and no other route is. The internal router's own routes are compared with the YAML's operations, less `NOT_YET_ROUTED`, the operations of later steps, which each step shrinks until it is empty. Through the app, without a token, each routed operation gets `401` and each later one `404`.
 - **Requests.** Every example in the YAML file, and every recorded result, validates against both the YAML schemas (with `jsonschema`) and the API's request models. A model that accepts something the contract forbids, or the reverse, fails.
-- **Responses.** The integration tests of the internal API validate each response body against the YAML schema of its status.
+- **Responses.** The integration tests of the internal API validate each response body against the YAML schema of its status, with `response_violations` in `tests/support/contract.py`. A violation names a location and a JSON Schema keyword, never a value, which can be a token or a URL.
+- **Formats.** `uuid`, `uri` and `date-time` are checked, not only declared. jsonschema checks the last two only with extras this project doesn't install, so `tests/support/contract.py` registers checkers of its own for them.
 - **Version.** `info.version` in the YAML file matches the version the API sends in `Portled-Contract-Version`.
 
 A contract change is additive within v1 ([ADR-0021](decisions/0021-internal-job-api-over-postgresql-queue.md)), so a change that breaks an existing example fails these tests.

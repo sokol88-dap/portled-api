@@ -22,7 +22,8 @@ if TYPE_CHECKING:
 IMPORTS = "/api/v1/imports"
 ME = "/api/v1/auth/me"
 STATEMENT = b"date,amount\n2026-11-30,20.00\n"
-# Longer than the chunks the store is read in, so it is streamed, not read ahead.
+# Longer than one and than two of the chunks the store is read in.
+MEDIUM = b"".join(b"%08d,20.00\n" % line for line in range(3 * CHUNK_BYTES // 30))
 LARGE = b"".join(b"%08d,20.00\n" % line for line in range(3 * CHUNK_BYTES // 15))
 
 
@@ -177,15 +178,16 @@ async def substitute(
     )
 
 
+@pytest.mark.parametrize("content", [MEDIUM, LARGE], ids=["medium", "large"])
 def test_a_large_original_downloads_whole(
-    client: TestClient, alice: dict[str, str]
+    client: TestClient, alice: dict[str, str], content: bytes
 ) -> None:
-    import_id = uploaded(client, alice, LARGE)
+    import_id = uploaded(client, alice, content)
 
     response = client.get(f"{IMPORTS}/{import_id}/file", headers=alice)
 
     assert response.status_code == 200
-    assert response.content == LARGE
+    assert response.content == content
 
 
 async def test_a_substitute_of_the_same_length_gives_409_and_marks_the_file_corrupt(
@@ -201,21 +203,23 @@ async def test_a_substitute_of_the_same_length_gives_409_and_marks_the_file_corr
     assert list((await owner_storage.files(owner)).values()) == ["corrupt"]
 
 
-async def test_a_large_substitute_is_cut_off_before_its_end(
-    client: TestClient, alice: dict[str, str], owner_storage: OwnerStorage
+@pytest.mark.parametrize("content", [MEDIUM, LARGE], ids=["medium", "large"])
+async def test_a_longer_substitute_gets_409_before_any_byte_is_sent(
+    client: TestClient,
+    alice: dict[str, str],
+    owner_storage: OwnerStorage,
+    content: bytes,
 ) -> None:
-    """Its headers are sent before its last bytes are read, so the client gets a
-    broken transfer, never a whole wrong file, and the next download a 409."""
-    import_id = uploaded(client, alice, LARGE)
+    """The whole object is checked before the response starts, so no byte of a
+    wrong one ever reaches the client."""
+    import_id = uploaded(client, alice, content)
     owner = owner_of(client, alice)
-    await substitute(owner_storage, owner, LARGE)
+    await substitute(owner_storage, owner, content)
 
     response = client.get(f"{IMPORTS}/{import_id}/file", headers=alice)
 
-    assert len(response.content) < len(LARGE)
+    assert reason(response) == (409, "original_unavailable")
     assert list((await owner_storage.files(owner)).values()) == ["corrupt"]
-    again = client.get(f"{IMPORTS}/{import_id}/file", headers=alice)
-    assert reason(again) == (409, "original_unavailable")
 
 
 class FailsOnFirstRead:

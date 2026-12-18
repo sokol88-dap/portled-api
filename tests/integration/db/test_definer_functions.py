@@ -1,6 +1,7 @@
 """SECURITY DEFINER functions, found in the catalog so new ones fail until named."""
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
@@ -11,7 +12,14 @@ from src.auth.service import user_for
 from src.common.ids import new_id
 from src.db.uow import UnitOfWork
 
+if TYPE_CHECKING:
+    from conftest import PrivilegesOf
+
 ISSUER = "https://identity.example/realms/portled"
+CLAIM_EXTRACTION_JOB = (
+    "portled.claim_extraction_job(text[],text,timestamp with time zone,"
+    "timestamp with time zone,bytea)"
+)
 
 # A NULL ACL means the defaults, which include PUBLIC (grantee 0).
 DEFINER_FUNCTIONS = text(
@@ -56,6 +64,58 @@ async def test_every_definer_function_is_hardened(api_engine: AsyncEngine) -> No
     assert functions == {
         "portled.auth_find_identity(text,text)": auth_lookup("portled_api"),
         "portled.auth_list_users()": auth_lookup("portled_migrator"),
+        CLAIM_EXTRACTION_JOB: Hardening(
+            owner="portled_job_dispatch",
+            settings=["search_path=pg_catalog, portled"],
+            executors=["portled_api"],
+        ),
+    }
+
+
+async def test_claim_extraction_job_returns_the_job_its_owner_and_the_lease(
+    api_engine: AsyncEngine,
+) -> None:
+    async with api_engine.connect() as connection:
+        result = await connection.scalar(
+            text(
+                f"SELECT pg_get_function_result('{CLAIM_EXTRACTION_JOB}'::regprocedure)"
+            )
+        )
+
+    assert result == "TABLE(job_id uuid, owner_id uuid, lease_id uuid)"
+
+
+async def test_the_dispatch_role_reaches_only_what_a_claim_reads_and_writes(
+    api_engine: AsyncEngine, privileges_of: PrivilegesOf
+) -> None:
+    """Column by column: it can neither read a whole job nor see a lease's token."""
+    claim = (
+        "portled.claim_extraction_job(text[], text, timestamp with time zone,"
+        " timestamp with time zone, bytea)"
+    )
+    assert await privileges_of(api_engine, "portled_job_dispatch") == {
+        "portled": "USAGE",
+        "public": "USAGE",
+        "portled.import_jobs.id": "SELECT",
+        "portled.import_jobs.owner_id": "SELECT",
+        "portled.import_jobs.job_type": "SELECT",
+        "portled.import_jobs.next_claim_at": "SELECT",
+        "portled.import_jobs.stage": "SELECT, UPDATE",
+        "portled.import_jobs.current_lease_id": "SELECT, UPDATE",
+        **{
+            f"portled.job_leases.{column}": "INSERT"
+            for column in (
+                "owner_id",
+                "id",
+                "job_id",
+                "token_sha256",
+                "holder",
+                "claimed_at",
+                "expires_at",
+            )
+        },
+        "portled.current_owner_id()": "EXECUTE",
+        claim: "EXECUTE",
     }
 
 

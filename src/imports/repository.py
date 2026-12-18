@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 from sqlalchemy import Row, Select, delete, func, select, tuple_, update
@@ -11,8 +11,8 @@ from sqlalchemy.dialects.postgresql import insert as upsert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.common import errors
-from src.common.ids import OwnerId
-from src.imports.tables import import_jobs, stored_files
+from src.common.ids import OwnerId, new_id
+from src.imports.tables import import_attempts, import_jobs, job_leases, stored_files
 
 
 class StorageState(StrEnum):
@@ -33,6 +33,15 @@ class ImportStage(StrEnum):
     FAILED = "failed"
 
 
+class AttemptStatus(StrEnum):
+    OPEN = "open"
+    FAILED = "failed"
+
+
+class LeaseEnd(StrEnum):
+    FAILED = "failed"
+
+
 # The stages of a job whose extraction hasn't finished.
 OPEN_STAGES = (
     ImportStage.QUEUED,
@@ -41,6 +50,7 @@ OPEN_STAGES = (
     ImportStage.CHECKING,
 )
 DOCUMENT_EXTRACTION = "document_extraction"
+type JobType = Literal["document_extraction"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,6 +83,24 @@ class NewJob:
     language: str | None
     queued_at: datetime
     duplicate_of_id: UUID | None
+
+
+@dataclass(frozen=True, slots=True)
+class LeasedJob:
+    """What a claim hands out of a job, and of its file."""
+
+    job_type: JobType
+    language: str | None
+    file_id: UUID
+    storage_key: str
+    sha256: bytes
+    size_bytes: int
+
+
+@dataclass(frozen=True, slots=True)
+class Attempt:
+    id: UUID
+    attempt_no: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -201,10 +229,144 @@ async def insert_job(session: AsyncSession, owner: OwnerId, job: NewJob) -> None
 async def fail_open_jobs(
     session: AsyncSession, file_id: UUID, reason: str, detail: str
 ) -> None:
+    """Fail the file's open jobs, then end every lease and attempt of its failed
+    jobs that is still open, so no extractor goes on with one.
+
+    The later statements find those jobs in the database, however many a file has,
+    and each sees what committed before it ran: a lease that a claim made just
+    before the jobs were locked ends too. The storage commands have no API clock,
+    so a lease ends at the database's time.
+    """
     await session.execute(
         update(import_jobs)
         .where(import_jobs.c.file_id == file_id, import_jobs.c.stage.in_(OPEN_STAGES))
-        .values(stage=ImportStage.FAILED, failure_reason=reason, failure_detail=detail)
+        .values(
+            stage=ImportStage.FAILED,
+            failure_reason=reason,
+            failure_detail=detail,
+            current_lease_id=None,
+        )
+    )
+    failed_jobs = select(import_jobs.c.id).where(
+        import_jobs.c.file_id == file_id, import_jobs.c.stage == ImportStage.FAILED
+    )
+    await session.execute(
+        update(job_leases)
+        .where(job_leases.c.job_id.in_(failed_jobs), job_leases.c.ended_at.is_(None))
+        .values(ended_at=func.now(), end_reason=LeaseEnd.FAILED)
+    )
+    await session.execute(
+        update(import_attempts)
+        .where(
+            import_attempts.c.job_id.in_(failed_jobs),
+            import_attempts.c.status == AttemptStatus.OPEN,
+        )
+        .values(status=AttemptStatus.FAILED)
+    )
+
+
+async def lock_leased_job(
+    session: AsyncSession, job_id: UUID, lease_id: UUID
+) -> LeasedJob | None:
+    """Lock the job if it is still open, still under this lease, and its original
+    still stored. Between the claim's two transactions a download or a verify can
+    find the original gone and fail the job: then it is ``None``."""
+    found = (
+        await session.execute(
+            select(
+                import_jobs.c.job_type,
+                import_jobs.c.language,
+                stored_files.c.id,
+                stored_files.c.storage_key,
+                stored_files.c.sha256,
+                stored_files.c.size_bytes,
+            )
+            .join(stored_files, stored_files.c.id == import_jobs.c.file_id)
+            .where(
+                import_jobs.c.id == job_id,
+                import_jobs.c.current_lease_id == lease_id,
+                import_jobs.c.stage.in_(OPEN_STAGES),
+                stored_files.c.storage_state == StorageState.STORED,
+            )
+            .with_for_update(of=import_jobs, key_share=True)
+        )
+    ).one_or_none()
+    if found is None:
+        return None
+    return LeasedJob(
+        job_type=found.job_type,
+        language=found.language,
+        file_id=found.id,
+        storage_key=found.storage_key,
+        sha256=found.sha256,
+        size_bytes=found.size_bytes,
+    )
+
+
+async def start_attempt(
+    session: AsyncSession,
+    owner: OwnerId,
+    job_id: UUID,
+    file_id: UUID,
+    lease_id: UUID,
+    started_at: datetime,
+) -> Attempt:
+    """A new open attempt of the job, which the job and the lease then name."""
+    latest: int = (
+        await session.execute(
+            select(func.coalesce(func.max(import_attempts.c.attempt_no), 0)).where(
+                import_attempts.c.job_id == job_id
+            )
+        )
+    ).scalar_one()
+    attempt = Attempt(new_id(), latest + 1)
+    await session.execute(
+        import_attempts.insert().values(
+            owner_id=owner,
+            id=attempt.id,
+            job_id=job_id,
+            attempt_no=attempt.attempt_no,
+            file_id=file_id,
+            status=AttemptStatus.OPEN,
+            started_at=started_at,
+        )
+    )
+    await session.execute(
+        update(import_jobs)
+        .where(import_jobs.c.id == job_id)
+        .values(current_attempt_id=attempt.id)
+    )
+    await session.execute(
+        update(job_leases)
+        .where(job_leases.c.id == lease_id)
+        .values(attempt_id=attempt.id)
+    )
+    return attempt
+
+
+async def fail_leased_job(
+    session: AsyncSession,
+    job_id: UUID,
+    lease_id: UUID,
+    ended_at: datetime,
+    reason: str,
+    detail: str,
+) -> None:
+    """End the job's lease as failed, and fail the job."""
+    await session.execute(
+        update(job_leases)
+        .where(job_leases.c.id == lease_id)
+        .values(ended_at=ended_at, end_reason=LeaseEnd.FAILED)
+    )
+    await session.execute(
+        update(import_jobs)
+        .where(import_jobs.c.id == job_id)
+        .values(
+            stage=ImportStage.FAILED,
+            failure_reason=reason,
+            failure_detail=detail,
+            current_lease_id=None,
+        )
     )
 
 

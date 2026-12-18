@@ -25,7 +25,11 @@ from src.api.owner_guard import reject_owner_override
 from src.api.request_id import assign_request_id
 from src.api.security_headers import security_headers
 from src.auth.access_tokens import AccessTokenValidator
-from src.auth.dependencies import CurrentUserDependency, current_user_dependency
+from src.auth.dependencies import (
+    CurrentUserDependency,
+    current_user_dependency,
+    service_caller_dependency,
+)
 from src.auth.routes import auth_router
 from src.auth.signing_keys import SigningKeys
 from src.catalog.routes import catalog_router
@@ -41,6 +45,8 @@ from src.common.errors import (
 from src.config import ApiSettings, OidcSettings
 from src.db.engine import create_database_engine
 from src.db.uow import UnitOfWork
+from src.imports.internal_routes import imports_internal_router, stamp_contract_version
+from src.imports.jobs import LeaseTerms
 from src.imports.object_store import OriginalStore, S3OriginalStore
 from src.imports.routes import imports_router
 from src.ledger.core.balances import OpeningExists
@@ -76,11 +82,13 @@ def create_app(
         original_store = S3OriginalStore(settings.object_store)
     engine = create_database_engine(settings.database)
     uow = UnitOfWork(engine)
+    # People and services share the validator and its signing keys (ADR-0022).
+    validator = access_token_validator(settings.oidc, clock)
     current_user = current_user_dependency(
-        access_token_validator(settings.oidc, clock),
-        uow,
-        settings.oidc.required_role,
-        settings.oidc.user_clients,
+        validator, uow, settings.oidc.required_role, settings.oidc.user_clients
+    )
+    service_caller = service_caller_dependency(
+        validator, settings.extractor.client_ids, settings.extractor.required_role
     )
     app = FastAPI(
         title=TITLE,
@@ -140,6 +148,18 @@ def create_app(
             ],
         )
     )
+    app.include_router(
+        imports_internal_router(
+            service_caller,
+            uow,
+            original_store,
+            clock,
+            LeaseTerms(
+                lease=timedelta(seconds=settings.jobs.lease_seconds),
+                presign_limit=timedelta(seconds=settings.object_store.presign_seconds),
+            ),
+        )
+    )
     publish_security_schemes(app, settings.oidc.issuer)
     publish_validation_errors_as_envelopes(app)
     return app
@@ -178,10 +198,13 @@ def middleware(settings: ApiSettings) -> list[Middleware]:
     stack = [
         Middleware(assign_request_id),
         Middleware(security_headers, over_https=not settings.local_http_mode),
+        Middleware(stamp_contract_version),
         Middleware(errors.answer_unhandled_errors),
     ]
     if settings.local_http_mode:
-        stack.append(Middleware(loopback_hosts_only))
+        stack.append(
+            Middleware(loopback_hosts_only, aliases=settings.local_host_aliases)
+        )
     return stack
 
 

@@ -1,8 +1,7 @@
-"""A14 (spec §8): isolation in PostgreSQL under the runtime roles.
+"""A14 (spec §8): isolation in PostgreSQL under the runtime roles, extraction jobs
+included."""
 
-Not covered yet: extraction jobs (step 3.3).
-"""
-
+from datetime import timedelta
 from decimal import Decimal
 from typing import TYPE_CHECKING
 from uuid import UUID
@@ -12,11 +11,18 @@ from sqlalchemy import Table, insert, select, update
 from sqlalchemy.exc import IntegrityError, ProgrammingError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
+from src.auth.identity import ServiceCaller
 from src.auth.tables import users
 from src.catalog.tables import owner_settings
+from src.common.clock import FixedClock
 from src.common.ids import new_id
 from src.db.errors import violated_constraint
 from src.db.uow import UnitOfWork
+from src.imports import jobs
+from src.imports.internal_schemas import ClaimRequest
+from src.imports.jobs import LeaseTerms
+from src.imports.object_store import OriginalStore
+from src.imports.tables import import_attempts, import_jobs, job_leases
 from src.ledger.tables import (
     balance_snapshots,
     idempotency_keys,
@@ -32,7 +38,7 @@ from src.ledger.tables import (
 from src.portfolio.tables import quotes
 
 if TYPE_CHECKING:
-    from conftest import Ledger, MakeLedger, MakeUser
+    from conftest import Ledger, MakeLedger, MakeUser, UploadDirectly
 
 RLS_VIOLATION = "violates row-level security policy"
 
@@ -133,6 +139,73 @@ async def test_a_pooled_connection_serves_alice_boris_and_no_owner_without_leaki
             seen.append(await visible_owners(session))
 
     assert seen == [([alice], [alice]), ([boris], [boris]), ([], [])]
+
+
+CLAIM_TERMS = LeaseTerms(
+    lease=timedelta(seconds=120), presign_limit=timedelta(seconds=300)
+)
+EXTRACTOR = ServiceCaller(client_id="portled-doc-extractor")
+CLAIM_REQUEST = ClaimRequest.model_validate(
+    {
+        "job_types": ["document_extraction"],
+        "extractor": {
+            "instance_id": "a14",
+            "extractor_version": "1.0.0",
+            "reader_version": "1",
+            "chunking_version": "1",
+            "schema_version": "1",
+            "instruction_version": "1",
+            "model_identifier": "controlled",
+            "inference_location": "local",
+        },
+    }
+)
+
+
+async def visible_jobs(session: AsyncSession) -> tuple[list[UUID], ...]:
+    return (
+        list(await session.scalars(select(import_jobs.c.id))),
+        list(await session.scalars(select(job_leases.c.job_id))),
+        list(await session.scalars(select(import_attempts.c.job_id))),
+    )
+
+
+@pytest.mark.usefixtures("empty_queue")
+async def test_claims_of_alices_and_boriss_jobs_share_a_pooled_connection_safely(
+    single_connection_engine: AsyncEngine,
+    make_user: MakeUser,
+    upload_directly: UploadDirectly,
+    original_store: OriginalStore,
+    clock: FixedClock,
+) -> None:
+    """Each claim runs the definer function without an owner, then works in the
+    owner of the job it got, on the one connection the pool has."""
+    uow = UnitOfWork(single_connection_engine)
+    alice, boris = await make_user("alice"), await make_user("boris")
+    alices_job = await upload_directly(alice, b"date,amount\n2026-11-30,20.00\n")
+    boriss_job = await upload_directly(boris, b"date,amount\n2026-11-30,35.00\n")
+
+    claimed = [
+        await jobs.claim(
+            uow, original_store, clock, CLAIM_TERMS, EXTRACTOR, CLAIM_REQUEST
+        )
+        for _ in range(2)
+    ]
+
+    assert [found and found.job_id for found in claimed] == [alices_job, boriss_job]
+    seen: list[tuple[list[UUID], ...]] = []
+    for transaction in (
+        uow.owner_transaction(alice),
+        uow.owner_transaction(boris),
+        uow.system_transaction(),
+    ):
+        async with transaction as session:
+            seen.append(await visible_jobs(session))
+    assert seen == [
+        ([alices_job], [alices_job], [alices_job]),
+        ([boriss_job], [boriss_job], [boriss_job]),
+        ([], [], []),
+    ]
 
 
 @pytest.fixture
