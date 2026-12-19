@@ -1,6 +1,6 @@
 """Queries on stored files and import jobs, in the caller's owner transaction."""
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Any, Literal
@@ -13,6 +13,7 @@ from sqlalchemy import (
     and_,
     delete,
     func,
+    literal_column,
     not_,
     or_,
     select,
@@ -24,8 +25,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.common import errors
 from src.common.ids import OwnerId, new_id
+from src.imports.core.checkpoints import ExtractorVersions, checkpoint_key
 from src.imports.core.stages import LEASED_STAGES, OPEN_STAGES, ImportStage
-from src.imports.tables import import_attempts, import_jobs, job_leases, stored_files
+from src.imports.tables import (
+    import_attempts,
+    import_chunks,
+    import_jobs,
+    job_leases,
+    stored_files,
+)
 
 
 class StorageState(StrEnum):
@@ -38,6 +46,7 @@ class StorageState(StrEnum):
 
 class AttemptStatus(StrEnum):
     OPEN = "open"
+    COMPLETED = "completed"
     SUPERSEDED = "superseded"
     FAILED = "failed"
 
@@ -50,6 +59,7 @@ class LeaseEnd(StrEnum):
     SUPERSEDED = "superseded"
     RELEASED = "released"
     FAILED = "failed"
+    COMPLETED = "completed"
 
 
 DOCUMENT_EXTRACTION = "document_extraction"
@@ -114,7 +124,6 @@ class HeldJob:
     owner_id: OwnerId
     stage: ImportStage
     current_lease_id: UUID | None
-    next_claim_at: datetime
     technical_failures: int
     account_hint_id: UUID | None
     language: str | None
@@ -148,6 +157,10 @@ class Import:
     failure_detail: str | None
     queued_at: datetime
     lease_expires_at: datetime | None
+    # Its current attempt has completed: it waits for the API, not an extractor.
+    extracted: bool
+    chunks_saved: int
+    detected_format: str | None
     file: StoredFile
 
 
@@ -175,10 +188,19 @@ _IMPORTS = (
         import_jobs.c.failure_detail,
         import_jobs.c.queued_at,
         job_leases.c.expires_at.label("lease_expires_at"),
+        (import_attempts.c.status == AttemptStatus.COMPLETED).label("extracted"),
+        select(func.count())
+        .where(import_chunks.c.attempt_id == import_jobs.c.current_attempt_id)
+        .scalar_subquery()
+        .label("chunks_saved"),
+        stored_files.c.detected_format,
         *_LABELLED_FILE_COLUMNS,
     )
     .join(stored_files, stored_files.c.id == import_jobs.c.file_id)
     .outerjoin(job_leases, job_leases.c.id == import_jobs.c.current_lease_id)
+    .outerjoin(
+        import_attempts, import_attempts.c.id == import_jobs.c.current_attempt_id
+    )
 )
 
 
@@ -346,17 +368,58 @@ async def lock_leased_job(
     )
 
 
-async def start_attempt(
+async def resume_or_start_attempt(
     session: AsyncSession,
     owner: OwnerId,
     job_id: UUID,
     file_id: UUID,
     lease_id: UUID,
     started_at: datetime,
-    inference_location: str,
+    versions: ExtractorVersions,
 ) -> Attempt:
-    """A new open attempt of the job, which the job and the lease then name. The
-    open attempt of an earlier lease is superseded: none is resumed yet."""
+    """The job's open attempt if the same versions made it, or else a new one,
+    which supersedes it. The job and the lease then name the attempt."""
+    key = checkpoint_key(versions)
+    found = (
+        await session.execute(
+            select(
+                import_attempts.c.id,
+                import_attempts.c.attempt_no,
+                import_attempts.c.checkpoint_key,
+            ).where(
+                import_attempts.c.job_id == job_id,
+                import_attempts.c.status == AttemptStatus.OPEN,
+            )
+        )
+    ).one_or_none()
+    if found is not None and found.checkpoint_key == key:
+        attempt = Attempt(found.id, found.attempt_no)
+    else:
+        attempt = await _start_attempt(
+            session, owner, job_id, file_id, started_at, versions, key
+        )
+    await session.execute(
+        update(import_jobs)
+        .where(import_jobs.c.id == job_id)
+        .values(current_attempt_id=attempt.id)
+    )
+    await session.execute(
+        update(job_leases)
+        .where(job_leases.c.id == lease_id)
+        .values(attempt_id=attempt.id)
+    )
+    return attempt
+
+
+async def _start_attempt(
+    session: AsyncSession,
+    owner: OwnerId,
+    job_id: UUID,
+    file_id: UUID,
+    started_at: datetime,
+    versions: ExtractorVersions,
+    key: bytes,
+) -> Attempt:
     await session.execute(
         update(import_attempts)
         .where(
@@ -382,18 +445,9 @@ async def start_attempt(
             file_id=file_id,
             status=AttemptStatus.OPEN,
             started_at=started_at,
-            inference_location=inference_location,
+            checkpoint_key=key,
+            **asdict(versions),
         )
-    )
-    await session.execute(
-        update(import_jobs)
-        .where(import_jobs.c.id == job_id)
-        .values(current_attempt_id=attempt.id)
-    )
-    await session.execute(
-        update(job_leases)
-        .where(job_leases.c.id == lease_id)
-        .values(attempt_id=attempt.id)
     )
     return attempt
 
@@ -438,6 +492,16 @@ async def lock_file(session: AsyncSession, file_id: UUID) -> None:
     )
 
 
+async def file_of_job(session: AsyncSession, job_id: UUID) -> UUID:
+    """The stored file a job imports, which never changes."""
+    file_id: UUID = (
+        await session.execute(
+            select(import_jobs.c.file_id).where(import_jobs.c.id == job_id)
+        )
+    ).scalar_one()
+    return file_id
+
+
 async def lock_job(session: AsyncSession, job_id: UUID) -> HeldJob:
     """Lock the job before its lease is read, so the lease can't change between the
     read and the request's writes. Its lease names it, so it exists."""
@@ -448,7 +512,6 @@ async def lock_job(session: AsyncSession, job_id: UUID) -> HeldJob:
                 import_jobs.c.owner_id,
                 import_jobs.c.stage,
                 import_jobs.c.current_lease_id,
-                import_jobs.c.next_claim_at,
                 import_jobs.c.technical_failures,
                 import_jobs.c.account_hint_id,
                 import_jobs.c.language,
@@ -464,7 +527,6 @@ async def lock_job(session: AsyncSession, job_id: UUID) -> HeldJob:
         owner_id=OwnerId(found.owner_id),
         stage=ImportStage(found.stage),
         current_lease_id=found.current_lease_id,
-        next_claim_at=found.next_claim_at,
         technical_failures=found.technical_failures,
         account_hint_id=found.account_hint_id,
         language=found.language,
@@ -540,6 +602,60 @@ async def advance_stage(
     )
 
 
+async def record_progress(
+    session: AsyncSession, job_id: UUID, lease_id: UUID, stage: ImportStage
+) -> None:
+    """A saved chunk: its lease made progress, so its expiry costs no retry, and the
+    count of consecutive technical failures starts again."""
+    await session.execute(
+        update(job_leases).where(job_leases.c.id == lease_id).values(progressed=True)
+    )
+    await session.execute(
+        update(import_jobs)
+        .where(import_jobs.c.id == job_id)
+        .values(stage=stage, technical_failures=0)
+    )
+
+
+async def complete_attempt(
+    session: AsyncSession,
+    attempt_id: UUID,
+    finished_at: datetime,
+    record: dict[str, object],
+) -> None:
+    """``record`` is what the attempt keeps of its results: coverage, usage and
+    sections."""
+    await session.execute(
+        update(import_attempts)
+        .where(import_attempts.c.id == attempt_id)
+        .values(status=AttemptStatus.COMPLETED, finished_at=finished_at, **record)
+    )
+
+
+async def record_detected_format(
+    session: AsyncSession, file_id: UUID, detected_format: str
+) -> None:
+    await session.execute(
+        update(stored_files)
+        .where(stored_files.c.id == file_id)
+        .values(detected_format=detected_format, updated_at=func.clock_timestamp())
+    )
+
+
+async def hold_for_checks(session: AsyncSession, job_id: UUID) -> None:
+    """At ``checking``, with no lease, and never claimed again: until step 3.6 runs
+    the checks inside the completion and moves the job on to review."""
+    await session.execute(
+        update(import_jobs)
+        .where(import_jobs.c.id == job_id)
+        .values(
+            stage=ImportStage.CHECKING,
+            current_lease_id=None,
+            next_claim_at=literal_column("'infinity'::timestamptz"),
+        )
+    )
+
+
 async def record_technical_failure(
     session: AsyncSession, job_id: UUID, failures: int, code: str
 ) -> None:
@@ -551,18 +667,16 @@ async def record_technical_failure(
 
 
 async def requeue_job(
-    session: AsyncSession, job_id: UUID, next_claim_at: datetime
+    session: AsyncSession, job_id: UUID, next_claim_at: datetime | None = None
 ) -> None:
-    """Back in the queue, with no lease, claimable from ``next_claim_at``. Its open
-    attempt stays, with whatever it saved."""
+    """Back in the queue, with no lease, claimable from ``next_claim_at``, or in its
+    place in the queue without one. Its open attempt stays, with whatever it
+    saved."""
+    requeued = update(import_jobs).where(import_jobs.c.id == job_id)
+    if next_claim_at is not None:
+        requeued = requeued.values(next_claim_at=next_claim_at)
     await session.execute(
-        update(import_jobs)
-        .where(import_jobs.c.id == job_id)
-        .values(
-            stage=ImportStage.QUEUED,
-            current_lease_id=None,
-            next_claim_at=next_claim_at,
-        )
+        requeued.values(stage=ImportStage.QUEUED, current_lease_id=None)
     )
 
 
@@ -599,10 +713,11 @@ async def list_imports(
 
 def _shown_as(stage: ImportStage, now: datetime) -> ColumnElement[bool]:
     """``core.stages.public_stage``, as a condition: a job in a leased stage that no
-    live lease holds is shown as queued."""
+    live lease holds, and whose attempt hasn't completed, is shown as queued."""
     unheld = and_(
         import_jobs.c.stage.in_(LEASED_STAGES),
         or_(job_leases.c.expires_at.is_(None), job_leases.c.expires_at <= now),
+        import_attempts.c.status.is_distinct_from(AttemptStatus.COMPLETED),
     )
     if stage == ImportStage.QUEUED:
         return or_(import_jobs.c.stage == stage, unheld)
@@ -661,6 +776,9 @@ def _import(row: Row[*tuple[Any, ...]]) -> Import:
         # psycopg reads it in the session's time zone. The API writes UTC.
         queued_at=row.queued_at.astimezone(UTC),
         lease_expires_at=row.lease_expires_at,
+        extracted=bool(row.extracted),
+        chunks_saved=row.chunks_saved,
+        detected_format=row.detected_format,
         file=_labelled_file(row),
     )
 

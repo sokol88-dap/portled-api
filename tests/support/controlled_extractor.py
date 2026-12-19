@@ -4,11 +4,15 @@ against the real internal API (ADR-0023, docs/testing.md#controlled-extractor).
 It knows only the contract. It never reads the API's code or its database.
 """
 
+import copy
 import hashlib
+import json
 import logging
 from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from functools import cache
+from pathlib import Path
 from typing import Any, Literal
 
 import httpx2
@@ -18,9 +22,36 @@ CLAIM = f"{JOBS}/claim"
 # The version of its snapshot of the contract.
 CONTRACT_VERSION = "1.0"
 DOCUMENT_EXTRACTION = "document_extraction"
+FIXTURES = Path(__file__).parent.parent / "fixtures"
+RECORDINGS = FIXTURES / "extraction_results"
+CSV_BANK_A = "csv_bank_a"
 
 type InferenceLocation = Literal["local", "external"]
 type Phase = Literal["reading", "extracting", "checking"]
+type Json = dict[str, Any]
+
+
+def recorded(fixture: str, name: str) -> Json:
+    """A recorded request body, such as ``chunk-1`` or ``complete``. Its
+    ``attempt_id`` is a placeholder, which the sender replaces with its own."""
+    return copy.deepcopy(_recording(fixture, name))
+
+
+@cache
+def _recording(fixture: str, name: str) -> Json:
+    body: Json = json.loads((RECORDINGS / fixture / f"{name}.json").read_text())
+    return body
+
+
+def recorded_chunks(fixture: str) -> list[Json]:
+    """Every recorded chunk of the fixture, in order."""
+    count = len(list((RECORDINGS / fixture).glob("chunk-*.json")))
+    return [recorded(fixture, f"chunk-{n}") for n in range(1, count + 1)]
+
+
+def statement(name: str) -> bytes:
+    """A synthetic statement of tests/fixtures/statements."""
+    return (FIXTURES / "statements" / f"{name}.csv").read_bytes()
 
 
 class OriginalRefused(Exception):
@@ -36,7 +67,9 @@ class OriginalDiffers(Exception):
 
 
 def extractor_info(
-    instance_id: str, inference_location: InferenceLocation
+    instance_id: str,
+    inference_location: InferenceLocation,
+    model_identifier: str = "controlled",
 ) -> dict[str, str]:
     return {
         "instance_id": instance_id,
@@ -45,7 +78,7 @@ def extractor_info(
         "chunking_version": "1",
         "schema_version": "1",
         "instruction_version": "1",
-        "model_identifier": "controlled",
+        "model_identifier": model_identifier,
         "inference_location": inference_location,
     }
 
@@ -65,12 +98,14 @@ def quiet_http_client() -> Generator[None]:
 @dataclass
 class ControlledExtractor:
     """One extractor instance, signed in with ``token``. ``claimed`` is the body of
-    its last successful claim."""
+    its last successful claim. It sends the recorded results of ``fixture``."""
 
     http: httpx2.Client
     token: str = field(repr=False)
     inference_location: InferenceLocation = "local"
     instance_id: str = "controlled-1"
+    model_identifier: str = "controlled"
+    fixture: str = CSV_BANK_A
     claimed: dict[str, Any] | None = field(default=None, repr=False)
 
     def headers(self) -> dict[str, str]:
@@ -84,7 +119,9 @@ class ControlledExtractor:
             CLAIM,
             json={
                 "job_types": [DOCUMENT_EXTRACTION],
-                "extractor": extractor_info(self.instance_id, self.inference_location),
+                "extractor": extractor_info(
+                    self.instance_id, self.inference_location, self.model_identifier
+                ),
             },
             headers=self.headers(),
         )
@@ -146,6 +183,59 @@ class ControlledExtractor:
             json=self._attempt(),
             headers=self.lease_headers(),
         )
+
+    def put_chunk(self, chunk_no: int, body: Json | None = None) -> httpx2.Response:
+        """Chunk ``chunk_no`` of the fixture, or ``body``, as this attempt's."""
+        sent = recorded(self.fixture, f"chunk-{chunk_no}") if body is None else body
+        return self.http.put(
+            self._job_path(f"chunks/{chunk_no}"),
+            json={**sent, **self._attempt()},
+            headers=self.lease_headers(),
+        )
+
+    def put_chunk_as_text(self, chunk_no: int, text: str) -> httpx2.Response:
+        """A body exactly as written, key order and whitespace included."""
+        return self.http.put(
+            self._job_path(f"chunks/{chunk_no}"),
+            content=text.encode(),
+            headers={**self.lease_headers(), "Content-Type": "application/json"},
+        )
+
+    def complete(self, body: Json | None = None) -> httpx2.Response:
+        """The fixture's completion, or ``body``, as this attempt's."""
+        sent = recorded(self.fixture, "complete") if body is None else body
+        return self.http.post(
+            self._job_path("complete"),
+            json={**sent, **self._attempt()},
+            headers=self.lease_headers(),
+        )
+
+    def run(self) -> httpx2.Response:
+        """Claim unless it holds a job, read the original, save each chunk the
+        checkpoint lacks, and complete: the whole loop of the extractor."""
+        if self.claimed is None:
+            claimed = self.claim()
+            assert claimed.status_code == 200, claimed.status_code
+        self.heartbeat("reading")
+        self.download()
+        chunks = recorded_chunks(self.fixture)
+        self.heartbeat("extracting", chunks_total=len(chunks))
+        for chunk_no in range(self.checkpoint()["next_chunk_no"], len(chunks) + 1):
+            saved = self.put_chunk(chunk_no)
+            assert saved.status_code == 201, saved.text
+        self.heartbeat("checking")
+        return self.complete()
+
+    def checkpoint(self) -> Json:
+        checkpoint: Json = self._claimed()["checkpoint"]
+        return checkpoint
+
+    def attempt_id(self) -> str:
+        return self._attempt()["attempt_id"]
+
+    def job_id(self) -> str:
+        job_id: str = self._claimed()["job_id"]
+        return job_id
 
     def _claimed(self) -> dict[str, Any]:
         assert self.claimed is not None, "nothing claimed"

@@ -26,6 +26,7 @@ from src.common.errors import (
     InvalidField,
     NotFound,
 )
+from src.common.fingerprints import fingerprint
 from src.common.ids import OwnerId
 from src.db.errors import (
     FOREIGN_KEY_VIOLATION,
@@ -385,7 +386,7 @@ def _keyed(
     if idempotency_key is None:
         return None
     body = request.model_dump(mode="json")
-    return KeyedRequest("POST", path, idempotency_key, idempotency.fingerprint(body))
+    return KeyedRequest("POST", path, idempotency_key, fingerprint(body))
 
 
 def _replacement(

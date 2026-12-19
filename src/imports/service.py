@@ -20,6 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.catalog import repository as catalog
 from src.common.clock import Clock
 from src.common.errors import ORIGINAL_UNAVAILABLE, NotFound, OriginalUnavailable
+from src.common.fingerprints import fingerprint
 from src.common.ids import OwnerId, new_id
 from src.db.uow import UnitOfWork
 from src.imports import repository, schemas
@@ -57,9 +58,11 @@ class _FileChanged(Exception):
 
 @dataclass(frozen=True, slots=True)
 class Original:
-    """An original's length, and its bytes, already checked against its SHA-256."""
+    """An original's length, and its bytes, already checked against its SHA-256.
+    ``detected_format`` is the format extraction found, once it has."""
 
     size: int
+    detected_format: str | None
     chunks: AsyncIterator[bytes]
 
 
@@ -168,9 +171,7 @@ def _keyed(
     if idempotency_key is None:
         return None
     body = {"sha256": spooled.sha256.hex(), **form.model_dump(mode="json")}
-    return KeyedRequest(
-        "POST", "/imports", idempotency_key, idempotency.fingerprint(body)
-    )
+    return KeyedRequest("POST", "/imports", idempotency_key, fingerprint(body))
 
 
 async def get_import(uow: UnitOfWork, owner: OwnerId, import_id: UUID) -> Import:
@@ -212,7 +213,8 @@ async def original(
     checked before the response starts, so a store that fails gets a 503, a wrong
     object a 409, and no byte of a wrong one is ever sent.
     """
-    found = (await get_import(uow, owner, import_id)).file
+    found_import = await get_import(uow, owner, import_id)
+    found = found_import.file
     if found.storage_state in _UNAVAILABLE_STATES:
         raise OriginalUnavailable()
     opened = await store.open(found.storage_key)
@@ -234,7 +236,11 @@ async def original(
         if digest.digest() != found.sha256:
             await _unavailable(uow, owner, found, StorageState.CORRUPT)
         await anyio.to_thread.run_sync(spool.seek, 0)
-        return Original(found.size_bytes, _read_out(cleanup.pop_all(), spool))
+        return Original(
+            found.size_bytes,
+            found_import.detected_format,
+            _read_out(cleanup.pop_all(), spool),
+        )
 
 
 async def _read_out(cleanup: ExitStack, spool: BinaryIO) -> AsyncIterator[bytes]:

@@ -214,7 +214,7 @@ def test_after_a_takeover_the_first_holder_is_superseded(
     assert second_extractor.heartbeat().status_code == 200
 
 
-async def test_a_takeover_ends_the_expired_lease_and_starts_a_new_attempt(
+async def test_a_takeover_ends_the_expired_lease_and_resumes_the_attempt(
     client: TestClient,
     alice: dict[str, str],
     extractor: ControlledExtractor,
@@ -222,23 +222,24 @@ async def test_a_takeover_ends_the_expired_lease_and_starts_a_new_attempt(
     clock: FixedClock,
     api_uow: UnitOfWork,
 ) -> None:
-    """The open attempt is superseded until step 3.5 resumes it."""
+    """The same versions go on with the open attempt (test_resume.py). It saved no
+    chunk, so nothing is resumed."""
     import_id = uploaded(client, alice)
     extractor.claim()
     clock.advance(PAST_THE_LEASE)
 
     claimed = second_extractor.claim().json()
 
-    job, [expired, current], [first, second] = await queue_state(
+    job, [expired, current], [attempt] = await queue_state(
         api_uow, owner_of(client, alice), import_id
     )
     assert (expired.end_reason, expired.ended_at) == ("expired", START + PAST_THE_LEASE)
     assert (current.holder, current.ended_at) == ("controlled-2", None)
     assert (job.current_lease_id, job.stage) == (current.id, "reading")
-    assert (first.status, second.status, second.attempt_no) == ("superseded", "open", 2)
+    assert (current.attempt_id, attempt.status) == (attempt.id, "open")
     assert claimed["attempt"] == {
-        "attempt_id": str(second.id),
-        "attempt_no": 2,
+        "attempt_id": str(attempt.id),
+        "attempt_no": 1,
         "resumed": False,
     }
 
@@ -339,7 +340,7 @@ async def test_a_job_whose_leases_keep_expiring_fails_at_the_limit(
     )
     assert (job.technical_failures, job.current_lease_id) == (2, None)
     assert [lease.end_reason for lease in leases] == ["expired", "expired"]
-    assert [attempt.status for attempt in attempts] == ["superseded", "failed"]
+    assert [attempt.status for attempt in attempts] == ["failed"]
 
 
 async def test_a_release_makes_the_job_claimable_at_once_and_counts_nothing(

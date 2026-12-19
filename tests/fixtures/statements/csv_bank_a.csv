@@ -1,0 +1,10 @@
+Bank A,Statement of account
+Account,Current account 1234
+Period,01.11.2026,30.11.2026
+Date,Description,Amount,Currency
+01.11.2026,Opening balance,500.00,GEL
+05.11.2026,Salary,1200.00,GEL
+12.11.2026,Card payment,-45.50,GEL
+20.11.2026,Transfer to deposit,-300.00,GEL
+30.11.2026,Interest,2.15,GEL
+30.11.2026,Closing balance,1356.65,GEL

@@ -5,7 +5,7 @@ from collections.abc import Mapping
 import pytest
 from pydantic import TypeAdapter
 
-from src.ledger.idempotency import fingerprint
+from src.common.fingerprints import fingerprint
 from src.ledger.schemas import OperationRequest, TransferRequest
 
 OPERATIONS: TypeAdapter[OperationRequest] = TypeAdapter(OperationRequest)

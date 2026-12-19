@@ -771,7 +771,7 @@ uv run --locked pytest -n auto
 - Out: checks (3.6) and matching (3.7). A completed attempt stops at `checking`.
 
 **Files.**
-- New: revision `0020_chunks_fragments_and_drafts.py`, `src/imports/core/results.py` (the contract's result models, pydantic), `imports/core/checkpoints.py` (canonical digest, `checkpoint_key`), `imports/results.py` (saving and merging), `tests/fixtures/extraction_results/csv_bank_a/`, `tests/unit/imports/test_results.py`, `test_checkpoints.py`, `tests/integration/imports/test_chunks.py`, `test_complete.py`, `test_resume.py`.
+- New: revision `0020_chunks_fragments_and_drafts.py`, `src/common/fingerprints.py` (the canonical digest, moved from `ledger/idempotency.py` so the pure core can use it), `src/imports/core/results.py` (the contract's result models, pydantic, and the merge), `imports/core/checkpoints.py` (`checkpoint_key`), `imports/results.py` (the queries that save and merge), `tests/fixtures/statements/csv_bank_a.csv`, `tests/fixtures/extraction_results/csv_bank_a/`, `tests/unit/imports/test_results.py`, `test_checkpoints.py`, `tests/integration/imports/test_chunks.py`, `test_complete.py`, `test_resume.py`, `tests/integration/db/test_downgrade_to_0019.py`.
 - Changed: `src/imports/jobs.py`, `imports/internal_routes.py`, `imports/internal_schemas.py`, `imports/routes.py`, `imports/service.py`, `imports/repository.py`, `tests/support/controlled_extractor.py`, `tests/contract/test_document_extraction_contract.py`, `tests/acceptance/test_a10_corrections_recovery.py`, `test_a16_extractor_offline.py`.
 
 **Implementation requirements.**

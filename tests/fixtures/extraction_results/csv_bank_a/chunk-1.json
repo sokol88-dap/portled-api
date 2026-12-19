@@ -1,0 +1,228 @@
+{
+  "attempt_id": "0193b0ab-0d10-7c22-8e11-2a3b4c5d6e7f",
+  "chunk_no": 1,
+  "locator": "rows:1-7",
+  "carry_out": {
+    "section_ref": "s1",
+    "account_ref": "acc-1234",
+    "currency": "GEL",
+    "column_meanings": [
+      {
+        "column": "A",
+        "meaning": "booked_on"
+      },
+      {
+        "column": "B",
+        "meaning": "description"
+      },
+      {
+        "column": "C",
+        "meaning": "amount"
+      },
+      {
+        "column": "D",
+        "meaning": "currency"
+      }
+    ],
+    "account_refs_seen": [
+      "acc-1234"
+    ],
+    "number_convention": {
+      "decimal_separator": ".",
+      "thousands_separator": null,
+      "negative_style": "minus_sign"
+    },
+    "date_convention": {
+      "order": "DMY",
+      "separator": "."
+    }
+  },
+  "fragments": [
+    {
+      "ref": "r1",
+      "kind": "rows",
+      "locator": "rows:1",
+      "row_start": 1,
+      "row_end": 1,
+      "text": "Bank A | Statement of account",
+      "ocr": false
+    },
+    {
+      "ref": "r2",
+      "kind": "rows",
+      "locator": "rows:2",
+      "row_start": 2,
+      "row_end": 2,
+      "text": "Account | Current account 1234",
+      "ocr": false
+    },
+    {
+      "ref": "r3",
+      "kind": "rows",
+      "locator": "rows:3",
+      "row_start": 3,
+      "row_end": 3,
+      "text": "Period | 01.11.2026 | 30.11.2026",
+      "ocr": false
+    },
+    {
+      "ref": "r4",
+      "kind": "rows",
+      "locator": "rows:4",
+      "row_start": 4,
+      "row_end": 4,
+      "text": "Date | Description | Amount | Currency",
+      "ocr": false
+    },
+    {
+      "ref": "r5",
+      "kind": "rows",
+      "locator": "rows:5",
+      "row_start": 5,
+      "row_end": 5,
+      "text": "01.11.2026 | Opening balance | 500.00 | GEL",
+      "ocr": false
+    },
+    {
+      "ref": "r6",
+      "kind": "rows",
+      "locator": "rows:6",
+      "row_start": 6,
+      "row_end": 6,
+      "text": "05.11.2026 | Salary | 1200.00 | GEL",
+      "ocr": false
+    },
+    {
+      "ref": "r7",
+      "kind": "rows",
+      "locator": "rows:7",
+      "row_start": 7,
+      "row_end": 7,
+      "text": "12.11.2026 | Card payment | -45.50 | GEL",
+      "ocr": false
+    }
+  ],
+  "sections": [
+    {
+      "ref": "s1",
+      "title": "Current account 1234",
+      "account_refs": [
+        "acc-1234"
+      ],
+      "currency": "GEL",
+      "period_start": "2026-11-01",
+      "period_end": null
+    }
+  ],
+  "accounts": [
+    {
+      "ref": "acc-1234",
+      "label": "Current account 1234",
+      "number_tail": "1234",
+      "currency": "GEL",
+      "institution_hint": "Bank A",
+      "suggested_account_id": null
+    }
+  ],
+  "items": [
+    {
+      "item_no": 1,
+      "section_ref": "s1",
+      "kind": "balance_snapshot",
+      "account_ref": "acc-1234",
+      "booked_on": "2026-11-01",
+      "amount": "500.00",
+      "currency": "GEL",
+      "balance_role": "opening",
+      "evidence": [
+        {
+          "fields": [
+            "kind",
+            "booked_on",
+            "amount",
+            "currency",
+            "balance_role"
+          ],
+          "fragment_refs": [
+            "r5"
+          ],
+          "excerpt": "01.11.2026 | Opening balance | 500.00 | GEL"
+        },
+        {
+          "fields": [
+            "account_ref"
+          ],
+          "fragment_refs": [
+            "r2"
+          ],
+          "excerpt": "Account | Current account 1234"
+        }
+      ]
+    },
+    {
+      "item_no": 2,
+      "section_ref": "s1",
+      "kind": "operation",
+      "type": "cash_in",
+      "account_ref": "acc-1234",
+      "booked_on": "2026-11-05",
+      "amount": "1200.00",
+      "currency": "GEL",
+      "direction": "in",
+      "description": "Salary",
+      "evidence": [
+        {
+          "fields": [
+            "kind",
+            "type",
+            "booked_on",
+            "amount",
+            "currency",
+            "direction"
+          ],
+          "fragment_refs": [
+            "r6"
+          ],
+          "excerpt": "05.11.2026 | Salary | 1200.00 | GEL"
+        }
+      ]
+    },
+    {
+      "item_no": 3,
+      "section_ref": "s1",
+      "kind": "operation",
+      "type": "cash_out",
+      "account_ref": "acc-1234",
+      "booked_on": "2026-11-12",
+      "amount": "45.50",
+      "currency": "GEL",
+      "direction": "out",
+      "description": "Card payment",
+      "evidence": [
+        {
+          "fields": [
+            "kind",
+            "type",
+            "booked_on",
+            "amount",
+            "currency",
+            "direction"
+          ],
+          "fragment_refs": [
+            "r7"
+          ],
+          "excerpt": "12.11.2026 | Card payment | -45.50 | GEL"
+        }
+      ]
+    }
+  ],
+  "skipped_regions": [],
+  "usage": {
+    "input_tokens": 3100,
+    "output_tokens": 620,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 2048,
+    "model_requests": 1,
+    "duration_ms": 5200
+  }
+}

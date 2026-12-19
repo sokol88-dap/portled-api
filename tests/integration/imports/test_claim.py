@@ -31,6 +31,7 @@ from src.config import ApiSettings, JobSettings, ObjectStoreSettings
 from src.db.errors import sqlstate
 from src.db.uow import UnitOfWork
 from src.imports import jobs, repository, service
+from src.imports.core.checkpoints import ExtractorVersions
 from src.imports.core.retries import RetryPolicy
 from src.imports.internal_schemas import ClaimRequest
 from src.imports.jobs import JobQueue, LeaseTerms
@@ -334,7 +335,7 @@ def test_the_url_is_signed_for_the_presign_endpoint(
 
 def slow_by(monkeypatch: pytest.MonkeyPatch, clock: FixedClock, by: timedelta) -> None:
     """The claim's owner transaction takes ``by``, on the API's clock."""
-    start_attempt = repository.start_attempt
+    start_attempt = repository.resume_or_start_attempt
 
     async def slowly(
         session: AsyncSession,
@@ -343,15 +344,15 @@ def slow_by(monkeypatch: pytest.MonkeyPatch, clock: FixedClock, by: timedelta) -
         file_id: UUID,
         lease_id: UUID,
         started_at: datetime,
-        inference_location: str,
+        versions: ExtractorVersions,
     ) -> Attempt:
         attempt = await start_attempt(
-            session, owner, job_id, file_id, lease_id, started_at, inference_location
+            session, owner, job_id, file_id, lease_id, started_at, versions
         )
         clock.advance(by)
         return attempt
 
-    monkeypatch.setattr(repository, "start_attempt", slowly)
+    monkeypatch.setattr(repository, "resume_or_start_attempt", slowly)
 
 
 def test_the_url_lives_only_for_what_is_left_of_the_lease_when_it_is_signed(
@@ -747,7 +748,7 @@ async def test_a_withdrawal_while_consent_is_relied_on_waits_for_the_claim(
         await session.execute(
             update(owner_settings).values(allow_cloud_processing=True)
         )
-    start_attempt = repository.start_attempt
+    start_attempt = repository.resume_or_start_attempt
     refusals: list[str | None] = []
 
     async def withdraw_meanwhile(
@@ -757,7 +758,7 @@ async def test_a_withdrawal_while_consent_is_relied_on_waits_for_the_claim(
         file_id: UUID,
         lease_id: UUID,
         started_at: datetime,
-        inference_location: str,
+        versions: ExtractorVersions,
     ) -> Attempt:
         with pytest.raises(DBAPIError) as refusal:
             async with api_uow.owner_transaction(owner) as other:
@@ -773,10 +774,10 @@ async def test_a_withdrawal_while_consent_is_relied_on_waits_for_the_claim(
             file_id,
             lease_id,
             started_at,
-            inference_location,
+            versions,
         )
 
-    monkeypatch.setattr(repository, "start_attempt", withdraw_meanwhile)
+    monkeypatch.setattr(repository, "resume_or_start_attempt", withdraw_meanwhile)
 
     claimed = await jobs.claim(
         JobQueue(api_uow, original_store, clock, TERMS, RETRIES),

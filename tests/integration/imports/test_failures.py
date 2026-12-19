@@ -318,7 +318,7 @@ async def test_technical_failures_at_the_limit_fail_the_job(
     found = import_of(client, alice, import_id)
     assert found["failure_detail"] == exhausted_detail("model_rate_limited")
     _, _, attempts = await queue_state(api_uow, owner_of(client, alice), import_id)
-    assert [attempt.status for attempt in attempts] == ["superseded", "failed"]
+    assert [attempt.status for attempt in attempts] == ["failed"]
 
 
 async def test_a_report_of_a_missing_original_that_is_there_counts_as_technical(
