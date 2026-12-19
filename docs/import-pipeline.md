@@ -183,7 +183,7 @@ PostgreSQL is the queue, and only the API touches it ([ADR-0021](decisions/0021-
    - it has no current lease, or its lease has expired
    - its `next_claim_at` has passed
 
-   If the job's lease has expired, the function ends it as `expired`. If that lease saved no chunk, it adds one technical failure with the code `lease_expired`, and fails the job with `extraction_retries_exhausted` once the limit is reached, then takes the next job. Otherwise it creates the new lease and moves the job to `reading`. It returns the job ID, the owner ID and the lease ID.
+   If the job's lease has expired, the function ends it as `expired`. If that lease saved no chunk, it adds one technical failure with the code `lease_expired`, and fails the job with `extraction_retries_exhausted` once the limit is reached, then takes the next job. Otherwise it creates the new lease, with the duration it grants, and moves the job to `reading`. It returns the job ID, the owner ID and the lease ID, with each expired lease it ended. A job it failed at the limit comes back without a lease. The API logs `job.lease_expired` and `job.failed` for them once the claim has committed.
 2. Then, in `owner_transaction(owner_id)` with the owner from the job row. Everything below happens in that one transaction, the URL's signing included, and the response leaves only once it has committed:
    - **Still claimable?** It locks the job, and goes back to step 1 unless the job is still open, still under this lease, and its original still `stored`. Between the two transactions a download or `storage verify` may have found the original gone and failed the job ([Marking a file](#intake-and-object-storage)). If the lease has run out meanwhile, by the API's `Clock`, the claim writes nothing and answers `204`.
    - **Consent.** It reads `allow_cloud_processing` with a share lock, held until the transaction ends, so a withdrawal waits for the claim and is never acknowledged before a grant made on the old value. If the extractor declared `inference_location: external` and consent is off, the job fails with `cloud_processing_disabled`, the lease ends, and the API goes back to step 1, at most 10 times per request.
@@ -193,12 +193,22 @@ PostgreSQL is the queue, and only the API touches it ([ADR-0021](decisions/0021-
 
 Several extractor instances can claim at once. `SKIP LOCKED` gives each job to one of them.
 
-**What step 3.3 builds.** The function claims only jobs without a lease: taking over an expired lease, and counting it, arrive with step 3.4. A claim always starts a new attempt, `resumed: false`, with an empty checkpoint, until step 3.5 resumes attempts. Ending a lease clears the job's `current_lease_id`. After 10 jobs failed for consent or found failed, the claim answers `204`.
+**What steps 3.3 and 3.4 build.**
+- Until step 3.5 resumes attempts, a claim always starts a new attempt, `resumed: false`, with an empty checkpoint. The job's open attempt of an earlier lease is marked `superseded`.
+- Ending a lease clears the job's `current_lease_id`. After 10 jobs failed for consent or found failed, the claim answers `204`.
+- The function takes over an expired lease after it has locked the job: it ends the lease only if the lease has still expired, because a heartbeat may have renewed it since the search's snapshot. At the limit it also fails the job's open attempt.
+- Until step 3.5 saves chunks, nothing sets a lease's `progressed`, so every lease that expires counts one technical failure.
+- A heartbeat's `chunks_total` is accepted and not stored: nothing shows it yet.
 
 **The lease.**
 - A claim returns a random 256-bit token once, as 43 base64url characters. The API stores only the SHA-256 of those characters, in `job_leases.token_sha256`.
-- Every later request sends it in `Lease-Token`. The API finds the lease with `job_lease_for_token`, then locks the job row in the owner's context. It accepts the request only if the lease is the job's current one, not ended, and `expires_at` is after now. Otherwise the answer is `409 lease_lost`, with `lease_status`.
-- A heartbeat, a saved chunk and a URL renewal each extend the lease to `PORTLED_JOBS__LEASE_SECONDS` (default 120) from now. The extractor sends a heartbeat every third of that.
+- Every later request sends it in `Lease-Token`. The API finds the lease with `job_lease_for_token`, then locks the job row in the owner's context, then reads the lease and its `Clock`. It accepts the request only if the lease is the job's current one, not ended, and `expires_at` is after now. Otherwise the answer is `409 lease_lost`, with `lease_status`:
+  - `superseded` when the job has another lease now, however this one ended, and for a token that names no lease of the job in the path
+  - otherwise the lease's end: `expired`, `released`, `failed`, or from step 3.5 `completed`
+  - `expired` for a lease past its `expires_at` that no claim has ended yet
+- A request whose body names another attempt than the lease's gets `409 attempt_mismatch`.
+- A heartbeat, a saved chunk and a URL renewal each extend the lease from now by the duration its claim granted, `PORTLED_JOBS__LEASE_SECONDS` (default 120) at the time. The lease keeps it in `job_leases.duration_seconds`, so an API restarted with another setting doesn't cut short a lease whose heartbeats are scheduled from the old one. The extractor sends a heartbeat every third of it.
+- `context` reads the owner's catalog in one `REPEATABLE READ` transaction, so no account names an institution the snapshot lacks, then checks the lease: the answer leaves only while the lease is live.
 - Lease times come from the API's `Clock`. Tests move a `FixedClock` instead of sleeping.
 
 **Lease expiry and recovery.**
@@ -240,7 +250,7 @@ Each kind of failure ends the same way:
 **Retries.** The API classifies every failure. The extractor only reports a code ([the contract's `FailureReason`](contracts/document-extraction-v1.yaml)).
 - **Permanent** codes fail the job with that code.
 - **Technical** codes end the lease, add one to `technical_failures`, record `last_failure_code`, and put the job back in the queue at `next_claim_at = now + min(PORTLED_JOBS__RETRY_BASE_SECONDS × 2^(n−1), PORTLED_JOBS__RETRY_MAX_SECONDS)`, with defaults of 30 and 3600 seconds.
-- **Original problems** (`original_not_found`, `original_checksum_mismatch`) make the API check the object ([Storage recovery](#storage-recovery)).
+- **Original problems** (`original_not_found`, `original_checksum_mismatch`) make the API check the object ([Storage recovery](#storage-recovery)). It checks the lease, then the object outside any transaction, then the lease again before it writes, as `storage verify` does. That last transaction locks the file before the job, the order in which marking a file locks the file and then its jobs, so a report and a download or `verify` that mark the same file at once never deadlock. A store it can't reach, or a file an upload stored again meanwhile, counts as a technical failure: the API neither blames the original nor refuses the report.
 - `technical_failures` counts consecutive failures. A saved chunk resets it to 0. When it reaches `PORTLED_JOBS__MAX_TECHNICAL_FAILURES` (default 5), the job fails with `extraction_retries_exhausted`, and `failure_detail` names the last code.
 
 **Offline operation.** The extractor can be off for months.
@@ -257,7 +267,7 @@ Each kind of failure ends the same way:
 | `complete`, `fail`, `release` | The lease's stored end response, with `Idempotent-Replayed: true`, even after the lease has ended | `409 lease_lost` |
 | `heartbeat`, `download-url`, `context` | Safe | — |
 
-"As is" means the same lease and the same SHA-256 of the canonical request body: keys sorted, no insignificant whitespace, UTF-8. The end of a lease stores its request digest and response on the `job_leases` row (`end_digest`, `end_response`).
+"As is" means the same lease and the same SHA-256 of the canonical request body, as sent: keys sorted, no insignificant whitespace, UTF-8, strings unchanged. A field left out and the same field sent as `null` are different bodies, and so are two spellings of one UUID. The end of a lease stores its request digest and response on the `job_leases` row (`end_digest`, `end_response`).
 
 **Logging.** Each event is one JSON line, with no token, URL or document text ([operations.md](operations.md#job-queue-metrics-and-scaling)): `job.claimed`, `job.claim_empty`, `job.lease_expired`, `job.chunk_saved`, `job.completed`, `job.failed`, `job.released` and `job.consent_refused`.
 

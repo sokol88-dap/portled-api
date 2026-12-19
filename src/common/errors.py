@@ -23,6 +23,8 @@ FILE_TOO_LARGE: Final = "file_too_large"
 OBJECT_STORE_UNAVAILABLE: Final = "object_store_unavailable"
 UNSUPPORTED_CONTRACT_VERSION: Final = "unsupported_contract_version"
 CLOUD_PROCESSING_DISABLED: Final = "cloud_processing_disabled"
+LEASE_LOST: Final = "lease_lost"
+ATTEMPT_MISMATCH: Final = "attempt_mismatch"
 
 MISSING: Final = "missing"
 EXTRA_FORBIDDEN: Final = "extra_forbidden"
@@ -104,3 +106,27 @@ class OriginalUnavailable(Exception):
 
     def __init__(self) -> None:
         super().__init__(ORIGINAL_UNAVAILABLE)
+
+
+class LeaseLost(Exception):
+    """The request's lease isn't its job's current, live lease. ``lease_status``
+    says why: ``expired``, ``superseded``, ``released`` or ``failed``."""
+
+    def __init__(self, lease_status: str) -> None:
+        super().__init__(LEASE_LOST)
+        self.lease_status = lease_status
+
+
+class AttemptMismatch(Exception):
+    """The request names another attempt than its lease's."""
+
+    def __init__(self) -> None:
+        super().__init__(ATTEMPT_MISMATCH)
+
+
+class CloudProcessingDisabled(Exception):
+    """The owner withdrew cloud processing from an external extractor's job, which
+    has failed."""
+
+    def __init__(self) -> None:
+        super().__init__(CLOUD_PROCESSING_DISABLED)

@@ -96,7 +96,8 @@ async def test_the_api_has_exactly_the_documented_privileges(
         "portled.current_owner_id()": "EXECUTE",
         "portled.auth_find_identity(text, text)": "EXECUTE",
         "portled.claim_extraction_job(text[], text, timestamp with time zone,"
-        " timestamp with time zone, bytea)": "EXECUTE",
+        " timestamp with time zone, bytea, integer)": "EXECUTE",
+        "portled.job_lease_for_token(bytea)": "EXECUTE",
     }
 
 

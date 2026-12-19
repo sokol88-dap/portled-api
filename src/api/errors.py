@@ -16,10 +16,13 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from src.api.schemas import AccountHolder, Date, TotalStr
 from src.common.errors import (
     ASSET_IDENTIFIER_EXISTS,
+    ATTEMPT_MISMATCH,
+    CLOUD_PROCESSING_DISABLED,
     EXTRA_FORBIDDEN,
     IDEMPOTENCY_KEY_REUSED,
     INSUFFICIENT_QUANTITY,
     INTERNAL_SERVER_ERROR,
+    LEASE_LOST,
     LOT_ALLOCATION_CONFLICT,
     LOT_NOT_AVAILABLE,
     OBJECT_STORE_UNAVAILABLE,
@@ -29,8 +32,11 @@ from src.common.errors import (
     STALE_REVISION,
     VALIDATION_ERROR,
     AssetIdentifierExists,
+    AttemptMismatch,
+    CloudProcessingDisabled,
     IdempotencyKeyReused,
     InvalidFields,
+    LeaseLost,
     NotFound,
     ObjectStoreUnavailable,
     OriginalUnavailable,
@@ -76,6 +82,7 @@ class ErrorDetail(BaseModel):
     shortfall: Shortfall | None = None
     operation_ids: list[UUID] | None = None
     current_revision: int | None = None
+    lease_status: str | None = None
 
 
 class ErrorEnvelope(BaseModel):
@@ -92,6 +99,7 @@ def envelope(
     shortfall: Shortfall | None = None,
     operation_ids: Sequence[UUID] | None = None,
     current_revision: int | None = None,
+    lease_status: str | None = None,
 ) -> dict[str, object]:
     detail = ErrorDetail(
         reason=reason,
@@ -101,6 +109,7 @@ def envelope(
         shortfall=shortfall,
         operation_ids=None if operation_ids is None else list(operation_ids),
         current_revision=current_revision,
+        lease_status=lease_status,
     )
     return ErrorEnvelope(error=detail).model_dump(mode="json", exclude_none=True)
 
@@ -244,6 +253,36 @@ async def object_store_unavailable(
             OBJECT_STORE_UNAVAILABLE, "The object store can't be reached. Retry later."
         ),
         status_code=HTTPStatus.SERVICE_UNAVAILABLE,
+    )
+
+
+async def lease_lost(_request: Request, error: LeaseLost) -> JSONResponse:
+    return JSONResponse(
+        envelope(
+            LEASE_LOST,
+            "The lease is no longer this job's. Drop the job.",
+            lease_status=error.lease_status,
+        ),
+        status_code=HTTPStatus.CONFLICT,
+    )
+
+
+async def attempt_mismatch(_request: Request, _error: AttemptMismatch) -> JSONResponse:
+    return JSONResponse(
+        envelope(ATTEMPT_MISMATCH, "The body names another attempt than the lease's."),
+        status_code=HTTPStatus.CONFLICT,
+    )
+
+
+async def cloud_processing_disabled(
+    _request: Request, _error: CloudProcessingDisabled
+) -> JSONResponse:
+    return JSONResponse(
+        envelope(
+            CLOUD_PROCESSING_DISABLED,
+            "The owner withdrew cloud processing, and the job has failed. Drop it.",
+        ),
+        status_code=HTTPStatus.CONFLICT,
     )
 
 

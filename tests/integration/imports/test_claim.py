@@ -31,8 +31,9 @@ from src.config import ApiSettings, JobSettings, ObjectStoreSettings
 from src.db.errors import sqlstate
 from src.db.uow import UnitOfWork
 from src.imports import jobs, repository, service
+from src.imports.core.retries import RetryPolicy
 from src.imports.internal_schemas import ClaimRequest
-from src.imports.jobs import LeaseTerms
+from src.imports.jobs import JobQueue, LeaseTerms
 from src.imports.object_store import OriginalStore, PresignedUrl, S3OriginalStore
 from src.imports.repository import Attempt, LeasedJob
 from src.imports.tables import import_attempts, import_jobs, job_leases
@@ -63,6 +64,7 @@ START = datetime.fromisoformat("2026-12-01T09:00:00+00:00")
 # asyncpg's limit on the arguments of one statement.
 ASYNCPG_MAX_ARGUMENTS = 32_767
 TERMS = LeaseTerms(lease=timedelta(seconds=120), presign_limit=timedelta(seconds=300))
+RETRIES = RetryPolicy(max_technical_failures=5, base_seconds=30, max_seconds=3600)
 EXTRACTOR = ServiceCaller(client_id="portled-doc-extractor")
 LIMITS = {
     "chunk_request_bytes": 2_097_152,
@@ -341,9 +343,10 @@ def slow_by(monkeypatch: pytest.MonkeyPatch, clock: FixedClock, by: timedelta) -
         file_id: UUID,
         lease_id: UUID,
         started_at: datetime,
+        inference_location: str,
     ) -> Attempt:
         attempt = await start_attempt(
-            session, owner, job_id, file_id, lease_id, started_at
+            session, owner, job_id, file_id, lease_id, started_at, inference_location
         )
         clock.advance(by)
         return attempt
@@ -440,7 +443,7 @@ async def test_a_job_whose_original_is_lost_between_the_claims_steps_is_skipped(
     )
 
     claimed = await jobs.claim(
-        api_uow, original_store, clock, TERMS, EXTRACTOR, request
+        JobQueue(api_uow, original_store, clock, TERMS, RETRIES), EXTRACTOR, request
     )
 
     assert claimed is None
@@ -666,6 +669,27 @@ def test_no_log_line_holds_the_lease_token_or_the_url(
     assert events == [("job.claimed", claimed["job_id"])]
 
 
+def test_each_claim_logs_how_long_it_took(
+    client: TestClient,
+    alice: dict[str, str],
+    extractor: ControlledExtractor,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """On the monotonic clock: the API's clock stands still in the tests."""
+    uploaded(client, alice)
+
+    with caplog.at_level("INFO", logger="src.imports"):
+        extractor.claim()
+        extractor.claim()
+
+    durations: list[tuple[str, bool]] = [
+        (record.getMessage(), isinstance(getattr(record, "duration_ms", None), int))
+        for record in caplog.records
+        if record.getMessage() in {"job.claimed", "job.claim_empty"}
+    ]
+    assert durations == [("job.claimed", True), ("job.claim_empty", True)]
+
+
 def claim_request(inference_location: str) -> ClaimRequest:
     return ClaimRequest.model_validate(
         claim_body(inference_location=inference_location)
@@ -697,7 +721,9 @@ async def test_the_url_is_signed_before_the_claims_transaction_commits(
 
     with pytest.raises(SigningFailed):
         await jobs.claim(
-            api_uow, store, clock, TERMS, EXTRACTOR, claim_request("local")
+            JobQueue(api_uow, store, clock, TERMS, RETRIES),
+            EXTRACTOR,
+            claim_request("local"),
         )
 
     job, _lease, attempts = await queue_rows(api_uow, owner, job_id)
@@ -731,6 +757,7 @@ async def test_a_withdrawal_while_consent_is_relied_on_waits_for_the_claim(
         file_id: UUID,
         lease_id: UUID,
         started_at: datetime,
+        inference_location: str,
     ) -> Attempt:
         with pytest.raises(DBAPIError) as refusal:
             async with api_uow.owner_transaction(owner) as other:
@@ -740,13 +767,21 @@ async def test_a_withdrawal_while_consent_is_relied_on_waits_for_the_claim(
                 )
         refusals.append(sqlstate(refusal.value))
         return await start_attempt(
-            session, owner_id, job_id, file_id, lease_id, started_at
+            session,
+            owner_id,
+            job_id,
+            file_id,
+            lease_id,
+            started_at,
+            inference_location,
         )
 
     monkeypatch.setattr(repository, "start_attempt", withdraw_meanwhile)
 
     claimed = await jobs.claim(
-        api_uow, original_store, clock, TERMS, EXTRACTOR, claim_request("external")
+        JobQueue(api_uow, original_store, clock, TERMS, RETRIES),
+        EXTRACTOR,
+        claim_request("external"),
     )
 
     assert claimed is not None
@@ -780,10 +815,7 @@ async def test_a_lease_that_runs_out_before_its_job_is_locked_changes_nothing(
     monkeypatch.setattr(repository, "lock_leased_job", lock_after_the_lease)
 
     claimed = await jobs.claim(
-        api_uow,
-        original_store,
-        clock,
-        TERMS,
+        JobQueue(api_uow, original_store, clock, TERMS, RETRIES),
         EXTRACTOR,
         claim_request(inference_location),
     )

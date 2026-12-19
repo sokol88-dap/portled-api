@@ -3,6 +3,7 @@
 from sqlalchemy import (
     TIMESTAMP,
     BigInteger,
+    Boolean,
     Column,
     Integer,
     LargeBinary,
@@ -10,6 +11,7 @@ from sqlalchemy import (
     Text,
     Uuid,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 
 from src.db.base import Base
 
@@ -44,6 +46,8 @@ import_jobs = Table(
     Column("failure_detail", Text),
     Column("current_lease_id", Uuid),
     Column("current_attempt_id", Uuid),
+    Column("technical_failures", Integer, nullable=False),
+    Column("last_failure_code", Text),
 )
 
 job_leases = Table(
@@ -59,6 +63,10 @@ job_leases = Table(
     Column("expires_at", TIMESTAMP(timezone=True), nullable=False),
     Column("ended_at", TIMESTAMP(timezone=True)),
     Column("end_reason", Text),
+    Column("duration_seconds", Integer, nullable=False),
+    Column("progressed", Boolean, nullable=False),
+    Column("end_digest", LargeBinary),
+    Column("end_response", JSONB),
 )
 
 import_attempts = Table(
@@ -71,4 +79,5 @@ import_attempts = Table(
     Column("file_id", Uuid, nullable=False),
     Column("status", Text, nullable=False),
     Column("started_at", TIMESTAMP(timezone=True), nullable=False),
+    Column("inference_location", Text, nullable=False),
 )

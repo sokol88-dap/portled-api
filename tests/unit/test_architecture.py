@@ -436,7 +436,7 @@ AUTH_FUNCTIONS = DefinerFunctions(
     in_sql=re.compile(r"\bportled\.auth_\w+"),
     names=lambda name: name.startswith("auth_"),
 )
-JOB_FUNCTION_NAMES = frozenset({"claim_extraction_job"})
+JOB_FUNCTION_NAMES = frozenset({"claim_extraction_job", "job_lease_for_token"})
 JOB_FUNCTIONS = DefinerFunctions(
     caller="src/imports/jobs.py",
     kind="a job function",

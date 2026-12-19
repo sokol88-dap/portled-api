@@ -1,8 +1,10 @@
 """SECURITY DEFINER functions, found in the catalog so new ones fail until named."""
 
+import hashlib
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+import pytest
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
@@ -18,8 +20,9 @@ if TYPE_CHECKING:
 ISSUER = "https://identity.example/realms/portled"
 CLAIM_EXTRACTION_JOB = (
     "portled.claim_extraction_job(text[],text,timestamp with time zone,"
-    "timestamp with time zone,bytea)"
+    "timestamp with time zone,bytea,integer)"
 )
+JOB_LEASE_FOR_TOKEN = "portled.job_lease_for_token(bytea)"
 
 # A NULL ACL means the defaults, which include PUBLIC (grantee 0).
 DEFINER_FUNCTIONS = text(
@@ -52,6 +55,13 @@ def auth_lookup(caller: str) -> Hardening:
     )
 
 
+JOB_DISPATCH = Hardening(
+    owner="portled_job_dispatch",
+    settings=["search_path=pg_catalog, portled"],
+    executors=["portled_api"],
+)
+
+
 async def test_every_definer_function_is_hardened(api_engine: AsyncEngine) -> None:
     async with api_engine.connect() as connection:
         functions = {
@@ -64,34 +74,56 @@ async def test_every_definer_function_is_hardened(api_engine: AsyncEngine) -> No
     assert functions == {
         "portled.auth_find_identity(text,text)": auth_lookup("portled_api"),
         "portled.auth_list_users()": auth_lookup("portled_migrator"),
-        CLAIM_EXTRACTION_JOB: Hardening(
-            owner="portled_job_dispatch",
-            settings=["search_path=pg_catalog, portled"],
-            executors=["portled_api"],
-        ),
+        CLAIM_EXTRACTION_JOB: JOB_DISPATCH,
+        JOB_LEASE_FOR_TOKEN: JOB_DISPATCH,
     }
 
 
-async def test_claim_extraction_job_returns_the_job_its_owner_and_the_lease(
-    api_engine: AsyncEngine,
+@pytest.mark.parametrize(
+    ("function", "returned"),
+    [
+        (
+            CLAIM_EXTRACTION_JOB,
+            "TABLE(job_id uuid, owner_id uuid, lease_id uuid, expired_lease_id uuid)",
+        ),
+        (JOB_LEASE_FOR_TOKEN, "TABLE(job_id uuid, owner_id uuid, lease_id uuid)"),
+    ],
+    ids=["claim", "lease-for-token"],
+)
+async def test_each_job_function_returns_the_job_its_owner_and_the_lease(
+    api_engine: AsyncEngine, function: str, returned: str
 ) -> None:
+    """The claim also names each expired lease it ended, for the API to log."""
     async with api_engine.connect() as connection:
         result = await connection.scalar(
-            text(
-                f"SELECT pg_get_function_result('{CLAIM_EXTRACTION_JOB}'::regprocedure)"
-            )
+            text(f"SELECT pg_get_function_result('{function}'::regprocedure)")
         )
 
-    assert result == "TABLE(job_id uuid, owner_id uuid, lease_id uuid)"
+    assert result == returned
 
 
-async def test_the_dispatch_role_reaches_only_what_a_claim_reads_and_writes(
+async def test_job_lease_for_token_finds_no_lease_for_another_hash(
+    api_uow: UnitOfWork,
+) -> None:
+    async with api_uow.system_transaction() as session:
+        found = (
+            await session.execute(
+                text("SELECT * FROM portled.job_lease_for_token(:token_sha256)"),
+                {"token_sha256": hashlib.sha256(b"no such token").digest()},
+            )
+        ).all()
+
+    assert found == []
+
+
+async def test_the_dispatch_role_reaches_only_what_its_functions_read_and_write(
     api_engine: AsyncEngine, privileges_of: PrivilegesOf
 ) -> None:
-    """Column by column: it can neither read a whole job nor see a lease's token."""
+    """Column by column: it reads no whole job, no lease's holder, and no attempt's
+    versions."""
     claim = (
         "portled.claim_extraction_job(text[], text, timestamp with time zone,"
-        " timestamp with time zone, bytea)"
+        " timestamp with time zone, bytea, integer)"
     )
     assert await privileges_of(api_engine, "portled_job_dispatch") == {
         "portled": "USAGE",
@@ -100,22 +132,30 @@ async def test_the_dispatch_role_reaches_only_what_a_claim_reads_and_writes(
         "portled.import_jobs.owner_id": "SELECT",
         "portled.import_jobs.job_type": "SELECT",
         "portled.import_jobs.next_claim_at": "SELECT",
+        "portled.import_jobs.current_attempt_id": "SELECT",
         "portled.import_jobs.stage": "SELECT, UPDATE",
         "portled.import_jobs.current_lease_id": "SELECT, UPDATE",
-        **{
-            f"portled.job_leases.{column}": "INSERT"
-            for column in (
-                "owner_id",
-                "id",
-                "job_id",
-                "token_sha256",
-                "holder",
-                "claimed_at",
-                "expires_at",
-            )
-        },
+        "portled.import_jobs.technical_failures": "SELECT, UPDATE",
+        "portled.import_jobs.last_failure_code": "UPDATE",
+        "portled.import_jobs.failure_reason": "UPDATE",
+        "portled.import_jobs.failure_detail": "UPDATE",
+        "portled.job_leases.owner_id": "INSERT, SELECT",
+        "portled.job_leases.id": "INSERT, SELECT",
+        "portled.job_leases.job_id": "INSERT, SELECT",
+        "portled.job_leases.token_sha256": "INSERT, SELECT",
+        "portled.job_leases.holder": "INSERT",
+        "portled.job_leases.claimed_at": "INSERT",
+        "portled.job_leases.expires_at": "INSERT, SELECT",
+        "portled.job_leases.duration_seconds": "INSERT",
+        "portled.job_leases.progressed": "SELECT",
+        "portled.job_leases.ended_at": "SELECT, UPDATE",
+        "portled.job_leases.end_reason": "UPDATE",
+        "portled.import_attempts.owner_id": "SELECT",
+        "portled.import_attempts.id": "SELECT",
+        "portled.import_attempts.status": "SELECT, UPDATE",
         "portled.current_owner_id()": "EXECUTE",
         claim: "EXECUTE",
+        "portled.job_lease_for_token(bytea)": "EXECUTE",
     }
 
 

@@ -4,7 +4,6 @@ Both run as ``portled_migrator``, which alone may list users, and go through eac
 owner's files in that owner's context.
 """
 
-import hashlib
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
@@ -17,7 +16,7 @@ from src.db.uow import UnitOfWork
 from src.imports import repository
 from src.imports.object_store import ORIGINALS_ROOT, OriginalStore, owner_of
 from src.imports.repository import StorageState, StoredFile
-from src.imports.service import mark_unavailable
+from src.imports.service import mark_unavailable, object_state
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,7 +104,7 @@ async def verify(uow: UnitOfWork, store: OriginalStore, *, deep: bool) -> Verify
         checked += len(files)
         for stored in files:
             read = deep or stored.storage_state != StorageState.STORED
-            state = await _object_state(store, stored, read_bytes=read)
+            state = await object_state(store, stored, read_bytes=read)
             if state != stored.storage_state:
                 async with uow.owner_transaction(owner) as session:
                     if not await _record(session, stored, state):
@@ -126,27 +125,6 @@ async def _record(session: AsyncSession, seen: StoredFile, state: StorageState) 
     if state == StorageState.STORED:
         return await repository.change_file_state(session, seen, state)
     return await mark_unavailable(session, seen, state)
-
-
-async def _object_state(
-    store: OriginalStore, stored: StoredFile, *, read_bytes: bool
-) -> StorageState:
-    found = await store.head(stored.storage_key)
-    if found is None:
-        return StorageState.MISSING
-    if found.size != stored.size_bytes:
-        return StorageState.CORRUPT
-    if not read_bytes:
-        return StorageState.STORED
-    opened = await store.open(stored.storage_key)
-    if opened is None:
-        return StorageState.MISSING
-    digest = hashlib.sha256()
-    async for chunk in opened:
-        digest.update(chunk)
-    if digest.digest() != stored.sha256:
-        return StorageState.CORRUPT
-    return StorageState.STORED
 
 
 async def _owners(uow: UnitOfWork) -> list[OwnerId]:

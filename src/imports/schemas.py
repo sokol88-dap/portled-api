@@ -7,7 +7,7 @@ from pydantic import BaseModel, Field, StringConstraints
 
 from src.api.pagination import DEFAULT_LIMIT, MAX_LIMIT
 from src.api.schemas import RequestModel, UtcTimestamp
-from src.imports.repository import ImportStage
+from src.imports.core.stages import ImportStage
 
 # ISO 639-1, as the extraction contract takes it.
 Language = Annotated[str, StringConstraints(pattern=r"^[a-z]{2}$")]

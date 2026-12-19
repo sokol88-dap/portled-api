@@ -13,12 +13,14 @@ from typing import Any, Literal
 
 import httpx2
 
-CLAIM = "/internal/v1/jobs/claim"
+JOBS = "/internal/v1/jobs"
+CLAIM = f"{JOBS}/claim"
 # The version of its snapshot of the contract.
 CONTRACT_VERSION = "1.0"
 DOCUMENT_EXTRACTION = "document_extraction"
 
 type InferenceLocation = Literal["local", "external"]
+type Phase = Literal["reading", "extracting", "checking"]
 
 
 class OriginalRefused(Exception):
@@ -92,8 +94,7 @@ class ControlledExtractor:
     def download(self) -> bytes:
         """The claimed original, from the store, with no ``Authorization`` header,
         checked against the document's size and SHA-256 as the contract says."""
-        assert self.claimed is not None, "nothing claimed"
-        document = self.claimed["document"]
+        document = self._claimed()["document"]
         with quiet_http_client():
             response = httpx2.get(document["download"]["url"])
         if response.status_code != 200:
@@ -105,3 +106,53 @@ class ControlledExtractor:
         ):
             raise OriginalDiffers()
         return content
+
+    def lease_headers(self) -> dict[str, str]:
+        return {**self.headers(), "Lease-Token": self._claimed()["lease"]["token"]}
+
+    def heartbeat(
+        self, phase: Phase = "reading", chunks_total: int | None = None
+    ) -> httpx2.Response:
+        return self.http.post(
+            self._job_path("heartbeat"),
+            json={**self._attempt(), "phase": phase, "chunks_total": chunks_total},
+            headers=self.lease_headers(),
+        )
+
+    def renew_url(self) -> httpx2.Response:
+        """A new URL, which ``download`` then uses."""
+        response = self.http.post(
+            self._job_path("download-url"),
+            json=self._attempt(),
+            headers=self.lease_headers(),
+        )
+        if response.status_code == 200:
+            self._claimed()["document"]["download"] = response.json()
+        return response
+
+    def context(self) -> httpx2.Response:
+        return self.http.get(self._job_path("context"), headers=self.lease_headers())
+
+    def fail(self, reason: str, detail_code: str | None = None) -> httpx2.Response:
+        return self.http.post(
+            self._job_path("fail"),
+            json={**self._attempt(), "reason": reason, "detail_code": detail_code},
+            headers=self.lease_headers(),
+        )
+
+    def release(self) -> httpx2.Response:
+        return self.http.post(
+            self._job_path("release"),
+            json=self._attempt(),
+            headers=self.lease_headers(),
+        )
+
+    def _claimed(self) -> dict[str, Any]:
+        assert self.claimed is not None, "nothing claimed"
+        return self.claimed
+
+    def _job_path(self, action: str) -> str:
+        return f"{JOBS}/{self._claimed()['job_id']}/{action}"
+
+    def _attempt(self) -> dict[str, str]:
+        return {"attempt_id": self._claimed()["attempt"]["attempt_id"]}

@@ -2,8 +2,11 @@
 
 import json
 from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
 
 import pytest
+import yaml
 from pydantic import BaseModel, ValidationError
 
 from src.config import (
@@ -57,6 +60,9 @@ DOCUMENTED_VARIABLES: dict[type[ProcessSettings], list[str]] = {
         *OBJECT_STORE_VARIABLES,
         *EXTRACTOR_VARIABLES,
         "PORTLED_JOBS__LEASE_SECONDS",
+        "PORTLED_JOBS__MAX_TECHNICAL_FAILURES",
+        "PORTLED_JOBS__RETRY_BASE_SECONDS",
+        "PORTLED_JOBS__RETRY_MAX_SECONDS",
         "PORTLED_PUBLIC_URL",
         "PORTLED_MAX_UPLOAD_BYTES",
         "PORTLED_LOCAL_HOST_ALIASES",
@@ -702,6 +708,59 @@ def test_a_lease_shorter_than_the_contract_allows_stops_the_api_at_start(
 
     with pytest.raises(ValidationError, match="jobs.lease_seconds"):
         ApiSettings()
+
+
+@pytest.mark.parametrize(
+    "field", ["max_technical_failures", "retry_base_seconds", "retry_max_seconds"]
+)
+def test_a_retry_setting_below_one_stops_the_api_at_start(
+    monkeypatch: pytest.MonkeyPatch, field: str
+) -> None:
+    """No retries at all, or no wait, would fail or spin every job at once."""
+    set_environment(monkeypatch, {**ROLE, f"PORTLED_JOBS__{field.upper()}": "0"})
+
+    with pytest.raises(ValidationError, match=f"jobs.{field}"):
+        ApiSettings()
+
+
+def test_the_retry_settings_default_to_five_failures_and_30_seconds_to_an_hour(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    set_environment(monkeypatch, ROLE)
+
+    jobs = ApiSettings().jobs
+
+    assert (
+        jobs.max_technical_failures,
+        jobs.retry_base_seconds,
+        jobs.retry_max_seconds,
+    ) == (5, 30, 3600)
+
+
+REPO_ROOT = Path(__file__).parents[2]
+
+
+def test_compose_and_the_example_pass_on_every_job_setting() -> None:
+    """Compose passes a variable to a container only when ``compose.yaml`` names
+    it (docs/operations.md#environment-variables)."""
+    compose: dict[str, Any] = yaml.safe_load(
+        (REPO_ROOT / "deploy" / "docker" / "compose.yaml").read_text(encoding="utf-8")
+    )
+    passed = set(compose["services"]["api"]["environment"])
+    example = {
+        line.partition("=")[0]
+        for line in (REPO_ROOT / ".env.example").read_text(encoding="utf-8").split("\n")
+        if line and not line.startswith("#")
+    }
+    jobs = [
+        variable
+        for variable in DOCUMENTED_VARIABLES[ApiSettings]
+        if variable.startswith("PORTLED_JOBS__")
+    ]
+
+    assert [
+        (variable, variable in passed, variable in example) for variable in jobs
+    ] == [(variable, True, True) for variable in jobs]
 
 
 def test_the_local_host_aliases_are_read_as_a_json_list(

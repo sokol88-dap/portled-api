@@ -20,25 +20,29 @@ from src.auth.identity import ServiceCaller
 from src.common.clock import SystemClock
 from src.config import ApiSettings, ObjectStoreSettings, OidcSettings
 from src.db.uow import UnitOfWork
+from src.imports.core.retries import FailureReason, RetryPolicy
 from src.imports.internal_routes import (
     CONTRACT_VERSION,
     INTERNAL_PREFIX,
     imports_internal_router,
 )
-from src.imports.internal_schemas import ClaimRequest, ClaimResponse
-from src.imports.jobs import LeaseTerms
+from src.imports.internal_schemas import (
+    AttemptRef,
+    ClaimRequest,
+    ClaimResponse,
+    FailRequest,
+    FailResponse,
+    HeartbeatRequest,
+    HeartbeatResponse,
+)
+from src.imports.jobs import JobQueue, LeaseTerms
 from src.imports.object_store import S3OriginalStore
 from support.contract import api_version, contract, operation, violations
 
 # The contract's operations that a later step routes, each removed with its step.
 NOT_YET_ROUTED = {
-    ("POST", "/jobs/{job_id}/heartbeat"),
-    ("POST", "/jobs/{job_id}/download-url"),
-    ("GET", "/jobs/{job_id}/context"),
     ("PUT", "/jobs/{job_id}/chunks/{chunk_no}"),
     ("POST", "/jobs/{job_id}/complete"),
-    ("POST", "/jobs/{job_id}/fail"),
-    ("POST", "/jobs/{job_id}/release"),
 }
 CLAIM = ("/jobs/claim", "post")
 CLAIM_REQUEST = "#/components/schemas/ClaimRequest"
@@ -81,10 +85,15 @@ def internal_operations(settings: ApiSettings) -> set[tuple[str, str]]:
     """The internal router's own routes, without a database or a store to reach."""
     router = imports_internal_router(
         refuse_everyone,
-        UnitOfWork(create_async_engine("postgresql+asyncpg://unused/unused")),
-        S3OriginalStore(settings.object_store),
-        SystemClock(),
-        LeaseTerms(lease=timedelta(seconds=120), presign_limit=timedelta(seconds=300)),
+        JobQueue(
+            UnitOfWork(create_async_engine("postgresql+asyncpg://unused/unused")),
+            S3OriginalStore(settings.object_store),
+            SystemClock(),
+            LeaseTerms(
+                lease=timedelta(seconds=120), presign_limit=timedelta(seconds=300)
+            ),
+            RetryPolicy(max_technical_failures=5, base_seconds=30, max_seconds=3600),
+        ),
     )
     return {
         (method, route.path.removeprefix(INTERNAL_PREFIX))
@@ -284,3 +293,193 @@ def test_the_contract_refuses_an_id_that_is_not_a_uuid() -> None:
     assert violations("#/components/schemas/AttemptRef", {"attempt_id": "x"}) == [
         "$.attempt_id: format"
     ]
+
+
+HEARTBEAT = ("/jobs/{job_id}/heartbeat", "post")
+FAIL = ("/jobs/{job_id}/fail", "post")
+
+
+def request_example(path: str, method: str) -> dict[str, Any]:
+    body = operation(path, method)["requestBody"]["content"]["application/json"]
+    example: dict[str, Any] = body["example"]
+    return example
+
+
+def response_example(path: str, method: str) -> dict[str, Any]:
+    body = operation(path, method)["responses"]["200"]["content"]["application/json"]
+    example: dict[str, Any] = body["example"]
+    return example
+
+
+EXAMPLES: dict[str, tuple[Callable[[], dict[str, Any]], str, type[BaseModel]]] = {
+    "heartbeat-request": (
+        lambda: request_example(*HEARTBEAT),
+        "#/components/schemas/HeartbeatRequest",
+        HeartbeatRequest,
+    ),
+    "heartbeat-response": (
+        lambda: response_example(*HEARTBEAT),
+        "#/components/schemas/HeartbeatResponse",
+        HeartbeatResponse,
+    ),
+    "fail-request": (
+        lambda: request_example(*FAIL),
+        "#/components/schemas/FailRequest",
+        FailRequest,
+    ),
+    "fail-response": (
+        lambda: response_example(*FAIL),
+        "#/components/schemas/FailResponse",
+        FailResponse,
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    ("example", "reference", "model"), EXAMPLES.values(), ids=EXAMPLES.keys()
+)
+def test_each_example_is_valid_in_the_contract_and_the_api(
+    example: Callable[[], dict[str, Any]], reference: str, model: type[BaseModel]
+) -> None:
+    assert violations(reference, example()) == []
+    assert accepted_by(model, example())
+
+
+def test_the_api_knows_every_failure_reason_of_the_contract() -> None:
+    reasons = contract()["components"]["schemas"]["FailureReason"]["enum"]
+
+    assert [reason.value for reason in FailureReason] == reasons
+
+
+ATTEMPT_ID = "0193b0ab-0d10-7c22-8e11-2a3b4c5d6e7f"
+OWNER_ID = "0193a6c1-0000-7000-8000-000000000001"
+# Each request body of this step, refused by both, or accepted by both.
+JOB_REQUEST_BODIES: dict[str, tuple[str, type[BaseModel], dict[str, Any], bool]] = {
+    "heartbeat-without-total": (
+        "HeartbeatRequest",
+        HeartbeatRequest,
+        {"attempt_id": ATTEMPT_ID, "phase": "reading"},
+        True,
+    ),
+    "heartbeat-null-total": (
+        "HeartbeatRequest",
+        HeartbeatRequest,
+        {"attempt_id": ATTEMPT_ID, "phase": "checking", "chunks_total": None},
+        True,
+    ),
+    "heartbeat-most-chunks": (
+        "HeartbeatRequest",
+        HeartbeatRequest,
+        {"attempt_id": ATTEMPT_ID, "phase": "extracting", "chunks_total": 1000},
+        True,
+    ),
+    "heartbeat-no-chunks": (
+        "HeartbeatRequest",
+        HeartbeatRequest,
+        {"attempt_id": ATTEMPT_ID, "phase": "extracting", "chunks_total": 0},
+        False,
+    ),
+    "heartbeat-too-many-chunks": (
+        "HeartbeatRequest",
+        HeartbeatRequest,
+        {"attempt_id": ATTEMPT_ID, "phase": "extracting", "chunks_total": 1001},
+        False,
+    ),
+    "heartbeat-total-a-boolean": (
+        "HeartbeatRequest",
+        HeartbeatRequest,
+        {"attempt_id": ATTEMPT_ID, "phase": "extracting", "chunks_total": True},
+        False,
+    ),
+    "heartbeat-total-a-string": (
+        "HeartbeatRequest",
+        HeartbeatRequest,
+        {"attempt_id": ATTEMPT_ID, "phase": "extracting", "chunks_total": "3"},
+        False,
+    ),
+    "heartbeat-stage-not-a-phase": (
+        "HeartbeatRequest",
+        HeartbeatRequest,
+        {"attempt_id": ATTEMPT_ID, "phase": "review"},
+        False,
+    ),
+    "heartbeat-no-attempt": (
+        "HeartbeatRequest",
+        HeartbeatRequest,
+        {"phase": "reading"},
+        False,
+    ),
+    "heartbeat-owner-id": (
+        "HeartbeatRequest",
+        HeartbeatRequest,
+        {"attempt_id": ATTEMPT_ID, "phase": "reading", "owner_id": OWNER_ID},
+        False,
+    ),
+    "attempt-ref": ("AttemptRef", AttemptRef, {"attempt_id": ATTEMPT_ID}, True),
+    "attempt-ref-unknown-field": (
+        "AttemptRef",
+        AttemptRef,
+        {"attempt_id": ATTEMPT_ID, "graceful": True},
+        False,
+    ),
+    "attempt-ref-empty": ("AttemptRef", AttemptRef, {}, False),
+    "fail-without-detail": (
+        "FailRequest",
+        FailRequest,
+        {"attempt_id": ATTEMPT_ID, "reason": "original_not_found"},
+        True,
+    ),
+    "fail-longest-detail": (
+        "FailRequest",
+        FailRequest,
+        {"attempt_id": ATTEMPT_ID, "reason": "model_refused", "detail_code": "d" * 64},
+        True,
+    ),
+    "fail-unknown-reason": (
+        "FailRequest",
+        FailRequest,
+        {"attempt_id": ATTEMPT_ID, "reason": "lease_expired"},
+        False,
+    ),
+    "fail-detail-too-long": (
+        "FailRequest",
+        FailRequest,
+        {"attempt_id": ATTEMPT_ID, "reason": "model_refused", "detail_code": "d" * 65},
+        False,
+    ),
+    "fail-detail-a-message": (
+        "FailRequest",
+        FailRequest,
+        {
+            "attempt_id": ATTEMPT_ID,
+            "reason": "model_unavailable",
+            "detail_code": "Timed out",
+        },
+        False,
+    ),
+    "fail-detail-starts-with-a-digit": (
+        "FailRequest",
+        FailRequest,
+        {"attempt_id": ATTEMPT_ID, "reason": "model_unavailable", "detail_code": "529"},
+        False,
+    ),
+    "fail-owner-id": (
+        "FailRequest",
+        FailRequest,
+        {"attempt_id": ATTEMPT_ID, "reason": "corrupt_file", "owner_id": OWNER_ID},
+        False,
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    ("schema_name", "model", "body", "accepted"),
+    JOB_REQUEST_BODIES.values(),
+    ids=JOB_REQUEST_BODIES.keys(),
+)
+def test_the_contract_and_the_api_agree_on_each_job_request(
+    schema_name: str, model: type[BaseModel], body: dict[str, Any], accepted: bool
+) -> None:
+    in_contract = violations(f"#/components/schemas/{schema_name}", body) == []
+
+    assert (in_contract, accepted_by(model, body)) == (accepted, accepted)
