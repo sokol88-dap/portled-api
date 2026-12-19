@@ -25,6 +25,10 @@ UNSUPPORTED_CONTRACT_VERSION: Final = "unsupported_contract_version"
 CLOUD_PROCESSING_DISABLED: Final = "cloud_processing_disabled"
 LEASE_LOST: Final = "lease_lost"
 ATTEMPT_MISMATCH: Final = "attempt_mismatch"
+CHUNK_OUT_OF_ORDER: Final = "chunk_out_of_order"
+CHUNK_CONFLICT: Final = "chunk_conflict"
+CHUNKS_MISSING: Final = "chunks_missing"
+PAYLOAD_TOO_LARGE: Final = "payload_too_large"
 
 MISSING: Final = "missing"
 EXTRA_FORBIDDEN: Final = "extra_forbidden"
@@ -62,6 +66,11 @@ IN_TRANSIT_AT_ACCOUNT: Final = "in_transit_at_account"
 SAME_CURRENCY: Final = "same_currency"
 EMPTY_FILE: Final = "empty_file"
 DUPLICATE_JOB_TYPE: Final = "duplicate_job_type"
+CHUNK_NO_MISMATCH: Final = "chunk_no_mismatch"
+DUPLICATE_FRAGMENT_REF: Final = "duplicate_fragment_ref"
+UNKNOWN_FRAGMENT_REF: Final = "unknown_fragment_ref"
+DUPLICATE_ITEM_NO: Final = "duplicate_item_no"
+ITEM_NUMBERS_NOT_CONTIGUOUS: Final = "item_numbers_not_contiguous"
 
 
 class NotFound(Exception):
@@ -122,6 +131,29 @@ class AttemptMismatch(Exception):
 
     def __init__(self) -> None:
         super().__init__(ATTEMPT_MISMATCH)
+
+
+class ChunkConflict(Exception):
+    """A saved chunk was sent again with other content."""
+
+    def __init__(self) -> None:
+        super().__init__(CHUNK_CONFLICT)
+
+
+class ChunkOutOfOrder(Exception):
+    """A chunk past the attempt's next one. ``next_chunk_no`` is that one."""
+
+    def __init__(self, next_chunk_no: int) -> None:
+        super().__init__(CHUNK_OUT_OF_ORDER)
+        self.next_chunk_no = next_chunk_no
+
+
+class ChunksMissing(Exception):
+    """A completion named another number of chunks than are saved."""
+
+    def __init__(self, next_chunk_no: int) -> None:
+        super().__init__(CHUNKS_MISSING)
+        self.next_chunk_no = next_chunk_no
 
 
 class CloudProcessingDisabled(Exception):

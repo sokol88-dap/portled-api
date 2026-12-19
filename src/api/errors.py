@@ -17,6 +17,9 @@ from src.api.schemas import AccountHolder, Date, TotalStr
 from src.common.errors import (
     ASSET_IDENTIFIER_EXISTS,
     ATTEMPT_MISMATCH,
+    CHUNK_CONFLICT,
+    CHUNK_OUT_OF_ORDER,
+    CHUNKS_MISSING,
     CLOUD_PROCESSING_DISABLED,
     EXTRA_FORBIDDEN,
     IDEMPOTENCY_KEY_REUSED,
@@ -33,6 +36,9 @@ from src.common.errors import (
     VALIDATION_ERROR,
     AssetIdentifierExists,
     AttemptMismatch,
+    ChunkConflict,
+    ChunkOutOfOrder,
+    ChunksMissing,
     CloudProcessingDisabled,
     IdempotencyKeyReused,
     InvalidFields,
@@ -83,6 +89,7 @@ class ErrorDetail(BaseModel):
     operation_ids: list[UUID] | None = None
     current_revision: int | None = None
     lease_status: str | None = None
+    next_chunk_no: int | None = None
 
 
 class ErrorEnvelope(BaseModel):
@@ -100,6 +107,7 @@ def envelope(
     operation_ids: Sequence[UUID] | None = None,
     current_revision: int | None = None,
     lease_status: str | None = None,
+    next_chunk_no: int | None = None,
 ) -> dict[str, object]:
     detail = ErrorDetail(
         reason=reason,
@@ -110,6 +118,7 @@ def envelope(
         operation_ids=None if operation_ids is None else list(operation_ids),
         current_revision=current_revision,
         lease_status=lease_status,
+        next_chunk_no=next_chunk_no,
     )
     return ErrorEnvelope(error=detail).model_dump(mode="json", exclude_none=True)
 
@@ -270,6 +279,37 @@ async def lease_lost(_request: Request, error: LeaseLost) -> JSONResponse:
 async def attempt_mismatch(_request: Request, _error: AttemptMismatch) -> JSONResponse:
     return JSONResponse(
         envelope(ATTEMPT_MISMATCH, "The body names another attempt than the lease's."),
+        status_code=HTTPStatus.CONFLICT,
+    )
+
+
+async def chunk_conflict(_request: Request, _error: ChunkConflict) -> JSONResponse:
+    return JSONResponse(
+        envelope(
+            CHUNK_CONFLICT, "The chunk was saved with other content. Drop the job."
+        ),
+        status_code=HTTPStatus.CONFLICT,
+    )
+
+
+async def chunk_out_of_order(_request: Request, error: ChunkOutOfOrder) -> JSONResponse:
+    return JSONResponse(
+        envelope(
+            CHUNK_OUT_OF_ORDER,
+            "Chunks are saved in order. Send the next one first.",
+            next_chunk_no=error.next_chunk_no,
+        ),
+        status_code=HTTPStatus.CONFLICT,
+    )
+
+
+async def chunks_missing(_request: Request, error: ChunksMissing) -> JSONResponse:
+    return JSONResponse(
+        envelope(
+            CHUNKS_MISSING,
+            "The completion names another number of chunks than are saved.",
+            next_chunk_no=error.next_chunk_no,
+        ),
         status_code=HTTPStatus.CONFLICT,
     )
 

@@ -37,6 +37,9 @@ from src.common.clock import Clock, SystemClock
 from src.common.errors import (
     AssetIdentifierExists,
     AttemptMismatch,
+    ChunkConflict,
+    ChunkOutOfOrder,
+    ChunksMissing,
     CloudProcessingDisabled,
     IdempotencyKeyReused,
     InvalidFields,
@@ -49,7 +52,11 @@ from src.config import ApiSettings, OidcSettings
 from src.db.engine import create_database_engine
 from src.db.uow import UnitOfWork
 from src.imports.core.retries import RetryPolicy
-from src.imports.internal_routes import imports_internal_router, stamp_contract_version
+from src.imports.internal_routes import (
+    imports_internal_router,
+    limit_request_bodies,
+    stamp_contract_version,
+)
 from src.imports.jobs import JobQueue, LeaseTerms
 from src.imports.object_store import OriginalStore, S3OriginalStore
 from src.imports.routes import imports_router
@@ -123,6 +130,9 @@ def create_app(
             ObjectStoreUnavailable: errors.object_store_unavailable,
             LeaseLost: errors.lease_lost,
             AttemptMismatch: errors.attempt_mismatch,
+            ChunkConflict: errors.chunk_conflict,
+            ChunkOutOfOrder: errors.chunk_out_of_order,
+            ChunksMissing: errors.chunks_missing,
             CloudProcessingDisabled: errors.cloud_processing_disabled,
         },
     )
@@ -215,6 +225,7 @@ def middleware(settings: ApiSettings) -> list[Middleware]:
         Middleware(assign_request_id),
         Middleware(security_headers, over_https=not settings.local_http_mode),
         Middleware(stamp_contract_version),
+        Middleware(limit_request_bodies),
         Middleware(errors.answer_unhandled_errors),
     ]
     if settings.local_http_mode:

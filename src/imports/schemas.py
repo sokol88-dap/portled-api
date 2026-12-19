@@ -27,6 +27,12 @@ class ImportAccepted(BaseModel):
     stage: ImportStage
 
 
+class ImportProgress(BaseModel):
+    chunks_saved: int = Field(
+        description="The chunks of the current extraction attempt saved so far."
+    )
+
+
 class Import(BaseModel):
     id: UUID
     stage: ImportStage
@@ -43,6 +49,7 @@ class Import(BaseModel):
     )
     queued_at: UtcTimestamp
     file_url: str
+    progress: ImportProgress
 
 
 class ImportFilters(RequestModel):

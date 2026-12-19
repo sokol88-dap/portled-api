@@ -5,11 +5,30 @@ from datetime import date
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import AfterValidator, BaseModel, Field, StrictInt, StringConstraints
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    Field,
+    StrictInt,
+    StringConstraints,
+    field_validator,
+)
 from pydantic_core import PydanticCustomError
 
 from src.api.schemas import RequestModel, UtcTimestamp
 from src.common.errors import DUPLICATE_JOB_TYPE
+from src.imports.core.results import (
+    CHUNK_REQUEST_BYTES,
+    CHUNKS_PER_ATTEMPT,
+    EVIDENCE_PER_ITEM,
+    EXCERPT_CHARS,
+    FRAGMENT_TEXT_CHARS,
+    FRAGMENTS_PER_CHUNK,
+    ITEMS_PER_CHUNK,
+    OTHER_REQUEST_BYTES,
+    CarryContext,
+    refuse_unstorable_text,
+)
 from src.imports.core.retries import FailureReason
 from src.imports.repository import JobType
 
@@ -40,6 +59,13 @@ class ExtractorInfo(RequestModel):
     instruction_version: Annotated[str, StringConstraints(max_length=32)]
     model_identifier: Annotated[str, StringConstraints(max_length=128)]
     inference_location: InferenceLocation
+
+    @field_validator("*")
+    @classmethod
+    def _storable(cls, value: object) -> object:
+        """The versions are stored with the attempt."""
+        refuse_unstorable_text(value)
+        return value
 
 
 class ClaimRequest(RequestModel):
@@ -80,25 +106,31 @@ class Processing(BaseModel):
     external_inference_allowed: bool
 
 
-class Checkpoint(BaseModel):
-    """Empty until chunks are saved."""
+class CompletedChunk(BaseModel):
+    chunk_no: int
+    digest: str
+    locator: str
 
-    next_chunk_no: int = 1
-    completed_chunks: tuple[()] = ()
-    carry_in: None = None
+
+class Checkpoint(BaseModel):
+    """The attempt's saved chunks, and the ``carry_out`` of the last one."""
+
+    next_chunk_no: int
+    completed_chunks: list[CompletedChunk]
+    carry_in: CarryContext | None
 
 
 class Limits(BaseModel):
     """The v1 limits: the defaults of the contract's ``Limits``."""
 
-    chunk_request_bytes: int = 2_097_152
-    other_request_bytes: int = 65_536
-    fragments_per_chunk: int = 2000
-    items_per_chunk: int = 500
-    fragment_text_chars: int = 4000
-    excerpt_chars: int = 1000
-    evidence_per_item: int = 10
-    chunks_per_attempt: int = 1000
+    chunk_request_bytes: int = CHUNK_REQUEST_BYTES
+    other_request_bytes: int = OTHER_REQUEST_BYTES
+    fragments_per_chunk: int = FRAGMENTS_PER_CHUNK
+    items_per_chunk: int = ITEMS_PER_CHUNK
+    fragment_text_chars: int = FRAGMENT_TEXT_CHARS
+    excerpt_chars: int = EXCERPT_CHARS
+    evidence_per_item: int = EVIDENCE_PER_ITEM
+    chunks_per_attempt: int = CHUNKS_PER_ATTEMPT
 
 
 class ClaimResponse(BaseModel):
@@ -178,6 +210,22 @@ class JobContext(BaseModel):
 
     catalog: Catalog
     hints: Hints
+
+
+class ChunkAccepted(BaseModel):
+    chunk_no: int
+    digest: str
+    next_chunk_no: int
+    lease_expires_at: UtcTimestamp
+
+
+class CompleteResponse(BaseModel):
+    """Until step 3.6 runs the checks, a completed job stops at ``checking``."""
+
+    job_id: UUID
+    attempt_id: UUID
+    stage: Literal["checking", "review"]
+    item_count: int
 
 
 class FailRequest(RequestModel):

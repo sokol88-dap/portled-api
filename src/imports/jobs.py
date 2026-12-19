@@ -29,13 +29,27 @@ from src.common.errors import (
     CLOUD_PROCESSING_DISABLED,
     ORIGINAL_UNAVAILABLE,
     AttemptMismatch,
+    ChunkConflict,
+    ChunkOutOfOrder,
+    ChunksMissing,
     CloudProcessingDisabled,
+    InvalidFields,
     LeaseLost,
     ObjectStoreUnavailable,
 )
+from src.common.fingerprints import fingerprint
 from src.common.ids import OwnerId
 from src.db.uow import UnitOfWork
-from src.imports import repository, service
+from src.imports import repository, results, service
+from src.imports.core.checkpoints import ExtractorVersions
+from src.imports.core.results import (
+    CarryContext,
+    ChunkResult,
+    CompleteRequest,
+    DraftMerge,
+    chunk_problems,
+    refs_named,
+)
 from src.imports.core.retries import (
     EXTRACTION_RETRIES_EXHAUSTED,
     LEASE_EXPIRED,
@@ -56,10 +70,14 @@ from src.imports.internal_schemas import (
     CatalogIdentifier,
     CatalogInstitution,
     Checkpoint,
+    ChunkAccepted,
     ClaimRequest,
     ClaimResponse,
+    CompletedChunk,
+    CompleteResponse,
     DocumentToRead,
     DownloadUrl,
+    ExtractorInfo,
     FailRequest,
     FailResponse,
     HeartbeatRequest,
@@ -73,7 +91,8 @@ from src.imports.internal_schemas import (
 )
 from src.imports.object_store import OriginalStore, PresignedUrl
 from src.imports.repository import HeldJob, Lease, LeaseEnd, StorageState, StoredFile
-from src.ledger.idempotency import Reply, fingerprint
+from src.imports.results import DraftOf, SavedChunk
+from src.ledger.idempotency import Reply
 
 logger = logging.getLogger(__name__)
 
@@ -378,10 +397,187 @@ async def release(
         await repository.end_lease(
             session, leased.lease_id, held.now, LeaseEnd.RELEASED
         )
-        await repository.requeue_job(session, job_id, held.job.next_claim_at)
+        await repository.requeue_job(session, job_id)
         await repository.store_end(session, leased.lease_id, digest, body)
     logger.info("job.released", extra={"job_id": job_id, "lease_id": leased.lease_id})
     return Reply(HTTPStatus.OK, body)
+
+
+async def save_chunk(
+    queue: JobQueue,
+    token: str,
+    job_id: UUID,
+    chunk_no: int,
+    chunk: ChunkResult,
+    sent: Mapping[str, object],
+) -> Reply:
+    """Save the attempt's next chunk, as ``sent``, and extend the lease. The same
+    chunk again writes nothing, and other content for it is refused.
+
+    Consent is checked as at a heartbeat, a repeated chunk's too: a withdrawal fails
+    the job instead.
+    """
+    leased = await _lease_of(queue.uow, token, job_id)
+    digest = fingerprint(sent)
+    reply = None
+    async with queue.uow.owner_transaction(leased.owner_id) as session:
+        held = await _held(session, queue.clock, leased, chunk.attempt_id)
+        saved = await results.saved_count(session, chunk.attempt_id)
+        if chunk_no > saved + 1:
+            raise ChunkOutOfOrder(saved + 1)
+        if chunk_no <= saved:
+            reply = await _saved_again(session, held, chunk, chunk_no, digest)
+        else:
+            reply = await _save_next(session, held, chunk, chunk_no, sent, digest)
+    if reply is None:
+        _refused_for_consent(leased)
+    if not reply.replayed:
+        logger.info(
+            "job.chunk_saved",
+            extra={
+                "job_id": job_id,
+                "attempt_id": chunk.attempt_id,
+                "lease_id": leased.lease_id,
+                "chunk_no": chunk_no,
+                "fragments": len(chunk.fragments),
+                "items": len(chunk.items),
+            },
+        )
+    return reply
+
+
+async def complete(
+    queue: JobQueue,
+    token: str,
+    job_id: UUID,
+    request: CompleteRequest,
+    sent: Mapping[str, object],
+) -> Reply:
+    """Merge the attempt's saved chunks into draft items and evidence, record what
+    the extractor found, and end the lease, all at once. The same body again, as
+    ``sent``, gets the stored answer.
+
+    Its original is locked before its job, in the order marking the original
+    unavailable locks them. The chunks are merged one at a time, so a large attempt
+    is never all in memory. Until step 3.6 runs the checks here, the job then waits
+    at ``checking``.
+    """
+    leased = await _lease_of(queue.uow, token, job_id)
+    digest = fingerprint(sent)
+    async with queue.uow.owner_transaction(leased.owner_id) as session:
+        file_id = await repository.file_of_job(session, job_id)
+        await repository.lock_file(session, file_id)
+        held = await _held_or_replayed(
+            session, queue.clock, leased, request.attempt_id, digest
+        )
+        if isinstance(held, Reply):
+            return held
+        saved = await results.saved_count(session, request.attempt_id)
+        if request.chunk_count != saved:
+            raise ChunksMissing(saved + 1)
+        draft_of = DraftOf(leased.owner_id, file_id, job_id, request.attempt_id)
+        merging = DraftMerge()
+        item_count = 0
+        for chunk_no in range(1, saved + 1):
+            chunk = await results.chunk_draft(session, request.attempt_id, chunk_no)
+            items = merging.add(chunk)
+            await results.insert_items(session, draft_of, items)
+            item_count += len(items)
+        await results.insert_account_refs(session, draft_of, merging.accounts)
+        await repository.record_detected_format(
+            session, file_id, request.document.detected_format
+        )
+        await repository.complete_attempt(
+            session,
+            request.attempt_id,
+            held.now,
+            {
+                "coverage": request.coverage.model_dump(mode="json"),
+                "usage": request.usage.model_dump(mode="json"),
+                "sections": [
+                    section.model_dump(mode="json") for section in merging.sections
+                ],
+            },
+        )
+        await repository.hold_for_checks(session, job_id)
+        body = CompleteResponse(
+            job_id=job_id,
+            attempt_id=request.attempt_id,
+            stage="checking",
+            item_count=item_count,
+        ).model_dump(mode="json")
+        await repository.end_lease(
+            session, leased.lease_id, held.now, LeaseEnd.COMPLETED
+        )
+        await repository.store_end(session, leased.lease_id, digest, body)
+    logger.info(
+        "job.completed",
+        extra={
+            "job_id": job_id,
+            "attempt_id": request.attempt_id,
+            "lease_id": leased.lease_id,
+            "item_count": item_count,
+        },
+    )
+    return Reply(HTTPStatus.OK, body)
+
+
+async def _saved_again(
+    session: AsyncSession,
+    held: _Held,
+    chunk: ChunkResult,
+    chunk_no: int,
+    digest: bytes,
+) -> Reply | None:
+    """A saved chunk sent again: the same one is answered as it was, and writes
+    nothing, not even the lease's expiry. ``None`` if consent was withdrawn."""
+    if await results.chunk_digest(session, chunk.attempt_id, chunk_no) != digest:
+        raise ChunkConflict()
+    if await _consent(session, held) is None:
+        return None
+    accepted = ChunkAccepted(
+        chunk_no=chunk_no,
+        digest=digest.hex(),
+        next_chunk_no=chunk_no + 1,
+        lease_expires_at=held.lease.expires_at,
+    )
+    return Reply(HTTPStatus.OK, accepted.model_dump(mode="json"), replayed=True)
+
+
+async def _save_next(
+    session: AsyncSession,
+    held: _Held,
+    chunk: ChunkResult,
+    chunk_no: int,
+    sent: Mapping[str, object],
+    digest: bytes,
+) -> Reply | None:
+    """The attempt's next chunk, checked against the earlier fragments it names.
+    ``None`` if consent was withdrawn."""
+    named = refs_named(chunk)
+    earlier_refs = await results.known_refs(session, chunk.attempt_id, named)
+    problems = chunk_problems(chunk, chunk_no, earlier_refs)
+    if problems:
+        raise InvalidFields(*problems)
+    renewed = await _renew(session, held)
+    if renewed is None:
+        return None
+    await results.insert_chunk(
+        session, held.job.owner_id, held.lease.id, chunk, sent, digest, held.now
+    )
+    await repository.record_progress(
+        session,
+        held.job.id,
+        held.lease.id,
+        advanced(held.job.stage, ImportStage.EXTRACTING),
+    )
+    accepted = ChunkAccepted(
+        chunk_no=chunk_no,
+        digest=digest.hex(),
+        next_chunk_no=chunk_no + 1,
+        lease_expires_at=renewed.expires_at,
+    )
+    return Reply(HTTPStatus.CREATED, accepted.model_dump(mode="json"))
 
 
 async def _lease_of(uow: UnitOfWork, token: str, job_id: UUID) -> _Leased:
@@ -454,9 +650,19 @@ def _refusal(job: HeldJob, lease: Lease, now: datetime) -> LeaseEnd | None:
 
 async def _renew(session: AsyncSession, held: _Held) -> _Renewed | None:
     """Extend the lease from now by the duration its claim granted, whatever the
-    API's setting is now, unless the owner has withdrawn cloud processing
-    from an external extractor: then the job fails, and it is ``None``. The consent
-    stays share-locked until the transaction ends, as at the claim."""
+    API's setting is now, unless the owner has withdrawn consent (``_consent``)."""
+    allowed = await _consent(session, held)
+    if allowed is None:
+        return None
+    expires_at = held.now + held.lease.duration
+    await repository.extend_lease(session, held.lease.id, expires_at)
+    return _Renewed(expires_at, allowed)
+
+
+async def _consent(session: AsyncSession, held: _Held) -> bool | None:
+    """Whether the owner allows cloud processing, or ``None`` when they have
+    withdrawn it from an external extractor: then the job fails. The consent stays
+    share-locked until the transaction ends, as at the claim."""
     allowed = await catalog.lock_cloud_consent(session, held.job.owner_id)
     if held.lease.inference_location == "external" and not allowed:
         await repository.fail_leased_job(
@@ -468,9 +674,7 @@ async def _renew(session: AsyncSession, held: _Held) -> _Renewed | None:
             CONSENT_DETAIL,
         )
         return None
-    expires_at = held.now + held.lease.duration
-    await repository.extend_lease(session, held.lease.id, expires_at)
-    return _Renewed(expires_at, allowed)
+    return allowed
 
 
 def _download_url(queue: JobQueue, key: str, renewed: _Renewed) -> DownloadUrl:
@@ -602,22 +806,26 @@ async def _hand_out(
                 CONSENT_DETAIL,
             )
             return _Passed.REFUSED_FOR_CONSENT
-        attempt = await repository.start_attempt(
+        attempt = await repository.resume_or_start_attempt(
             session,
             leased.owner_id,
             leased.job_id,
             job.file_id,
             leased.lease_id,
             clock.now(),
-            inference_location,
+            _versions(request.extractor),
         )
+        saved = await results.saved_chunks(session, attempt.id)
         download = _sign_within_lease(queue, job.storage_key, expires_at)
         lease_seconds = int(queue.terms.lease.total_seconds())
         return ClaimResponse(
             job_id=leased.job_id,
             job_type=job.job_type,
             attempt=AttemptInfo(
-                attempt_id=attempt.id, attempt_no=attempt.attempt_no, resumed=False
+                attempt_id=attempt.id,
+                attempt_no=attempt.attempt_no,
+                # As the contract says: it has saved chunks of an earlier lease.
+                resumed=bool(saved),
             ),
             lease=LeaseGrant(
                 token=token,
@@ -632,9 +840,38 @@ async def _hand_out(
                 download=DownloadUrl(url=download.url, expires_at=download.expires_at),
             ),
             processing=Processing(external_inference_allowed=allowed),
-            checkpoint=Checkpoint(),
+            checkpoint=_checkpoint(saved),
             limits=Limits(),
         )
+
+
+def _versions(extractor: ExtractorInfo) -> ExtractorVersions:
+    return ExtractorVersions(
+        extractor_version=extractor.extractor_version,
+        reader_version=extractor.reader_version,
+        chunking_version=extractor.chunking_version,
+        schema_version=extractor.schema_version,
+        instruction_version=extractor.instruction_version,
+        model_identifier=extractor.model_identifier,
+        inference_location=extractor.inference_location,
+    )
+
+
+def _checkpoint(saved: list[SavedChunk]) -> Checkpoint:
+    """Where a resumed extractor goes on: after the last saved chunk, with what
+    that chunk handed on."""
+    return Checkpoint(
+        next_chunk_no=len(saved) + 1,
+        completed_chunks=[
+            CompletedChunk(
+                chunk_no=chunk.chunk_no,
+                digest=chunk.digest.hex(),
+                locator=chunk.locator,
+            )
+            for chunk in saved
+        ],
+        carry_in=CarryContext.model_validate(saved[-1].carry_out) if saved else None,
+    )
 
 
 def _sign_within_lease(queue: JobQueue, key: str, expires_at: datetime) -> PresignedUrl:

@@ -5,9 +5,6 @@ commits, together with the write and the reply it stored, so a refused command
 leaves its key free for a retry.
 """
 
-import hashlib
-import json
-from collections.abc import Mapping
 from dataclasses import dataclass
 
 from sqlalchemy import ColumnElement, select, update
@@ -40,14 +37,6 @@ class Reply:
     status_code: int
     body: dict[str, object]
     replayed: bool = False
-
-
-def fingerprint(body: Mapping[str, object]) -> bytes:
-    """The SHA-256 of ``body`` as canonical JSON: sorted keys, no whitespace."""
-    canonical = json.dumps(
-        body, sort_keys=True, separators=(",", ":"), ensure_ascii=False
-    )
-    return hashlib.sha256(canonical.encode()).digest()
 
 
 async def claim(

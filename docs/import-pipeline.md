@@ -73,7 +73,7 @@ stateDiagram-v2
 ```
 
 - **The stored stage** is the furthest phase the current lease reached. A claim sets `reading`, heartbeats and chunks move it forward, and a completion moves it through `checking` to `review` in one transaction.
-- **The public stage** of a job whose lease has expired, or was released, is `queued`, whatever its stored stage: no one is working on it. `imports/core/stages.py::public_stage(stage, lease_expires_at, now)` computes it, and `GET /imports/{id}` shows it with `progress.chunks_saved`. A release and a technical failure write `queued` back. An expired lease is noticed at the next claim, which moves the job straight to `reading` or `failed`.
+- **The public stage** of a job whose lease has expired, or was released, is `queued`, whatever its stored stage: no one is working on it. A job whose current attempt has completed is the exception: it waits for the API, not for an extractor, and shows its stage. `imports/core/stages.py::public_stage(stage, lease_expires_at, now, extracted=...)` computes it, and `GET /imports/{id}` shows it with `progress.chunks_saved`. A release and a technical failure write `queued` back. An expired lease is noticed at the next claim, which moves the job straight to `reading` or `failed`.
 - **Financial ambiguity is never a failure.** Unclear currencies, discrepancies and possible duplicates all go to `review`.
 - `failed` always carries a `failure_reason` code and a `failure_detail` that tells the owner what to do.
 
@@ -193,18 +193,18 @@ PostgreSQL is the queue, and only the API touches it ([ADR-0021](decisions/0021-
 
 Several extractor instances can claim at once. `SKIP LOCKED` gives each job to one of them.
 
-**What steps 3.3 and 3.4 build.**
-- Until step 3.5 resumes attempts, a claim always starts a new attempt, `resumed: false`, with an empty checkpoint. The job's open attempt of an earlier lease is marked `superseded`.
+**Details of the queue.**
 - Ending a lease clears the job's `current_lease_id`. After 10 jobs failed for consent or found failed, the claim answers `204`.
 - The function takes over an expired lease after it has locked the job: it ends the lease only if the lease has still expired, because a heartbeat may have renewed it since the search's snapshot. At the limit it also fails the job's open attempt.
-- Until step 3.5 saves chunks, nothing sets a lease's `progressed`, so every lease that expires counts one technical failure.
+- A saved chunk sets its lease's `progressed`, so the expiry of that lease costs no technical failure.
+- A release puts the job back in its place in the queue: its `next_claim_at` stays as it was.
 - A heartbeat's `chunks_total` is accepted and not stored: nothing shows it yet.
 
 **The lease.**
 - A claim returns a random 256-bit token once, as 43 base64url characters. The API stores only the SHA-256 of those characters, in `job_leases.token_sha256`.
 - Every later request sends it in `Lease-Token`. The API finds the lease with `job_lease_for_token`, then locks the job row in the owner's context, then reads the lease and its `Clock`. It accepts the request only if the lease is the job's current one, not ended, and `expires_at` is after now. Otherwise the answer is `409 lease_lost`, with `lease_status`:
   - `superseded` when the job has another lease now, however this one ended, and for a token that names no lease of the job in the path
-  - otherwise the lease's end: `expired`, `released`, `failed`, or from step 3.5 `completed`
+  - otherwise the lease's end: `expired`, `released`, `failed` or `completed`
   - `expired` for a lease past its `expires_at` that no claim has ended yet
 - A request whose body names another attempt than the lease's gets `409 attempt_mismatch`.
 - A heartbeat, a saved chunk and a URL renewal each extend the lease from now by the duration its claim granted, `PORTLED_JOBS__LEASE_SECONDS` (default 120) at the time. The lease keeps it in `job_leases.duration_seconds`, so an API restarted with another setting doesn't cut short a lease whose heartbeats are scheduled from the old one. The extractor sends a heartbeat every third of it.
@@ -274,31 +274,33 @@ Each kind of failure ends the same way:
 ## Extraction results and checkpoints
 
 **Chunks.** `PUT /internal/v1/jobs/{id}/chunks/{n}` saves one chunk of the lease's attempt, in one owner transaction:
-- `n` must equal the path's `chunk_no` and the attempt's next chunk. A saved `n` with the same digest is a replay. A larger `n` gets `409 chunk_out_of_order` with `next_chunk_no`.
-- The body is checked against the [contract's](contracts/document-extraction-v1.yaml) `ChunkResult` and its `limits`. Fragment refs are unique within the attempt. Item numbers run from 1 without gaps. Every cited ref is a fragment of this chunk or of an earlier saved chunk of the attempt (`422 unknown_fragment_ref`).
-- The API writes the chunk to `import_chunks`, with its digest, its locator and the body as `result jsonb`, and its fragments to `document_fragments`. It marks the lease as having made progress, and resets `technical_failures`.
-- The answer is `201` with `next_chunk_no`.
+- A body over 2 MiB, and the body of any other internal request over 64 KiB, gets `413 payload_too_large` from `imports/internal_routes.py::limit_request_bodies` as soon as it is known to be larger: from its `Content-Length`, or while it arrives without one. That happens before the body is parsed or the token checked, so no request makes the API hold more than its limit. The models of `imports/core/results.py` take the contract's `ChunkResult` field for field, so its count and length limits give `422` with Pydantic's reasons. Two things the contract allows the API refuses, because PostgreSQL can't store them: a NUL character in any text (`value_error`), and a page or row past 2,147,483,647, its `integer` columns (`less_than_equal`). The contract tests list both.
+- The lease is checked first. Then a saved `n` with the same digest is a replay: `200` with `Idempotent-Replayed: true`, and nothing written, not even the lease's expiry, once consent is checked as below. A saved `n` with another digest gets `409 chunk_conflict`. A larger `n` than the next gets `409 chunk_out_of_order` with `next_chunk_no`. The API reads only the number of saved chunks and the one digest it needs, never the whole checkpoint.
+- What a schema can't say gets `422` with a field reason (`imports/core/results.py::chunk_problems`): the body's `chunk_no` must be the path's (`chunk_no_mismatch`), fragment refs are unique within the attempt (`duplicate_fragment_ref`), item numbers run from 1 without gaps (`duplicate_item_no`, `item_numbers_not_contiguous`, at the first item out of place), every cited ref is a fragment of this chunk or of an earlier saved chunk of the attempt (`unknown_fragment_ref`), and an `unclassified` item says why (`missing` at its `reason`). Of the earlier fragments, the API looks up only the refs the chunk defines or cites.
+- Consent is checked as at a heartbeat, for a repeated chunk too, and a new chunk extends the lease. A withdrawal fails the job, answers `409 cloud_processing_disabled` and saves nothing.
+- The API writes the chunk to `import_chunks`, with its digest, its locator and the body as sent in `result jsonb`, and its fragments to `document_fragments`. It marks the lease as having made progress, resets `technical_failures`, and moves the job to `extracting`.
+- The answer is `201` with the digest, `next_chunk_no` and the lease's new expiry.
 
-**The checkpoint** is the attempt's saved chunks. Every claim returns their numbers and digests, the next number, and the last chunk's `carry_out` as `carry_in`. A resumed extractor reads the document again, skips the saved chunks and goes on.
+**The checkpoint** is the attempt's saved chunks. Every claim returns their numbers and digests, the next number, and the last chunk's `carry_out` as `carry_in`. A resumed extractor reads the document again, skips the saved chunks and goes on. A claim with the open attempt's versions goes on with that attempt, and says `resumed: true` only when it has saved chunks, as the contract defines it.
 
-**Checkpoint compatibility.** An attempt records the versions that produced it: extractor, reader, chunking, schema, instructions and model. Their SHA-256 is the attempt's `checkpoint_key`. A claim from an extractor with other versions supersedes the open attempt, so fragments, refs and items from different versions never mix.
+**Checkpoint compatibility.** An attempt records the versions that produced it: extractor, reader, chunking, schema, instructions and model, and where inference runs. Their SHA-256, of their canonical JSON, is the attempt's `checkpoint_key` (`imports/core/checkpoints.py`). A claim from an extractor with other versions supersedes the open attempt, so fragments, refs and items from different versions never mix. Where inference runs is part of the key because a heartbeat checks consent by the attempt's `inference_location`: a resumed attempt keeps its holder's checks. An attempt made before step 3.5 has no key, so the next claim supersedes it.
 
 **Completion.** `POST /internal/v1/jobs/{id}/complete` runs one owner transaction:
 1. Check the lease, the attempt and that `chunk_count` equals the saved chunks (`409 chunks_missing` otherwise).
-2. Merge the chunks in order:
-   - sections, keeping each one's latest values that aren't null
-   - account refs, into `import_account_refs`, with a suggested account checked under the owner's row policies and dropped if it isn't the owner's
-   - items, into `draft_items`, numbered by `seq` in chunk and item order
-   - their evidence, into `evidence_refs`, one per cited fragment
+2. Merge the chunks in order (`imports/core/results.py::merge`):
+   - sections, into the attempt's `sections`, keeping each one's latest values that aren't null, and the account refs of every chunk that names it
+   - account refs, into `import_account_refs`, keeping each one's latest values that aren't null, with a suggested account checked under the owner's row policies: the owner's goes into `mapped_account_id`, and another is dropped
+   - items, into `draft_items`, numbered by `seq` in chunk and item order. `fields` holds the item without its number, its evidence, its extractor issues and the fields with columns of their own.
+   - their evidence, into `evidence_refs`, one per cited fragment. A fragment one item cites more than once supports the fields of every citation. Its excerpt is theirs while they agree. When they differ, each supported only its own fields, so the fragment's whole text becomes the excerpt, which supports them all.
 
-   `UNIQUE (owner_id, attempt_id, seq)` and `UNIQUE (owner_id, draft_item_id, fragment_id)` guard the merge, so it happens once.
-3. Record `detected_format` on the stored file, and the coverage and usage on the attempt.
+   The chunks are read and merged one at a time, without their fragments, which are stored apart, so a large attempt is never all in memory. `UNIQUE (owner_id, attempt_id, seq)` and `UNIQUE (owner_id, draft_item_id, fragment_id)` guard the merge, so it happens once. The job row's lock serializes two completions of one lease: the second gets the stored answer. The completion locks the job's original before the job, the order in which marking an original missing or corrupt locks them, so the two never deadlock.
+3. Record `detected_format` on the stored file, and the coverage, usage and finishing time on the attempt.
 4. Run the [validation checks](#validation-checks), then [matching](#ledger-matching). On a re-extraction, run the [rediff](#re-extraction).
 5. Set the attempt `completed`, the job to `review`, and end the lease as `completed` with its digest and response.
 
-Until step 3.6, step 4 is empty and the job stops at `checking`.
+Until step 3.6, step 4 is empty and the job stops at `checking`, with no lease and `next_claim_at` at `infinity`, so no claim takes it again. Nothing reads `next_claim_at` back into Python, which psycopg could not load. Step 3.6 moves the job on to `review` and drops this.
 
-**What each attempt records** (`import_attempts`), as [spec §6](../portfolio-ledger-spec-en.md#failure-recovery-revisions-and-privacy) requires: the file ID, the schema, instruction, reader and chunking versions, the extractor version, the model identifier, where inference ran, the coverage, the token usage, and the outcome with its reason code.
+**What each attempt records** (`import_attempts`), as [spec §6](../portfolio-ledger-spec-en.md#failure-recovery-revisions-and-privacy) requires: the file ID, the schema, instruction, reader and chunking versions, the extractor version, the model identifier, where inference ran, the coverage, the token usage, and the outcome: its `status` and `finished_at`, with the job's `failure_reason` for a failed one.
 
 ## Validation checks
 

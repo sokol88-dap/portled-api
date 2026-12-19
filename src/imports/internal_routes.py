@@ -6,21 +6,29 @@ Every request names the contract version it was built against, and every respons
 the API's.
 """
 
+import re
 from http import HTTPStatus
 from typing import Annotated, Final
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, Request, Response
+from fastapi import APIRouter, Depends, Header, Path, Request, Response
 from fastapi.responses import JSONResponse
 from starlette.datastructures import MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from src.api.errors import ApiError
+from src.api.errors import ApiError, envelope
 from src.api.owner_guard import reject_owner_override
 from src.auth.dependencies import ServiceCallerDependency
 from src.auth.identity import ServiceCaller
-from src.common.errors import UNSUPPORTED_CONTRACT_VERSION
+from src.common.errors import PAYLOAD_TOO_LARGE, UNSUPPORTED_CONTRACT_VERSION
 from src.imports import jobs
+from src.imports.core.results import (
+    CHUNK_REQUEST_BYTES,
+    CHUNKS_PER_ATTEMPT,
+    OTHER_REQUEST_BYTES,
+    ChunkResult,
+    CompleteRequest,
+)
 from src.imports.internal_schemas import (
     LEASE_TOKEN_PATTERN,
     AttemptRef,
@@ -41,6 +49,8 @@ _REPLAYED_HEADER = "Idempotent-Replayed"
 _MINOR = int(CONTRACT_VERSION.partition(".")[2])
 # Never logged: the redaction names it (src/logging.py).
 LeaseToken = Annotated[str, Header(alias="Lease-Token", pattern=LEASE_TOKEN_PATTERN)]
+ChunkNo = Annotated[int, Path(ge=1, le=CHUNKS_PER_ATTEMPT)]
+_CHUNK_PATH = re.compile(rf"{INTERNAL_PREFIX}/jobs/[^/]+/chunks/[^/]+")
 
 
 def contract_version(
@@ -101,13 +111,35 @@ def imports_internal_router(
         """The owner's catalog and the upload's hints."""
         return await jobs.job_context(queue, token, job_id)
 
+    @router.put("/jobs/{job_id}/chunks/{chunk_no}", response_model=None)
+    async def save_chunk(
+        job_id: UUID,
+        chunk_no: ChunkNo,
+        request: ChunkResult,
+        token: LeaseToken,
+        sent: Request,
+    ) -> JSONResponse:
+        """Save the attempt's next chunk: durable progress, which extends the lease."""
+        body = await _as_sent(sent)
+        return _replied(
+            await jobs.save_chunk(queue, token, job_id, chunk_no, request, body)
+        )
+
+    @router.post("/jobs/{job_id}/complete", response_model=None)
+    async def complete(
+        job_id: UUID, request: CompleteRequest, token: LeaseToken, sent: Request
+    ) -> JSONResponse:
+        """End the attempt: its chunks become draft items and evidence."""
+        body = await _as_sent(sent)
+        return _replied(await jobs.complete(queue, token, job_id, request, body))
+
     @router.post("/jobs/{job_id}/fail", response_model=None)
     async def report_failure(
         job_id: UUID, request: FailRequest, token: LeaseToken, sent: Request
     ) -> JSONResponse:
         """End the lease. The API decides whether the job is tried again."""
         body = await _as_sent(sent)
-        return _ended(await jobs.report_failure(queue, token, job_id, request, body))
+        return _replied(await jobs.report_failure(queue, token, job_id, request, body))
 
     @router.post("/jobs/{job_id}/release", response_model=None)
     async def release_job(
@@ -115,7 +147,7 @@ def imports_internal_router(
     ) -> JSONResponse:
         """Give the job back, claimable at once, with no failure counted."""
         body = await _as_sent(sent)
-        return _ended(await jobs.release(queue, token, job_id, request, body))
+        return _replied(await jobs.release(queue, token, job_id, request, body))
 
     return router
 
@@ -127,10 +159,67 @@ async def _as_sent(request: Request) -> dict[str, object]:
     return body
 
 
-def _ended(reply: Reply) -> JSONResponse:
-    """The end of a lease, as it was first sent or as stored for a repeat."""
+def _replied(reply: Reply) -> JSONResponse:
+    """A reply as it was first sent, or as answered again for a repeat."""
     headers = {_REPLAYED_HEADER: "true"} if reply.replayed else None
     return JSONResponse(reply.body, status_code=reply.status_code, headers=headers)
+
+
+def limit_request_bodies(app: ASGIApp) -> ASGIApp:
+    """Hold each internal request to the byte limit of the contract's ``limits``:
+    2 MiB for a chunk, 64 KiB for any other. A larger body gets ``413
+    payload_too_large`` as soon as it is known to be larger, from its
+    ``Content-Length`` or while it arrives, before it is parsed or authenticated,
+    so no request makes the API hold more than its limit."""
+
+    async def within_limit(scope: Scope, receive: Receive, send: Send) -> None:
+        path = _route_path(scope) if scope["type"] == "http" else ""
+        if not _is_internal(path):
+            await app(scope, receive, send)
+            return
+        is_chunk = scope["method"] == "PUT" and _CHUNK_PATH.fullmatch(path)
+        limit = CHUNK_REQUEST_BYTES if is_chunk else OTHER_REQUEST_BYTES
+        if _declared_length(scope) > limit:
+            await _too_large(limit)(scope, receive, send)
+            return
+        received: list[Message] = []
+        size = 0
+        while True:
+            message = await receive()
+            received.append(message)
+            size += len(message.get("body", b""))
+            if size > limit:
+                await _too_large(limit)(scope, receive, send)
+                return
+            if message["type"] != "http.request" or not message.get("more_body"):
+                break
+        replayed = iter(received)
+
+        async def receive_again() -> Message:
+            return next(replayed, None) or await receive()
+
+        await app(scope, receive_again, send)
+
+    return within_limit
+
+
+def _declared_length(scope: Scope) -> int:
+    """The ``Content-Length`` sent, or 0 when it is missing or isn't a number: the
+    body is counted as it arrives then."""
+    for name, value in scope["headers"]:
+        if name == b"content-length" and value.isdigit():
+            return int(value)
+    return 0
+
+
+def _too_large(limit: int) -> JSONResponse:
+    return JSONResponse(
+        envelope(
+            PAYLOAD_TOO_LARGE,
+            f"The body is over this request's limit of {limit} bytes.",
+        ),
+        status_code=HTTPStatus.CONTENT_TOO_LARGE,
+    )
 
 
 def stamp_contract_version(app: ASGIApp) -> ASGIApp:

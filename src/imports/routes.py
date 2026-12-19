@@ -101,6 +101,14 @@ _UPLOAD_BODY = {
     },
 }
 # A download names the file only as an attachment: a browser never renders it.
+# The content type of each format extraction detects. Before it has, the bytes are
+# served as they are, as octets.
+CONTENT_TYPES: dict[str | None, str] = {
+    "csv": "text/csv",
+    "xls": "application/vnd.ms-excel",
+    "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "pdf": "application/pdf",
+}
 _ORIGINAL_HEADERS = {
     "Content-Disposition": "attachment",
     "Cache-Control": "private, no-store",
@@ -126,7 +134,9 @@ def imports_router(
     def shown(found: Import, now: datetime) -> schemas.Import:
         return schemas.Import(
             id=found.id,
-            stage=public_stage(found.stage, found.lease_expires_at, now),
+            stage=public_stage(
+                found.stage, found.lease_expires_at, now, extracted=found.extracted
+            ),
             account_id=found.account_id,
             language=found.language,
             original_filename=found.original_filename,
@@ -136,6 +146,7 @@ def imports_router(
             failure_detail=found.failure_detail,
             queued_at=found.queued_at,
             file_url=f"{imports_url}/{found.id}/file",
+            progress=schemas.ImportProgress(chunks_saved=found.chunks_saved),
         )
 
     @router.post(
@@ -214,8 +225,15 @@ def imports_router(
         original = await service.original(uow, store, user.owner_id, import_id)
         return StreamingResponse(
             original.chunks,
-            media_type=OCTET_STREAM,
-            headers={**_ORIGINAL_HEADERS, "Content-Length": str(original.size)},
+            # As a header, so no charset is added: a statement's encoding is
+            # its own.
+            headers={
+                **_ORIGINAL_HEADERS,
+                "Content-Type": CONTENT_TYPES.get(
+                    original.detected_format, OCTET_STREAM
+                ),
+                "Content-Length": str(original.size),
+            },
         )
 
     return router

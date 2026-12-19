@@ -20,7 +20,7 @@ UNLEASED = [
 
 @pytest.mark.parametrize("stage", [*LEASED, *UNLEASED])
 def test_a_job_under_a_live_lease_shows_its_stage(stage: ImportStage) -> None:
-    assert public_stage(stage, LIVE, NOW) is stage
+    assert public_stage(stage, LIVE, NOW, extracted=False) is stage
 
 
 @pytest.mark.parametrize("stage", LEASED)
@@ -31,14 +31,24 @@ def test_a_job_no_extractor_holds_shows_queued(
     stage: ImportStage, lease_expires_at: datetime | None
 ) -> None:
     """A lease that expires now has expired: the API accepts one only before."""
-    assert public_stage(stage, lease_expires_at, NOW) is ImportStage.QUEUED
+    assert (
+        public_stage(stage, lease_expires_at, NOW, extracted=False)
+        is ImportStage.QUEUED
+    )
 
 
 @pytest.mark.parametrize("stage", UNLEASED)
 def test_a_job_outside_extraction_shows_its_stage_without_a_lease(
     stage: ImportStage,
 ) -> None:
-    assert public_stage(stage, None, NOW) is stage
+    assert public_stage(stage, None, NOW, extracted=False) is stage
+
+
+def test_a_job_whose_attempt_completed_shows_checking_without_a_lease() -> None:
+    """It waits for the API's checks, not for an extractor."""
+    assert public_stage(ImportStage.CHECKING, None, NOW, extracted=True) is (
+        ImportStage.CHECKING
+    )
 
 
 @pytest.mark.parametrize(

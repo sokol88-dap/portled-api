@@ -3,8 +3,9 @@
 
 While no extractor runs, readiness and accounting requests work, uploads are
 accepted and stay queued with no technical failure counted, and originals download.
-An extractor that starts afterwards claims every job, and its URL works. Running two
-extractors to review is step 3.5's part.
+An extractor that starts afterwards claims every job, and its URL works. Two
+extractors then take every job to ``checking``, through a stop and a takeover and
+repeated requests, without duplicates. Step 3.6 takes them on to review.
 """
 
 from datetime import timedelta
@@ -13,13 +14,13 @@ from uuid import UUID
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from src.common.clock import FixedClock
 from src.common.ids import OwnerId
 from src.db.uow import UnitOfWork
-from src.imports.tables import import_jobs
-from support.controlled_extractor import ControlledExtractor
+from src.imports.tables import draft_items, evidence_refs, import_jobs, job_leases
+from support.controlled_extractor import CSV_BANK_A, ControlledExtractor, statement
 
 if TYPE_CHECKING:
     from conftest import IdentityProvider
@@ -158,3 +159,82 @@ async def test_a_lease_left_at_shutdown_costs_one_failure_however_long_the_wait(
     assert (claimed.status_code, claimed.json()["job_id"]) == (200, import_id)
     assert await technical_failures(client, api_uow, alice, import_id) == 1
     assert restarted.download() == STATEMENTS["alice"]
+
+
+async def extracted(
+    client: TestClient, uow: UnitOfWork, headers: dict[str, str], import_id: str
+) -> tuple[str, int, int, list[tuple[str, str]]]:
+    """The job's stored stage, its items and evidence, and how its leases ended,
+    each with its holder."""
+    owner = OwnerId(UUID(client.get(ME, headers=headers).json()["id"]))
+    job_id = UUID(import_id)
+    async with uow.owner_transaction(owner) as session:
+        stage = await session.scalar(
+            select(import_jobs.c.stage).where(import_jobs.c.id == job_id)
+        )
+        items = await session.scalar(
+            select(func.count()).where(draft_items.c.job_id == job_id)
+        )
+        evidence = await session.scalar(
+            select(func.count()).where(evidence_refs.c.job_id == job_id)
+        )
+        leases = await session.execute(
+            select(job_leases.c.holder, job_leases.c.end_reason)
+            .where(job_leases.c.job_id == job_id)
+            .order_by(job_leases.c.claimed_at, job_leases.c.id)
+        )
+        ended = [(lease.holder, lease.end_reason) for lease in leases]
+    return str(stage), items or 0, evidence or 0, ended
+
+
+@pytest.mark.usefixtures("empty_queue")
+async def test_two_extractors_take_every_job_to_checking_through_a_stop(
+    client: TestClient,
+    clock: FixedClock,
+    owners: dict[str, dict[str, str]],
+    identity_provider: IdentityProvider,
+    api_uow: UnitOfWork,
+) -> None:
+    """The first instance stops after a chunk of Alice's job. The second takes
+    Boris's job to the end, repeating a chunk and the completion, then takes over
+    Alice's once the stopped lease expires. The first is refused when it is back."""
+    uploaded = {
+        name: upload(client, headers, statement(CSV_BANK_A))
+        for name, headers in owners.items()
+    }
+    clock.advance(SIX_MONTHS)
+    first = ControlledExtractor(client, identity_provider.service_token())
+    second = ControlledExtractor(
+        client, identity_provider.service_token(), instance_id="controlled-2"
+    )
+
+    assert first.claim().status_code == 200
+    assert first.put_chunk(1).status_code == 201
+    assert second.claim().status_code == 200
+    assert {first.job_id(), second.job_id()} == set(uploaded.values())
+    assert second.put_chunk(1).status_code == 201
+    assert second.put_chunk(1).headers["Idempotent-Replayed"] == "true"
+    assert second.put_chunk(2).status_code == 201
+    assert second.complete().status_code == 200
+    assert second.complete().headers["Idempotent-Replayed"] == "true"
+    clock.advance(timedelta(seconds=121))
+    assert second.claim().status_code == 200
+    back = first.put_chunk(2)
+    taken_over = second.run()
+
+    assert taken_over.json()["job_id"] == first.job_id()
+    assert (back.status_code, back.json()["error"]["lease_status"]) == (
+        409,
+        "superseded",
+    )
+    first_holder = {first.job_id(): ["controlled-1", "controlled-2"]}
+    for name, headers in owners.items():
+        stage, items, evidence, leases = await extracted(
+            client, api_uow, headers, uploaded[name]
+        )
+        holders = first_holder.get(uploaded[name], ["controlled-2"])
+        assert (stage, items, evidence) == ("checking", 6, 8), name
+        assert leases == [
+            (holder, "expired" if holder == "controlled-1" else "completed")
+            for holder in holders
+        ], name
