@@ -1,6 +1,7 @@
 """Completing an attempt: its saved chunks become draft items and evidence once, in
-one transaction, and the job stops at ``checking`` until step 3.6 runs the checks
-(docs/import-pipeline.md#extraction-results-and-checkpoints)."""
+one transaction, with the issues of the checks on their items, and the job goes on
+to ``review`` (docs/import-pipeline.md#extraction-results-and-checkpoints,
+docs/import-pipeline.md#validation-checks)."""
 
 import asyncio
 import threading
@@ -85,6 +86,62 @@ def error_of(response: httpx2.Response) -> Json:
     return error
 
 
+async def issues_by_seq(
+    uow: UnitOfWork, owner: OwnerId, job_id: str
+) -> dict[int, list[Json]]:
+    """Each draft item's stored issues, by its ``seq``."""
+    async with uow.owner_transaction(owner) as session:
+        found = await session.execute(
+            select(draft_items.c.seq, draft_items.c.issues)
+            .where(draft_items.c.job_id == UUID(job_id))
+            .order_by(draft_items.c.seq)
+        )
+        return {row.seq: row.issues for row in found}
+
+
+def codes_by_seq(issues: dict[int, list[Json]]) -> dict[int, list[str]]:
+    return {seq: [issue["code"] for issue in found] for seq, found in issues.items()}
+
+
+UNMAPPED = {
+    "code": "account_unmapped",
+    "severity": "blocking",
+    "source": "api",
+    "fields": ["account_ref"],
+}
+# The pending card hold: an amount in "$", which the extractor left without a
+# currency, so its section can't be reconciled either.
+UNRESOLVED: Json = {
+    "code": "reconciliation_insufficient_data",
+    "severity": "warning",
+    "source": "api",
+    "fields": [],
+    "detail": {
+        "section_ref": "s1",
+        "account_ref": "acc-1234",
+        "currency": "GEL",
+        "uncounted_items": "1",
+    },
+}
+UNCOUNTED: Json = {
+    "code": "reconciliation_insufficient_data",
+    "severity": "warning",
+    "source": "api",
+    "fields": [],
+    "detail": {
+        "section_ref": "s1",
+        "account_ref": "acc-1234",
+        "uncounted": "unclassified",
+    },
+}
+AMBIGUOUS = {
+    "code": "currency_ambiguous",
+    "severity": "blocking",
+    "source": "api",
+    "fields": ["currency"],
+}
+
+
 async def merged_rows(
     uow: UnitOfWork, owner: OwnerId, job_id: str
 ) -> tuple[int, int, int]:
@@ -125,7 +182,7 @@ def saved(
     return extractor
 
 
-async def test_the_synthetic_csv_reaches_checking_through_the_controlled_extractor(
+async def test_the_synthetic_csv_reaches_review_through_the_controlled_extractor(
     client: TestClient,
     alice: dict[str, str],
     extractor: ControlledExtractor,
@@ -140,8 +197,8 @@ async def test_the_synthetic_csv_reaches_checking_through_the_controlled_extract
     assert response.json() == {
         "job_id": import_id,
         "attempt_id": extractor.attempt_id(),
-        "stage": "checking",
-        "item_count": 6,
+        "stage": "review",
+        "item_count": 7,
     }
     async with api_uow.owner_transaction(owner_of(client, alice)) as session:
         job = (
@@ -162,7 +219,7 @@ async def test_the_synthetic_csv_reaches_checking_through_the_controlled_extract
             )
         ).one()
     complete = recorded(CSV_BANK_A, "complete")
-    assert (job.stage, job.current_lease_id) == ("checking", None)
+    assert (job.stage, job.current_lease_id) == ("review", None)
     assert (attempt.status, attempt.coverage, attempt.usage) == (
         "completed",
         complete["coverage"],
@@ -170,7 +227,305 @@ async def test_the_synthetic_csv_reaches_checking_through_the_controlled_extract
     )
     assert attempt.finished_at is not None
     assert lease.end_reason == "completed"
-    assert await merged_rows(api_uow, owner_of(client, alice), import_id) == (6, 8, 1)
+    assert await merged_rows(api_uow, owner_of(client, alice), import_id) == (7, 9, 1)
+
+
+async def test_the_synthetic_csvs_issues_are_stored_on_their_items(
+    client: TestClient,
+    alice: dict[str, str],
+    saved: ControlledExtractor,
+    api_uow: UnitOfWork,
+) -> None:
+    """Its account isn't mapped yet, and its "$" row is ambiguous, which leaves
+    its section unreconciled."""
+    saved.complete()
+
+    issues = await issues_by_seq(api_uow, owner_of(client, alice), saved.job_id())
+
+    assert issues == {
+        1: [UNMAPPED, UNRESOLVED],
+        2: [UNMAPPED],
+        3: [UNMAPPED],
+        4: [UNMAPPED],
+        5: [AMBIGUOUS, UNMAPPED, UNCOUNTED],
+        6: [UNMAPPED],
+        7: [UNMAPPED, UNRESOLVED],
+    }
+
+
+async def test_an_account_mapped_to_the_owners_own_has_no_unmapped_issue(
+    client: TestClient,
+    alice: dict[str, str],
+    identity_provider: IdentityProvider,
+    extractor: ControlledExtractor,
+    api_uow: UnitOfWork,
+) -> None:
+    """Boris's account, suggested for Alice's statement, is dropped: the account
+    stays unmapped."""
+    own = client.post(ACCOUNTS, json=WALLET, headers=alice).json()["id"]
+    foreign = client.post(
+        ACCOUNTS, json=WALLET, headers=identity_provider.bearer("boris")
+    ).json()["id"]
+    uploaded(client, alice)
+    extractor.claim()
+    body = recorded(CSV_BANK_A, "chunk-1")
+    account = body["accounts"][0]
+    body["accounts"] = [
+        {**account, "suggested_account_id": own},
+        {**account, "ref": "acc-9999", "suggested_account_id": foreign},
+    ]
+    body["items"][2]["account_ref"] = "acc-9999"
+    extractor.put_chunk(1, body)
+
+    extractor.complete({**recorded(CSV_BANK_A, "complete"), "chunk_count": 1})
+
+    issues = await issues_by_seq(api_uow, owner_of(client, alice), extractor.job_id())
+    assert codes_by_seq(issues) == {
+        1: ["reconciliation_insufficient_data"],
+        2: [],
+        3: ["account_unmapped", "reconciliation_insufficient_data"],
+    }
+
+
+async def test_the_extractors_issues_are_stored_as_reported(
+    client: TestClient,
+    alice: dict[str, str],
+    extractor: ControlledExtractor,
+    api_uow: UnitOfWork,
+) -> None:
+    uploaded(client, alice)
+    extractor.claim()
+    extractor.put_chunk(1)
+    body = recorded(CSV_BANK_A, "chunk-2")
+    body["items"][2]["extractor_issues"] = [
+        {"code": "ocr_correction_unconfirmed", "fields": ["amount"]},
+        {
+            "code": "ambiguous_layout",
+            "fields": ["direction"],
+            "detail_code": "two_amount_columns",
+        },
+    ]
+    extractor.put_chunk(2, body)
+
+    extractor.complete()
+
+    issues = await issues_by_seq(api_uow, owner_of(client, alice), extractor.job_id())
+    assert issues[6] == [
+        {
+            "code": "ocr_correction_unconfirmed",
+            "severity": "blocking",
+            "source": "extractor",
+            "fields": ["amount"],
+        },
+        {
+            "code": "ambiguous_layout",
+            "severity": "warning",
+            "source": "extractor",
+            "fields": ["direction"],
+            "detail_code": "two_amount_columns",
+        },
+        UNMAPPED,
+    ]
+
+
+async def test_a_spreadsheets_amounts_must_be_its_cells_stored_values(
+    client: TestClient,
+    alice: dict[str, str],
+    saved: ControlledExtractor,
+    api_uow: UnitOfWork,
+) -> None:
+    """The extractor says the document is an XLSX, but its rows carry no cells."""
+    complete = recorded(CSV_BANK_A, "complete")
+    complete["document"]["detected_format"] = "xlsx"
+
+    saved.complete(complete)
+
+    issues = await issues_by_seq(api_uow, owner_of(client, alice), saved.job_id())
+    assert {
+        seq: "amount_not_in_excerpt" in codes
+        for seq, codes in codes_by_seq(issues).items()
+    } == dict.fromkeys(range(1, 8), True)
+
+
+async def test_a_section_that_does_not_reconcile_has_a_discrepancy_on_its_balances(
+    client: TestClient,
+    alice: dict[str, str],
+    extractor: ControlledExtractor,
+    api_uow: UnitOfWork,
+) -> None:
+    """The closing balance's row says 1356.00, where the movements make 1356.65.
+    The statement has no hold in "$"."""
+    uploaded(client, alice)
+    extractor.claim()
+    extractor.put_chunk(1)
+    body = recorded(CSV_BANK_A, "chunk-2")
+    closing_row = "30.11.2026 | Closing balance | 1356.00 | GEL"
+    body["fragments"][3]["text"] = closing_row
+    transfer, _, interest, closing = body["items"]
+    closing["amount"] = "1356.00"
+    closing["evidence"][0]["excerpt"] = closing_row
+    body["items"] = [
+        {**entry, "item_no": item_no}
+        for item_no, entry in enumerate((transfer, interest, closing), start=1)
+    ]
+    extractor.put_chunk(2, body)
+
+    extractor.complete()
+
+    issues = await issues_by_seq(api_uow, owner_of(client, alice), extractor.job_id())
+    discrepancy = {
+        "code": "reconciliation_discrepancy",
+        "severity": "blocking",
+        "source": "api",
+        "fields": ["amount"],
+        "detail": {
+            "section_ref": "s1",
+            "account_ref": "acc-1234",
+            "currency": "GEL",
+            "opening": "500.00",
+            "movements": "856.65",
+            "closing": "1356.00",
+            "difference": "-0.65",
+        },
+    }
+    assert (issues[1], issues[6]) == (
+        [UNMAPPED, discrepancy],
+        [UNMAPPED, discrepancy],
+    )
+    assert codes_by_seq(issues)[2] == ["account_unmapped"]
+
+
+async def test_an_earlier_chunks_fragment_is_read_with_that_chunks_conventions(
+    client: TestClient,
+    alice: dict[str, str],
+    extractor: ControlledExtractor,
+    api_uow: UnitOfWork,
+) -> None:
+    """The card payment is extracted in chunk 2 from row 7 of chunk 1, which reads
+    12.11.2026 as DMY and -45.50 with a decimal point. Chunk 2 has the other
+    conventions, MDY and a decimal comma: they never apply to row 7."""
+    uploaded(client, alice)
+    extractor.claim()
+    first = recorded(CSV_BANK_A, "chunk-1")
+    payment = first["items"].pop(2)
+    extractor.put_chunk(1, first)
+    second = recorded(CSV_BANK_A, "chunk-2")
+    second["carry_out"]["date_convention"] = {"order": "MDY", "separator": "."}
+    second["carry_out"]["number_convention"] = {
+        "decimal_separator": ",",
+        "thousands_separator": ".",
+        "negative_style": "minus_sign",
+    }
+    second["items"] = [{**payment, "item_no": 1}]
+    assert extractor.put_chunk(2, second).status_code == 201
+
+    extractor.complete()
+
+    issues = await issues_by_seq(api_uow, owner_of(client, alice), extractor.job_id())
+    assert issues[3] == [UNMAPPED]
+
+
+async def test_a_transfer_its_row_shows_in_dollars_is_not_counted_as_gel(
+    client: TestClient,
+    alice: dict[str, str],
+    extractor: ControlledExtractor,
+    api_uow: UnitOfWork,
+) -> None:
+    """Without the hold, and with the transfer shown in "$" but read as GEL, the
+    balances would look clean. The currency is checked before anything counts."""
+    uploaded(client, alice)
+    extractor.claim()
+    extractor.put_chunk(1)
+    body = recorded(CSV_BANK_A, "chunk-2")
+    transfer, _, interest, closing = body["items"]
+    row = "20.11.2026 | Transfer to deposit | -300.00 | $"
+    body["fragments"][0]["text"] = row
+    transfer["evidence"][0]["excerpt"] = row
+    body["items"] = [
+        {**entry, "item_no": item_no}
+        for item_no, entry in enumerate((transfer, interest, closing), start=1)
+    ]
+    extractor.put_chunk(2, body)
+
+    extractor.complete()
+
+    issues = await issues_by_seq(api_uow, owner_of(client, alice), extractor.job_id())
+    insufficient = {
+        **UNRESOLVED,
+        "detail": {**UNRESOLVED["detail"], "uncounted_items": "1"},
+    }
+    assert issues[1] == [UNMAPPED, insufficient]
+    assert issues[6] == [UNMAPPED, insufficient]
+    assert codes_by_seq(issues)[4] == [
+        "currency_ambiguous",
+        "account_unmapped",
+        "reconciliation_insufficient_data",
+    ]
+
+
+async def test_a_cell_range_of_one_cell_completes_to_review(
+    client: TestClient,
+    alice: dict[str, str],
+    extractor: ControlledExtractor,
+    api_uow: UnitOfWork,
+) -> None:
+    """The card payment's amount also cites one cell, C7, whose range is just
+    it."""
+    uploaded(client, alice)
+    extractor.claim()
+    body = recorded(CSV_BANK_A, "chunk-1")
+    body["fragments"].append(
+        {
+            "ref": "c7",
+            "kind": "cells",
+            "locator": "Statement!C7",
+            "sheet": "Statement",
+            "cell_range": "C7",
+            "text": "-45.50",
+            "cells": [{"cell": "C7", "value": "-45.50", "value_type": "number"}],
+            "ocr": False,
+        }
+    )
+    body["items"][2]["evidence"].append(
+        {"fields": ["amount"], "fragment_refs": ["c7"], "excerpt": "-45.50"}
+    )
+    extractor.put_chunk(1, body)
+    extractor.put_chunk(2)
+
+    response = extractor.complete()
+
+    issues = await issues_by_seq(api_uow, owner_of(client, alice), extractor.job_id())
+    assert (response.status_code, response.json()["stage"]) == (200, "review")
+    assert issues[3] == [UNMAPPED]
+
+
+async def test_an_amount_of_a_million_digits_still_reaches_review(
+    client: TestClient,
+    alice: dict[str, str],
+    extractor: ControlledExtractor,
+    api_uow: UnitOfWork,
+) -> None:
+    """The contract's decimal string has no length limit. The amount is kept, it
+    is flagged, and it is never summed, which would overflow."""
+    uploaded(client, alice)
+    extractor.claim()
+    extractor.put_chunk(1)
+    body = recorded(CSV_BANK_A, "chunk-2")
+    body["items"][3]["amount"] = "9" * 1_000_001
+    assert extractor.put_chunk(2, body).status_code == 201
+
+    response = extractor.complete()
+
+    issues = await issues_by_seq(api_uow, owner_of(client, alice), extractor.job_id())
+    assert (response.status_code, response.json()["stage"]) == (200, "review")
+    assert {
+        "code": "amount_not_in_excerpt",
+        "severity": "blocking",
+        "source": "api",
+        "fields": ["amount"],
+        "detail": {"reason": "scale_exceeded"},
+    } in issues[7]
+    assert "reconciliation_insufficient_data" in codes_by_seq(issues)[7]
 
 
 async def test_the_merge_writes_items_evidence_sections_and_account_refs(
@@ -228,8 +583,9 @@ async def test_the_merge_writes_items_evidence_sections_and_account_refs(
         (2, 1, "operation", "cash_in", "acc-1234"),
         (3, 1, "operation", "cash_out", "acc-1234"),
         (4, 2, "operation", "transfer", "acc-1234"),
-        (5, 2, "operation", "interest", "acc-1234"),
-        (6, 2, "balance_snapshot", None, "acc-1234"),
+        (5, 2, "unclassified", None, "acc-1234"),
+        (6, 2, "operation", "interest", "acc-1234"),
+        (7, 2, "balance_snapshot", None, "acc-1234"),
     ]
     assert items[1].fields["amount"] == "1200.00"
     assert set(items[1].fields) >= {"booked_on", "amount", "currency", "description"}
@@ -242,7 +598,8 @@ async def test_the_merge_writes_items_evidence_sections_and_account_refs(
         (4, "r8"),
         (5, "r9"),
         (6, "r10"),
-        (6, "r2"),
+        (7, "r11"),
+        (7, "r2"),
     ]
     assert (evidence[0].fields, evidence[0].excerpt) == (
         ["account_ref"],
@@ -350,8 +707,8 @@ async def test_a_repeated_completion_is_replayed_and_adds_nothing(
     assert again.json() == first.json()
     assert response_violations(*COMPLETE, again) == []
     assert await merged_rows(api_uow, owner_of(client, alice), saved.job_id()) == (
-        6,
-        8,
+        7,
+        9,
         1,
     )
 
@@ -389,7 +746,7 @@ async def test_a_completed_job_is_not_claimed_again(
     identity_provider: IdentityProvider,
     clock: FixedClock,
 ) -> None:
-    """Until step 3.6 takes it on to review, nothing more is the extractor's."""
+    """In review, nothing more is the extractor's."""
     saved.complete()
     clock.advance(timedelta(days=365))
 
@@ -501,25 +858,25 @@ async def test_two_completions_at_once_merge_once(
                 for response in responses
             )
             assert statuses == [(200, ""), (200, "true")], race
-            assert await merged_rows(api_uow, owner, str(job_id)) == (6, 8, 1), race
+            assert await merged_rows(api_uow, owner, str(job_id)) == (7, 9, 1), race
 
 
-async def test_the_owner_sees_a_completed_import_at_checking(
+async def test_the_owner_sees_a_completed_import_in_review(
     client: TestClient,
     alice: dict[str, str],
     saved: ControlledExtractor,
     clock: FixedClock,
 ) -> None:
-    """It waits for the API, not an extractor: no lease makes it look queued."""
+    """It waits for the owner, not an extractor: no lease makes it look queued."""
     saved.complete()
     clock.advance(timedelta(days=1))
 
     found = client.get(f"{IMPORTS}/{saved.job_id()}", headers=alice).json()
-    checking = client.get(IMPORTS, params={"stage": "checking"}, headers=alice)
+    review = client.get(IMPORTS, params={"stage": "review"}, headers=alice)
     queued = client.get(IMPORTS, params={"stage": "queued"}, headers=alice)
 
-    assert (found["stage"], found["progress"]) == ("checking", {"chunks_saved": 2})
-    assert saved.job_id() in [item["id"] for item in checking.json()["items"]]
+    assert (found["stage"], found["progress"]) == ("review", {"chunks_saved": 2})
+    assert saved.job_id() in [item["id"] for item in review.json()["items"]]
     assert saved.job_id() not in [item["id"] for item in queued.json()["items"]]
 
 

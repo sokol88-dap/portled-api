@@ -157,6 +157,7 @@ draft_items = Table(
     Column("type", Text),
     Column("account_ref", Text),
     Column("fields", JSONB, nullable=False),
+    Column("issues", JSONB, nullable=False),
 )
 
 evidence_refs = Table(

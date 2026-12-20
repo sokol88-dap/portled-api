@@ -722,6 +722,35 @@ Focus:
 - A completion now ends in review, with the issues on their items. Finish test_a16_extractor_offline.py.
 ```
 
+#### 3.6.1 Financial validation hardening
+
+```text
+Implement step 3.6.1 (Financial validation hardening) from docs/development-plan.md.
+
+Read: docs/import-pipeline.md#validation-checks, docs/accounting.md#operation-variants, docs/contracts/document-extraction-v1.yaml (DraftItem, DraftComponent, DraftTerms, Fragment, Cell, CarryContext), spec §6, and the step 3.6 code: src/imports/core/conventions.py, checks.py and reconciliation.py, and src/imports/results.py.
+
+The final review of step 3.6 found ten gaps. Each one below gives its reproduction and the behaviour it must have. For each, write a regression test first, in the layer named, and see it fail for the reason given. Then fix it, and keep a test of the valid layout beside it. The tests of step 3.6 must keep passing, unchanged in what they assert. Add no issue code, and change neither the contract nor the schema.
+
+Critical:
+1. Percentages read as money. In the synthetic CSV without its pending hold, the interest row's evidence shows "2.15%" and the interest item, 2.15 GEL, passes and counts. A number that "%" follows is a rate: no amount check, fee or reconciliation reads it as money. Expect amount_not_in_excerpt, and no count. Unit, test_checks.py and test_reconciliation.py.
+2. Ambiguous signs and grouped suffixes. "–45.50", with an en dash, reads as +45.50, and "-1  234.50", with two spaces, reads as +234.50. A sign the convention doesn't declare, including dashes other than the minus and U+2212, leaves the sign unclear, and a group of digits behind any run of grouping spaces is part of the number. Neither is ever read as positive or counted. Unit, test_conventions.py and test_checks.py.
+3. Columns of conflicting meanings. With negative_style minus_sign, a column C that the chunk declares both debit and credit, or both debit and amount, accepts an incoming 45.50. A column with more than one declared meaning gives no direction, whatever the style: expect sign_mismatch, and an unresolved sign that reconciliation doesn't count. Unit, test_checks.py.
+4. Currencies an excerpt contradicts. In a GEL section, the amount cites "12.11.2026 | Interest | 45.50 | USD", or the same row with "$", and a separate currency citation cites "GEL". A currency that the amount's own row contradicts in its currency column, fee clauses excluded, is currency_ambiguous, blocking, and never counts, whatever the other citation shows. Unit, test_checks.py, and in test_reconciliation.py the item leaves its ledger insufficient.
+5. Clipped fee clauses. A transfer's fragment ends "fee 2.00 USD", its excerpt stops after "2.00", and the item has no fee component. The fee is the fragment's, written as it stands: expect fee_mismatch, although the excerpt leaves its currency out. Unit, test_checks.py.
+6. Items without a section. In the synthetic CSV without its pending hold, the 300 GEL transfer without its section_ref gives a false discrepancy of -300. The pending hold without its section_ref gives a false clean result instead. An item without a section, or in a section that no merged section names, could belong to any compatible ledger of its account and currency: leave those ledgers with insufficient data, unless its membership is unambiguous. Unit, test_reconciliation.py, and integration, test_complete.py.
+7. Successive balances of one ledger. Two closing balances of one section, account, currency and date, 500.00 then 1356.65: the second matches the movements and the first doesn't, and the later value silently replaces the earlier one. Two balances of one role, ledger and date that differ are a conflict: flag it, and don't count the ledger as clean. Balances of successive periods, on different dates, stay reconcilable from the first opening to the last closing. Unit, test_reconciliation.py.
+8. Unsigned contract terms. Terms accept a rate of 12 from "-12%", a payment of 20 from "-20.00 GEL", and a payment of 41 from "Term deposit 41". A term's rate and each payment's amount must agree with the sign the evidence shows, and must stand in that payment's own evidence, with its due date and its currency, never in a label. Expect amount_not_in_excerpt with fields terms. Unit, test_checks.py.
+
+Important:
+9. Supplied currency cells. In an XLSX, a row shows GEL while its currency cell stores an empty value, or ATM, and the item passes. A term payment's cell shows GEL and stores USD, and passes. A currency cell that the row supplies must store the currency it shows: an empty, unknown or other stored value is currency_ambiguous and never counts. A cell the row leaves out, as the contract's example of A8:D8 leaves out D8, is still read from its text alone. Unit, test_checks.py, with the contract's example still raising nothing.
+10. The net-income exception. Interest of 45.50 GEL, with evidence showing that amount alone, accepts an invented gross of 50.00 and a withholding of 4.50, and counts as net income. The exception applies only when the excerpts citing the components show the gross, each withholding and each fee. Otherwise flag the unsupported components, and leave the ledger with insufficient data. Unit, test_checks.py and test_reconciliation.py.
+
+Also:
+- Each check and its count read one rule: a value the checks don't support is never counted.
+- Update docs/import-pipeline.md#validation-checks with each rule.
+- Run every check in AGENTS.md, and both verification commands of the step.
+```
+
 #### 3.7 Ledger matching
 
 ```text

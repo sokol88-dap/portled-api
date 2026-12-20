@@ -542,7 +542,8 @@ flowchart LR
     S33 --> S34["3.4 Leases, retries"]
     S34 --> S35["3.5 Chunks, checkpoints"]
     S35 --> S36["3.6 Validation"]
-    S36 --> S37["3.7 Matching"]
+    S36 --> S361["3.6.1 Validation hardening"]
+    S361 --> S37["3.7 Matching"]
     S37 --> S38["3.8 Review"]
     S38 --> S39["3.9 Commit"]
     S39 --> S310["3.10 Re-extraction"]
@@ -813,7 +814,7 @@ uv run --locked pytest -n auto
 - In: `imports/core/checks.py`, `conventions.py` and `reconciliation.py`; the issues the extractor reports, kept as reported; `account_unmapped`; the checks inside `complete`, which now ends in `review`.
 - Out: the bounded model retry and the OCR confirmation, which need the model or the image: they are the extractor's ([extractor-requirements.md](extractor-requirements.md#preliminary-validation)). Matching (3.7).
 
-**Files.** New: `src/imports/core/checks.py`, `imports/core/conventions.py`, `imports/core/reconciliation.py`, `tests/unit/imports/test_checks.py`, `test_conventions.py`, `test_reconciliation.py`. Changed: `src/imports/results.py`, `tests/acceptance/test_a16_extractor_offline.py`, the CSV fixture's recordings (an ambiguous currency, a section with opening and closing balances).
+**Files.** New: revision `0021_draft_item_issues.py` (`draft_items.issues`), `src/imports/core/checks.py`, `imports/core/conventions.py`, `imports/core/reconciliation.py`, `tests/unit/imports/test_checks.py`, `test_conventions.py`, `test_reconciliation.py`, `tests/integration/db/test_downgrade_to_0020.py`. Changed: `src/imports/results.py`, `imports/jobs.py`, `imports/repository.py`, `imports/tables.py`, `imports/core/results.py`, `tests/integration/imports/test_complete.py`, `tests/acceptance/test_a16_extractor_offline.py`, the CSV fixture and its recordings (an ambiguous currency, a section with opening and closing balances), and the tests that count its items.
 
 **Implementation requirements.**
 - The checks are pure functions over the stored items, excerpts and fragments, with the cell values the fragments carry. They never trust the extractor's verdicts.
@@ -837,11 +838,51 @@ uv run --locked pytest -n auto
 
 **Dependencies on portled-doc-extractor.** None. The extractor's preliminary checks (E5) are independent of these.
 
+### 3.6.1 Financial validation hardening
+
+**Goal.** No financial value that its evidence leaves unsupported, ambiguous or contradicted passes the checks of step 3.6 or counts in their reconciliation. This closes the ten gaps the final review of step 3.6 found.
+
+**Prerequisites.** Step 3.6. The prompt is [3.6.1 in build-prompts.md](build-prompts.md#361-financial-validation-hardening), with each reproduction.
+
+**Scope.**
+- In: the readings, checks and reconciliation of step 3.6, and what `imports/results.py` feeds them, for percentages read as money, ambiguous signs and grouped suffixes, columns of conflicting meanings, currencies an excerpt or a cell contradicts, fee clauses an excerpt clips, items without a section, successive balances of one ledger, signed contract terms, supplied currency cells, and the net-income exception.
+- Out: new issue codes, changes to the contract or the schema, and matching (3.7).
+
+**Files.** Changed: `src/imports/core/conventions.py`, `imports/core/checks.py`, `imports/core/reconciliation.py`, `imports/results.py` if what it feeds them changes, `tests/unit/imports/test_conventions.py`, `test_checks.py`, `test_reconciliation.py`, `tests/integration/imports/test_complete.py`, and [Validation checks](import-pipeline.md#validation-checks).
+
+**Implementation requirements.**
+- A number that `%` follows is a rate, never money: no amount check, fee or count reads it.
+- A sign or a grouping the convention can't read one way only, such as an en dash or two spaces inside a number, leaves the value unread: never positive, never counted.
+- A column whose chunk declares it more than one meaning gives no direction, whatever the `negative_style`: the operation gets `sign_mismatch` and isn't counted.
+- A currency that the amount's own cell or currency column contradicts is `currency_ambiguous` and never counts, whatever another excerpt shows. A fee's currency is the fee's, not the amount's.
+- A fee clause stands as its fragment writes it: an excerpt that stops before its currency still states the fee.
+- An item without a section, or in one no merged section names, could belong to any compatible ledger: those ledgers have insufficient data unless the item's membership is unambiguous.
+- Two balances of one role, ledger and date that differ are a conflict, never silently replaced. Successive periods stay reconcilable.
+- A term's rate and each payment's amount are signed as the evidence shows them, and must stand in the payment's own evidence, never in a label such as `Term deposit 41`.
+- A spreadsheet cell supplied for a currency must store it: an empty or unknown stored value supports nothing. A cell the row leaves out stays out.
+- Income counts as its net only when the excerpts citing its components show the gross, the withholdings and the fees. Otherwise its ledger has insufficient data.
+
+**Tests to write first.** For each reproduction in the prompt, a regression test that fails before the fix, and a test of the valid layout beside it. The tests of step 3.6 keep passing, unchanged in what they assert.
+
+**Acceptance criteria.** A16 still passes: every job reaches `review`, and the synthetic CSV keeps its issues.
+
+**Done when.**
+- Each regression test passes, and so do the tests of step 3.6.
+- [Validation checks](import-pipeline.md#validation-checks) states each rule above.
+
+**Verification.**
+```bash
+uv run --locked pytest tests/unit/imports tests/integration/imports tests/acceptance/test_a16_extractor_offline.py
+uv run --locked pytest -n auto
+```
+
+**Dependencies on portled-doc-extractor.** None.
+
 ### 3.7 Ledger matching
 
 **Goal.** Duplicates and the matching side of a transfer are found within the owner's records only.
 
-**Prerequisites.** Step 3.6.
+**Prerequisites.** Step 3.6.1.
 
 **Scope.**
 - In: `imports/core/matching.py` scores the matches. Its repository queries run under the owner's RLS context. It matches on, in order: an exact re-upload, an external ID, the receipt of a pending transfer, the same amount and date (as candidates only, never linked automatically), and the two sides of a transfer in one document, merged into one item. Matching runs inside `complete`.

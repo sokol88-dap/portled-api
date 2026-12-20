@@ -409,9 +409,11 @@ def _cited(item: DraftItem) -> Iterator[tuple[str, str]]:
 
 
 class ChunkDraft(ContractModel):
-    """What a saved chunk adds to the draft, without its fragments."""
+    """What a saved chunk adds to the draft, without its fragments, and the
+    conventions its items were read with."""
 
     chunk_no: int
+    carry_out: CarryContext
     sections: list[DraftSection]
     accounts: list[DraftAccount]
     items: list[DraftItem]
@@ -471,12 +473,17 @@ class DraftMerge:
                 if earlier_account is None
                 else _latest_values(earlier_account, account)
             )
-        merged = tuple(
-            MergedItem(self._items + offset, chunk.chunk_no, item, evidence_of(item))
-            for offset, item in enumerate(chunk.items, start=1)
-        )
+        merged = numbered(chunk, self._items)
         self._items += len(merged)
         return merged
+
+
+def numbered(chunk: ChunkDraft, earlier: int) -> tuple[MergedItem, ...]:
+    """The chunk's items, numbered after the ``earlier`` items of the attempt."""
+    return tuple(
+        MergedItem(earlier + offset, chunk.chunk_no, item, evidence_of(item))
+        for offset, item in enumerate(chunk.items, start=1)
+    )
 
 
 def evidence_of(item: DraftItem) -> tuple[Evidence, ...]:

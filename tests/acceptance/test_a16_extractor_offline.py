@@ -4,10 +4,12 @@
 While no extractor runs, readiness and accounting requests work, uploads are
 accepted and stay queued with no technical failure counted, and originals download.
 An extractor that starts afterwards claims every job, and its URL works. Two
-extractors then take every job to ``checking``, through a stop and a takeover and
-repeated requests, without duplicates. Step 3.6 takes them on to review.
+extractors then take every job to ``review``, through a stop and a takeover and
+repeated requests, without duplicates, and each job's items carry the issues of
+the API's checks once.
 """
 
+from dataclasses import dataclass
 from datetime import timedelta
 from typing import TYPE_CHECKING
 from uuid import UUID
@@ -161,11 +163,21 @@ async def test_a_lease_left_at_shutdown_costs_one_failure_however_long_the_wait(
     assert restarted.download() == STATEMENTS["alice"]
 
 
+@dataclass(frozen=True, slots=True)
+class Extracted:
+    """A job's stored stage, its items and evidence, each item's issue codes by
+    its ``seq``, and how its leases ended, each with its holder."""
+
+    stage: str
+    items: int
+    evidence: int
+    issues: dict[int, list[str]]
+    leases: list[tuple[str, str]]
+
+
 async def extracted(
     client: TestClient, uow: UnitOfWork, headers: dict[str, str], import_id: str
-) -> tuple[str, int, int, list[tuple[str, str]]]:
-    """The job's stored stage, its items and evidence, and how its leases ended,
-    each with its holder."""
+) -> Extracted:
     owner = OwnerId(UUID(client.get(ME, headers=headers).json()["id"]))
     job_id = UUID(import_id)
     async with uow.owner_transaction(owner) as session:
@@ -178,17 +190,23 @@ async def extracted(
         evidence = await session.scalar(
             select(func.count()).where(evidence_refs.c.job_id == job_id)
         )
+        issues = await session.execute(
+            select(draft_items.c.seq, draft_items.c.issues)
+            .where(draft_items.c.job_id == job_id)
+            .order_by(draft_items.c.seq)
+        )
+        codes = {row.seq: [issue["code"] for issue in row.issues] for row in issues}
         leases = await session.execute(
             select(job_leases.c.holder, job_leases.c.end_reason)
             .where(job_leases.c.job_id == job_id)
             .order_by(job_leases.c.claimed_at, job_leases.c.id)
         )
         ended = [(lease.holder, lease.end_reason) for lease in leases]
-    return str(stage), items or 0, evidence or 0, ended
+    return Extracted(str(stage), items or 0, evidence or 0, codes, ended)
 
 
 @pytest.mark.usefixtures("empty_queue")
-async def test_two_extractors_take_every_job_to_checking_through_a_stop(
+async def test_two_extractors_take_every_job_to_review_through_a_stop(
     client: TestClient,
     clock: FixedClock,
     owners: dict[str, dict[str, str]],
@@ -197,7 +215,9 @@ async def test_two_extractors_take_every_job_to_checking_through_a_stop(
 ) -> None:
     """The first instance stops after a chunk of Alice's job. The second takes
     Boris's job to the end, repeating a chunk and the completion, then takes over
-    Alice's once the stopped lease expires. The first is refused when it is back."""
+    Alice's once the stopped lease expires. The first is refused when it is back.
+    The synthetic CSV's account isn't mapped yet, and its "$" row is ambiguous,
+    which leaves its section unreconciled."""
     uploaded = {
         name: upload(client, headers, statement(CSV_BANK_A))
         for name, headers in owners.items()
@@ -221,20 +241,43 @@ async def test_two_extractors_take_every_job_to_checking_through_a_stop(
     assert second.claim().status_code == 200
     back = first.put_chunk(2)
     taken_over = second.run()
+    taken_over_again = second.complete()
+    first_completes = first.complete()
 
     assert taken_over.json()["job_id"] == first.job_id()
+    assert taken_over.json()["stage"] == "review"
+    assert taken_over_again.headers["Idempotent-Replayed"] == "true"
+    refused = first_completes.json()["error"]
+    assert (first_completes.status_code, refused["lease_status"]) == (409, "expired")
     assert (back.status_code, back.json()["error"]["lease_status"]) == (
         409,
         "superseded",
     )
     first_holder = {first.job_id(): ["controlled-1", "controlled-2"]}
     for name, headers in owners.items():
-        stage, items, evidence, leases = await extracted(
-            client, api_uow, headers, uploaded[name]
-        )
+        job = await extracted(client, api_uow, headers, uploaded[name])
+        found = client.get(f"{IMPORTS}/{uploaded[name]}", headers=headers).json()
         holders = first_holder.get(uploaded[name], ["controlled-2"])
-        assert (stage, items, evidence) == ("checking", 6, 8), name
-        assert leases == [
+        assert (found["stage"], job.stage, job.items, job.evidence) == (
+            "review",
+            "review",
+            7,
+            9,
+        ), name
+        assert job.issues == {
+            1: ["account_unmapped", "reconciliation_insufficient_data"],
+            2: ["account_unmapped"],
+            3: ["account_unmapped"],
+            4: ["account_unmapped"],
+            5: [
+                "currency_ambiguous",
+                "account_unmapped",
+                "reconciliation_insufficient_data",
+            ],
+            6: ["account_unmapped"],
+            7: ["account_unmapped", "reconciliation_insufficient_data"],
+        }, name
+        assert job.leases == [
             (holder, "expired" if holder == "controlled-1" else "completed")
             for holder in holders
         ], name

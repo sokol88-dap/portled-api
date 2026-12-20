@@ -6,5 +6,6 @@ Date,Description,Amount,Currency
 05.11.2026,Salary,1200.00,GEL
 12.11.2026,Card payment,-45.50,GEL
 20.11.2026,Transfer to deposit,-300.00,GEL
+25.11.2026,Pending card hold,-20.00,$
 30.11.2026,Interest,2.15,GEL
 30.11.2026,Closing balance,1356.65,GEL

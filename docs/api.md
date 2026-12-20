@@ -305,7 +305,7 @@ One security or cryptoasset has one asset in an owner's catalog, whichever broke
 | `POST /internal/v1/jobs/{id}/download-url` | S, L | A new presigned URL, valid no longer than the lease |
 | `GET /internal/v1/jobs/{id}/context` | S, L | The owner's catalog snapshot and the upload's hints |
 | `PUT /internal/v1/jobs/{id}/chunks/{n}` | S, L | Saves chunk `n`: `201`, or `200` with `Idempotent-Replayed: true` for the same body |
-| `POST /internal/v1/jobs/{id}/complete` | S, L | Ends the attempt and merges its chunks into draft items and evidence; the job goes to `review`, and until step 3.6 stops at `checking` |
+| `POST /internal/v1/jobs/{id}/complete` | S, L | Ends the attempt, merges its chunks into draft items and evidence, and checks them; the job goes to `review` |
 | `POST /internal/v1/jobs/{id}/fail` | S, L | Reports a failure by code; the API decides on a retry |
 | `POST /internal/v1/jobs/{id}/release` | S, L | Gives the job back on a graceful stop |
 
