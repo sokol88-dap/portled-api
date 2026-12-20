@@ -1,7 +1,7 @@
 {
   "attempt_id": "0193b0ab-0d10-7c22-8e11-2a3b4c5d6e7f",
   "chunk_no": 2,
-  "locator": "rows:8-10",
+  "locator": "rows:8-11",
   "carry_out": {
     "section_ref": "s1",
     "account_ref": "acc-1234",
@@ -53,7 +53,7 @@
       "locator": "rows:9",
       "row_start": 9,
       "row_end": 9,
-      "text": "30.11.2026 | Interest | 2.15 | GEL",
+      "text": "25.11.2026 | Pending card hold | -20.00 | $",
       "ocr": false
     },
     {
@@ -62,6 +62,15 @@
       "locator": "rows:10",
       "row_start": 10,
       "row_end": 10,
+      "text": "30.11.2026 | Interest | 2.15 | GEL",
+      "ocr": false
+    },
+    {
+      "ref": "r11",
+      "kind": "rows",
+      "locator": "rows:11",
+      "row_start": 11,
+      "row_end": 11,
       "text": "30.11.2026 | Closing balance | 1356.65 | GEL",
       "ocr": false
     }
@@ -111,6 +120,32 @@
     {
       "item_no": 2,
       "section_ref": "s1",
+      "kind": "unclassified",
+      "account_ref": "acc-1234",
+      "booked_on": "2026-11-25",
+      "amount": "20.00",
+      "currency": null,
+      "direction": "out",
+      "description": "Pending card hold",
+      "reason": "The $ sign could stand for any dollar, and a pending card hold may not be booked.",
+      "evidence": [
+        {
+          "fields": [
+            "kind",
+            "booked_on",
+            "amount",
+            "direction"
+          ],
+          "fragment_refs": [
+            "r9"
+          ],
+          "excerpt": "25.11.2026 | Pending card hold | -20.00 | $"
+        }
+      ]
+    },
+    {
+      "item_no": 3,
+      "section_ref": "s1",
       "kind": "operation",
       "type": "interest",
       "account_ref": "acc-1234",
@@ -130,14 +165,14 @@
             "direction"
           ],
           "fragment_refs": [
-            "r9"
+            "r10"
           ],
           "excerpt": "30.11.2026 | Interest | 2.15 | GEL"
         }
       ]
     },
     {
-      "item_no": 3,
+      "item_no": 4,
       "section_ref": "s1",
       "kind": "balance_snapshot",
       "account_ref": "acc-1234",
@@ -155,7 +190,7 @@
             "balance_role"
           ],
           "fragment_refs": [
-            "r10"
+            "r11"
           ],
           "excerpt": "30.11.2026 | Closing balance | 1356.65 | GEL"
         },

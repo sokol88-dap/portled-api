@@ -46,7 +46,6 @@ from src.imports.core.results import (
     CarryContext,
     ChunkResult,
     CompleteRequest,
-    DraftMerge,
     chunk_problems,
     refs_named,
 )
@@ -105,6 +104,8 @@ SIGNING_TRIES = 2
 # Jobs a claim fails for consent, or finds failed meanwhile, before it answers that
 # none is available.
 MAX_JOBS_TRIED = 10
+# Formats whose cells keep their stored values, which an amount must equal.
+SPREADSHEET_FORMATS = frozenset({"xls", "xlsx"})
 CONSENT_DETAIL = (
     "Cloud processing is off for this owner. Turn on allow_cloud_processing in the"
     " settings, then upload the file again."
@@ -453,14 +454,12 @@ async def complete(
     request: CompleteRequest,
     sent: Mapping[str, object],
 ) -> Reply:
-    """Merge the attempt's saved chunks into draft items and evidence, record what
-    the extractor found, and end the lease, all at once. The same body again, as
-    ``sent``, gets the stored answer.
+    """Merge the attempt's saved chunks into draft items and evidence, check them,
+    record what the extractor found, move the job to review and end the lease, all
+    at once. The same body again, as ``sent``, gets the stored answer.
 
     Its original is locked before its job, in the order marking the original
-    unavailable locks them. The chunks are merged one at a time, so a large attempt
-    is never all in memory. Until step 3.6 runs the checks here, the job then waits
-    at ``checking``.
+    unavailable locks them.
     """
     leased = await _lease_of(queue.uow, token, job_id)
     digest = fingerprint(sent)
@@ -476,14 +475,12 @@ async def complete(
         if request.chunk_count != saved:
             raise ChunksMissing(saved + 1)
         draft_of = DraftOf(leased.owner_id, file_id, job_id, request.attempt_id)
-        merging = DraftMerge()
-        item_count = 0
-        for chunk_no in range(1, saved + 1):
-            chunk = await results.chunk_draft(session, request.attempt_id, chunk_no)
-            items = merging.add(chunk)
-            await results.insert_items(session, draft_of, items)
-            item_count += len(items)
-        await results.insert_account_refs(session, draft_of, merging.accounts)
+        draft = await results.save_draft(
+            session,
+            draft_of,
+            saved,
+            spreadsheet=request.document.detected_format in SPREADSHEET_FORMATS,
+        )
         await repository.record_detected_format(
             session, file_id, request.document.detected_format
         )
@@ -495,16 +492,16 @@ async def complete(
                 "coverage": request.coverage.model_dump(mode="json"),
                 "usage": request.usage.model_dump(mode="json"),
                 "sections": [
-                    section.model_dump(mode="json") for section in merging.sections
+                    section.model_dump(mode="json") for section in draft.sections
                 ],
             },
         )
-        await repository.hold_for_checks(session, job_id)
+        await repository.move_to_review(session, job_id)
         body = CompleteResponse(
             job_id=job_id,
             attempt_id=request.attempt_id,
-            stage="checking",
-            item_count=item_count,
+            stage="review",
+            item_count=draft.item_count,
         ).model_dump(mode="json")
         await repository.end_lease(
             session, leased.lease_id, held.now, LeaseEnd.COMPLETED
@@ -516,7 +513,7 @@ async def complete(
             "job_id": job_id,
             "attempt_id": request.attempt_id,
             "lease_id": leased.lease_id,
-            "item_count": item_count,
+            "item_count": draft.item_count,
         },
     )
     return Reply(HTTPStatus.OK, body)

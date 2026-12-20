@@ -13,7 +13,6 @@ from sqlalchemy import (
     and_,
     delete,
     func,
-    literal_column,
     not_,
     or_,
     select,
@@ -642,17 +641,13 @@ async def record_detected_format(
     )
 
 
-async def hold_for_checks(session: AsyncSession, job_id: UUID) -> None:
-    """At ``checking``, with no lease, and never claimed again: until step 3.6 runs
-    the checks inside the completion and moves the job on to review."""
+async def move_to_review(session: AsyncSession, job_id: UUID) -> None:
+    """Checked, with no lease, and waiting for its owner. No claim takes a job in
+    review."""
     await session.execute(
         update(import_jobs)
         .where(import_jobs.c.id == job_id)
-        .values(
-            stage=ImportStage.CHECKING,
-            current_lease_id=None,
-            next_claim_at=literal_column("'infinity'::timestamptz"),
-        )
+        .values(stage=ImportStage.REVIEW, current_lease_id=None)
     )
 
 

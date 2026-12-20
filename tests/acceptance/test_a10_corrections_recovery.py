@@ -294,7 +294,7 @@ async def test_an_extractor_stopped_after_a_chunk_is_taken_over_and_resumed(
         409,
         "superseded",
     )
-    assert completed.json()["stage"] == "checking"
+    assert completed.json()["stage"] == "review"
     uninterrupted_id = uploaded(client, boris)
     uninterrupted = ControlledExtractor(
         client, identity_provider.service_token(), instance_id="controlled-3"
@@ -306,8 +306,8 @@ async def test_an_extractor_stopped_after_a_chunk_is_taken_over_and_resumed(
     )
     assert await row_counts(api_uow, owner_of(client, alice), import_id) == {
         "chunks": 2,
-        "items": 6,
-        "evidence": 8,
+        "items": 7,
+        "evidence": 9,
     }
 
 
@@ -337,4 +337,4 @@ async def test_a_chunk_and_a_completion_repeated_after_a_lost_response_add_nothi
         )
     assert after_the_chunk == after_the_repeated_chunk
     assert after_the_completion == await row_counts(api_uow, owner, import_id)
-    assert after_the_completion == {"chunks": 2, "items": 6, "evidence": 8}
+    assert after_the_completion == {"chunks": 2, "items": 7, "evidence": 9}

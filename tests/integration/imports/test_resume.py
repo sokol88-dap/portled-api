@@ -216,4 +216,4 @@ async def test_an_extractor_with_other_versions_starts_a_new_attempt(
         (1, "superseded"),
         (2, "open"),
     ]
-    assert upgraded.run().json()["item_count"] == 6
+    assert upgraded.run().json()["item_count"] == 7

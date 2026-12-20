@@ -106,7 +106,10 @@ def test_an_item_cites_only_fragments_of_its_chunk_or_earlier_ones() -> None:
 def draft(body: Json) -> ChunkDraft:
     """What the completion reads back of a saved chunk."""
     return ChunkDraft.model_validate(
-        {name: body[name] for name in ("chunk_no", "sections", "accounts", "items")}
+        {
+            name: body[name]
+            for name in ("chunk_no", "carry_out", "sections", "accounts", "items")
+        }
     )
 
 
@@ -126,6 +129,7 @@ def test_the_merge_numbers_items_across_chunks_in_order() -> None:
         (4, 2, 1),
         (5, 2, 2),
         (6, 2, 3),
+        (7, 2, 4),
     ]
 
 
