@@ -3,13 +3,21 @@ balance, per account and currency, across chunks (docs/import-pipeline.md#
 validation-checks)."""
 
 import json
+import sys
+from decimal import Decimal
+from pathlib import Path
+from types import FrameType
 from typing import Any
 
-from src.imports.core.checks import Cited, DraftContext, ItemIssue, counted
+import pytest
+
+from src.imports.core import reconciliation as reconciliation_module
+from src.imports.core.checks import Cited, Counted, DraftContext, ItemIssue, counted
 from src.imports.core.reconciliation import Reconciliation
 from src.imports.core.results import (
     CarryContext,
     ChunkDraft,
+    DraftItem,
     DraftMerge,
     Fragment,
     MergedItem,
@@ -42,7 +50,7 @@ def reconciliation_of(*chunks: Json) -> Reconciliation:
         spreadsheet=False,
     )
     numbering = DraftMerge()
-    reconciliation = Reconciliation()
+    reconciliation = Reconciliation(context.sections)
     cited: dict[str, Cited] = {}
     for body in chunks:
         carry = CarryContext.model_validate(body["carry_out"])
@@ -102,6 +110,24 @@ def item(
     return stated
 
 
+def citing(entry: Json, *fields: str) -> Json:
+    """The item, with its excerpt citing ``fields`` too."""
+    (evidence,) = entry["evidence"]
+    cited = [*evidence["fields"], *fields]
+    return {**entry, "evidence": [{**evidence, "fields": cited}]}
+
+
+def citing_components(entry: Json) -> Json:
+    return citing(entry, "components")
+
+
+def dated(entry: Json, shown_on: str) -> Json:
+    """The balance, its excerpt showing it on ``shown_on`` and citing its date."""
+    (evidence,) = entry["evidence"]
+    shown = {**evidence, "excerpt": f"{shown_on} | {evidence['excerpt']}"}
+    return citing({**entry, "evidence": [shown]}, "booked_on")
+
+
 def opening(item_no: int, amount: str | None, **fields: Any) -> Json:
     return item(item_no, "balance_snapshot", amount, balance_role="opening", **fields)
 
@@ -141,8 +167,12 @@ def chunk(chunk_no: int, *items: Json, kind: str = "text") -> Json:
             }
         )
         cited.append({**entry, "evidence": [{**evidence, "fragment_refs": [ref]}]})
-    # A section without a currency of its own: each item's evidence states its.
-    sections = [{"ref": "s1", "account_refs": ["acc-1"]}]
+    # Sections without a currency of their own: each item's evidence states its.
+    # The chunk names every section its items are in.
+    refs = dict.fromkeys(
+        entry["section_ref"] for entry in items if entry.get("section_ref")
+    )
+    sections = [{"ref": ref, "account_refs": ["acc-1"]} for ref in refs or ["s1"]]
     return {
         **body,
         "chunk_no": chunk_no,
@@ -414,8 +444,18 @@ def test_each_section_is_reconciled_apart() -> None:
 def test_the_first_opening_and_the_last_closing_bound_a_section() -> None:
     """A statement of two months states a balance at each month's end and start."""
     found = reconciled(
-        chunk(1, opening(1, "100.00"), moved(2, "10.00", "in"), closing(3, "110.00")),
-        chunk(2, opening(1, "110.00"), moved(2, "5.00", "out"), closing(3, "105.00")),
+        chunk(
+            1,
+            dated(opening(1, "100.00", booked_on="2026-10-01"), "01.10.2026"),
+            moved(2, "10.00", "in"),
+            dated(closing(3, "110.00", booked_on="2026-10-31"), "31.10.2026"),
+        ),
+        chunk(
+            2,
+            dated(opening(1, "110.00", booked_on="2026-11-01"), "01.11.2026"),
+            moved(2, "5.00", "out"),
+            dated(closing(3, "105.00", booked_on="2026-11-30"), "30.11.2026"),
+        ),
     )
 
     assert found == {}
@@ -570,15 +610,18 @@ def test_net_income_its_components_add_up_to_counts_once() -> None:
         chunk(
             1,
             opening(1, "0.00"),
-            moved(
-                2,
-                "85.00",
-                "in",
-                type="dividend",
-                components=[
-                    component("gross", "100.00"),
-                    component("withholding", "15.00"),
-                ],
+            citing_components(
+                moved(
+                    2,
+                    "85.00",
+                    "in",
+                    type="dividend",
+                    components=[
+                        component("gross", "100.00"),
+                        component("withholding", "15.00"),
+                    ],
+                    shown="Dividend 100.00, tax withheld 15.00, 85.00 GEL",
+                )
             ),
             closing(3, "85.00"),
         )
@@ -594,15 +637,18 @@ def test_income_its_components_do_not_add_up_to_is_uncounted() -> None:
             chunk(
                 1,
                 opening(1, "0.00"),
-                moved(
-                    2,
-                    "100.00",
-                    "in",
-                    type="dividend",
-                    components=[
-                        component("gross", "100.00"),
-                        component("withholding", "15.00"),
-                    ],
+                citing_components(
+                    moved(
+                        2,
+                        "100.00",
+                        "in",
+                        type="dividend",
+                        components=[
+                            component("gross", "100.00"),
+                            component("withholding", "15.00"),
+                        ],
+                        shown="Dividend 100.00, tax withheld 15.00, 100.00 GEL",
+                    )
                 ),
                 closing(3, "85.00"),
             )
@@ -785,3 +831,665 @@ def test_an_amount_its_own_excerpt_does_not_show_is_never_counted() -> None:
 
     assert found[2] == [uncounted("sign", account_ref="acc-1", currency="GEL")]
     assert found[1] == [insufficient(uncounted_items="1")]
+
+
+# Step 3.6.1: nothing its evidence leaves unsupported counts
+
+
+def with_row(chunks: list[Json], seq_in_chunk: int, text: str) -> list[Json]:
+    """The second chunk's item ``seq_in_chunk``, its row showing ``text``."""
+    second = chunks[1]
+    entry = second["items"][seq_in_chunk - 1]
+    (ref,) = entry["evidence"][0]["fragment_refs"]
+    (fragment,) = [f for f in second["fragments"] if f["ref"] == ref]
+    fragment["text"] = text
+    entry["evidence"][0]["excerpt"] = text
+    return chunks
+
+
+def test_interest_its_row_shows_as_a_rate_leaves_its_section_unreconciled() -> None:
+    """2.15% is a rate, not 2.15 GEL: the interest can't be counted."""
+    chunks = with_row(without_the_hold(), 2, "30.11.2026 | Interest | 2.15% | GEL")
+
+    found = dumped(reconciled(*chunks))
+
+    ledger = insufficient(account_ref="acc-1234", uncounted_items="1")
+    assert found == {
+        1: [ledger],
+        5: [uncounted("sign", account_ref="acc-1234", currency="GEL")],
+        6: [ledger],
+    }
+
+
+def test_interest_its_row_shows_in_another_currency_is_never_counted() -> None:
+    """The amount's own row says USD. Another citation, the closing balance's
+    currency column, says GEL: that doesn't make the interest GEL."""
+    chunks = with_row(without_the_hold(), 2, "30.11.2026 | Interest | 2.15 | USD")
+    interest = chunks[1]["items"][1]
+    interest["evidence"][0]["fields"].remove("currency")
+    interest["evidence"].append(
+        {"fields": ["currency"], "fragment_refs": ["r11"], "excerpt": "GEL"}
+    )
+
+    found = dumped(reconciled(*chunks))
+
+    ledger = insufficient(account_ref="acc-1234", uncounted_items="1")
+    assert found == {
+        1: [ledger],
+        5: [uncounted("currency", account_ref="acc-1234")],
+        6: [ledger],
+    }
+
+
+def outside_any_section(reason: str, **where: str) -> Json:
+    """An item of no named section that no ledger can count."""
+    return {
+        "code": "reconciliation_insufficient_data",
+        "severity": "warning",
+        "source": "api",
+        "fields": [],
+        "detail": {**where, "uncounted": reason},
+    }
+
+
+@pytest.mark.parametrize("section_ref", [None, "s9"], ids=["none", "unnamed"])
+def test_a_transfer_of_no_named_section_leaves_the_section_unreconciled(
+    section_ref: str | None,
+) -> None:
+    """It could be in s1 or not: no false discrepancy of -300."""
+    first, second = without_the_hold()
+    second["items"][0]["section_ref"] = section_ref
+
+    found = dumped(reconciled(first, second))
+
+    ledger = insufficient(account_ref="acc-1234", uncounted_items="1")
+    assert found == {
+        1: [ledger],
+        4: [outside_any_section("section", account_ref="acc-1234", currency="GEL")],
+        6: [ledger],
+    }
+
+
+def test_the_hold_of_no_named_section_leaves_the_section_unreconciled() -> None:
+    """It could be in s1 or not: no false clean result."""
+    first, second = recorded_chunks(CSV_BANK_A)
+    second["items"][1]["section_ref"] = None
+
+    found = dumped(reconciled(first, second))
+
+    ledger = insufficient(account_ref="acc-1234", uncounted_items="1")
+    assert found == {
+        1: [ledger],
+        5: [outside_any_section("unclassified", account_ref="acc-1234")],
+        7: [ledger],
+    }
+
+
+def test_a_document_without_sections_reconciles_its_items_together() -> None:
+    """No section names an account: every item is in the one ledger it can be."""
+    chunks = without_the_hold()
+    for body in chunks:
+        body["sections"] = []
+        body["items"] = [{**entry, "section_ref": None} for entry in body["items"]]
+
+    assert reconciled(*chunks) == {}
+
+
+def conflict(role: str) -> Json:
+    return {
+        "code": "reconciliation_discrepancy",
+        "severity": "blocking",
+        "source": "api",
+        "fields": ["amount"],
+        "detail": {
+            "section_ref": "s1",
+            "account_ref": "acc-1",
+            "currency": "GEL",
+            "conflicting": role,
+            "on": "2026-11-30",
+        },
+    }
+
+
+def test_two_closing_balances_of_one_date_that_differ_are_a_conflict() -> None:
+    """The later 1356.65 matches the movements, the earlier 500.00 doesn't:
+    neither silently replaces the other."""
+    found = dumped(
+        reconciled(
+            chunk(
+                1,
+                opening(1, "500.00", booked_on="2026-11-01"),
+                moved(2, "856.65", "in"),
+                dated(closing(3, "500.00"), "30.11.2026"),
+                dated(closing(4, "1356.65"), "30.11.2026"),
+            )
+        )
+    )
+
+    assert found == {
+        1: [conflict("closing")],
+        3: [conflict("closing")],
+        4: [conflict("closing")],
+    }
+
+
+def test_two_opening_balances_of_one_date_that_differ_are_a_conflict() -> None:
+    found = dumped(
+        reconciled(
+            chunk(
+                1,
+                dated(opening(1, "100.00"), "30.11.2026"),
+                dated(opening(2, "500.00"), "30.11.2026"),
+                moved(3, "5.00", "in"),
+                dated(closing(4, "105.00", booked_on="2026-12-01"), "01.12.2026"),
+            )
+        )
+    )
+
+    assert found == {
+        1: [conflict("opening")],
+        2: [conflict("opening")],
+        4: [conflict("opening")],
+    }
+
+
+def test_one_balance_stated_twice_alike_is_no_conflict() -> None:
+    found = reconciled(
+        chunk(
+            1,
+            opening(1, "500.00", booked_on="2026-11-01"),
+            moved(2, "856.65", "in"),
+            closing(3, "1356.65"),
+            closing(4, "1356.65"),
+        )
+    )
+
+    assert found == {}
+
+
+def net_dividend(shown: str) -> Json:
+    """A dividend of 85 net of 100 gross and 15 withheld, its excerpt citing its
+    components."""
+    return citing_components(
+        moved(
+            2,
+            "85.00",
+            "in",
+            type="dividend",
+            components=[
+                component("gross", "100.00"),
+                component("withholding", "15.00"),
+            ],
+            shown=shown,
+        )
+    )
+
+
+def test_net_income_whose_excerpts_show_only_its_amount_is_uncounted() -> None:
+    """The gross and the withholding could be invented."""
+    found = dumped(
+        reconciled(
+            chunk(1, opening(1, "0.00"), net_dividend("85.00 GEL"), closing(3, "85.00"))
+        )
+    )
+
+    ledger = insufficient(uncounted_items="1")
+    assert found == {
+        1: [ledger],
+        2: [uncounted("components", account_ref="acc-1", currency="GEL")],
+        3: [ledger],
+    }
+
+
+def test_net_income_whose_excerpts_show_each_component_counts_once() -> None:
+    shown = "Dividend 100.00, tax withheld 15.00, 85.00 GEL"
+
+    found = reconciled(
+        chunk(1, opening(1, "0.00"), net_dividend(shown), closing(3, "85.00"))
+    )
+
+    assert found == {}
+
+
+# Review 1 of step 3.6.1
+
+
+@pytest.mark.parametrize(
+    ("kind_of", "amount", "direction", "shown"),
+    [
+        ("transfer", "300.00", "out", "-300.00 GEL | fee 2.00 USD"),
+        ("interest", "45.50", "in", "Interest 45.50 GEL | fee 2.00 GEL"),
+    ],
+    ids=["transfer", "interest"],
+)
+def test_a_fee_the_item_leaves_out_of_its_components_leaves_it_uncounted(
+    kind_of: str, amount: str, direction: str, shown: str
+) -> None:
+    """Its evidence states a fee no component names: it may have been charged on
+    top, so 500 - 300 = 200 proves nothing."""
+    moved_by = Decimal(amount) if direction == "in" else -Decimal(amount)
+    found = dumped(
+        reconciled(
+            chunk(
+                1,
+                opening(1, "500.00"),
+                moved(2, amount, direction, type=kind_of, shown=shown),
+                closing(3, str(Decimal("500.00") + moved_by)),
+            )
+        )
+    )
+
+    ledger = insufficient(uncounted_items="1")
+    assert found == {
+        1: [ledger],
+        2: [uncounted("fees", account_ref="acc-1", currency="GEL")],
+        3: [ledger],
+    }
+
+
+def test_a_fee_item_stating_its_own_fee_counts_once() -> None:
+    found = reconciled(
+        chunk(
+            1,
+            opening(1, "500.00"),
+            moved(2, "300.00", "out", type="transfer"),
+            moved(3, "1.50", "out", type="fee", shown="Account fee -1.50 GEL"),
+            closing(4, "198.50"),
+        )
+    )
+
+    assert found == {}
+
+
+def test_income_whose_components_play_each_others_roles_is_uncounted() -> None:
+    """The text says a gross of 15.00 and a tax of 100.00."""
+    found = dumped(
+        reconciled(
+            chunk(
+                1,
+                opening(1, "0.00"),
+                net_dividend("Dividend gross 15.00, tax 100.00, 85.00 GEL"),
+                closing(3, "85.00"),
+            )
+        )
+    )
+
+    assert found[2] == [uncounted("components", account_ref="acc-1", currency="GEL")]
+
+
+@pytest.mark.parametrize(
+    "first",
+    [
+        {"booked_on": None},
+        {"booked_on": "2026-12-01"},
+    ],
+    ids=["no-date", "a-date-its-evidence-does-not-show"],
+)
+def test_closings_whose_dates_are_unsupported_are_a_conflict(first: Json) -> None:
+    """Both rows show 30.11.2026. The first closing, 500.00, has no date or one
+    its evidence doesn't show: it can't be told to be of another period than
+    the 105.00 that 100 + 5 makes."""
+    found = dumped(
+        reconciled(
+            chunk(
+                1,
+                dated(opening(1, "100.00", booked_on="2026-11-01"), "01.11.2026"),
+                moved(2, "5.00", "in"),
+                dated(closing(3, "500.00", **first), "30.11.2026"),
+                dated(closing(4, "105.00"), "30.11.2026"),
+            )
+        )
+    )
+
+    assert [issue["code"] for issue in found[1]] == ["reconciliation_discrepancy"]
+    assert found[1][0]["detail"]["conflicting"] == "closing"
+    assert found[1] == found[3] == found[4]
+
+
+def test_ledgers_are_reconciled_in_time_linear_in_their_number() -> None:
+    """Twice the ledgers, each of a named section and one of none that it could
+    hold, take about twice the steps, not four times: counted as the calls
+    reconciliation makes, so the measure doesn't depend on the machine."""
+    assert _steps(400) <= 2.5 * _steps(200)
+
+
+def _steps(accounts: int) -> int:
+    reconciliation = Reconciliation(["s1"])
+    seq = 0
+    for number in range(accounts):
+        account = f"acc-{number}"
+        for section_ref, role in (("s1", "opening"), ("s1", "closing"), (None, None)):
+            seq += 1
+            kind = "operation" if role is None else "balance_snapshot"
+            body: Json = {
+                "item_no": 1,
+                "section_ref": section_ref,
+                "kind": kind,
+                "account_ref": account,
+                "amount": "1.00",
+                "currency": "GEL",
+                "balance_role": role,
+                "evidence": [
+                    {"fields": ["amount"], "fragment_refs": ["r1"], "excerpt": "1.00"}
+                ],
+            }
+            if role is None:
+                body |= {"type": "cash_in", "direction": "in"}
+            reconciliation.add(
+                MergedItem(seq, 1, DraftItem.model_validate(body), ()),
+                Counted(Decimal("1.00"), "GEL"),
+            )
+    calls = 0
+    module = Path(reconciliation_module.__file__)
+
+    def count(frame: FrameType, event: str, _: object) -> None:
+        nonlocal calls
+        if event == "call" and Path(frame.f_code.co_filename) == module:
+            calls += 1
+
+    sys.setprofile(count)
+    try:
+        found = reconciliation.issues()
+    finally:
+        sys.setprofile(None)
+    assert len(found) == 3 * accounts
+    return calls
+
+
+# Review 2 of step 3.6.1
+
+
+def net_interest(shown: str, *deductions: Json, amount: str = "45.50") -> Json:
+    """Interest of ``amount``, net of a gross of 50.00 and ``deductions``."""
+    return citing_components(
+        moved(
+            2,
+            amount,
+            "in",
+            type="interest",
+            components=[component("gross", "50.00"), *deductions],
+            shown=shown,
+        )
+    )
+
+
+def interest_reconciled(entry: Json, closed: str = "45.50") -> dict[int, list[Json]]:
+    return dumped(reconciled(chunk(1, opening(1, "0.00"), entry, closing(3, closed))))
+
+
+@pytest.mark.parametrize(
+    "fee_shown", ["\u20134.50", "- 4.50"], ids=["en-dash", "minus-apart"]
+)
+def test_income_net_of_a_fee_of_an_unclear_sign_is_uncounted(fee_shown: str) -> None:
+    entry = net_interest(
+        f"Interest 50.00 less fee {fee_shown}, 45.50 GEL", component("fee", "4.50")
+    )
+
+    found = interest_reconciled(entry)
+
+    assert found[2] == [uncounted("components", account_ref="acc-1", currency="GEL")]
+
+
+def test_income_net_of_a_fee_it_shows_counts_once() -> None:
+    entry = net_interest(
+        "Interest 50.00 less fee 4.50, 45.50 GEL", component("fee", "4.50")
+    )
+
+    assert interest_reconciled(entry) == {}
+
+
+@pytest.mark.parametrize(
+    ("deduction", "shown"),
+    [
+        ("withholding", "Interest 50.00 less tax 4.50, 54.50 GEL"),
+        ("fee", "Interest 50.00 less fee 4.50, 54.50 GEL"),
+    ],
+    ids=["withholding", "fee"],
+)
+def test_a_negative_deduction_never_raises_the_net_above_the_gross(
+    deduction: str, shown: str
+) -> None:
+    entry = net_interest(shown, component(deduction, "-4.50"), amount="54.50")
+
+    found = interest_reconciled(entry, closed="54.50")
+
+    assert found[2] == [uncounted("components", account_ref="acc-1", currency="GEL")]
+
+
+def test_a_deduction_written_negative_is_still_deducted() -> None:
+    entry = net_interest(
+        "Interest 50.00 less tax 4.50, 45.50 GEL", component("withholding", "-4.50")
+    )
+
+    assert interest_reconciled(entry) == {}
+
+
+def october(chunk_no: int) -> Json:
+    return chunk(
+        chunk_no,
+        dated(opening(1, "100.00", booked_on="2026-10-01"), "01.10.2026"),
+        moved(2, "10.00", "in"),
+        dated(closing(3, "110.00", booked_on="2026-10-31"), "31.10.2026"),
+    )
+
+
+def november(chunk_no: int) -> Json:
+    return chunk(
+        chunk_no,
+        dated(opening(1, "110.00", booked_on="2026-11-01"), "01.11.2026"),
+        moved(2, "5.00", "out"),
+        dated(closing(3, "105.00", booked_on="2026-11-30"), "30.11.2026"),
+    )
+
+
+@pytest.mark.parametrize(
+    "chunks",
+    [(october(1), november(2)), (november(1), october(2))],
+    ids=["in-order", "november-first"],
+)
+def test_successive_periods_reconcile_from_the_earliest_to_the_latest(
+    chunks: tuple[Json, ...],
+) -> None:
+    """100 + 10 - 5 = 105, whichever period the statement states first."""
+    assert reconciled(*chunks) == {}
+
+
+def closings_of_one_day(first: Json, second: Json) -> dict[int, list[Json]]:
+    return dumped(
+        reconciled(
+            chunk(
+                1,
+                dated(opening(1, "100.00", booked_on="2026-11-01"), "01.11.2026"),
+                moved(2, "5.00", "in"),
+                {**first, "item_no": 3},
+                {**second, "item_no": 4},
+            )
+        )
+    )
+
+
+SHOWN_ON_NOV_30 = dated(closing(3, "500.00", booked_on="2026-11-30"), "30.11.2026")
+
+
+@pytest.mark.parametrize(
+    "claimed",
+    [
+        dated(closing(4, "105.00", booked_on="2026-12-01"), "30.11.2026"),
+        dated(closing(4, "105.00", booked_on=None), "30.11.2026"),
+        closing(4, "105.00", booked_on="2026-12-01"),
+    ],
+    ids=["contradicted", "missing", "uncited"],
+)
+def test_a_conflict_is_on_the_date_its_evidence_establishes(claimed: Json) -> None:
+    for order in ((SHOWN_ON_NOV_30, claimed), (claimed, SHOWN_ON_NOV_30)):
+        found = closings_of_one_day(*order)
+
+        (issue,) = found[1]
+        assert issue["code"] == "reconciliation_discrepancy", order
+        assert issue["detail"]["on"] == "2026-11-30", order
+
+
+def test_a_conflict_no_evidence_dates_names_no_date() -> None:
+    found = closings_of_one_day(
+        closing(3, "500.00", booked_on="2026-11-30"),
+        closing(4, "105.00", booked_on="2026-12-01"),
+    )
+
+    (issue,) = found[1]
+    assert issue["code"] == "reconciliation_discrepancy"
+    assert "on" not in issue["detail"]
+
+
+# Review 3 of step 3.6.1
+
+
+IN_GEL = {"account_ref": "acc-1", "currency": "GEL"}
+
+
+@pytest.mark.parametrize(
+    ("shown", "amount", "deductions", "why"),
+    [
+        (
+            "Interest gross 50.00 less tax 4.50, net 45.50 GEL",
+            "50.00",
+            [],
+            uncounted("components", **IN_GEL),
+        ),
+        (
+            "Interest 50.00 fee 4.50 kr, 45.50 GEL",
+            "45.50",
+            [component("fee", "4.50")],
+            uncounted("components", **IN_GEL),
+        ),
+        # Only a fee's clause is the fee's: "kr" outside it is the item's too.
+        (
+            "Interest 50.00 tax 4.50 kr, 45.50 GEL",
+            "45.50",
+            [component("withholding", "4.50")],
+            uncounted("currency", account_ref="acc-1"),
+        ),
+    ],
+    ids=["withholding-left-out", "fee-in-kr", "tax-in-kr"],
+)
+def test_income_whose_deductions_its_evidence_contradicts_is_uncounted(
+    shown: str, amount: str, deductions: list[Json], why: Json
+) -> None:
+    entry = net_interest(shown, *deductions, amount=amount)
+
+    found = interest_reconciled(entry, closed=amount)
+
+    assert found[2] == [why]
+    assert [issue["code"] for issue in found[1]] == ["reconciliation_insufficient_data"]
+
+
+def test_income_with_each_deduction_its_evidence_states_counts_once() -> None:
+    entry = net_interest(
+        "Interest gross 50.00 less tax 4.50, net 45.50 GEL",
+        component("withholding", "4.50"),
+    )
+
+    assert interest_reconciled(entry) == {}
+
+
+# Review 4 of step 3.6.1
+
+
+@pytest.mark.parametrize(
+    "shown", ["\u00b145.50 GEL", "- + 45.50 GEL"], ids=["plus-minus", "signs-apart"]
+)
+def test_an_income_of_a_sign_the_number_cant_take_is_uncounted(shown: str) -> None:
+    found = dumped(
+        reconciled(
+            chunk(
+                1,
+                opening(1, "100.00"),
+                moved(2, "45.50", "in", shown=shown),
+                closing(3, "145.50"),
+            )
+        )
+    )
+
+    assert found[2] == [uncounted("sign", **IN_GEL)]
+    assert [issue["code"] for issue in found[1]] == ["reconciliation_insufficient_data"]
+
+
+def income(shown: str, amount: str, *components: Json) -> Json:
+    return citing_components(
+        moved(
+            2, amount, "in", type="interest", components=list(components), shown=shown
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    ("entry", "why"),
+    [
+        (
+            income(
+                "Interest gross 50.00 less tax \u20134.50, net 45.50 GEL",
+                "50.00",
+                component("gross", "50.00"),
+            ),
+            "components",
+        ),
+        (
+            income(
+                "Interest net 45.50 GEL, gross 50.00 GEL",
+                "45.50",
+                component("gross", "45.50"),
+            ),
+            "components",
+        ),
+        (
+            income(
+                "Interest gross 50.00 tax 25.00, net 25.00% GEL",
+                "25.00",
+                component("gross", "50.00"),
+                component("withholding", "25.00"),
+            ),
+            "sign",
+        ),
+    ],
+    ids=["unclear-withholding", "net-as-gross", "withholding-as-net"],
+)
+def test_income_its_roles_dont_support_is_uncounted(entry: Json, why: str) -> None:
+    closed = str(Decimal(entry["amount"]))
+
+    found = interest_reconciled(entry, closed=closed)
+
+    assert found[2] == [uncounted(why, **IN_GEL)]
+    assert [issue["code"] for issue in found[1]] == ["reconciliation_insufficient_data"]
+
+
+def test_income_whose_roles_are_each_labelled_counts_once() -> None:
+    entry = income(
+        "Interest net 45.50 GEL, gross 50.00 GEL, tax 4.50 GEL",
+        "45.50",
+        component("gross", "50.00"),
+        component("withholding", "4.50"),
+    )
+
+    assert interest_reconciled(entry) == {}
+
+
+def test_a_conflict_keeps_its_ledgers_insufficient_data() -> None:
+    """Opening 100, closings 100 and 105 on one day, and 5 in no named section."""
+    found = dumped(
+        reconciled(
+            chunk(
+                1,
+                dated(opening(1, "100.00", booked_on="2026-11-01"), "01.11.2026"),
+                moved(2, "5.00", "in", section_ref=None),
+                dated(closing(3, "100.00", booked_on="2026-11-30"), "30.11.2026"),
+                dated(closing(4, "105.00", booked_on="2026-11-30"), "30.11.2026"),
+            )
+        )
+    )
+
+    codes_on_balances = [[issue["code"] for issue in found[seq]] for seq in (1, 3, 4)]
+    assert (
+        codes_on_balances
+        == [["reconciliation_discrepancy", "reconciliation_insufficient_data"]] * 3
+    )
+    assert found[1][1]["detail"]["uncounted_items"] == "1"
+    assert found[2] == [outside_any_section("section", **IN_GEL)]

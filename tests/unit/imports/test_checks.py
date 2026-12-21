@@ -1887,3 +1887,1451 @@ def test_a_rate_a_cell_stores_as_a_fraction_is_supported() -> None:
     )
 
     assert issues_of(terms_cited(percent), [percent], spreadsheet=True) == []
+
+
+# Step 3.6.1: values their evidence leaves unsupported, ambiguous or contradicted
+
+
+def interest_shown(text: str, **changes: Any) -> Json:
+    """The CSV's interest of 2.15, cited by ``text``."""
+    return operation(
+        type="interest",
+        booked_on="2026-11-30",
+        amount="2.15",
+        direction="in",
+        evidence=cited(text),
+        **changes,
+    )
+
+
+@pytest.mark.parametrize("shown", ["2.15%", "2.15 %"], ids=["percent", "spaced"])
+def test_a_number_a_percent_sign_follows_is_a_rate_never_the_amount(
+    shown: str,
+) -> None:
+    text = f"30.11.2026 | Interest | {shown} | GEL"
+    body = interest_shown(text)
+
+    assert codes(issues_of(body, [row(text)])) == [IssueCode.AMOUNT_NOT_IN_EXCERPT]
+    assert counted_of(body, [row(text)]).signed is None
+
+
+def test_the_interest_its_row_shows_as_money_is_supported_and_counted() -> None:
+    text = "30.11.2026 | Interest | 2.15 | GEL"
+    body = interest_shown(text)
+
+    assert issues_of(body, [row(text)]) == []
+    assert counted_of(body, [row(text)]) == Counted(Decimal("2.15"), "GEL")
+
+
+def test_a_fee_a_percent_sign_follows_is_a_rate_matching_no_component() -> None:
+    text = "20.11.2026 | Transfer to deposit | -300.00 | fee 1.50% | GEL"
+
+    found = issues_of(
+        operation(
+            type="transfer",
+            booked_on="2026-11-20",
+            amount="300.00",
+            components=[fee("1.50")],
+            evidence=cited(text, [*MATERIAL, "components"]),
+        ),
+        [row(text)],
+    )
+
+    assert codes(found) == [IssueCode.FEE_MISMATCH]
+
+
+@pytest.mark.parametrize(
+    "shown",
+    ["\u201345.50", "\u201445.50", "\u2013 45.50"],
+    ids=["en-dash", "em-dash", "en-dash-apart"],
+)
+def test_a_dash_other_than_the_minus_is_an_unclear_sign_never_counted(
+    shown: str,
+) -> None:
+    """Without a direction, the dash alone would sign it."""
+    text = f"12.11.2026 | Card payment | {shown} | GEL"
+    body = operation(direction=None, evidence=cited(text))
+
+    assert codes(issues_of(body, [row(text)])) == [IssueCode.SIGN_MISMATCH]
+    assert counted_of(body, [row(text)]).signed is None
+
+
+@pytest.mark.parametrize(
+    "amount", ["234.50", "1234.50"], ids=["the-last-group", "the-whole"]
+)
+def test_a_number_grouped_by_a_run_of_spaces_is_unread_never_counted(
+    amount: str,
+) -> None:
+    text = "12.11.2026 | Card payment | -1  234.50 | GEL"
+    body = operation(amount=amount, evidence=cited(text))
+
+    assert IssueCode.AMOUNT_NOT_IN_EXCERPT in codes(issues_of(body, [row(text)]))
+    assert counted_of(body, [row(text)]).signed is None
+
+
+REFUND = "12.11.2026 | Refund | 45.50 | GEL"
+
+
+def refund_columns(*amount_meanings: str) -> CarryContext:
+    """The CSV's columns, with C meaning each of ``amount_meanings``, in a
+    document that writes a minus sign."""
+    return carry(
+        column_meanings=[
+            {"column": "A", "meaning": "booked_on"},
+            {"column": "B", "meaning": "description"},
+            *({"column": "C", "meaning": meaning} for meaning in amount_meanings),
+            {"column": "D", "meaning": "currency"},
+        ]
+    )
+
+
+@pytest.mark.parametrize(
+    "meanings",
+    [("debit", "credit"), ("debit", "amount"), ("credit", "amount")],
+    ids=["debit-and-credit", "debit-and-amount", "credit-and-amount"],
+)
+def test_a_column_of_several_meanings_gives_no_direction_whatever_the_style(
+    meanings: tuple[str, ...],
+) -> None:
+    body = operation(type="cash_in", direction="in", evidence=cited(REFUND))
+    columns = refund_columns(*meanings)
+
+    assert codes(issues_of(body, [row(REFUND)], conventions=columns)) == [
+        IssueCode.SIGN_MISMATCH
+    ]
+    assert counted_of(body, [row(REFUND)], conventions=columns).signed is None
+
+
+def test_a_column_of_one_amount_meaning_signs_by_the_minus_sign() -> None:
+    body = operation(type="cash_in", direction="in", evidence=cited(REFUND))
+    columns = refund_columns("amount")
+
+    assert issues_of(body, [row(REFUND)], conventions=columns) == []
+    assert counted_of(body, [row(REFUND)], conventions=columns).signed == Decimal(
+        "45.50"
+    )
+
+
+HEADING = row("Currency: GEL", ref="r2").model_copy(update={"kind": "text"})
+
+
+def interest_in_its_row(shown: str) -> tuple[Json, list[Fragment]]:
+    """Interest of 45.50, its amount cited by its row, which shows ``shown`` in
+    its currency column, and its currency by the GEL section's heading."""
+    text = f"12.11.2026 | Interest | 45.50 | {shown}"
+    body = operation(
+        type="interest",
+        direction="in",
+        evidence=[
+            *cited(text, ["kind", "type", "booked_on", "amount", "direction"]),
+            {"fields": ["currency"], "fragment_refs": ["r2"], "excerpt": "GEL"},
+        ],
+    )
+    return body, [row(text), HEADING]
+
+
+@pytest.mark.parametrize("shown", ["USD", "$"], ids=["other-code", "dollar-sign"])
+def test_a_currency_the_amounts_own_row_contradicts_is_ambiguous(shown: str) -> None:
+    body, fragments = interest_in_its_row(shown)
+
+    issue = only(IssueCode.CURRENCY_AMBIGUOUS, issues_of(body, fragments))
+    assert codes(issues_of(body, fragments)) == [IssueCode.CURRENCY_AMBIGUOUS]
+    assert issue.severity == "blocking"
+    assert counted_of(body, fragments).currency is None
+
+
+def test_a_currency_the_amounts_own_row_agrees_with_is_counted() -> None:
+    body, fragments = interest_in_its_row("GEL")
+
+    assert issues_of(body, fragments) == []
+    assert counted_of(body, fragments) == Counted(Decimal("45.50"), "GEL")
+
+
+CLIPPED_FEE = "20.11.2026 | Transfer to deposit | -300.00 | GEL | fee 2.00 USD"
+
+
+def clipped_transfer(components: list[Json]) -> Json:
+    """The transfer's excerpt stops after its fee's amount, before its currency."""
+    excerpt = CLIPPED_FEE[: CLIPPED_FEE.index(" USD")]
+    return operation(
+        type="transfer",
+        booked_on="2026-11-20",
+        amount="300.00",
+        components=components,
+        evidence=cited(excerpt, [*MATERIAL, "components"]),
+    )
+
+
+def test_a_fee_clause_an_excerpt_clips_still_states_its_fee() -> None:
+    found = issues_of(clipped_transfer([]), [row(CLIPPED_FEE)])
+
+    assert codes(found) == [IssueCode.FEE_MISMATCH]
+
+
+def test_a_clipped_fee_clause_keeps_the_currency_its_fragment_writes() -> None:
+    found = issues_of(clipped_transfer([fee("2.00", "USD")]), [row(CLIPPED_FEE)])
+
+    assert found == []
+
+
+def test_a_rate_shown_negative_is_not_a_positive_rate() -> None:
+    text = TERMS_ROW.replace("12.00 %", "-12.00 %")
+    body = {**terms(), "evidence": cited(text, ["kind", "terms"])}
+
+    found = issues_of(body, [row(text)])
+
+    assert codes(found) == [IssueCode.AMOUNT_NOT_IN_EXCERPT]
+    assert only(IssueCode.AMOUNT_NOT_IN_EXCERPT, found).fields == ("terms",)
+
+
+def test_a_rate_shown_negative_supports_a_negative_rate() -> None:
+    text = TERMS_ROW.replace("12.00 %", "-12.00 %")
+    body = {**terms(rate="-12.00"), "evidence": cited(text, ["kind", "terms"])}
+
+    assert issues_of(body, [row(text)]) == []
+
+
+def payment(due_on: str, amount: str) -> Json:
+    return {"due_on": due_on, "amount": amount, "currency": "GEL", "kind": "interest"}
+
+
+def test_a_payment_shown_negative_is_not_a_positive_payment() -> None:
+    text = TERMS_ROW.replace("20.00 GEL", "-20.00 GEL")
+    body = {**terms(), "evidence": cited(text, ["kind", "terms"])}
+
+    found = issues_of(body, [row(text)])
+
+    assert codes(found) == [IssueCode.AMOUNT_NOT_IN_EXCERPT]
+    assert only(IssueCode.AMOUNT_NOT_IN_EXCERPT, found).fields == ("terms",)
+
+
+def test_a_number_in_a_label_is_no_payment() -> None:
+    """41 stands in "Term deposit 41", not beside the payment's due date."""
+    body = terms(expected_payments=[payment("2026-12-01", "41")])
+
+    found = issues_of(body, [row(TERMS_ROW)])
+
+    assert codes(found) == [IssueCode.AMOUNT_NOT_IN_EXCERPT]
+    assert only(IssueCode.AMOUNT_NOT_IN_EXCERPT, found).fields == ("terms",)
+
+
+TWO_PAYMENTS = (
+    "Term deposit 41 | 01.11.2026 | 01.02.2027 | 12.00 % | "
+    "20.00 GEL on 01.12.2026 | 30.00 GEL on 01.01.2027"
+)
+
+
+@pytest.mark.parametrize(
+    ("payments", "found"),
+    [
+        (
+            [payment("2026-12-01", "20.00"), payment("2027-01-01", "30.00")],
+            [],
+        ),
+        (
+            [payment("2026-12-01", "30.00"), payment("2027-01-01", "20.00")],
+            [IssueCode.AMOUNT_NOT_IN_EXCERPT],
+        ),
+    ],
+    ids=["each-with-its-due-date", "amounts-swapped"],
+)
+def test_each_payment_stands_in_its_own_evidence_with_its_due_date(
+    payments: list[Json], found: list[IssueCode]
+) -> None:
+    body = {
+        **terms(expected_payments=payments),
+        "evidence": cited(TWO_PAYMENTS, ["kind", "terms"]),
+    }
+
+    assert codes(issues_of(body, [row(TWO_PAYMENTS)])) == found
+
+
+@pytest.mark.parametrize(
+    ("stored", "value_type"),
+    [("", "empty"), ("ATM", "text"), ("USD", "text")],
+    ids=["empty", "unknown-code", "other-currency"],
+)
+def test_a_currency_cell_must_store_the_currency_it_shows(
+    stored: str, value_type: str
+) -> None:
+    fragment = cells_row(
+        [
+            ("A12", "2026-11-12", "date"),
+            ("B12", "Card payment", "text"),
+            ("C12", "-45.50", "number"),
+            ("D12", stored, value_type),
+        ],
+        "2026-11-12 | Card payment | -45.50 | GEL",
+    )
+    body = operation(evidence=cited(fragment.text))
+
+    assert codes(issues_of(body, [fragment], spreadsheet=True)) == [
+        IssueCode.CURRENCY_AMBIGUOUS
+    ]
+    assert counted_of(body, [fragment], spreadsheet=True).currency is None
+
+
+def test_a_currency_cell_storing_the_currency_it_shows_is_counted() -> None:
+    fragment = spreadsheet_row("-45.5")
+    body = operation(evidence=cited(fragment.text))
+
+    assert issues_of(body, [fragment], spreadsheet=True) == []
+    assert counted_of(body, [fragment], spreadsheet=True).currency == "GEL"
+
+
+def test_a_payments_currency_cell_must_store_the_currency_it_shows() -> None:
+    fragment = terms_cells("2026-12-01", "20.00")
+    usd = fragment.model_copy(
+        update={
+            "cells": [
+                cell.model_copy(update={"value": "USD"}) if cell.cell == "G3" else cell
+                for cell in fragment.cells
+            ]
+        }
+    )
+
+    found = issues_of(terms_cited(usd), [usd], spreadsheet=True)
+
+    assert codes(found) == [IssueCode.CURRENCY_AMBIGUOUS]
+    assert only(IssueCode.CURRENCY_AMBIGUOUS, found).fields == ("terms",)
+
+
+def net_interest(text: str) -> Json:
+    """Interest of 45.50, net of a gross of 50.00 and 4.50 withheld."""
+    return operation(
+        type="interest",
+        booked_on="2026-11-30",
+        direction="in",
+        components=[
+            {"component": "gross", "amount": "50.00", "currency": "GEL"},
+            {"component": "withholding", "amount": "4.50", "currency": "GEL"},
+        ],
+        evidence=cited(text, [*MATERIAL, "components"]),
+    )
+
+
+def test_components_their_excerpt_does_not_show_are_unsupported() -> None:
+    text = "30.11.2026 | Interest | 45.50 | GEL"
+    body = net_interest(text)
+
+    found = issues_of(body, [row(text)])
+
+    assert codes(found) == [IssueCode.AMOUNT_NOT_IN_EXCERPT]
+    assert only(IssueCode.AMOUNT_NOT_IN_EXCERPT, found).fields == ("components",)
+    assert counted_of(body, [row(text)]).components_shown is False
+
+
+def test_components_their_excerpt_shows_are_supported() -> None:
+    text = "30.11.2026 | Interest 50.00 less tax 4.50 | 45.50 | GEL"
+    body = net_interest(text)
+
+    assert issues_of(body, [row(text)]) == []
+    assert counted_of(body, [row(text)]) == Counted(
+        Decimal("45.50"), "GEL", components_shown=True
+    )
+
+
+# Review 1 of step 3.6.1
+
+
+def payments_only(text: str, payments: list[Json]) -> Json:
+    """Terms of expected payments alone, cited by ``text``."""
+    body = terms(
+        effective_on=None,
+        maturity_on=None,
+        rate=None,
+        rate_unit=None,
+        expected_payments=payments,
+    )
+    return {**body, "evidence": cited(text, ["kind", "terms"])}
+
+
+def payments_cells() -> Fragment:
+    return cells_row(
+        [
+            ("A3", "2026-12-01", "date"),
+            ("B3", "20.00", "number"),
+            ("C3", "GEL", "text"),
+            ("D3", "2027-01-01", "date"),
+            ("E3", "30.00", "number"),
+            ("F3", "GEL", "text"),
+        ],
+        "01.12.2026 | 20.00 | GEL | 01.01.2027 | 30.00 | GEL",
+    )
+
+
+@pytest.mark.parametrize(
+    ("payments", "found"),
+    [
+        ([payment("2026-12-01", "20.00"), payment("2027-01-01", "30.00")], []),
+        (
+            [payment("2026-12-01", "30.00"), payment("2027-01-01", "20.00")],
+            [IssueCode.AMOUNT_NOT_IN_EXCERPT],
+        ),
+        (
+            [payment("2026-12-01", "20.00"), payment("2027-01-01", "20.00")],
+            [IssueCode.AMOUNT_NOT_IN_EXCERPT],
+        ),
+        (
+            [payment("2026-12-01", "20.00"), payment("2026-12-01", "20.00")],
+            [IssueCode.AMOUNT_NOT_IN_EXCERPT],
+        ),
+    ],
+    ids=["each-with-its-due-date", "swapped", "reused-for-another-date", "twice"],
+)
+def test_a_spreadsheets_payment_is_bound_to_the_due_date_beside_it(
+    payments: list[Json], found: list[IssueCode]
+) -> None:
+    fragment = payments_cells()
+    body = payments_only(fragment.text, payments)
+
+    assert codes(issues_of(body, [fragment], spreadsheet=True)) == found
+
+
+def test_payments_no_layout_binds_to_one_due_date_are_unsupported() -> None:
+    """20.00 and 30.00 both follow 01.12.2026: neither can be told to be its."""
+    text = "01.12.2026 | 20.00 | 30.00 | 01.01.2027"
+    body = payments_only(
+        text, [payment("2026-12-01", "20.00"), payment("2027-01-01", "30.00")]
+    )
+
+    assert codes(issues_of(body, [row(text)])) == [IssueCode.AMOUNT_NOT_IN_EXCERPT]
+
+
+@pytest.mark.parametrize(
+    ("text", "found"),
+    [
+        ("Term deposit 41 payable 01.12.2026", [IssueCode.AMOUNT_NOT_IN_EXCERPT]),
+        ("Interest 41.00 GEL payable 01.12.2026", []),
+    ],
+    ids=["label-beside-the-date", "amount-in-its-currency"],
+)
+def test_a_number_in_a_label_beside_a_due_date_is_no_payment(
+    text: str, found: list[IssueCode]
+) -> None:
+    amount = "41" if "41 " in text else "41.00"
+    body = payments_only(text, [payment("2026-12-01", amount)])
+
+    assert codes(issues_of(body, [row(text)])) == found
+
+
+def paid_in(due_on: str, amount: str, currency: str) -> Json:
+    return {**payment(due_on, amount), "currency": currency}
+
+
+MIXED = "20.00 GEL on 01.12.2026 | 30.00 USD on 01.01.2027"
+
+
+@pytest.mark.parametrize(
+    ("payments", "found"),
+    [
+        (
+            [
+                paid_in("2026-12-01", "20.00", "GEL"),
+                paid_in("2027-01-01", "30.00", "USD"),
+            ],
+            [],
+        ),
+        (
+            [
+                paid_in("2026-12-01", "20.00", "USD"),
+                paid_in("2027-01-01", "30.00", "GEL"),
+            ],
+            [IssueCode.CURRENCY_AMBIGUOUS],
+        ),
+    ],
+    ids=["each-in-its-currency", "currencies-swapped"],
+)
+def test_each_payment_is_in_the_currency_written_beside_it(
+    payments: list[Json], found: list[IssueCode]
+) -> None:
+    body = payments_only(MIXED, payments)
+
+    issues = issues_of(body, [row(MIXED)], section=NO_CURRENCY_SECTION)
+
+    assert codes(issues) == found
+    assert all(issue.fields == ("terms",) for issue in issues)
+
+
+def test_a_payment_without_a_currency_beside_it_takes_its_context() -> None:
+    text = "01.12.2026 | 20.00"
+
+    assert (
+        issues_of(payments_only(text, [payment("2026-12-01", "20.00")]), [row(text)])
+        == []
+    )
+
+
+def iso_terms_cells(stored_due: str) -> Fragment:
+    """The terms row, its dates shown as a reader writes ISO dates."""
+    return cells_row(
+        [
+            ("A3", "Term deposit 41", "text"),
+            ("B3", "2026-11-01", "date"),
+            ("C3", "2027-02-01", "date"),
+            ("D3", "12.00 %", "text"),
+            ("E3", stored_due, "date"),
+            ("F3", "20.00", "number"),
+            ("G3", "GEL", "text"),
+        ],
+        "Term deposit 41 | 2026-11-01 | 2027-02-01 | 12.00 % | 2026-12-01 | 20.00 | GEL",
+    )
+
+
+@pytest.mark.parametrize(
+    ("stored_due", "found"),
+    [
+        ("2026-12-01", []),
+        (
+            "2026-12-11",
+            [IssueCode.AMOUNT_NOT_IN_EXCERPT, IssueCode.DATE_NOT_IN_EXCERPT],
+        ),
+    ],
+    ids=["stored-as-shown", "stored-otherwise"],
+)
+def test_a_payments_due_date_cell_may_show_its_date_as_iso(
+    stored_due: str, found: list[IssueCode]
+) -> None:
+    """In a DMY document, a spreadsheet's date cell may show 2026-12-01."""
+    fragment = iso_terms_cells(stored_due)
+
+    found_issues = issues_of(terms_cited(fragment), [fragment], spreadsheet=True)
+
+    assert codes(found_issues) == found
+
+
+@pytest.mark.parametrize(
+    "shown",
+    [
+        "Interest 50.00 USD less tax 4.50 USD",
+        "Interest \u201350.00 less tax 4.50",
+        "Interest gross 4.50 tax 50.00",
+    ],
+    ids=["other-currency", "unclear-sign", "roles-swapped"],
+)
+def test_components_need_evidence_of_their_own_role_sign_and_currency(
+    shown: str,
+) -> None:
+    text = f"30.11.2026 | {shown} | 45.50 | GEL"
+    body = net_interest(text)
+
+    found = issues_of(body, [row(text)])
+
+    assert codes(found) == [IssueCode.AMOUNT_NOT_IN_EXCERPT]
+    assert only(IssueCode.AMOUNT_NOT_IN_EXCERPT, found).fields == ("components",)
+    assert counted_of(body, [row(text)]).components_shown is False
+
+
+def test_a_fee_no_component_names_is_carried_to_the_count() -> None:
+    body = clipped_transfer([])
+
+    assert counted_of(body, [row(CLIPPED_FEE)]).fees_agree is False
+
+
+def test_a_fee_item_agrees_with_its_own_fee() -> None:
+    text = "30.11.2026 | Account fee | -5.00 | GEL"
+    body = operation(
+        type="fee", booked_on="2026-11-30", amount="5.00", evidence=cited(text)
+    )
+
+    assert counted_of(body, [row(text)]).fees_agree is True
+
+
+@pytest.mark.parametrize(
+    ("stored", "value_type"),
+    [("0", "number"), ("true", "boolean"), ("2026-11-12", "date")],
+    ids=["number", "boolean", "date"],
+)
+def test_a_currency_cell_of_any_type_must_store_the_currency_it_shows(
+    stored: str, value_type: str
+) -> None:
+    fragment = cells_row(
+        [
+            ("A12", "2026-11-12", "date"),
+            ("B12", "Card payment", "text"),
+            ("C12", "-45.50", "number"),
+            ("D12", stored, value_type),
+        ],
+        "2026-11-12 | Card payment | -45.50 | GEL",
+    )
+    body = operation(evidence=cited(fragment.text))
+
+    assert codes(issues_of(body, [fragment], spreadsheet=True)) == [
+        IssueCode.CURRENCY_AMBIGUOUS
+    ]
+    assert counted_of(body, [fragment], spreadsheet=True).currency is None
+
+
+@pytest.mark.parametrize(
+    ("cells", "text"),
+    [
+        (
+            [
+                ("A12", "2026-11-12", "date"),
+                ("B12", "Card payment", "text"),
+                ("C12", "-45.50", "number"),
+            ],
+            "2026-11-12 | Card payment | -45.50 GEL",
+        ),
+        (
+            [
+                ("A12", "2026-11-12", "date"),
+                ("B12", "Card payment", "text"),
+                ("C12", "-45.50", "number"),
+            ],
+            "2026-11-12 | Card payment | -45.50 | GEL",
+        ),
+    ],
+    ids=["amount-cell-showing-its-currency", "currency-cell-left-out"],
+)
+def test_an_amount_cell_or_a_currency_cell_left_out_is_read_from_its_text(
+    cells: list[tuple[str, str, str]], text: str
+) -> None:
+    fragment = cells_row(cells, text).model_copy(
+        update={"cell_range": "A12:D12" if text.count("|") == 3 else "A12:C12"}
+    )
+    body = operation(evidence=cited(fragment.text))
+
+    assert issues_of(body, [fragment], spreadsheet=True) == []
+    assert counted_of(body, [fragment], spreadsheet=True).currency == "GEL"
+
+
+@pytest.mark.parametrize(
+    "also",
+    ["description", "amount"],
+    ids=["currency-and-description", "currency-and-amount"],
+)
+def test_a_column_that_may_hold_a_currency_contradicts_the_amounts(also: str) -> None:
+    body, fragments = interest_in_its_row("USD")
+    columns = carry(
+        column_meanings=[
+            {"column": "A", "meaning": "booked_on"},
+            {"column": "B", "meaning": "description"},
+            {"column": "C", "meaning": "amount"},
+            {"column": "D", "meaning": "currency"},
+            {"column": "D", "meaning": also},
+        ]
+    )
+
+    assert codes(issues_of(body, fragments, conventions=columns)) == [
+        IssueCode.CURRENCY_AMBIGUOUS
+    ]
+    assert counted_of(body, fragments, conventions=columns).currency is None
+
+
+def test_a_number_grouped_by_thin_spaces_is_unread_never_counted() -> None:
+    text = "12.11.2026 | Card payment | -1\u2009\u2009234.50 | GEL"
+    body = operation(amount="234.50", evidence=cited(text))
+
+    assert IssueCode.AMOUNT_NOT_IN_EXCERPT in codes(issues_of(body, [row(text)]))
+    assert counted_of(body, [row(text)]).signed is None
+
+
+# Review 2 of step 3.6.1
+
+
+@pytest.mark.parametrize(
+    ("shown", "amount"),
+    [
+        ("-1234  567.89", "567.89"),
+        ("-1234  567.89", "1234"),
+        ("-1234\u2009\u2009567.89", "567.89"),
+    ],
+    ids=["suffix", "prefix", "thin-spaces"],
+)
+def test_no_part_of_a_number_with_a_long_first_group_counts(
+    shown: str, amount: str
+) -> None:
+    text = f"12.11.2026 | Refund | {shown} | GEL"
+    body = operation(
+        type="cash_in", amount=amount, direction="in", evidence=cited(text)
+    )
+
+    assert IssueCode.AMOUNT_NOT_IN_EXCERPT in codes(issues_of(body, [row(text)]))
+    assert counted_of(body, [row(text)]).signed is None
+
+
+@pytest.mark.parametrize(
+    "meanings",
+    [("debit", "description"), ("amount", "currency")],
+    ids=["debit-and-description", "amount-and-currency"],
+)
+@pytest.mark.parametrize(
+    "text",
+    ["12.11.2026 | Refund | 45.50 | GEL | 45.50", REFUND],
+    ids=["shown-again-in-e", "shown-once"],
+)
+def test_a_column_of_mixed_meanings_showing_the_amount_leaves_its_sign_unclear(
+    meanings: tuple[str, ...], text: str
+) -> None:
+    body = operation(type="cash_in", direction="in", evidence=cited(text))
+    columns = refund_columns(*meanings)
+
+    assert IssueCode.SIGN_MISMATCH in codes(
+        issues_of(body, [row(text)], conventions=columns)
+    )
+    assert counted_of(body, [row(text)], conventions=columns).signed is None
+
+
+def interest_net_of_a_fee(text: str) -> Json:
+    return operation(
+        type="interest",
+        booked_on="2026-11-30",
+        direction="in",
+        components=[
+            {"component": "gross", "amount": "50.00", "currency": "GEL"},
+            {"component": "fee", "amount": "4.50", "currency": "GEL"},
+        ],
+        evidence=cited(text, [*MATERIAL, "components"]),
+    )
+
+
+@pytest.mark.parametrize(
+    "fee_shown", ["\u20134.50", "- 4.50"], ids=["en-dash", "minus-apart"]
+)
+def test_a_fee_of_an_unclear_sign_matches_no_component(fee_shown: str) -> None:
+    text = f"30.11.2026 | Interest 50.00 less fee {fee_shown} | 45.50 | GEL"
+    body = interest_net_of_a_fee(text)
+
+    assert IssueCode.FEE_MISMATCH in codes(issues_of(body, [row(text)]))
+    found = counted_of(body, [row(text)])
+    assert (found.fees_agree, found.components_shown) == (False, False)
+
+
+@pytest.mark.parametrize("fee_shown", ["4.50", "-4.50"], ids=["unsigned", "minus"])
+def test_a_fee_of_a_clear_sign_matches_its_component(fee_shown: str) -> None:
+    text = f"30.11.2026 | Interest 50.00 less fee {fee_shown} | 45.50 | GEL"
+    body = interest_net_of_a_fee(text)
+
+    assert issues_of(body, [row(text)]) == []
+    assert counted_of(body, [row(text)]).components_shown is True
+
+
+def gross_fee_and_tax(*excerpts: str) -> Json:
+    """Interest of 41.00: 50.00 gross, less a fee of 4.50 and 4.50 withheld."""
+    return operation(
+        type="interest",
+        booked_on="2026-11-30",
+        amount="41.00",
+        direction="in",
+        components=[
+            {"component": "gross", "amount": "50.00", "currency": "GEL"},
+            {"component": "fee", "amount": "4.50", "currency": "GEL"},
+            {"component": "withholding", "amount": "4.50", "currency": "GEL"},
+        ],
+        evidence=[
+            {
+                "fields": [*MATERIAL, "components"] if index == 0 else ["components"],
+                "fragment_refs": ["r1"],
+                "excerpt": excerpt,
+            }
+            for index, excerpt in enumerate(excerpts)
+        ],
+    )
+
+
+ONE_FOR_TWO = "30.11.2026 | Interest 50.00 less fee tax 4.50 | 41.00 | GEL"
+
+
+@pytest.mark.parametrize(
+    "excerpts",
+    [(ONE_FOR_TWO, "tax 4.50"), (ONE_FOR_TWO, "fee tax 4.50")],
+    ids=["with-the-tax-cited-apart", "with-the-fee-cited-apart"],
+)
+def test_one_number_is_never_two_components_whatever_the_citations(
+    excerpts: tuple[str, ...],
+) -> None:
+    for order in (excerpts, excerpts[::-1]):
+        body = gross_fee_and_tax(*order)
+        body["evidence"][0]["fields"] = [*MATERIAL, "components"]
+
+        found = codes(issues_of(body, [row(ONE_FOR_TWO)]))
+
+        assert IssueCode.FEE_MISMATCH in found, order
+        assert counted_of(body, [row(ONE_FOR_TWO)]).components_shown is False, order
+
+
+def test_two_numbers_of_one_amount_are_two_components() -> None:
+    text = "30.11.2026 | Interest 50.00 less fee 4.50 tax 4.50 | 41.00 | GEL"
+    body = gross_fee_and_tax(text)
+
+    assert issues_of(body, [row(text)]) == []
+    assert counted_of(body, [row(text)]).components_shown is True
+
+
+def terms_cited_by(fragment: Fragment, payments: list[Json], *excerpts: str) -> Json:
+    body = payments_only(fragment.text, payments)
+    body["evidence"] = [
+        {"fields": ["kind", "terms"], "fragment_refs": ["r1"], "excerpt": excerpt}
+        for excerpt in excerpts
+    ]
+    return body
+
+
+def test_a_label_an_excerpt_clips_is_still_a_label() -> None:
+    fragment = row("Term deposit 41 | 01.12.2026")
+    body = terms_cited_by(fragment, [payment("2026-12-01", "41")], "41 | 01.12.2026")
+
+    assert codes(issues_of(body, [fragment])) == [IssueCode.AMOUNT_NOT_IN_EXCERPT]
+
+
+CLIPPED_SCHEDULE = "20.00 | GEL | 01.01.2027"
+
+
+@pytest.mark.parametrize(
+    ("payments", "found"),
+    [
+        ([payment("2027-01-01", "20.00")], [IssueCode.AMOUNT_NOT_IN_EXCERPT]),
+        ([payment("2026-12-01", "20.00"), payment("2027-01-01", "30.00")], []),
+    ],
+    ids=["rebound-by-a-clip", "as-the-row-binds-them"],
+)
+def test_a_payment_is_bound_by_its_row_whatever_the_citations(
+    payments: list[Json], found: list[IssueCode]
+) -> None:
+    fragment = payments_cells()
+    for order in ((fragment.text, CLIPPED_SCHEDULE), (CLIPPED_SCHEDULE, fragment.text)):
+        body = terms_cited_by(fragment, payments, *order)
+
+        assert codes(issues_of(body, [fragment], spreadsheet=True)) == found, order
+
+
+def test_payments_shown_negative_are_negative_payments() -> None:
+    fragment = cells_row(
+        [
+            ("A3", "2026-12-01", "date"),
+            ("B3", "-20.00", "number"),
+            ("C3", "GEL", "text"),
+            ("D3", "2027-01-01", "date"),
+            ("E3", "-30.00", "number"),
+            ("F3", "GEL", "text"),
+        ],
+        "01.12.2026 | -20.00 | GEL | 01.01.2027 | -30.00 | GEL",
+    )
+    payments = [payment("2026-12-01", "-20.00"), payment("2027-01-01", "-30.00")]
+
+    body = terms_cited_by(fragment, payments, fragment.text)
+
+    assert issues_of(body, [fragment], spreadsheet=True) == []
+
+
+def payment_row(stored: str | None) -> Fragment:
+    """01.12.2026 | 20.00 | GEL, its currency cell storing ``stored``, or left out."""
+    cells = [("A3", "2026-12-01", "date"), ("B3", "20.00", "number")]
+    if stored is not None:
+        cells.append(("C3", stored, "empty" if stored == "" else "text"))
+    fragment = cells_row(cells, "01.12.2026 | 20.00 | GEL")
+    return fragment.model_copy(update={"cell_range": "A3:C3"})
+
+
+@pytest.mark.parametrize(
+    ("stored", "found"),
+    [
+        ("USD", [IssueCode.CURRENCY_AMBIGUOUS]),
+        ("ATM", [IssueCode.CURRENCY_AMBIGUOUS]),
+        ("", [IssueCode.CURRENCY_AMBIGUOUS]),
+        ("GEL", []),
+        (None, []),
+    ],
+    ids=["other-currency", "unknown-code", "empty", "as-shown", "left-out"],
+)
+def test_a_payments_currency_cell_counts_however_little_the_excerpt_quotes(
+    stored: str | None, found: list[IssueCode]
+) -> None:
+    fragment = payment_row(stored)
+    body = terms_cited_by(
+        fragment, [payment("2026-12-01", "20.00")], "01.12.2026 | 20.00"
+    )
+
+    assert codes(issues_of(body, [fragment], spreadsheet=True)) == found
+
+
+def test_a_payment_between_two_currencies_is_in_neither() -> None:
+    text = "USD 20.00 GEL on 01.12.2026 | 30.00 USD on 01.01.2027"
+    payments = [
+        paid_in("2026-12-01", "20.00", "GEL"),
+        paid_in("2027-01-01", "30.00", "USD"),
+    ]
+
+    found = issues_of(payments_only(text, payments), [row(text)])
+
+    assert codes(found) == [IssueCode.CURRENCY_AMBIGUOUS]
+
+
+TWINS = "01.12.2026 | 20.00 GEL | 01.12.2026 | 20.00 USD"
+
+
+@pytest.mark.parametrize(
+    ("currencies", "found"),
+    [
+        (("GEL", "USD"), []),
+        (("GEL", "GEL"), [IssueCode.CURRENCY_AMBIGUOUS]),
+    ],
+    ids=["one-in-each", "both-in-gel"],
+)
+def test_payments_alike_but_for_their_currency_each_take_their_own(
+    currencies: tuple[str, str], found: list[IssueCode]
+) -> None:
+    payments = [paid_in("2026-12-01", "20.00", currency) for currency in currencies]
+
+    issues = issues_of(payments_only(TWINS, payments), [row(TWINS)])
+
+    assert codes(issues) == found
+
+
+def test_a_number_beside_the_currency_cells_shown_text_is_no_amount_cell() -> None:
+    """D, the currency column, shows "1 GEL" and stores 999."""
+    fragment = cells_row(
+        [
+            ("A12", "2026-11-12", "date"),
+            ("B12", "Card payment", "text"),
+            ("C12", "-45.50", "number"),
+            ("D12", "999", "number"),
+        ],
+        "2026-11-12 | Card payment | -45.50 | 1 GEL",
+    )
+    body = operation(evidence=cited(fragment.text))
+
+    assert codes(issues_of(body, [fragment], spreadsheet=True)) == [
+        IssueCode.CURRENCY_AMBIGUOUS
+    ]
+    assert counted_of(body, [fragment], spreadsheet=True).currency is None
+
+
+def fee_cells(label: str | None) -> Fragment:
+    """A GEL transfer with its fee in USD, the fee's label cell storing ``label``,
+    or left out."""
+    cells = [
+        ("A20", "2026-11-20", "date"),
+        ("B20", "Transfer to deposit", "text"),
+        ("C20", "-300.00", "number"),
+        ("D20", "GEL", "text"),
+    ]
+    if label is not None:
+        cells.append(("E20", label, "text"))
+    cells.append(("F20", "2.00", "number"))
+    fragment = cells_row(
+        cells, "2026-11-20 | Transfer to deposit | -300.00 | GEL | fee USD | 2.00"
+    )
+    return fragment.model_copy(update={"cell_range": "A20:F20"})
+
+
+@pytest.mark.parametrize(
+    ("label", "found"),
+    [
+        ("fee USD", []),
+        (None, []),
+        ("fee GEL", [IssueCode.FEE_MISMATCH]),
+        ("fee", [IssueCode.FEE_MISMATCH]),
+    ],
+    ids=["stored-as-shown", "left-out", "stored-in-another", "stored-without"],
+)
+def test_a_spreadsheet_fee_is_in_the_currency_its_cells_show_and_store(
+    label: str | None, found: list[IssueCode]
+) -> None:
+    fragment = fee_cells(label)
+    body = operation(
+        type="transfer",
+        booked_on="2026-11-20",
+        amount="300.00",
+        components=[fee("2.00", "USD")],
+        evidence=cited(fragment.text, [*MATERIAL, "components"]),
+    )
+
+    assert codes(issues_of(body, [fragment], spreadsheet=True)) == found
+
+
+@pytest.mark.parametrize(
+    ("convention", "shown"),
+    [
+        ({"order": "DMY", "separator": "."}, "2026-12-01"),
+        ({"order": "YMD", "separator": "-"}, "2026-12-01"),
+    ],
+    ids=["dmy-document", "ymd-document"],
+)
+def test_a_payments_iso_date_cell_binds_once_in_any_convention(
+    convention: Json, shown: str
+) -> None:
+    fragment = cells_row(
+        [
+            ("A3", "2026-12-01", "date"),
+            ("B3", "20.00", "number"),
+            ("C3", "GEL", "text"),
+        ],
+        f"{shown} | 20.00 | GEL",
+    )
+    body = payments_only(fragment.text, [payment("2026-12-01", "20.00")])
+
+    found = issues_of(
+        body,
+        [fragment],
+        conventions=carry(date_convention=convention),
+        spreadsheet=True,
+    )
+
+    assert found == []
+
+
+@pytest.mark.parametrize(
+    ("stored", "found"),
+    [
+        ("-12% plus 12", [IssueCode.AMOUNT_NOT_IN_EXCERPT]),
+        ("12.00 %", []),
+    ],
+    ids=["another-signed-rate", "the-rate-shown"],
+)
+def test_a_rate_cell_must_store_the_signed_rate_it_shows(
+    stored: str, found: list[IssueCode]
+) -> None:
+    fragment = terms_cells("2026-12-01", "20.00")
+    changed = fragment.model_copy(
+        update={
+            "cells": [
+                cell.model_copy(update={"value": stored}) if cell.cell == "D3" else cell
+                for cell in fragment.cells
+            ]
+        }
+    )
+
+    assert codes(issues_of(terms_cited(changed), [changed], spreadsheet=True)) == found
+
+
+# Review 3 of step 3.6.1
+
+
+def text_fragment(text: str, ref: str = "r1") -> Fragment:
+    return row(text, ref=ref).model_copy(update={"kind": "text"})
+
+
+YMD_DASHED = carry(date_convention={"order": "YMD", "separator": "-"})
+
+
+@pytest.mark.parametrize(
+    ("text", "amount", "conventions"),
+    [
+        ("2026-11-12 123  456.50 GEL", "456.50", YMD_DASHED),
+        ("12.11.2026 Refund -1234,567  890.50 GEL", "890.50", None),
+        ("12.11.2026 Refund -1  23.50 GEL", "23.50", None),
+    ],
+    ids=["after-a-date", "comma-then-spaces", "short-group"],
+)
+def test_no_part_of_a_run_the_convention_cant_read_counts(
+    text: str, amount: str, conventions: CarryContext | None
+) -> None:
+    body = operation(
+        type="cash_in", amount=amount, direction="in", evidence=cited(text)
+    )
+    fragment = text_fragment(text)
+
+    assert IssueCode.AMOUNT_NOT_IN_EXCERPT in codes(
+        issues_of(body, [fragment], conventions=conventions)
+    )
+    assert counted_of(body, [fragment], conventions=conventions).signed is None
+
+
+def test_an_amount_after_a_date_of_the_convention_counts() -> None:
+    text = "2026-11-12 456.50 GEL"
+    body = operation(
+        type="cash_in", amount="456.50", direction="in", evidence=cited(text)
+    )
+    fragment = text_fragment(text)
+
+    assert issues_of(body, [fragment], conventions=YMD_DASHED) == []
+    assert counted_of(body, [fragment], conventions=YMD_DASHED).signed == Decimal(
+        "456.50"
+    )
+
+
+@pytest.mark.parametrize(
+    ("shown", "found"),
+    [
+        ("\u2013+45.50", [IssueCode.SIGN_MISMATCH]),
+        ("- +45.50", [IssueCode.SIGN_MISMATCH]),
+        ("+45.50", []),
+    ],
+    ids=["en-dash-then-plus", "minus-apart-then-plus", "plus"],
+)
+def test_a_plus_beside_another_sign_never_confirms_an_income(
+    shown: str, found: list[IssueCode]
+) -> None:
+    text = f"12.11.2026 | Refund | {shown} | GEL"
+    body = operation(type="cash_in", direction="in", evidence=cited(text))
+
+    assert codes(issues_of(body, [row(text)])) == found
+    expected = None if found else Decimal("45.50")
+    assert counted_of(body, [row(text)]).signed == expected
+
+
+def interest_net_of(text: str, amount: str, *deductions: Json) -> Json:
+    return operation(
+        type="interest",
+        booked_on="2026-11-30",
+        amount=amount,
+        direction="in",
+        components=[
+            {"component": "gross", "amount": "50.00", "currency": "GEL"},
+            *deductions,
+        ],
+        evidence=cited(text, [*MATERIAL, "components"]),
+    )
+
+
+WITHHELD = "30.11.2026 Interest gross 50.00 less tax 4.50, net 45.50 GEL"
+TAX = {"component": "withholding", "amount": "4.50", "currency": "GEL"}
+
+
+def test_a_withholding_the_evidence_states_must_be_a_component() -> None:
+    """Claimed as its gross of 50.00, the interest leaves out the 4.50 withheld."""
+    body = interest_net_of(WITHHELD, "50.00")
+
+    found = issues_of(body, [text_fragment(WITHHELD)])
+
+    assert codes(found) == [IssueCode.AMOUNT_NOT_IN_EXCERPT]
+    assert only(IssueCode.AMOUNT_NOT_IN_EXCERPT, found).fields == ("components",)
+    assert counted_of(body, [text_fragment(WITHHELD)]).components_shown is False
+
+
+def test_a_net_with_every_stated_deduction_is_shown() -> None:
+    body = interest_net_of(WITHHELD, "45.50", TAX)
+
+    assert issues_of(body, [text_fragment(WITHHELD)]) == []
+    assert counted_of(body, [text_fragment(WITHHELD)]).components_shown is True
+
+
+@pytest.mark.parametrize(
+    ("clause", "deduction", "code"),
+    [
+        ("fee 4.50 kr", fee("4.50"), IssueCode.FEE_MISMATCH),
+        ("tax 4.50 kr", TAX, IssueCode.AMOUNT_NOT_IN_EXCERPT),
+    ],
+    ids=["fee", "tax"],
+)
+def test_a_deduction_in_kr_is_in_no_one_currency(
+    clause: str, deduction: Json, code: IssueCode
+) -> None:
+    text = f"30.11.2026 | Interest 50.00 {clause} | 45.50 | GEL"
+    body = interest_net_of(text, "45.50", deduction)
+
+    assert code in codes(issues_of(body, [row(text)]))
+    assert counted_of(body, [row(text)]).components_shown is False
+
+
+@pytest.mark.parametrize(
+    ("clause", "deduction"),
+    [("fee 4.50 GEL", fee("4.50")), ("tax 4.50 GEL", TAX)],
+    ids=["fee", "tax"],
+)
+def test_a_deduction_in_its_code_is_in_that_currency(
+    clause: str, deduction: Json
+) -> None:
+    text = f"30.11.2026 | Interest 50.00 {clause} | 45.50 | GEL"
+    body = interest_net_of(text, "45.50", deduction)
+
+    assert issues_of(body, [row(text)]) == []
+    assert counted_of(body, [row(text)]).components_shown is True
+
+
+@pytest.mark.parametrize(
+    ("mark", "found"),
+    [("kr", [IssueCode.CURRENCY_AMBIGUOUS]), ("GEL", [])],
+    ids=["kr", "gel"],
+)
+def test_a_payments_neighbouring_kr_is_in_no_one_currency(
+    mark: str, found: list[IssueCode]
+) -> None:
+    fragment = row(f"01.12.2026 | 20.00 | {mark}")
+    body = terms_cited_by(
+        fragment, [payment("2026-12-01", "20.00")], "01.12.2026 | 20.00"
+    )
+
+    assert codes(issues_of(body, [fragment])) == found
+
+
+def cell_with_fee(stored: str, value_type: str = "text") -> Fragment:
+    return cells_row(
+        [
+            ("A12", "2026-11-12", "date"),
+            ("B12", "Card payment", "text"),
+            ("C12", "-45.50", "number"),
+            ("D12", stored, value_type),
+        ],
+        "2026-11-12 | Card payment | -45.50 | GEL fee 2.00 USD",
+    )
+
+
+def cited_apart_through_gel() -> list[Json]:
+    return [
+        {
+            "fields": ["kind", "type"],
+            "fragment_refs": ["r1"],
+            "excerpt": "Card payment",
+        },
+        {"fields": ["booked_on"], "fragment_refs": ["r1"], "excerpt": "2026-11-12"},
+        {
+            "fields": ["amount", "direction"],
+            "fragment_refs": ["r1"],
+            "excerpt": "-45.50",
+        },
+        {"fields": ["currency"], "fragment_refs": ["r1"], "excerpt": "GEL"},
+    ]
+
+
+@pytest.mark.parametrize(
+    ("stored", "value_type", "found"),
+    [
+        ("", "empty", [IssueCode.CURRENCY_AMBIGUOUS]),
+        ("ATM", "text", [IssueCode.CURRENCY_AMBIGUOUS]),
+        ("USD", "text", [IssueCode.CURRENCY_AMBIGUOUS]),
+        ("GEL fee 2.00 USD", "text", []),
+    ],
+    ids=["empty", "unknown-code", "the-fees-currency", "as-shown"],
+)
+def test_a_cell_of_the_items_currency_and_a_fee_stores_both(
+    stored: str, value_type: str, found: list[IssueCode]
+) -> None:
+    fragment = cell_with_fee(stored, value_type)
+    body = operation(evidence=cited_apart_through_gel())
+
+    assert codes(issues_of(body, [fragment], spreadsheet=True)) == found
+    expected = None if found else "GEL"
+    assert counted_of(body, [fragment], spreadsheet=True).currency == expected
+
+
+def payments_cells_storing(**stored: str) -> Fragment:
+    fragment = payments_cells()
+    return fragment.model_copy(
+        update={
+            "cells": [
+                cell.model_copy(update={"value": stored[cell.cell]})
+                if cell.cell in stored
+                else cell
+                for cell in fragment.cells
+            ]
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    "stored",
+    [
+        {"B3": "999", "D3": "2027-01-03"},
+        {"B3": "999"},
+        {"D3": "2027-01-03"},
+    ],
+    ids=["both", "amount-alone", "date-alone"],
+)
+def test_cells_storing_otherwise_bind_nothing_else(stored: dict[str, str]) -> None:
+    """The row binds 30.00 to 1 January, whatever its other cells store."""
+    fragment = payments_cells_storing(**stored)
+    body = terms_cited_by(fragment, [payment("2026-12-01", "30.00")], fragment.text)
+
+    assert IssueCode.AMOUNT_NOT_IN_EXCERPT in codes(
+        issues_of(body, [fragment], spreadsheet=True)
+    )
+
+
+SCHEDULE = [
+    row("01.12.2026 | 20.00 | USD", ref="r1"),
+    row("01.01.2027 | 30.00", ref="r2"),
+    row("01.02.2027 | 40.00 | GEL", ref="r3"),
+]
+
+
+def schedule(middle: str, fragments: Sequence[Fragment] = SCHEDULE) -> Json:
+    body = payments_only(
+        "",
+        [
+            paid_in("2026-12-01", "20.00", "USD"),
+            paid_in("2027-01-01", "30.00", middle),
+            paid_in("2027-02-01", "40.00", "GEL"),
+        ],
+    )
+    body["evidence"] = [
+        {"fields": ["kind", "terms"], "fragment_refs": [f.ref], "excerpt": f.text}
+        for f in fragments
+    ]
+    return body
+
+
+@pytest.mark.parametrize("middle", ["USD", "GEL"], ids=["usd", "gel"])
+def test_a_payment_borrows_no_currency_from_another_payment(middle: str) -> None:
+    for order in (SCHEDULE, SCHEDULE[::-1]):
+        found = issues_of(
+            schedule(middle, order), list(order), section=NO_CURRENCY_SECTION
+        )
+
+        assert codes(found) == [IssueCode.CURRENCY_AMBIGUOUS], order
+
+
+def test_a_payment_in_its_own_currency_is_supported() -> None:
+    own = [*SCHEDULE[:1], row("01.01.2027 | 30.00 | USD", ref="r2"), SCHEDULE[2]]
+
+    found = issues_of(schedule("USD", own), own, section=NO_CURRENCY_SECTION)
+
+    assert found == []
+
+
+def test_a_payment_without_its_own_currency_takes_the_sections() -> None:
+    assert issues_of(schedule("GEL"), SCHEDULE) == []
+
+
+@pytest.mark.parametrize(
+    ("text", "found"),
+    [
+        ("Maturity 01.12.2026 | 20.00 | GEL", [IssueCode.AMOUNT_NOT_IN_EXCERPT]),
+        ("01.12.2026 | account fee 20.00 GEL", [IssueCode.AMOUNT_NOT_IN_EXCERPT]),
+        ("01.12.2026 | 20.00 | GEL", []),
+        ("Interest 20.00 GEL payable 01.12.2026", []),
+    ],
+    ids=["labelled-date", "worded-amount", "standalone-parts", "one-part"],
+)
+def test_parts_bind_a_payment_only_standing_alone(
+    text: str, found: list[IssueCode]
+) -> None:
+    body = payments_only(text, [payment("2026-12-01", "20.00")])
+
+    assert codes(issues_of(body, [row(text)])) == found
+
+
+# Review 4 of step 3.6.1
+
+
+@pytest.mark.parametrize(
+    "shown", ["\u00b145.50", "- + 45.50"], ids=["plus-minus", "minus-and-plus-apart"]
+)
+def test_a_sign_the_number_cant_take_never_confirms_an_income(shown: str) -> None:
+    text = f"12.11.2026 | Refund | {shown} | GEL"
+    body = operation(type="cash_in", direction="in", evidence=cited(text))
+
+    assert IssueCode.SIGN_MISMATCH in codes(issues_of(body, [row(text)]))
+    assert counted_of(body, [row(text)]).signed is None
+
+
+def test_no_part_of_a_run_after_a_currency_code_counts() -> None:
+    text = "12.11.2026 | Refund | -GEL1  234.50 | GEL"
+    body = operation(
+        type="cash_in", amount="234.50", direction="in", evidence=cited(text)
+    )
+
+    assert IssueCode.AMOUNT_NOT_IN_EXCERPT in codes(issues_of(body, [row(text)]))
+    assert counted_of(body, [row(text)]).signed is None
+
+
+def test_a_cell_storing_the_items_and_the_fees_currencies_swapped_supports_neither() -> (
+    None
+):
+    """It shows GEL fee 2.00 USD, and stores USD fee 2.00 GEL."""
+    fragment = cell_with_fee("USD fee 2.00 GEL")
+    apart = operation(evidence=cited_apart_through_gel())
+    whole = operation(
+        components=[fee("2.00", "USD")],
+        evidence=cited(fragment.text, [*MATERIAL, "components"]),
+    )
+
+    for body in (apart, whole):
+        found = codes(issues_of(body, [fragment], spreadsheet=True))
+
+        assert IssueCode.CURRENCY_AMBIGUOUS in found
+        assert counted_of(body, [fragment], spreadsheet=True).currency is None
+
+
+@pytest.mark.parametrize(
+    "withheld",
+    ["\u20134.50", "- 4.50", "1  234.50"],
+    ids=["en-dash", "minus-apart", "malformed-grouping"],
+)
+def test_a_withholding_stated_unclearly_is_still_stated(withheld: str) -> None:
+    text = f"30.11.2026 Interest gross 50.00 less tax {withheld}, net 45.50 GEL"
+    body = interest_net_of(text, "50.00")
+
+    found = issues_of(body, [text_fragment(text)])
+
+    assert IssueCode.AMOUNT_NOT_IN_EXCERPT in codes(found)
+    assert ("components",) in [issue.fields for issue in found]
+    assert counted_of(body, [text_fragment(text)]).components_shown is False
+
+
+NET_FIRST = "30.11.2026 Interest net 45.50 GEL, gross 50.00 GEL"
+GROSS_FIRST = "30.11.2026 Interest gross 50.00 GEL, net 45.50 GEL"
+
+
+def interest_of(text: str, amount: str, *components: Json) -> Json:
+    return operation(
+        type="interest",
+        booked_on="2026-11-30",
+        amount=amount,
+        direction="in",
+        components=list(components),
+        evidence=cited(text, [*MATERIAL, "components"]),
+    )
+
+
+def gross_of(amount: str) -> Json:
+    return {"component": "gross", "amount": amount, "currency": "GEL"}
+
+
+@pytest.mark.parametrize(
+    "text", [NET_FIRST, GROSS_FIRST], ids=["net-first", "gross-first"]
+)
+def test_a_net_is_never_the_gross(text: str) -> None:
+    body = interest_of(text, "45.50", gross_of("45.50"))
+
+    found = issues_of(body, [text_fragment(text)])
+
+    assert codes(found) == [IssueCode.AMOUNT_NOT_IN_EXCERPT]
+    assert only(IssueCode.AMOUNT_NOT_IN_EXCERPT, found).fields == ("components",)
+    assert counted_of(body, [text_fragment(text)]).components_shown is False
+
+
+@pytest.mark.parametrize(
+    "text",
+    [f"{NET_FIRST}, tax 4.50 GEL", f"{GROSS_FIRST}, tax 4.50 GEL"],
+    ids=["net-first", "gross-first"],
+)
+def test_a_gross_and_a_net_labelled_so_are_each_their_own(text: str) -> None:
+    body = interest_of(text, "45.50", gross_of("50.00"), TAX)
+
+    assert issues_of(body, [text_fragment(text)]) == []
+    assert counted_of(body, [text_fragment(text)]).components_shown is True
+
+
+@pytest.mark.parametrize(
+    ("net", "found"),
+    [("25.00%", [IssueCode.AMOUNT_NOT_IN_EXCERPT]), ("25.00", [])],
+    ids=["net-as-a-rate", "net-as-money"],
+)
+def test_a_withholdings_number_is_never_the_incomes_amount(
+    net: str, found: list[IssueCode]
+) -> None:
+    text = f"30.11.2026 Interest gross 50.00 tax 25.00, net {net} GEL"
+    withheld = {**TAX, "amount": "25.00"}
+    body = interest_of(text, "25.00", gross_of("50.00"), withheld)
+
+    issues = issues_of(body, [text_fragment(text)])
+
+    assert codes(issues) == found
+    assert all(issue.fields == ("amount",) for issue in issues)
+    expected = None if found else Decimal("25.00")
+    assert counted_of(body, [text_fragment(text)]).signed == expected
+
+
+@pytest.mark.parametrize("label", ["REF", "Ref"], ids=["capitals", "mixed-case"])
+@pytest.mark.parametrize(
+    ("amount", "found"),
+    [("41", [IssueCode.AMOUNT_NOT_IN_EXCERPT]), ("20.00", [])],
+    ids=["the-label", "the-payment"],
+)
+def test_a_reference_beside_a_payment_is_a_label(
+    label: str, amount: str, found: list[IssueCode]
+) -> None:
+    text = f"01.12.2026 | {label} 41 | 20.00 GEL"
+    body = payments_only(text, [payment("2026-12-01", amount)])
+
+    assert codes(issues_of(body, [row(text)])) == found
+
+
+def test_a_payment_after_its_currency_code_is_supported() -> None:
+    text = "01.12.2026 | GEL 20.00"
+    body = payments_only(text, [payment("2026-12-01", "20.00")])
+
+    assert issues_of(body, [row(text)]) == []

@@ -392,3 +392,221 @@ def test_no_amount_is_read_from_inside_a_signed_or_grouped_token(text: str) -> N
 @pytest.mark.parametrize("gap", [41, 400], ids=["41-spaces", "400-spaces"])
 def test_a_sign_however_far_apart_from_its_number_is_unclear(gap: int) -> None:
     assert signed("Card payment -" + " " * gap + "45.50", POINT) == [None]
+
+
+# Step 3.6.1: dashes and grouping spaces the convention doesn't declare
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Card payment \u201345.50",
+        "Card payment \u201445.50",
+        "Card payment \u201245.50",
+        "Card payment \u201045.50",
+        "Card payment \u2013 45.50",
+        "Card payment 45.50\u2013",
+    ],
+    ids=[
+        "en-dash",
+        "em-dash",
+        "figure-dash",
+        "hyphen",
+        "en-dash-apart",
+        "trailing-en-dash",
+    ],
+)
+def test_a_dash_other_than_the_minus_leaves_the_sign_unclear(text: str) -> None:
+    assert signed(text, POINT) == [None]
+
+
+@pytest.mark.parametrize(
+    ("text", "amounts"),
+    [
+        ("Card payment -45.50", [Decimal("-45.50")]),
+        ("Card payment \u221245.50", [Decimal("-45.50")]),
+    ],
+    ids=["hyphen-minus", "minus-sign"],
+)
+def test_the_minus_and_its_unicode_sign_are_the_declared_minus(
+    text: str, amounts: list[Decimal]
+) -> None:
+    assert signed(text, POINT) == amounts
+
+
+def test_a_reading_spans_the_dash_it_could_not_take() -> None:
+    """So an excerpt that leaves the dash out cuts the reading."""
+    text = "Card payment \u201345.50"
+
+    (reading,) = amounts_in(text, POINT, DMY_DOTS)
+
+    assert text[reading.start : reading.end] == "\u201345.50"
+
+
+@pytest.mark.parametrize(
+    ("text", "convention"),
+    [
+        ("Card payment -1  234.50", POINT_ONLY),
+        (
+            "Card payment -1  234.50",
+            COMMA_SPACE.model_copy(update={"decimal_separator": "."}),
+        ),
+        ("Card payment -1\u00a0\u00a0234.50", POINT_ONLY),
+        ("Card payment -1 \u202f234.50", POINT_ONLY),
+    ],
+    ids=["two-spaces", "two-spaces-in-a-space-document", "two-no-break", "mixed"],
+)
+def test_a_group_behind_a_run_of_spaces_is_part_of_the_number(
+    text: str, convention: NumberConvention
+) -> None:
+    """Neither -1 nor 234.50 is read: no part of it is a positive amount."""
+    assert amounts_in(text, convention, DMY_DOTS) == []
+
+
+def test_one_space_of_a_space_grouping_document_still_groups() -> None:
+    space = COMMA_SPACE.model_copy(update={"decimal_separator": "."})
+
+    assert signed("Card payment -1 234.50", space) == [Decimal("-1234.50")]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Card payment -1\u2009\u2009234.50",
+        "Card payment -1\u2009 234.50",
+        "Card payment -1 \t234.50",
+        "Card payment -1\u00a0 \u202f234.50",
+    ],
+    ids=["two-thin-spaces", "thin-and-space", "space-and-tab", "three-kinds"],
+)
+def test_a_group_behind_any_run_of_horizontal_spaces_is_part_of_the_number(
+    text: str,
+) -> None:
+    assert amounts_in(text, POINT_ONLY, DMY_DOTS) == []
+
+
+def test_a_number_on_the_next_line_is_its_own() -> None:
+    assert signed("Card payment -1\n\n234.50", POINT_ONLY) == [
+        Decimal(-1),
+        Decimal("234.50"),
+    ]
+
+
+# Review 2 of step 3.6.1
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Refund -1234  567.89",
+        "Refund -1234 567.89",
+        "Refund -1234\u2009\u2009567.89",
+        "Refund -1234\u2009567.89",
+    ],
+    ids=["two-spaces", "one-space", "two-thin-spaces", "one-thin-space"],
+)
+def test_digits_of_any_length_before_a_spaced_group_are_part_of_the_number(
+    text: str,
+) -> None:
+    """Neither -1234 nor 567.89 is read."""
+    assert amounts_in(text, POINT_ONLY, DMY_DOTS) == []
+
+
+def test_a_space_grouping_documents_long_number_is_still_read() -> None:
+    space = COMMA_SPACE.model_copy(update={"decimal_separator": "."})
+
+    assert signed("Refund -1 234 567.89", space) == [Decimal("-1234567.89")]
+
+
+def test_a_compact_date_before_an_amount_is_no_grouping() -> None:
+    assert signed("20261112 100.00", POINT_ONLY, YMD_COMPACT) == [Decimal("100.00")]
+
+
+# Review 3 of step 3.6.1
+
+YMD_DASHES = DateConvention(order="YMD", separator="-")
+
+
+@pytest.mark.parametrize(
+    ("text", "dates"),
+    [
+        ("2026-11-12 123  456.50 GEL", YMD_DASHES),
+        ("Refund -1234,567  890.50", DMY_DOTS),
+        ("Refund -1  23.50", DMY_DOTS),
+    ],
+    ids=["after-a-date", "comma-then-spaces", "short-group"],
+)
+def test_a_run_of_digits_the_convention_cant_read_whole_gives_no_amount(
+    text: str, dates: DateConvention
+) -> None:
+    assert amounts_in(text, POINT_ONLY, dates) == []
+
+
+@pytest.mark.parametrize(
+    ("text", "convention", "dates", "amounts"),
+    [
+        ("2026-11-12 456.50 GEL", POINT_ONLY, YMD_DASHES, [Decimal("456.50")]),
+        (
+            "Paid 45.50  954.50",
+            POINT_ONLY,
+            DMY_DOTS,
+            [Decimal("45.50"), Decimal("954.50")],
+        ),
+        ("Paid 1,234,567.50", POINT, DMY_DOTS, [Decimal("1234567.50")]),
+    ],
+    ids=["date-then-amount", "amounts-apart", "declared-grouping"],
+)
+def test_numbers_the_convention_reads_whole_stay_amounts(
+    text: str,
+    convention: NumberConvention,
+    dates: DateConvention,
+    amounts: list[Decimal],
+) -> None:
+    assert signed(text, convention, dates) == amounts
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["Refund \u2013+45.50", "Refund - +45.50"],
+    ids=["en-dash-then-plus", "minus-apart-then-plus"],
+)
+def test_a_sign_beside_another_sign_leaves_it_unclear(text: str) -> None:
+    assert signed(text, POINT) == [None]
+
+
+def test_a_minus_after_a_plus_is_never_positive() -> None:
+    assert all(
+        reading.negative is not False
+        for reading in amounts_in("Refund +-45.50", POINT, DMY_DOTS)
+    )
+
+
+def test_a_plus_alone_is_positive() -> None:
+    assert signed("Refund +45.50 GEL", POINT) == [Decimal("45.50")]
+
+
+# Review 4 of step 3.6.1
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["Refund \u00b145.50", "Refund - + 45.50", "Refund + 45.50", "Refund \u221345.50"],
+    ids=["plus-minus", "minus-and-plus-apart", "plus-apart", "minus-plus"],
+)
+def test_a_sign_the_number_cant_take_leaves_it_unclear(text: str) -> None:
+    assert signed(text, POINT) == [None]
+
+
+@pytest.mark.parametrize(
+    ("text", "convention", "amounts"),
+    [
+        ("Refund -GEL1  234.50", POINT_ONLY, []),
+        ("Refund -USD12 345.00", POINT_ONLY, []),
+        ("Refund GEL 1,234.50", POINT, [Decimal("1234.50")]),
+    ],
+    ids=["code-then-malformed-run", "code-then-spaced-group", "code-then-grouping"],
+)
+def test_a_run_is_read_whole_whatever_stands_before_it(
+    text: str, convention: NumberConvention, amounts: list[Decimal]
+) -> None:
+    assert signed(text, convention) == amounts

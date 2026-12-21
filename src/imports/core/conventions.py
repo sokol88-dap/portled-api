@@ -5,7 +5,9 @@ own conventions, which the extractor reports in its carry context
 Nothing here guesses. Text that the conventions can't read one way only gives no
 value: "1.234" where a point separates both decimals and thousands, or a date with
 a two-digit year. A sign the convention doesn't declare, or a malformed one, such
-as "- 45.50" or "(45.50", leaves the amount's sign unclear rather than positive.
+as "- 45.50", "(45.50" or any dash but the minus, such as "–45.50" with an en
+dash, leaves the amount's sign unclear rather than positive. Digits behind a run
+of spaces are part of the number, as in "-1  234.50", which gives no amount.
 A sign apart from its number, behind spaces, a currency's symbol or its code,
 such as "-₾45.50" or "(45.50 GEL)", is unclear too, and belongs to the reading.
 Each reading keeps where it stands in the text, its signs included, so a check can
@@ -27,6 +29,11 @@ from src.imports.core.results import DateConvention, NumberConvention
 # range, never the amount.
 _JOINERS: Final = r".,/:\-"
 _MINUS: Final = "-\u2212"
+# Signs no convention declares: plus-minus, minus-plus, and the superscript,
+# subscript, full-width and heavy forms of plus and minus.
+_OTHER_SIGNS: Final = (
+    "\u00b1\u2213\u207a\u207b\u208a\u208b\ufb29\ufe62\uff0b\u2795\u2796"
+)
 # Marks that group a number's thousands, which no amount starts or ends beside.
 _APOSTROPHES: Final = "'\u2019\u02bc"
 # No amount starts right after a sign it couldn't take as its own, or a mark
@@ -41,12 +48,19 @@ _OWN_SYMBOLS: Final = {"€": "EUR", "₾": "GEL", "₽": "RUB", "₴": "UAH", "
 # ones above is ambiguous too: "$" for any dollar, "¥" for the yen and the yuan,
 # and one this module doesn't know as one currency's, such as "£" or "₹".
 _NORDIC: Final = re.compile(r"\bkr\b", re.IGNORECASE)
-# A number grouped in thousands by any separator: if the convention reads it as
-# one amount, it is that amount, and otherwise no part of it is one.
-_GROUPED: Final = re.compile(
-    rf"(?<![\w.,{_APOSTROPHES}])\d{{1,3}}(?:[{_APOSTROPHES}.,\s]\d{{3}})+"
-    r"(?:[.,]\d+)?(?![\w])"
+# A run of digits joined by marks that group or separate them: points, commas,
+# apostrophes, or runs of horizontal spaces of any kind. Each number in it, which
+# ends with its decimal part, must be one the convention reads whole, or no part
+# of the run is an amount.
+_HORIZONTAL: Final = re.compile(r"[^\S\n\r\f\v]+")
+# A run starts wherever its first digit stands, after a letter too, as in
+# "GEL1  234.50": whether an amount could start there doesn't matter.
+_RUN: Final = re.compile(
+    rf"(?<![\d.,{_APOSTROPHES}])\d+"
+    rf"(?:(?:[{_APOSTROPHES}.,]|{_HORIZONTAL.pattern})\d+)+"
 )
+# Stands in for a date's characters, which join no run.
+_NO_DIGIT: Final = "\x00"
 _CODE: Final = re.compile(r"(?<![A-Za-z])[A-Z]{3}(?![A-Za-z])")
 # The ISO 4217 codes of the repository's currencies,
 # src/migrations/data/iso4217_currencies.csv, which a unit test keeps alike. Three
@@ -96,7 +110,7 @@ def amounts_in(
     """Every amount in ``text``, in order. A date of the document's convention,
     such as 20261112 in a YMD document without separators, is no amount."""
     found = _numbers(text, numbers, dates)
-    unread = _unread(text, found)
+    unread = _unread(text, found, numbers, dates)
     return [
         _reading(number, numbers, text)
         for number in found
@@ -107,10 +121,10 @@ def amounts_in(
 def unread_numbers(
     text: str, numbers: NumberConvention, dates: DateConvention
 ) -> list[tuple[int, int]]:
-    """Where ``text`` holds a number grouped in thousands in a way the convention
-    doesn't read as one amount, such as "1'234.50" or "1 234.50" in a document
-    that groups with commas: an excerpt cutting into one cuts a number."""
-    return _unread(text, _numbers(text, numbers, dates))
+    """Where ``text`` holds a run of digits the convention doesn't read as its
+    amounts, such as "1'234.50" or "1 234.50" in a document that groups with
+    commas: an excerpt cutting into one cuts a number."""
+    return _unread(text, _numbers(text, numbers, dates), numbers, dates)
 
 
 def _numbers(
@@ -127,13 +141,46 @@ def _numbers(
     ]
 
 
-def _unread(text: str, found: Sequence[re.Match[str]]) -> list[tuple[int, int]]:
+def _unread(
+    text: str,
+    found: Sequence[re.Match[str]],
+    numbers: NumberConvention,
+    dates: DateConvention,
+) -> list[tuple[int, int]]:
+    """Each run the convention doesn't read whole, number by number, in the text
+    outside its dates: a date such as 20261112 joins no run, and one after it
+    starts afresh."""
+    masked = list(text)
+    for day in dates_in(text, dates):
+        masked[day.start : day.end] = _NO_DIGIT * (day.end - day.start)
+    outside = "".join(masked)
     read = {number.span("number") for number in found}
     return [
-        grouped.span()
-        for grouped in _GROUPED.finditer(text)
-        if grouped.span() not in read
+        run.span()
+        for run in _RUN.finditer(outside)
+        if not all(
+            piece in read for piece in _pieces(outside, run, numbers.decimal_separator)
+        )
     ]
+
+
+def _pieces(text: str, run: re.Match[str], decimal: str) -> list[tuple[int, int]]:
+    """The numbers of a run: a decimal part ends one, and spaces after it start
+    the next."""
+    ending = _decimal_ending(decimal)
+    pieces: list[tuple[int, int]] = []
+    start = run.start()
+    for gap in _HORIZONTAL.finditer(text, run.start(), run.end()):
+        if ending.search(text, start, gap.start()):
+            pieces.append((start, gap.start()))
+            start = gap.end()
+    pieces.append((start, run.end()))
+    return pieces
+
+
+@cache
+def _decimal_ending(decimal: str) -> re.Pattern[str]:
+    return re.compile(rf"{re.escape(decimal)}\d+\Z")
 
 
 def _overlap(first: tuple[int, int], second: tuple[int, int]) -> bool:
@@ -204,8 +251,9 @@ def _reading(
         digits = digits.replace(separator, "")
     magnitude = Decimal(digits.replace(numbers.decimal_separator, "."))
     start, end = found.start(), found.end()
-    lead = None if found["lead"] is not None else _detached_lead(text, start)
-    trail = None if found["trail"] is not None else _detached_trail(text, end)
+    # A sign beyond the one the number takes, as in "–+45.50", is unclear too.
+    lead = _detached_lead(text, start)
+    trail = _detached_trail(text, end)
     if lead is not None or trail is not None:
         return AmountReading(
             start if lead is None else lead,
@@ -218,8 +266,9 @@ def _reading(
 
 def _detached_lead(text: str, start: int) -> int | None:
     """Where a minus or a parenthesis apart from the number at ``start`` stands,
-    behind spaces, currency symbols or codes, however many: only those are
-    skipped, so each gap is read once."""
+    behind spaces, currency symbols or codes, however many, or a dash that is no
+    minus, next to it or apart: only those are skipped, so each gap is read
+    once."""
     position = start
     while position > 0:
         if _gap_at(text, position - 1):
@@ -228,14 +277,15 @@ def _detached_lead(text: str, start: int) -> int | None:
             position -= 3
         else:
             break
-    if position < start and position > 0 and text[position - 1] in f"{_MINUS}(":
+    if position > 0 and _unclear_sign(text[position - 1], "(", apart=position < start):
         return position - 1
     return None
 
 
 def _detached_trail(text: str, end: int) -> int | None:
     """Where a minus or a parenthesis apart from the number ending at ``end``
-    stands, past what ``_detached_lead`` skips. The end of its reading."""
+    stands, or a dash that is no minus, past what ``_detached_lead`` skips. The
+    end of its reading."""
     position = end
     while position < len(text):
         if _gap_at(text, position):
@@ -244,9 +294,20 @@ def _detached_trail(text: str, end: int) -> int | None:
             position += 3
         else:
             break
-    if end < position < len(text) and text[position] in f"{_MINUS})":
+    if position < len(text) and _unclear_sign(
+        text[position], ")", apart=end < position
+    ):
         return position + 1
     return None
+
+
+def _unclear_sign(character: str, parenthesis: str, *, apart: bool) -> bool:
+    """Whether ``character`` is a sign the number can't take as its own: a minus,
+    a plus or the ``parenthesis`` on its side ``apart`` from it, or any dash but
+    the minus, or another sign such as "±", wherever it stands."""
+    if character in f"{_MINUS}+" or character == parenthesis:
+        return apart
+    return character in _OTHER_SIGNS or unicodedata.category(character) == "Pd"
 
 
 def _gap_at(text: str, position: int) -> bool:

@@ -114,7 +114,7 @@ async def save_draft(
         mapped_refs=mapped,
         spreadsheet=spreadsheet,
     )
-    reconciliation = Reconciliation()
+    reconciliation = Reconciliation(context.sections)
     item_count = 0
     for chunk_no in range(1, chunk_count + 1):
         chunk = await _chunk_draft(session, draft_of.attempt_id, chunk_no)
