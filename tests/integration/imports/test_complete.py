@@ -463,6 +463,80 @@ async def test_a_transfer_its_row_shows_in_dollars_is_not_counted_as_gel(
     ]
 
 
+OF_NO_SECTION: Json = {
+    "code": "reconciliation_insufficient_data",
+    "severity": "warning",
+    "source": "api",
+    "fields": [],
+    "detail": {"account_ref": "acc-1234", "currency": "GEL", "uncounted": "section"},
+}
+
+
+@pytest.mark.parametrize(
+    ("section_ref", "balances", "transfer"),
+    [
+        ("s1", [UNMAPPED], [UNMAPPED]),
+        (None, [UNMAPPED, UNRESOLVED], [UNMAPPED, OF_NO_SECTION]),
+    ],
+    ids=["in-its-section", "without-a-section"],
+)
+async def test_a_transfer_without_a_section_leaves_the_section_unreconciled(
+    client: TestClient,
+    alice: dict[str, str],
+    extractor: ControlledExtractor,
+    api_uow: UnitOfWork,
+    section_ref: str | None,
+    balances: list[Json],
+    transfer: list[Json],
+) -> None:
+    """Without the hold, the CSV reconciles. Its 300 GEL transfer without its
+    section could be in s1 or not: no false discrepancy of -300."""
+    uploaded(client, alice)
+    extractor.claim()
+    extractor.put_chunk(1)
+    body = recorded(CSV_BANK_A, "chunk-2")
+    moved, _, interest, closing = body["items"]
+    moved["section_ref"] = section_ref
+    body["items"] = [
+        {**entry, "item_no": item_no}
+        for item_no, entry in enumerate((moved, interest, closing), start=1)
+    ]
+    extractor.put_chunk(2, body)
+
+    extractor.complete()
+
+    issues = await issues_by_seq(api_uow, owner_of(client, alice), extractor.job_id())
+    assert (issues[1], issues[4], issues[6]) == (balances, transfer, balances)
+
+
+async def test_the_hold_without_a_section_leaves_the_section_unreconciled(
+    client: TestClient,
+    alice: dict[str, str],
+    extractor: ControlledExtractor,
+    api_uow: UnitOfWork,
+) -> None:
+    """The hold in "$" could be in s1 or not: no false clean result."""
+    uploaded(client, alice)
+    extractor.claim()
+    extractor.put_chunk(1)
+    body = recorded(CSV_BANK_A, "chunk-2")
+    body["items"][1]["section_ref"] = None
+    extractor.put_chunk(2, body)
+
+    extractor.complete()
+
+    issues = await issues_by_seq(api_uow, owner_of(client, alice), extractor.job_id())
+    hold = {
+        **UNCOUNTED,
+        "detail": {"account_ref": "acc-1234", "uncounted": "unclassified"},
+    }
+    assert (issues[1], issues[5], issues[7]) == (
+        [UNMAPPED, UNRESOLVED],
+        [AMBIGUOUS, UNMAPPED, hold],
+        [UNMAPPED, UNRESOLVED],
+    )
+
+
 async def test_a_cell_range_of_one_cell_completes_to_review(
     client: TestClient,
     alice: dict[str, str],

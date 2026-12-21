@@ -751,6 +751,32 @@ Also:
 - Run every check in AGENTS.md, and both verification commands of the step.
 ```
 
+#### 3.6.2 Financial evidence and reconciliation edge cases
+
+```text
+Implement step 3.6.2 (Financial evidence and reconciliation edge cases) from docs/development-plan.md.
+
+Read: docs/import-pipeline.md#validation-checks, docs/accounting.md#operation-variants, docs/contracts/document-extraction-v1.yaml (DraftItem, DraftComponent, DraftTerms, Fragment, Cell, CarryContext), spec §6, the 3.6.1 prompt above, and the code of steps 3.6 and 3.6.1: src/imports/core/conventions.py, checks.py and reconciliation.py, and src/imports/results.py.
+
+The final review of step 3.6.1 left six findings open. Each one below gives its severity, its reproduction, what happens now, and the behaviour it must have. For each, write a regression test first, in the layer named, and see it fail for the reason given. Then fix it, and keep a test of the valid layout beside it. The tests of steps 3.6 and 3.6.1 must keep passing, unchanged in what they assert. Add no issue code, and change neither the contract nor the schema.
+
+Critical:
+1. Extra adjacent signs. With negative_style minus_sign, an incoming 45.50 GEL cites "12.11.2026 | Refund | 45.50+- | GEL"; with trailing_minus, "45.50--". Now: no issue, and the first counts as +45.50, the second as -45.50, both into a clean reconciliation. The reading ignores a sign next to it that it doesn't take (conventions.py, _unclear_sign). Expected: a sign the reading doesn't take, on either side and next to it, leaves the sign unclear: sign_mismatch, no count, and insufficient data for the ledger. Unit, test_conventions.py, test_checks.py and test_reconciliation.py: "45.50+-", "45.50--" and "-45.50+", beside valid single signs such as "-45.50", "+45.50" and "45.50-" under trailing_minus.
+2. Grouped runs after punctuation. A text fragment "12.11.2026 Refund,1  234.50 GEL", or "Refund '1  234.50 GEL'", for an incoming 234.50. Now: _RUN can't start at a digit after the comma or the apostrophe (conventions.py), so 234.50 is read alone, raises nothing and reconciles clean. The same text with a space for the comma rejects it. Expected: a run is read whole wherever its first digit stands, after punctuation too: amount_not_in_excerpt, no count. Unit, test_conventions.py, test_checks.py and test_reconciliation.py: both reproductions and a citation of the suffix alone, beside valid declared grouping such as "1,234.50" and ordinary decimal amounts next to punctuation.
+3. Alternative role words. A transfer's fragment ends "Commission fee 2.00 USD". The transfer is cited apart, and "fee 2.00" is cited for components. Now, with no fee component: no fee_mismatch, fees_agree is true, and the ledger reconciles clean; with the right component, 2.00 USD, fee_mismatch. A clause keeps only its first role word ("Commission"), so an excerpt quoting a later one ("fee") states no fee (checks.py, _clauses_in, _fees_stated, _role_amounts). Likewise a valid income breakdown with "tax withheld 4.50 GEL" fails when its components cite "withheld 4.50 GEL". Expected: keep every word of a role that leads to the number until the citations are checked, then count each number once, by its fragment and its place there. Unit, test_checks.py and test_reconciliation.py: a missing and a matching fee, full, clipped and overlapping citations, and withholding words such as "tax", "withheld" and "tax withheld".
+4. Payments across lines. A text fragment holds "Effective 01.12.2026" and, on the next line, "Interest 20.00 GEL on 01.01.2027". Terms that take effect on 1 December claim the payment due on 1 December. Now: no issue; the actual due date, 1 January, raises amount_not_in_excerpt for terms. The binding pairs the amount with a date on another line (checks.py, _payments_in, _pairs). Expected: in multiline text, a due date and an amount bind only within their own line: amount_not_in_excerpt for terms for the December claim, nothing for the January one. Unit, test_checks.py: both claims, several successive payment lines, and the single-row layouts that bind now.
+5. Income contradicted by its own row. Fully cite "30.11.2026 Interest gross 50.00 GEL, net 45.50 GEL", and claim 50.00 with a gross component of 50.00, or with no components; the same with "gross 50.00 GEL less tax 4.50 GEL, net 45.50 GEL". Now: no issue, components_shown is true with the gross alone, and opening 500 plus the 50.00 reconciles to 550. A net or a deduction the row states is read only for the components the item supplies (checks.py, _deductions_shown; reconciliation.py, _net_income). Expected: read the net and the deductions of the income's own cited row whatever its components: a credit that net contradicts is unsupported (amount_not_in_excerpt for the amount, or for components when it uses the exception), never counted, and the ledger has insufficient data. Unit, test_checks.py and test_reconciliation.py: gross only, no components, and both rows, beside the supported breakdown (45.50 with gross 50.00 and withholding 4.50) and a plain credit with no net or deduction stated, such as "30.11.2026 | Interest | 2.15 | GEL", which still counts.
+
+Important:
+6. Another row's currency. A text fragment holds "30.11.2026 | Interest | 2.15 | GEL" and, on the next line, "29.11.2026 | Interest | 6.00 | USD". The GEL interest cites the first line exactly. Now: currency_ambiguous, blocking, counted.currency is None, and its ledger has insufficient data; without the second line, or with it in GEL, it passes. The amount's row is the whole fragment (checks.py, amount_rows_said). Expected: the amount's currency is read in its own physical line, all of it even when the citation clips the currency, and never in another line. Unit, test_checks.py and test_reconciliation.py: LF and CRLF, both orders of the lines, and a contradicting currency within the same line, which stays currency_ambiguous.
+
+Also:
+- A fee or a withholding that no citation of the item quotes at all stays outside the item's evidence: the excerpts are the boundary. Discovering one in the whole fragment would charge a multiline fragment's other operations to the item.
+- Each check and its count read one rule: a value the checks don't support is never counted.
+- Update docs/import-pipeline.md#validation-checks with each rule.
+- Run every check in AGENTS.md, and both verification commands of the step.
+```
+
 #### 3.7 Ledger matching
 
 ```text

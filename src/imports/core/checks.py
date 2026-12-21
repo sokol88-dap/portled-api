@@ -12,8 +12,8 @@ well. Amounts are compared exactly, and never summed here.
 """
 
 import re
-from collections import Counter
-from collections.abc import Callable, Mapping, Sequence
+from collections import Counter, defaultdict
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import date
 from decimal import Decimal, localcontext
@@ -46,6 +46,7 @@ from src.imports.core.results import (
     DraftAccount,
     DraftItem,
     DraftSection,
+    ExpectedPayment,
     ExtractorIssue,
     Fragment,
     NumberConvention,
@@ -123,8 +124,19 @@ _DATE_COLUMNS: Final[Mapping[str, frozenset[str]]] = {
     "document_date": frozenset({"booked_on", "value_on", "other"}),
 }
 _CURRENCY_COLUMNS: Final = frozenset({"currency", *_ANY_AMOUNT_COLUMN})
+_CURRENCY_ONLY: Final = frozenset({"currency"})
 # A percent sign written after a rate, and a digit that starts a number.
 _PERCENT: Final = re.compile(r"\s*%")
+# A currency's code, or a symbol, written beside a payment's amount.
+# The code, the Nordic "kr", which conventions.py reads as ambiguous, or a
+# symbol.
+_MARK_WORD: Final = r"(?:[A-Z]{3}|(?i:kr))(?![A-Za-z])"
+_CURRENCY_MARK: Final = re.compile(rf"{_MARK_WORD}|[^\w\s]")
+_CODE_WORD: Final = re.compile(rf"(?<![A-Za-z]){_MARK_WORD}")
+_MARK_AFTER: Final = re.compile(rf"[^\S\n]*({_MARK_WORD}|[^\w\s])")
+_MARK_BEFORE: Final = re.compile(
+    r"(?<![A-Za-z])((?:[A-Z]{3}|(?i:kr))|[^\w\s])[^\S\n]*\Z"
+)
 _DIGIT: Final = re.compile(r"\d")
 # A cell's coordinates, such as "AB12".
 _CELL: Final = re.compile(r"(?P<column>[A-Z]{1,3})(?P<row>[0-9]{1,7})")
@@ -153,6 +165,13 @@ _TYPE_WORDS: Final[Mapping[str, re.Pattern[str]]] = {
     "buy": _words(("buy", "bought"), ("покупк",)),
     "sell": _words(("sell", "sold"), ("продаж",)),
 }
+# A component's role: the gross by its own word or its income's, a withholding
+# by a tax's.
+_GROSS_WORDS: Final = _words(("gross",), ("брутто",))
+# A net labelled so is never a gross or a deduction.
+_NET_WORDS: Final = _words(("net",), ("нетто",))
+_WITHHOLDING_WORDS: Final = _TYPE_WORDS["tax_withheld"]
+_INCOME_TYPES: Final = frozenset({"interest", "dividend"})
 _COLUMN_DIRECTIONS: Final = {"debit": "out", "credit": "in"}
 # How a reader writes a cell's stored number: a point, no thousands separator.
 _CELL_NUMBERS: Final = NumberConvention(
@@ -164,7 +183,7 @@ _CELL_SEPARATOR: Final = " | "
 # The currency of a fee its evidence can't settle: it matches no component.
 _UNCLEAR_CURRENCY: Final = ""
 # A currency written right after a fee's amount: a code, or a symbol.
-_CLAUSE_CURRENCY: Final = re.compile(r"\s*(?:[A-Z]{3}(?![A-Za-z])|[^\w\s|.,])")
+_CLAUSE_CURRENCY: Final = re.compile(rf"\s*(?:{_MARK_WORD}|[^\w\s|.,])")
 
 
 class ItemIssue(BaseModel):
@@ -231,10 +250,17 @@ class Cited:
 class Counted:
     """What reconciliation may count of an item: its amount signed as its
     direction and its evidence agree, and its currency, if its evidence and its
-    context support it. ``None`` for either it can't."""
+    context support it. ``None`` for either it can't. ``components_shown`` says
+    whether the item has components, and the excerpts citing them show each
+    one; ``fees_agree`` whether the fees its evidence states are its fee
+    components, components or not; and ``balance_on`` is a balance's date, if its
+    evidence shows it."""
 
     signed: Decimal | None
     currency: str | None
+    components_shown: bool = False
+    fees_agree: bool = True
+    balance_on: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -250,13 +276,16 @@ class _Part:
 
 
 @dataclass(frozen=True, slots=True)
-class _Fee:
-    """A fee a fragment states: the first number after a word for a fee, in its
-    part or the next, that is no date. Its clause runs from the word to the
-    number and a currency written right after it. ``reading`` is ``None`` when the
-    convention can't read the number: it then matches no component."""
+class _Clause:
+    """What a fragment states of a fee, a gross or a withholding: the first
+    number after a word for it, in its part or the next, that is no date. The
+    clause runs from the word to the number and a currency written right after
+    it, and an excerpt states it once it holds the word and the number.
+    ``reading`` is ``None`` when the convention can't read the number, or "%"
+    follows it: it then matches no component."""
 
     word_start: int
+    amount_end: int
     clause_end: int
     reading: AmountReading | None
 
@@ -273,7 +302,7 @@ class _Source:
     dates: tuple[DateReading, ...]
     unread: tuple[tuple[int, int], ...]
     parts: tuple[_Part, ...]
-    fees: tuple[_Fee, ...]
+    fees: tuple[_Clause, ...]
 
     def part_of(self, position: int) -> _Part:
         """The part a reading or a word at ``position`` stands in. None stands in a
@@ -298,8 +327,31 @@ class _Source:
         meanings = self.meanings(part)
         return not meanings or meanings <= allowed
 
+    def may_hold(self, part: _Part, allowed: frozenset[str]) -> bool:
+        """Whether the part's column may hold one of ``allowed``, among other
+        meanings or not: one the chunk declares nothing of, or declares one of
+        them."""
+        meanings = self.meanings(part)
+        return not meanings or bool(meanings & allowed)
+
+    def may_hold_currency(self, part: _Part) -> bool:
+        """Whether a currency may stand in the part: in a column the chunk
+        declares a currency one, among other meanings or not, or declares
+        nothing of."""
+        return self.may_hold(part, _CURRENCY_ONLY)
+
     def is_fee(self, reading: AmountReading) -> bool:
         return any(fee.reading == reading for fee in self.fees)
+
+    def in_fee_clause(self, part: _Part) -> bool:
+        return any(
+            fee.word_start < part.end and part.start < fee.clause_end
+            for fee in self.fees
+        )
+
+    def is_rate(self, reading: AmountReading) -> bool:
+        """A number "%" follows is a rate, never money."""
+        return _PERCENT.match(self.fragment.text, reading.end) is not None
 
     def without_fees(self, start: int, end: int) -> str:
         """The text from ``start`` to ``end``, each fee's clause blanked out: what
@@ -374,16 +426,74 @@ class _Evidence:
     ) -> list[tuple[_Span, AmountReading]]:
         """Each reading of the amount in the excerpts citing ``fields``, in a column
         that may hold the item's amount. A fee's amount is the amount's only for a
-        fee item."""
+        fee item, and a rate is never money."""
         allowed = _AMOUNT_COLUMNS.get(self.item.kind, _ANY_AMOUNT_COLUMN)
         return [
             (span, reading)
-            for span in self.spans_of(*fields)
-            for reading in span.amounts()
-            if reading.magnitude == magnitude
-            and span.source.fits(span.source.part_of(reading.start), allowed)
-            and (self.item.type == "fee" or not span.source.is_fee(reading))
+            for span, reading in self._readings_of(magnitude, fields)
+            if span.source.fits(span.source.part_of(reading.start), allowed)
         ]
+
+    def signing(
+        self, magnitude: Decimal, *fields: str
+    ) -> list[tuple[_Span, AmountReading]]:
+        """Each reading of the amount that may sign it: as ``showing``, and also in
+        a column the chunk declares one that may hold the amount among other
+        meanings, such as ``debit`` and ``description``, whose sign is unclear."""
+        allowed = _AMOUNT_COLUMNS.get(self.item.kind, _ANY_AMOUNT_COLUMN)
+        return [
+            (span, reading)
+            for span, reading in self._readings_of(magnitude, fields)
+            if span.source.may_hold(span.source.part_of(reading.start), allowed)
+        ]
+
+    def _readings_of(
+        self, magnitude: Decimal, fields: Sequence[str]
+    ) -> list[tuple[_Span, AmountReading]]:
+        """A rate, a withholding's number, and for any item but a fee, a fee's,
+        are never the item's amount."""
+        found: list[tuple[_Span, AmountReading]] = []
+        for span in self.spans_of(*fields):
+            withheld = _withheld(self.item, span.source)
+            found += [
+                (span, reading)
+                for reading in span.amounts()
+                if reading.magnitude == magnitude
+                and not span.source.is_rate(reading)
+                and reading.start not in withheld
+                and (self.item.type == "fee" or not span.source.is_fee(reading))
+            ]
+        return found
+
+    def amount_parts(self) -> set[tuple[str, int]]:
+        """Where the parts showing the amount, as their cells store it, start."""
+        amount = _storable_amount(self.item)
+        if amount is None:
+            return set()
+        return {
+            (span.source.fragment.ref, span.source.part_of(reading.start).start)
+            for span, reading in self.showing(amount.copy_abs(), "amount")
+            if span.source.shows_as_stored(reading)
+        }
+
+    def said(
+        self,
+        source: _Source,
+        part: _Part,
+        shown: str,
+        amount_parts: Collection[tuple[str, int]],
+    ) -> _Said:
+        """What the part says of the item's currency. For any item but a fee, a
+        cell of a fee's clause stores the fee's currency, not the item's: what
+        else it shows of a currency, it must store with the fee's."""
+        amount_cell = (source.fragment.ref, part.start) in amount_parts
+        if self.item.type != "fee" and source.in_fee_clause(part):
+            if not _names_a_currency(shown):
+                return _Said((shown,), stored_as_shown=True)
+            # It shows the item's currency too: it must store it as the item's.
+            stored = _stores_currency_shown(source, part, amount_cell=amount_cell)
+            return _Said((shown,), stored)
+        return _said(source, part, shown, amount_cell=amount_cell)
 
     def text_of(self, source: _Source, start: int, end: int) -> str:
         """What the evidence says of the item itself: for any item but a fee, the
@@ -392,20 +502,40 @@ class _Evidence:
             return source.fragment.text[start:end]
         return source.without_fees(start, end)
 
-    def currency_texts(self) -> list[str]:
-        """The text of each part of the excerpts citing the currency that may hold
-        the item's currency, without its fees."""
-        texts: list[str] = []
+    def currency_said(self) -> list[_Said]:
+        """What each part of the excerpts citing the currency that may hold the
+        item's currency says of it, without its fees."""
+        amount_parts = self.amount_parts()
+        said: list[_Said] = []
         for span in self.spans_of("currency"):
             source = span.source
             for part in source.parts:
                 start, end = max(part.start, span.start), min(part.end, span.end)
-                if start < end and source.fits(part, _CURRENCY_COLUMNS):
-                    texts.append(self.text_of(source, start, end))
-                    # What a spreadsheet's cell there stores is said as well.
-                    if part.cell is not None:
-                        texts.append(part.cell.value)
-        return texts
+                if start < end and (
+                    source.fits(part, _CURRENCY_COLUMNS)
+                    or source.may_hold_currency(part)
+                ):
+                    text = self.text_of(source, start, end)
+                    said.append(self.said(source, part, text, amount_parts))
+        return said
+
+    def amount_rows_said(self) -> list[_Said]:
+        """What each row showing the amount says of its currency: the part the
+        amount stands in, and each part of the row that may hold its currency,
+        however much of the row the excerpt quotes, without its fees."""
+        amount = _storable_amount(self.item)
+        if amount is None:
+            return []
+        amount_parts = self.amount_parts()
+        said: list[_Said] = []
+        for span, reading in self.showing(amount.copy_abs(), "amount"):
+            source = span.source
+            own = source.part_of(reading.start)
+            for part in source.parts:
+                if part == own or source.may_hold_currency(part):
+                    text = self.text_of(source, part.start, part.end)
+                    said.append(self.said(source, part, text, amount_parts))
+        return said
 
 
 @dataclass(frozen=True, slots=True)
@@ -446,18 +576,36 @@ def counted(
     exactly the one sign its direction or its balance states, and a ledger
     column could hold it;
     and its currency, only if nothing in its evidence or its context contradicts
-    it, and either shows it."""
+    it, and either shows it; whether its fees and components are shown, and a
+    balance's date, as their checks read them."""
     checked = _Checked(_evidence(item, cited, spreadsheet=draft.spreadsheet), draft)
+    evidence = checked.evidence
     amount = _storable_amount(item)
     signed = None
     if (
         item.kind in ("operation", "balance_snapshot")
         and amount is not None
-        and _amount_supported(checked.evidence, amount)
+        and _amount_supported(evidence, amount)
     ):
-        signed = _signing(checked.evidence, amount).signed
+        signed = _signing(evidence, amount).signed
     currency = item.currency if _currency_reading(checked).counts else None
-    return Counted(signed, currency)
+    fees_agree = item.kind != "operation" or _fees_agree(evidence)
+    shown = bool(item.components) and fees_agree and _deductions_shown(evidence)
+    return Counted(signed, currency, shown, fees_agree, _balance_on(checked))
+
+
+def _balance_on(checked: _Checked) -> str | None:
+    """A balance's date, only if the excerpts citing it show it: no other date
+    tells two balances of a ledger apart as successive."""
+    item = checked.item
+    day = item.booked_on
+    if item.kind != "balance_snapshot" or day is None:
+        return None
+    if checked.evidence.cites_of("booked_on") and _date_supported(
+        checked, "booked_on", day
+    ):
+        return day
+    return None
 
 
 def _storable_amount(item: DraftItem) -> Decimal | None:
@@ -516,7 +664,7 @@ def _source(cited: Cited, *, spreadsheet: bool) -> _Source:
         tuple(read_dates),
         tuple(unread_numbers(fragment.text, numbers, dates)),
         parts,
-        _fees_in(fragment.text, parts, amounts, read_dates),
+        _clauses_in(fragment.text, parts, amounts, read_dates, _TYPE_WORDS["fee"]),
     )
 
 
@@ -631,14 +779,15 @@ def _letters(index: int) -> str:
     return letters
 
 
-def _fees_in(
+def _clauses_in(
     text: str,
     parts: Sequence[_Part],
     amounts: Sequence[AmountReading],
     dates: Sequence[DateReading],
-) -> tuple[_Fee, ...]:
-    fees: dict[int, _Fee] = {}
-    for word in _TYPE_WORDS["fee"].finditer(text):
+    words: re.Pattern[str],
+) -> tuple[_Clause, ...]:
+    fees: dict[int, _Clause] = {}
+    for word in words.finditer(text):
         index = next(i for i, p in enumerate(parts) if p.start <= word.start() < p.end)
         limit = parts[min(index + 1, len(parts) - 1)].end
         digit = next(
@@ -653,9 +802,11 @@ def _fees_in(
             continue
         reading = next((r for r in amounts if r.start <= digit < r.end), None)
         end = digit + 1 if reading is None else reading.end
+        if _PERCENT.match(text, end):
+            reading = None
         currency = _CLAUSE_CURRENCY.match(text, end)
         clause_end = end if currency is None else currency.end()
-        fees.setdefault(digit, _Fee(word.start(), clause_end, reading))
+        fees.setdefault(digit, _Clause(word.start(), end, clause_end, reading))
     return tuple(fees.values())
 
 
@@ -788,10 +939,20 @@ def _cell_dates(
             if stored is None or (day not in shown and day not in stored):
                 conflicting |= day in shown
                 continue
-            agree = shown == {day} and stored == {day}
+            agree = _agreed_day(part, text, carry) == day
             supporting |= agree
             conflicting |= not agree
     return supporting and not conflicting
+
+
+def _agreed_day(part: _Part, text: str, carry: CarryContext) -> date | None:
+    """The one day a spreadsheet's cell shows, as ``text``, and stores alike."""
+    if part.cell is None:
+        return None
+    shown = _shown_days(text, carry)
+    if len(shown) != 1 or shown != _stored_days(part.cell, carry):
+        return None
+    return next(iter(shown))
 
 
 def _shown_days(text: str, carry: CarryContext) -> set[date]:
@@ -828,11 +989,12 @@ def _currency(checked: _Checked) -> list[ItemIssue]:
 
 
 def _currency_reading(checked: _Checked) -> _CurrencyReading:
-    """An amount needs a currency. One its evidence contradicts, or shows only by
-    an ambiguous symbol, is ambiguous. One a valid citation doesn't show may come
-    from its context, with a warning. What a fee's clause says is the fee's, not
-    the amount's. It counts only when nothing contradicts it and its evidence or
-    its context shows it."""
+    """An amount needs a currency. One its evidence contradicts, the amount's own
+    row included, or shows only by an ambiguous symbol, or by a currency cell
+    that doesn't store it, is ambiguous. One a valid citation doesn't show may
+    come from its context, with a warning. What a fee's clause says is the
+    fee's, not the amount's. It counts only when nothing contradicts it and its
+    evidence or its context shows it."""
     item = checked.item
     if item.amount is None and item.currency is None:
         return _CurrencyReading(None, counts=False)
@@ -843,8 +1005,12 @@ def _currency_reading(checked: _Checked) -> _CurrencyReading:
     if item.currency not in ISO_4217 or context not in (None, item.currency):
         return ambiguous
     evidence = checked.evidence
-    cited = evidence.currency_texts()
-    shown = [*cited, *_amount_parts(evidence)]
+    cited_said = evidence.currency_said()
+    said = [*cited_said, *evidence.amount_rows_said()]
+    if not all(part.stored_as_shown for part in said):
+        return ambiguous
+    cited = [text for part in cited_said for text in part.texts]
+    shown = [text for part in said for text in part.texts]
     named = {code for text in shown for code in currencies_named(text)}
     if named - {item.currency} or any(map(has_ambiguous_currency_symbol, shown)):
         return ambiguous
@@ -861,37 +1027,83 @@ def _currency_reading(checked: _Checked) -> _CurrencyReading:
     )
 
 
-def _amount_parts(evidence: _Evidence) -> list[str]:
-    """The text of each part an excerpt shows the amount in: a currency there is
-    the amount's."""
-    amount = _storable_amount(evidence.item)
-    if amount is None:
-        return []
-    texts: list[str] = []
-    for span, reading in evidence.showing(amount.copy_abs(), "amount"):
-        part = span.source.part_of(reading.start)
-        texts.append(evidence.text_of(span.source, part.start, part.end))
-    return texts
+@dataclass(frozen=True, slots=True)
+class _Said:
+    """What a part of the evidence says of a currency: its text, and what a
+    spreadsheet's cell there stores. ``stored_as_shown`` is false for a currency
+    cell that stores another currency than it shows, or none."""
+
+    texts: tuple[str, ...]
+    stored_as_shown: bool
+
+
+def _said(source: _Source, part: _Part, shown: str, *, amount_cell: bool) -> _Said:
+    """A cell the row leaves out says nothing: the text alone is read."""
+    cell = part.cell
+    if cell is None:
+        return _Said((shown,), stored_as_shown=True)
+    stored_as_shown = _stores_currency_shown(source, part, amount_cell=amount_cell)
+    return _Said((shown, cell.value), stored_as_shown)
+
+
+def _stores_currency_shown(source: _Source, part: _Part, *, amount_cell: bool) -> bool:
+    """A cell that shows a currency must store it, whatever its type, and in the
+    same role: what its fees' clauses say, and what the rest says. An empty
+    value, a number, a date, a code of no currency, such as "ATM", another
+    currency, or the item's and a fee's swapped, supports none. Only the
+    ``amount_cell``, the number cell that stores the supported amount it shows
+    with its currency, stores the number."""
+    cell = part.cell
+    shown = source.fragment.text[part.start : part.end]
+    if cell is None or not _names_a_currency(shown):
+        return True
+    if cell.value_type == "number" and amount_cell:
+        return True
+    carry = source.carry
+    for shown_role, stored_role in zip(
+        _by_role(shown, carry), _by_role(cell.value, carry), strict=True
+    ):
+        stored = currencies_named(stored_role)
+        if stored != currencies_named(shown_role) or (
+            _names_a_currency(shown_role) and not stored
+        ):
+            return False
+    return True
+
+
+def _by_role(text: str, carry: CarryContext) -> tuple[str, str]:
+    """What ``text`` says outside its fees' clauses, and what within them."""
+    numbers, dates = carry.number_convention, carry.date_convention
+    whole = (_Part(0, len(text), None, None),)
+    clauses = _clauses_in(
+        text,
+        whole,
+        amounts_in(text, numbers, dates),
+        dates_in(text, dates),
+        _TYPE_WORDS["fee"],
+    )
+    outside, within = list(text), [" "] * len(text)
+    for clause in clauses:
+        for position in range(clause.word_start, clause.clause_end):
+            within[position], outside[position] = text[position], " "
+    return "".join(outside), "".join(within)
 
 
 def _terms(checked: _Checked) -> list[ItemIssue]:
     """Stated terms are material too. An excerpt citing the terms must show each
-    of their dates, their rate followed by "%", and each expected payment's due
-    date and amount, which no "%" follows, all in the cells that store them in a
-    spreadsheet; and each payment's currency, which nothing there contradicts."""
+    of their dates, their rate followed by "%", and each expected payment, its
+    signed amount bound to its due date in its own evidence, all in the cells
+    that store them in a spreadsheet; and each payment's currency, which nothing
+    there contradicts."""
     terms = checked.item.terms
     if terms is None or not checked.evidence.cites_of("terms"):
         return []
     spans = checked.evidence.spans_of("terms")
+    shown = _payments_shown(spans)
     issues: list[ItemIssue] = []
-    payments = [_storable(payment.amount) for payment in terms.expected_payments]
     rate = None if terms.rate is None else _storable(terms.rate)
-    if any(
-        amount is None or not _term_number(spans, amount.copy_abs(), rate=False)
-        for amount in payments
-    ) or (
-        terms.rate is not None
-        and (rate is None or not _term_number(spans, rate, rate=True))
+    if not _payment_amounts(terms.expected_payments, shown) or (
+        terms.rate is not None and (rate is None or not _rate_shown(spans, rate))
     ):
         issues.append(api_issue(IssueCode.AMOUNT_NOT_IN_EXCERPT, ("terms",)))
     days = [terms.effective_on, terms.maturity_on]
@@ -900,29 +1112,295 @@ def _terms(checked: _Checked) -> list[ItemIssue]:
         _term_day(checked, spans, stated) for stated in days if stated is not None
     ):
         issues.append(api_issue(IssueCode.DATE_NOT_IN_EXCERPT, ("terms",)))
-    if not _term_currencies(checked, spans):
+    if not _term_currencies(checked, spans, shown):
         issues.append(api_issue(IssueCode.CURRENCY_AMBIGUOUS, ("terms",)))
     return issues
 
 
-def _term_number(spans: Sequence[_Span], magnitude: Decimal, *, rate: bool) -> bool:
-    """A rate is a number "%" follows, and a payment one it doesn't follow."""
+def _rate_shown(spans: Sequence[_Span], rate: Decimal) -> bool:
+    """A rate is a number "%" follows, with the sign it shows."""
+    return any(
+        span.source.is_rate(reading)
+        and reading.signed == rate
+        and _rate_stored(span.source, reading)
+        for span in spans
+        for reading in span.amounts()
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _PaymentShown:
+    """A payment a fragment shows: its amount, signed as shown, bound by the
+    fragment's layout to one due date, and the currency its row writes beside
+    the amount. ``currency`` is ``None`` when none is, and ``_UNCLEAR_CURRENCY``
+    when what is can't name one. ``amount_at`` and ``due_at`` are where they
+    stand, which an excerpt must hold for it to show the payment, and
+    ``amount_part`` where the amount's part starts."""
+
+    due: date
+    amount: Decimal | None
+    currency: str | None
+    amount_at: tuple[int, int]
+    due_at: tuple[int, int]
+    amount_part: int
+
+
+@dataclass(frozen=True, slots=True)
+class _Day:
+    """A date a part shows, where it stands, and whether its cell, in a
+    spreadsheet, stores it as shown."""
+
+    start: int
+    end: int
+    day: date
+    stored: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _Segment:
+    """One part of a fragment's row as it shows: its dates, the numbers that can
+    be a payment's amount, whether it has words beside them, and whether it
+    shows only a currency. What its cells store is checked once a payment is
+    bound, so a cell storing otherwise still stands where it shows."""
+
+    part: _Part
+    days: tuple[_Day, ...]
+    amounts: tuple[AmountReading, ...]
+    worded: bool
+    currency_only: bool
+
+
+def _payments_shown(spans: Sequence[_Span]) -> list[tuple[str, _PaymentShown]]:
+    """Each payment the excerpts show, by its fragment, once however many quote
+    it. A payment is bound in its whole fragment, so no excerpt that clips it
+    binds it otherwise; an excerpt shows it only by holding its amount and its
+    due date."""
+    shown: dict[tuple[str, int], tuple[str, _PaymentShown]] = {}
     for span in spans:
-        source = span.source
-        for reading in span.amounts():
-            percent = _PERCENT.match(source.fragment.text, reading.end) is not None
-            if reading.magnitude != magnitude or percent != rate:
-                continue
-            if _term_stored(source, reading, rate=rate):
-                return True
-    return False
+        ref = span.source.fragment.ref
+        for payment in _payments_in(span.source):
+            if span.holds(*payment.amount_at) and span.holds(*payment.due_at):
+                shown[(ref, payment.amount_at[0])] = (ref, payment)
+    return list(shown.values())
 
 
-def _term_stored(source: _Source, reading: AmountReading, *, rate: bool) -> bool:
+def _payments_in(source: _Source) -> list[_PaymentShown]:
+    """An amount is bound to a due date in its own part, or else, standing in a
+    part of its own with at most its currency, to the date of a part that shows
+    that date alone. Either way, if the first amount of a run follows a date,
+    each amount takes the nearest date before it, and otherwise the nearest
+    after it, with no other amount between: an amount left without one, or a
+    part showing two dates, or words beside them, binds none. The layout is the
+    one the row shows; a binding whose cells don't store what they show is no
+    payment."""
+    segments = _segments(source)
+    bound: list[tuple[int, AmountReading, _Day]] = []
+    kinds: list[str] = []
+    for index, segment in enumerate(segments):
+        if segment.days and segment.amounts:
+            tokens = sorted(
+                [
+                    *((day.start, "date", n) for n, day in enumerate(segment.days)),
+                    *((r.start, "amount", n) for n, r in enumerate(segment.amounts)),
+                ]
+            )
+            for amount_at, date_at in _pairs([kind for _, kind, _ in tokens]):
+                reading = segment.amounts[tokens[amount_at][2]]
+                bound.append((index, reading, segment.days[tokens[date_at][2]]))
+            kinds.append("barrier")
+        else:
+            kinds.append(_standing(segment))
+    for amount_index, date_index in _pairs(kinds):
+        (reading,) = segments[amount_index].amounts
+        (day,) = segments[date_index].days
+        bound.append((amount_index, reading, day))
+    return [
+        _payment(source, segments, index, reading, day)
+        for index, reading, day in bound
+        if day.stored and source.shows_as_stored(reading)
+    ]
+
+
+def _standing(segment: _Segment) -> str:
+    """What a part without both a date and an amount offers a binding across
+    parts: a ``date`` or an ``amount`` standing alone, ``none``, or a
+    ``barrier`` that no binding crosses."""
+    if not segment.worded and len(segment.days) == 1 and not segment.amounts:
+        return "date"
+    if not segment.worded and len(segment.amounts) == 1 and not segment.days:
+        return "amount"
+    if segment.days or segment.amounts:
+        return "barrier"
+    return "none"
+
+
+def _pairs(kinds: Sequence[str]) -> list[tuple[int, int]]:
+    """Each ``amount`` paired with a ``date`` of its run, between ``barrier``s."""
+    pairs: list[tuple[int, int]] = []
+    start = 0
+    for end in [*(i for i, kind in enumerate(kinds) if kind == "barrier"), len(kinds)]:
+        amounts = [i for i in range(start, end) if kinds[i] == "amount"]
+        if amounts:
+            step = -1 if "date" in kinds[start : amounts[0]] else 1
+            for at in amounts:
+                index = at + step
+                while start <= index < end and kinds[index] != "amount":
+                    if kinds[index] == "date":
+                        pairs.append((at, index))
+                        break
+                    index += step
+        start = end + 1
+    return pairs
+
+
+def _segments(source: _Source) -> list[_Segment]:
+    """The fragment's parts, read whole: a number among words is a label, such
+    as "Term deposit 41", unless its currency is written beside it."""
+    segments: list[_Segment] = []
+    for part in source.parts:
+        worded = _worded(source, part)
+        amounts = tuple(
+            r
+            for r in source.amounts
+            if part.start <= r.start
+            and r.end <= part.end
+            and not source.is_rate(r)
+            and (not worded or _currency_marks(source, part, r))
+        )
+        text = source.fragment.text[part.start : part.end]
+        segments.append(
+            _Segment(
+                part,
+                _segment_days(source, part),
+                amounts,
+                worded,
+                _CURRENCY_MARK.fullmatch(text.strip()) is not None
+                and _names_a_currency(text),
+            )
+        )
+    return segments
+
+
+def _worded(source: _Source, part: _Part) -> bool:
+    """Whether the part holds words beside its numbers, dates and currencies."""
+    start = part.start
+    text = list(source.fragment.text[start : part.end])
+    readings: list[AmountReading | DateReading] = [*source.amounts, *source.dates]
+    for reading in readings:
+        for position in range(max(reading.start, start), min(reading.end, part.end)):
+            text[position - start] = " "
+    # Only a currency's code or "kr" is no word: "REF" or "Ref" is one.
+    rest = _CODE_WORD.sub(
+        lambda found: " " if _names_a_currency(found[0]) else found[0], "".join(text)
+    )
+    return any(character.isalpha() for character in rest)
+
+
+def _currency_marks(source: _Source, part: _Part, reading: AmountReading) -> list[str]:
+    """Each currency's code or symbol written right after the amount, right
+    before it, and within its reading, as in "-₾45.50"."""
+    text = source.fragment.text
+    after = _MARK_AFTER.match(text, reading.end, part.end)
+    before = _MARK_BEFORE.search(text, part.start, reading.start)
+    marks = [
+        *([] if after is None else [after[1]]),
+        *([] if before is None else [before[1]]),
+        *text[reading.start : reading.end],
+    ]
+    return [mark for mark in marks if _names_a_currency(mark)]
+
+
+def _names_a_currency(text: str) -> bool:
+    return bool(currencies_named(text)) or has_ambiguous_currency_symbol(text)
+
+
+def _segment_days(source: _Source, part: _Part) -> tuple[_Day, ...]:
+    """The dates the part shows, each once, with where they stand. In a
+    spreadsheet, as the document's convention or as ISO dates, each stored only
+    if its cell shows and stores that one day alike."""
+    start, end = part.start, part.end
+    if not source.spreadsheet:
+        return tuple(
+            _Day(r.start, r.end, r.day, stored=True)
+            for r in source.dates
+            if start <= r.start < end
+        )
+    text = source.fragment.text[start:end]
+    carry = source.carry
+    agreed = _agreed_day(part, text, carry)
+    readings = [*dates_in(text, carry.date_convention), *dates_in(text, _ISO_DATES)]
+    shown = sorted({(start + r.start, start + r.end, r.day) for r in readings})
+    return tuple(_Day(at, until, day, day == agreed) for at, until, day in shown)
+
+
+def _payment(
+    source: _Source,
+    segments: Sequence[_Segment],
+    index: int,
+    reading: AmountReading,
+    day: _Day,
+) -> _PaymentShown:
+    """The payment, in the currency its row writes beside its amount, on both
+    sides and in the neighbouring parts that show only a currency. Two
+    currencies, an ambiguous symbol, or a cell there that doesn't store the
+    currency it shows, leave it unclear."""
+    segment = segments[index]
+    text = source.fragment.text
+    marks = _currency_marks(source, segment.part, reading)
+    said = [
+        _said(
+            source,
+            neighbour.part,
+            text[neighbour.part.start : neighbour.part.end],
+            amount_cell=False,
+        )
+        for neighbour in segments[max(index - 1, 0) : index + 2]
+        if neighbour.currency_only
+    ]
+    said.append(
+        _said(
+            source,
+            segment.part,
+            text[segment.part.start : segment.part.end],
+            amount_cell=True,
+        )
+    )
+    shown = [*marks, *(t for part in said[:-1] for t in part.texts[:1])]
+    named = {code for mark in shown for code in currencies_named(mark)}
+    if not all(part.stored_as_shown for part in said) or (
+        shown and (len(named) != 1 or any(map(has_ambiguous_currency_symbol, shown)))
+    ):
+        currency: str | None = _UNCLEAR_CURRENCY
+    else:
+        currency = named.pop() if named else None
+    return _PaymentShown(
+        day.day,
+        reading.signed,
+        currency,
+        (reading.start, reading.end),
+        (day.start, day.end),
+        segment.part.start,
+    )
+
+
+def _payment_amounts(
+    payments: Sequence[ExpectedPayment], shown: Sequence[tuple[str, _PaymentShown]]
+) -> bool:
+    """Each payment is one the excerpts show, by its due date and its signed
+    amount, and none is shown once for two payments."""
+    needed: Counter[tuple[date, Decimal]] = Counter()
+    for payment in payments:
+        amount, due = _storable(payment.amount), _day(payment.due_on)
+        if amount is None or due is None:
+            return False
+        needed[(due, amount)] += 1
+    available = Counter((p.due, p.amount) for _, p in shown if p.amount is not None)
+    return needed <= available
+
+
+def _rate_stored(source: _Source, reading: AmountReading) -> bool:
     """A rate's cell may store it as a fraction, formatted as a percentage, or as
     the text it shows."""
-    if not rate:
-        return source.shows_as_stored(reading)
     if not (source.spreadsheet or source.fragment.cells):
         return True
     cell = source.part_of(reading.start).cell
@@ -930,21 +1408,22 @@ def _term_stored(source: _Source, reading: AmountReading, *, rate: bool) -> bool
         return False
     if cell.value_type == "text":
         written = cell.value
-        return "%" in written and reading.magnitude in {
-            stored.magnitude
+        return any(
+            stored.signed == reading.signed
+            and _PERCENT.match(written, stored.end) is not None
             for stored in amounts_in(
                 written,
                 source.carry.number_convention,
                 source.carry.date_convention,
             )
-        }
+        )
     stored = _cell_number(cell)
     if stored is None or not STORABLE_DECIMAL_STRING.fullmatch(cell.value):
         return False
     if "%" in (cell.number_format or ""):
         with localcontext(LEDGER_CONTEXT):
             stored *= 100
-    return stored.copy_abs() == reading.magnitude
+    return stored == reading.signed
 
 
 def _term_day(checked: _Checked, spans: Sequence[_Span], stated: str) -> bool:
@@ -956,23 +1435,78 @@ def _term_day(checked: _Checked, spans: Sequence[_Span], stated: str) -> bool:
     return any(r.day == day for span in spans for r in span.dates())
 
 
-def _term_currencies(checked: _Checked, spans: Sequence[_Span]) -> bool:
-    """Each payment's currency is an ISO 4217 one the excerpts name, or else the
-    item's context, and they name no other, by a code or an ambiguous symbol."""
+def _term_currencies(
+    checked: _Checked,
+    spans: Sequence[_Span],
+    shown: Sequence[tuple[str, _PaymentShown]],
+) -> bool:
+    """Each payment's currency is an ISO 4217 one, matched to a payment the
+    excerpts show, each shown once: the currency its row writes beside it, or
+    with none written there, the item's context. No payment borrows another's
+    currency. The excerpts name no currency of no payment, show no ambiguous
+    symbol, and every cell they show stores the currency it shows."""
     terms = checked.item.terms
     if terms is None:
         return True
+    amount_parts = {(ref, payment.amount_part) for ref, payment in shown}
+    said = [
+        _said(
+            span.source,
+            part,
+            span.source.fragment.text[part.start : part.end],
+            amount_cell=(span.source.fragment.ref, part.start) in amount_parts,
+        )
+        for span in spans
+        for part in span.parts()
+    ]
+    if not all(part.stored_as_shown for part in said):
+        return False
+    # The excerpts, and what the cells they show store.
     texts = [span.text for span in spans]
+    texts += [text for part in said for text in part.texts[1:]]
     paid = {payment.currency for payment in terms.expected_payments}
     named = {code for text in texts for code in currencies_named(text)}
     if named - paid or any(map(has_ambiguous_currency_symbol, texts)):
         return False
     context = checked.context_currency()
-    return all(
-        currency in ISO_4217
-        and (currency == context or any(names_currency(t, currency) for t in texts))
-        for currency in paid
+    return _payment_currencies(
+        terms.expected_payments, shown, lambda currency: currency == context
     )
+
+
+def _payment_currencies(
+    payments: Sequence[ExpectedPayment],
+    shown: Sequence[tuple[str, _PaymentShown]],
+    in_context: Callable[[str], bool],
+) -> bool:
+    """Each payment takes a shown payment of its due date and amount once: one
+    in its currency first, else one with no currency beside it, if its currency
+    is the context's. A payment none is left for needs its currency to be the
+    context's."""
+    beside: dict[tuple[date, Decimal], list[str | None]] = {}
+    for _, p in shown:
+        if p.amount is not None:
+            beside.setdefault((p.due, p.amount), []).append(p.currency)
+    waiting: list[tuple[list[str | None] | None, str]] = []
+    for payment in payments:
+        if payment.currency not in ISO_4217:
+            return False
+        amount, due = _storable(payment.amount), _day(payment.due_on)
+        found = None if amount is None or due is None else beside.get((due, amount))
+        if found is not None and payment.currency in found:
+            found.remove(payment.currency)
+        else:
+            waiting.append((found, payment.currency))
+    for found, currency in waiting:
+        if not in_context(currency):
+            return False
+        # Shown payments used up leave the amount unsupported, which its check
+        # reports; one left in another currency contradicts this one.
+        if found:
+            if None not in found:
+                return False
+            found.remove(None)
+    return True
 
 
 @dataclass(frozen=True, slots=True)
@@ -1021,7 +1555,7 @@ def _directions_shown(evidence: _Evidence, magnitude: Decimal) -> set[str]:
     storing it doesn't. With debit and credit columns, the column's one meaning
     in its chunk, however little of the row the excerpt quotes."""
     shown: set[str] = set()
-    for span, reading in evidence.showing(magnitude, "amount", "direction"):
+    for span, reading in evidence.signing(magnitude, "amount", "direction"):
         shown.add(_direction(evidence.item, span.source, reading))
     return shown
 
@@ -1029,12 +1563,15 @@ def _directions_shown(evidence: _Evidence, magnitude: Decimal) -> set[str]:
 def _direction(item: DraftItem, source: _Source, reading: AmountReading) -> str:
     """A column the chunk declares only a debit or only a credit one gives the
     direction, whatever the document's negative style: a minus in a credit
-    column contradicts it. Otherwise the amount's sign does, except that with
-    debit and credit columns only a balance's own column signs it."""
+    column contradicts it. A column it declares more than one meaning gives
+    none. Otherwise the amount's sign does, except that with debit and credit
+    columns only a balance's own column signs it."""
     if reading.negative is None or not source.shows_as_stored(reading):
         return "unclear"
     meanings = source.meanings(source.part_of(reading.start)) or frozenset()
-    meaning = next(iter(meanings)) if len(meanings) == 1 else ""
+    if len(meanings) > 1:
+        return "unclear"
+    meaning = next(iter(meanings), "")
     if meaning in _COLUMN_DIRECTIONS:
         column = _COLUMN_DIRECTIONS[meaning]
         return "unclear" if reading.negative and column == "in" else column
@@ -1078,55 +1615,219 @@ type _FeeAmount = tuple[Decimal | None, str | None]
 
 
 def _fees(checked: _Checked) -> list[ItemIssue]:
-    """The fee components, by amount and currency, each as often as it occurs, must
-    be the fees the evidence states. A fee item is its own fee."""
-    item = checked.item
-    if item.kind != "operation":
+    if checked.item.kind != "operation" or _fees_agree(checked.evidence):
         return []
-    stated = Counter(_fees_stated(checked.evidence).values())
+    return [api_issue(IssueCode.FEE_MISMATCH, ("components",))]
+
+
+def _fees_agree(evidence: _Evidence) -> bool:
+    """The fee components, by amount and currency, each as often as it occurs, must
+    be the fees the evidence states, and the excerpts citing the components must
+    state them. A fee item is its own fee."""
+    item = evidence.item
+    own: Counter[_FeeAmount] = Counter()
     amount = _storable_amount(item)
     if item.type == "fee" and amount is not None:
-        stated -= Counter({(amount.copy_abs(), item.currency): 1})
+        own[(amount.copy_abs(), item.currency)] = 1
+    every = [span for cite in evidence.cites for span in cite.spans]
+    stated = Counter(_fees_stated(item, every).values()) - own
     components: Counter[_FeeAmount] = Counter(
         (Decimal(component.amount).copy_abs(), component.currency)
         for component in item.components
         if component.component == "fee"
     )
-    if stated == components:
-        return []
-    return [api_issue(IssueCode.FEE_MISMATCH, ("components",))]
+    citing = _fees_stated(item, evidence.spans_of("components"))
+    shown = Counter(citing.values()) - own
+    return stated == components and (not components or shown == components)
 
 
-def _fees_stated(evidence: _Evidence) -> dict[tuple[str, int], _FeeAmount]:
-    """Each fee any of the item's excerpts states, with its currency. Keyed by
-    where it stands, so two excerpts quoting one fee state it once."""
+def _fees_stated(
+    item: DraftItem, spans: Sequence[_Span]
+) -> dict[tuple[str, int], _FeeAmount]:
+    """Each fee the excerpts state, with its currency. Keyed by where it stands,
+    so two excerpts quoting one fee state it once. A fee whose number another of
+    the item's roles claims too, or whose sign is unclear, has no amount a
+    component has."""
     stated: dict[tuple[str, int], _FeeAmount] = {}
-    for cite in evidence.cites:
-        for span in cite.spans:
-            source = span.source
-            for fee in source.fees:
-                if span.holds(fee.word_start, fee.clause_end):
-                    key = (source.fragment.ref, fee.word_start)
-                    magnitude = None if fee.reading is None else fee.reading.magnitude
-                    stated[key] = (magnitude, _fee_currency(evidence.item, source, fee))
+    for span in spans:
+        source = span.source
+        claims = _claims(_clauses_by_role(item, source))
+        for fee in source.fees:
+            if not span.holds(fee.word_start, fee.amount_end):
+                continue
+            reading = fee.reading
+            clear = (
+                reading is not None
+                and reading.negative is not None
+                and claims[reading.start] == {"fee"}
+            )
+            magnitude = reading.magnitude if clear and reading else None
+            key = (source.fragment.ref, fee.word_start)
+            stated[key] = (magnitude, _clause_currency(source, fee, item))
     return stated
 
 
-def _fee_currency(item: DraftItem, source: _Source, fee: _Fee) -> str | None:
-    """The currency the fee's clause names, or else the item's. A fee its cell
-    doesn't store, or in an ambiguous symbol or two currencies, has a currency no
-    component has."""
-    clause = source.fragment.text[fee.word_start : fee.clause_end]
-    named = currencies_named(clause)
+def _clause_currency(source: _Source, clause: _Clause, item: DraftItem) -> str | None:
+    """The currency a clause names, or else the item's. A clause whose number its
+    cell doesn't store, in an ambiguous symbol or two currencies, or a cell of
+    which doesn't store the currency it shows, has a currency no component
+    has."""
+    written = source.fragment.text[clause.word_start : clause.clause_end]
+    named = currencies_named(written)
     if (
-        fee.reading is None
-        or not source.shows_as_stored(fee.reading)
-        or has_ambiguous_currency_symbol(clause)
+        clause.reading is None
+        or not source.shows_as_stored(clause.reading)
+        or has_ambiguous_currency_symbol(written)
         or len(named) > 1
+        or not all(
+            _stores_currency_shown(
+                source,
+                part,
+                amount_cell=part.start <= clause.reading.start < part.end,
+            )
+            for part in source.parts
+            if part.start < clause.clause_end and clause.word_start < part.end
+        )
     ):
         return _UNCLEAR_CURRENCY
     currency = named.pop() if named else item.currency
     return currency if currency in ISO_4217 else _UNCLEAR_CURRENCY
+
+
+def _clauses_by_role(item: DraftItem, source: _Source) -> dict[str, list[_Clause]]:
+    """The clauses of each role a number of the fragment may play for the item:
+    its fees, and for an item with components, its gross, its net and its
+    withholdings, whether it claims them or not. A role a word names, such as
+    "gross" or "net", takes precedence over the income's own words, which name
+    its gross only in a fragment that names none."""
+    found: dict[str, list[_Clause]] = {"fee": list(source.fees)}
+    if not item.components:
+        return found
+    gross = _role_clauses(source, _GROSS_WORDS)
+    claimed = {component.component for component in item.components}
+    if not gross and "gross" in claimed and item.type in _INCOME_TYPES:
+        gross = _role_clauses(source, _TYPE_WORDS[item.type])
+    found["gross"] = gross
+    found["net"] = _role_clauses(source, _NET_WORDS)
+    found["withholding"] = _role_clauses(source, _WITHHOLDING_WORDS)
+    return found
+
+
+def _role_clauses(source: _Source, words: re.Pattern[str]) -> list[_Clause]:
+    return list(
+        _clauses_in(
+            source.fragment.text, source.parts, source.amounts, source.dates, words
+        )
+    )
+
+
+def _claims(clauses: Mapping[str, Sequence[_Clause]]) -> defaultdict[int, set[str]]:
+    """The roles that claim each number of the fragment, by where it starts,
+    however much of it any excerpt quotes."""
+    claims: defaultdict[int, set[str]] = defaultdict(set)
+    for role, held in clauses.items():
+        for clause in held:
+            if clause.reading is not None:
+                claims[clause.reading.start].add(role)
+    return claims
+
+
+def _components(checked: _Checked) -> list[ItemIssue]:
+    """A gross or a withholding the excerpts citing the components don't show is
+    unsupported. Fees have their own check."""
+    item = checked.item
+    if item.kind != "operation" or _deductions_shown(checked.evidence):
+        return []
+    return [api_issue(IssueCode.AMOUNT_NOT_IN_EXCERPT, ("components",))]
+
+
+def _deductions_shown(evidence: _Evidence) -> bool:
+    """Whether the excerpts citing the components show the gross and each
+    withholding, each by a number of its own that a clause of its role states
+    and no other role's does: after "gross" or the income's own words for the
+    gross, and after a word for a tax for a withholding. The number is no rate,
+    its cell stores it in a spreadsheet, a gross is shown positive and a
+    withholding with a clear sign, and its clause names its currency, or else
+    it is the item's. The withholdings any of the item's excerpts states must
+    be its withholding components, as the fees must be its fee components."""
+    needed: Counter[_RoleAmount] = Counter()
+    for component in evidence.item.components:
+        if component.component == "fee":
+            continue
+        amount = _storable(component.amount)
+        if amount is None or (component.component == "gross" and amount.is_signed()):
+            return False
+        needed[(component.component, amount.copy_abs(), component.currency)] += 1
+    if not evidence.item.components:
+        return True
+    shown = _stated_roles(evidence.item, evidence.spans_of("components"))
+    stated = _stated_roles(evidence.item, [s for c in evidence.cites for s in c.spans])
+    withheld = Counter(r for r in stated.elements() if r[0] == "withholding")
+    claimed = Counter(r for r in needed.elements() if r[0] == "withholding")
+    return needed <= shown and withheld == claimed
+
+
+def _stated_roles(item: DraftItem, spans: Sequence[_Span]) -> Counter[_RoleAmount]:
+    """The role amounts the spans state, each number once however many quote
+    it."""
+    stated: dict[tuple[str, int], _RoleAmount] = {}
+    for span in spans:
+        for at, role_amount in _role_amounts(item, span):
+            stated[(span.source.fragment.ref, at)] = role_amount
+    return Counter(stated.values())
+
+
+# A role, the magnitude its number shows, or ``None`` if none can be told, and
+# its currency.
+type _RoleAmount = tuple[str, Decimal | None, str | None]
+
+
+def _role_amounts(item: DraftItem, span: _Span) -> list[tuple[int, _RoleAmount]]:
+    """What the span states of a gross or a withholding, with where its number
+    stands: each clause of the role it holds, with the number's magnitude and
+    currency, or with ``None`` for a number no other role claims anywhere in the
+    fragment that can't be told: unreadable, of an unclear sign, a rate, stored
+    otherwise, or claimed by another role too. A clause stated unclearly still
+    states its role."""
+    source = span.source
+    clauses = _clauses_by_role(item, source)
+    claims = _claims(clauses)
+    found: dict[int, _RoleAmount] = {}
+    for role in ("gross", "withholding"):
+        for clause in clauses.get(role, []):
+            if not span.holds(clause.word_start, clause.amount_end):
+                continue
+            reading = clause.reading
+            at = clause.word_start if reading is None else reading.start
+            unclear: _RoleAmount = (role, None, _UNCLEAR_CURRENCY)
+            if reading is None or claims[reading.start] != {role}:
+                found.setdefault(at, unclear)
+                continue
+            # A gross is shown positive, a withholding with either clear sign.
+            clear = (
+                reading.negative is False
+                if role == "gross"
+                else reading.negative is not None
+            )
+            if (
+                clear
+                and not source.is_rate(reading)
+                and source.shows_as_stored(reading)
+            ):
+                currency = _clause_currency(source, clause, item)
+                found[at] = (role, reading.magnitude, currency)
+            else:
+                found.setdefault(at, unclear)
+    return list(found.items())
+
+
+def _withheld(item: DraftItem, source: _Source) -> frozenset[int]:
+    """Where the numbers stand that the fragment's withholdings claim: for any
+    item but a tax withheld, which is its own, none is its amount."""
+    if item.type == "tax_withheld":
+        return frozenset()
+    claims = _claims(_clauses_by_role(item, source))
+    return frozenset(at for at, roles in claims.items() if "withholding" in roles)
 
 
 def _account_mapped(checked: _Checked) -> list[ItemIssue]:
@@ -1145,5 +1846,6 @@ _CHECKS: Final[tuple[Callable[[_Checked], list[ItemIssue]], ...]] = (
     _sign,
     _classification,
     _fees,
+    _components,
     _account_mapped,
 )

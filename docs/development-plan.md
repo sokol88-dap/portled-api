@@ -878,6 +878,41 @@ uv run --locked pytest -n auto
 
 **Dependencies on portled-doc-extractor.** None.
 
+### 3.6.2 Financial evidence and reconciliation edge cases
+
+**Goal.** No financial value that an extra sign, a grouped number, a role word, another line or another row of its evidence leaves unsupported, ambiguous or contradicted passes the checks of steps 3.6 and 3.6.1 or counts in their reconciliation. This closes the six findings the final review of step 3.6.1 left open.
+
+**Prerequisites.** Step 3.6.1. The prompt is [3.6.2 in build-prompts.md](build-prompts.md#362-financial-evidence-and-reconciliation-edge-cases), with each reproduction.
+
+**Scope.**
+- In: the readings, checks and reconciliation of steps 3.6 and 3.6.1, and what `imports/results.py` feeds them, for extra adjacent signs, grouped runs after punctuation, alternative fee and withholding words, the lines of multiline text, and income whose own cited row states another net or a deduction.
+- Out: new issue codes, changes to the contract or the schema, and matching (3.7). So is any fee or withholding that no citation of the item quotes at all: the excerpts stay the boundary of what an item states ([Validation checks](import-pipeline.md#validation-checks)).
+
+**Files.** Changed: `src/imports/core/conventions.py`, `imports/core/checks.py`, `imports/core/reconciliation.py`, `imports/results.py` if what it feeds them changes, `tests/unit/imports/test_conventions.py`, `test_checks.py`, `test_reconciliation.py`, and [Validation checks](import-pipeline.md#validation-checks).
+
+**Implementation requirements.**
+- A sign next to a reading that the reading doesn't take, on either side, leaves the sign unclear: never positive, never negative, never counted. One declared sign stays valid.
+- A run of grouped digits is read whole wherever its first digit stands, after punctuation too, so no part of it is an amount.
+- Every word of a fee's or a withholding's role is kept until the citations are checked. Only then is each number counted once, by its fragment and its place there.
+- In multiline text, a payment's due date and amount are bound within their own line, and the amount's currency is read in its own line, however little of it the excerpt quotes.
+- An income's own cited row decides its credit: a net or a deduction that row states contradicts any other credit, whatever components the item supplies, and its ledger has insufficient data.
+
+**Tests to write first.** For each reproduction in the prompt, a regression test that fails before the fix, and a test of the valid layout beside it. The tests of steps 3.6 and 3.6.1 keep passing, unchanged in what they assert.
+
+**Acceptance criteria.** A16 still passes: every job reaches `review`, and the synthetic CSV keeps its issues.
+
+**Done when.**
+- Each regression test passes, and so do the tests of steps 3.6 and 3.6.1.
+- [Validation checks](import-pipeline.md#validation-checks) states each rule above.
+
+**Verification.**
+```bash
+uv run --locked pytest tests/unit/imports tests/integration/imports tests/acceptance/test_a16_extractor_offline.py
+uv run --locked pytest -n auto
+```
+
+**Dependencies on portled-doc-extractor.** None.
+
 ### 3.7 Ledger matching
 
 **Goal.** Duplicates and the matching side of a transfer are found within the owner's records only.
