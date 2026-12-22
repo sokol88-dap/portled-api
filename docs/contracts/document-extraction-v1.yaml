@@ -1,12 +1,12 @@
 openapi: 3.1.0
 info:
   title: Portled internal job API, document extraction
-  version: 1.0.0
+  version: 1.1.0
   summary: How portled-doc-extractor takes document extraction jobs from portled-api and returns structured results.
   description: |
     This is the design contract between portled-api and portled-doc-extractor.
     portled-api owns it. The extractor keeps a pinned snapshot of this file and
-    never edits its copy. The decisions behind it are ADR-0019 to ADR-0023 in
+    never edits its copy. The decisions behind it are ADR-0019 to ADR-0024 in
     portled-api's docs/decisions.
 
     ## Roles
@@ -104,7 +104,49 @@ info:
       and the item fields it supports. A ref must be a fragment of the same chunk or of an earlier
       saved chunk of the same attempt. Otherwise the chunk gets `422` with
       `unknown_fragment_ref`.
-    - The API stores the fragments and re-checks every material value against its excerpt.
+    - An excerpt stays verbatim, in the document's own language and script. Never translate,
+      transliterate, normalise or join text in it.
+    - The API stores the fragments and shows them to the owner. It never interprets their text.
+
+    ## Who checks what
+    - The extractor verifies every value against the source, in whatever language the document is
+      written: amounts, dates, signs, currencies, types, column meanings, stored cell values, fees,
+      withholdings and terms. Nothing after it reads the document again.
+    - The API checks the structured data only:
+      - structure: these schemas, the order of the numbers, and that every ref is known
+      - bounds: a number its ledger column can hold, a date that is in the calendar, and a currency
+        that is in ISO 4217 and agrees with its section's or its account's. `XXX` and `XTS` name
+        no currency.
+      - consistency: a negative amount isn't incoming. `cash_in`, `interest`, `dividend` and `sell`
+        are `in`, and `cash_out`, `buy`, `fee` and `tax_withheld` are `out`: the direction is that of
+        `amount`, so a purchase pays out cash. `transfer` and `fx` go either way.
+      - citations: each of `type`, `booked_on`, `value_on`, `document_date`, `amount`, `currency`,
+        `direction`, `components` and `terms` that an item states has a citation that names it,
+        whose excerpt one of the cited fragments holds character for character
+      - arithmetic: opening balance plus movements equals closing balance
+    - A value outside those bounds never fails a job. The item goes to review with an issue.
+    - Each operation that moves a balance needs a `direction`. The API never infers one, from the
+      amount's sign or from the text. Without it the operation is not counted, and its section
+      can't be reconciled.
+    - A dispute the extractor can't resolve is reported in `extractor_issues` as
+      `model_retry_exhausted`, with the `fields` it is about and a `detail_code` that says why.
+      A value that OCR doesn't confirm is reported as `ocr_correction_unconfirmed`.
+    - Neither issue changes anything the API counts. So while the direction, the amount, the
+      components or whether the operation moves a balance is in dispute or unconfirmed, send the
+      operation with `direction: null`, and a balance whose amount is with `amount: null`.
+    - Money that comes back or is taken back has its own type: send a refunded fee or tax as
+      `cash_in`, and interest or a dividend that is charged or reversed as `cash_out`. Send a
+      cancelled purchase or sale as `unclassified` with its `reason`, because it takes back units as
+      well as cash.
+    - An item moves one account in one currency. So an exchange is two `fx` items, one `out` and one
+      `in`, and a transfer between two accounts of the document is two `transfer` items, each naming
+      the other account in `counter_account_ref`.
+      - Send each leg once, however many rows show it. Cite the row in the leg's own account, or the
+        one row that shows both.
+      - Give each leg the `section_ref` of its own account and currency, not that of the row it was
+        read from, and null if the document has no such section. A section that holds several
+        currencies has `currency: null`.
+      - State a fee once, on the leg it was charged to.
 
     ## Payload limits
     The claim response carries `limits`. The values for v1 are the defaults of the `Limits`
@@ -123,6 +165,8 @@ info:
       doesn't know (`422 extra_forbidden`), so the extractor sends only the fields of its version.
     - A breaking change is `/internal/v2`, with a new ADR. The API serves both majors until every
       extractor has moved.
+    - Version 1.1 changes no schema and nothing on the wire. It says who checks what: the API no
+      longer reads the document's text, so the extractor alone verifies values against the source.
 
     ## Contract tests
     - portled-api: every path and method here is routed under `/internal/v1`, and nothing else is.
@@ -449,7 +493,7 @@ paths:
                   currency: GEL
                   direction: in
                   evidence:
-                    - fields: [type, booked_on, amount, currency]
+                    - fields: [type, booked_on, amount, currency, direction]
                       fragment_refs: [f8]
                       excerpt: 31.10.2026 | Interest credited | 20.00 | GEL
               skipped_regions: []
@@ -503,8 +547,8 @@ paths:
       summary: End the attempt and hand its results to the API
       description: |
         Ends the lease and the attempt. In one transaction the API merges the saved chunks into
-        draft items and evidence, runs its final checks and matching, and moves the job to
-        `review`. Until step 3.6 of portled-api's plan the job stops at `checking`.
+        draft items and evidence, runs its checks of the structured data and matching, and moves the
+        job to `review`.
         Repeat a lost response with the same token and body: the stored response comes back.
       parameters:
         - $ref: '#/components/parameters/ContractVersion'
@@ -797,11 +841,11 @@ components:
     Date:
       type: string
       pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
-      description: A business date as the document states it, YYYY-MM-DD.
+      description: A business date, YYYY-MM-DD, whatever way the document writes it. The API flags a day no calendar has for review.
     DecimalString:
       type: string
       pattern: '^-?[0-9]+(\.[0-9]+)?$'
-      description: A decimal number as a string, with a point and no exponent. The API checks the scale at review.
+      description: A decimal number as a string, with a point and no exponent. The API flags a number its ledger column can't hold for review.
     Sha256Hex:
       type: string
       pattern: '^[0-9a-f]{64}$'
@@ -830,8 +874,9 @@ components:
       enum: [reading, extracting, checking]
       description: |
         `reading`: downloading, detecting the format and reading the document into fragments.
-        `extracting`: running the agent over chunks. `checking`: the extractor's own preliminary
-        checks and any bounded model retry. The job's public stage follows the phase.
+        `extracting`: running the agent over chunks. `checking`: the extractor's validation of every
+        value against the source and any bounded model retry. The job's public stage follows the
+        phase.
 
     ExtractorInfo:
       type: object
@@ -1487,6 +1532,7 @@ components:
         direction:
           type: [string, 'null']
           enum: [in, out, null]
+          description: Which way the operation moves the account's balance. Every operation that moves one needs it. The API never infers it.
         balance_role:
           type: [string, 'null']
           enum: [opening, closing, null]
@@ -1607,7 +1653,7 @@ components:
           type: string
           minLength: 1
           maxLength: 1000
-          description: The verbatim text of the cited fragments that supports the fields.
+          description: The text that supports the fields, verbatim from one of the cited fragments and in the document's language. Never translated.
 
     ExtractorIssue:
       type: object
@@ -1617,8 +1663,9 @@ components:
         A problem the extractor found and could not resolve, for the owner to review. The API stores
         it as reported and runs its own checks as well. Codes in v1:
         `ocr_correction_unconfirmed` (the value differs from the OCR text, and OCR again at twice the
-        resolution doesn't confirm it), `model_retry_exhausted` (a disputed fragment was retried once
-        without a confirmed value), `ambiguous_layout` (the column meanings are uncertain).
+        resolution doesn't confirm it), `model_retry_exhausted` (a dispute about the `fields` remains
+        after the one retry, and `detail_code` says why), `ambiguous_layout` (the column meanings are
+        uncertain).
       properties:
         code:
           type: string

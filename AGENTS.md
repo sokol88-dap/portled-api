@@ -135,9 +135,10 @@ The full standard, with its reasons, is in `docs/engineering-practices.md`. In s
   - Never take an owner ID from the client, including the extractor. It comes from the `CurrentUser` of a validated access token, or at `/internal/v1` from the job row that the request's lease names.
 - **Private tables.** Each one has `owner_id`, `UNIQUE (owner_id, id)` and composite foreign keys. Its migration calls `enable_owner_rls()` and `grant_runtime()`.
 - **Postings.** Every ledger posting goes through `ledger/posting_handler.py`. The extractor never posts, approves or decides anything financial.
-- **The extractor** ([ADR-0019](docs/decisions/0019-document-extraction-service.md) to [ADR-0023](docs/decisions/0023-controlled-extractor-in-ci.md)).
+- **The extractor** ([ADR-0019](docs/decisions/0019-document-extraction-service.md) to [ADR-0024](docs/decisions/0024-extractor-owned-source-checks.md)).
   - Share no code with portled-doc-extractor, and never import it. The contract file is the only shared artefact, and this repo owns it.
   - Change the contract only additively within v1, with its minor version bumped and the contract tests first ([build-prompts.md](docs/build-prompts.md#change-the-internal-contract)). A breaking change is v2, with a new ADR.
+  - The API never interprets document text. It stores fragments, cells and excerpts and shows them to the owner. Whatever needs the document's language, words, number or date formats, column meanings, cell values or layout belongs to the extractor. The API checks only the contract's structured data, and that an excerpt occurs verbatim in a cited fragment ([ADR-0024](docs/decisions/0024-extractor-owned-source-checks.md)).
   - The API never sends original bytes over the internal API. Originals go through `imports/object_store.py` only, and a presigned URL is issued only with a valid lease.
   - Every request about a job checks its lease token. A stale lease changes nothing.
   - Readiness and every `/api/v1` endpoint work while the extractor is off. Nothing in this repo waits for it.

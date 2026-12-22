@@ -104,8 +104,6 @@ SIGNING_TRIES = 2
 # Jobs a claim fails for consent, or finds failed meanwhile, before it answers that
 # none is available.
 MAX_JOBS_TRIED = 10
-# Formats whose cells keep their stored values, which an amount must equal.
-SPREADSHEET_FORMATS = frozenset({"xls", "xlsx"})
 CONSENT_DETAIL = (
     "Cloud processing is off for this owner. Turn on allow_cloud_processing in the"
     " settings, then upload the file again."
@@ -475,12 +473,7 @@ async def complete(
         if request.chunk_count != saved:
             raise ChunksMissing(saved + 1)
         draft_of = DraftOf(leased.owner_id, file_id, job_id, request.attempt_id)
-        draft = await results.save_draft(
-            session,
-            draft_of,
-            saved,
-            spreadsheet=request.document.detected_format in SPREADSHEET_FORMATS,
-        )
+        draft = await results.save_draft(session, draft_of, saved)
         await repository.record_detected_format(
             session, file_id, request.document.detected_format
         )

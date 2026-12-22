@@ -283,7 +283,7 @@ The controlled model only proves that the pieces are wired together. Extraction 
 - Each label records kind, type, account ref, dates, amount, currency and the evidence locator.
 
 **Procedure.** In the extractor's repository:
-1. Run reading, extraction and the preliminary checks with the configured model, without the API.
+1. Run reading, extraction and the source validation with the configured model, without the API.
 2. Match the extracted items to the labels on (kind, account, date, amount, currency).
 3. Compute the metrics below.
 

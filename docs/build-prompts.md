@@ -122,7 +122,7 @@ Paste this in a session in the extractor's repository, not in this one. It start
 
 ```text
 This repository is portled-doc-extractor, a new service. Its requirements come from portled-api, at <path or URL of the portled-api checkout>, which owns the contract between the two.
-1. Read, in portled-api: docs/extractor-requirements.md, docs/contracts/document-extraction-v1.yaml, docs/decisions/0019 to 0023, and spec §6 and A07, A10 and A16 in portfolio-ledger-spec-en.md.
+1. Read, in portled-api: docs/extractor-requirements.md, docs/contracts/document-extraction-v1.yaml, docs/decisions/0019 to 0024, and spec §6 and A07, A10 and A16 in portfolio-ledger-spec-en.md.
 2. Copy docs/contracts/document-extraction-v1.yaml into this repository as a pinned snapshot, unchanged, with a note of the portled-api commit it came from. Never edit the copy.
 3. Write this project's own AGENTS.md, ADRs (starting with the decisions extractor-requirements.md#decisions-to-adopt lists), development plan and build prompts, following the suggested build plan E0 to E8. Never import portled-api's code or share a package with it.
 4. Show me the plan and wait for my OK before writing any code.
@@ -162,7 +162,7 @@ First write a test that reproduces it and fails. Then fix it. Check whether the 
 | 3.1 | yes | Approve each test that is removed or rewritten. Run [the upgrade](operations.md#upgrading-past-the-bundled-worker) on your own stack after the merge. |
 | 3.2 | yes | After the merge, add the object store's secrets to your `.env` from `.env.example`, and run `docker compose up --build -d`. |
 | 3.3 | yes | Start the extractor's project ([hand-over prompt](#hand-the-extraction-work-to-portled-doc-extractor)) if you haven't. Copy the extractor's client secret from Keycloak to the extractor's secret store ([operations.md](operations.md#the-extractors-client)). |
-| 3.4, 3.5, 3.9 | yes | |
+| 3.4, 3.5, 3.7, 3.9 | yes | |
 | 3.11 | | Give the path and commit of the extractor's fixtures and recordings, or accept hand-written ones. Choose the controlled or a real model for the demo. |
 | 4.2 | | Publish the extractor's image and give its name and contract version |
 | 4.3 | | Run the extractor's real-model evaluation in its repository, and give the report |
@@ -711,7 +711,7 @@ Plan first: before writing code, show me your plan (files, tables, the merge, th
 ```text
 Implement step 3.6 (Financial validation and reconciliation) from docs/development-plan.md.
 
-Read: docs/import-pipeline.md#validation-checks, docs/extractor-requirements.md#preliminary-validation, docs/contracts/document-extraction-v1.yaml (DraftItem, Fragment, Cell, CarryContext, ExtractorIssue), spec §6.
+Read: docs/import-pipeline.md#validation-checks, docs/extractor-requirements.md#source-validation, docs/contracts/document-extraction-v1.yaml (DraftItem, Fragment, Cell, CarryContext, ExtractorIssue), spec §6.
 
 Focus:
 - The checks are pure functions in imports/core over the stored items, excerpts and fragments. They never rely on the extractor's own verdicts, and they never call a model.
@@ -751,30 +751,21 @@ Also:
 - Run every check in AGENTS.md, and both verification commands of the step.
 ```
 
-#### 3.6.2 Financial evidence and reconciliation edge cases
+#### 3.6.2 Extractor-owned source checks
 
 ```text
-Implement step 3.6.2 (Financial evidence and reconciliation edge cases) from docs/development-plan.md.
+Implement step 3.6.2 (Extractor-owned source checks) from docs/development-plan.md.
 
-Read: docs/import-pipeline.md#validation-checks, docs/accounting.md#operation-variants, docs/contracts/document-extraction-v1.yaml (DraftItem, DraftComponent, DraftTerms, Fragment, Cell, CarryContext), spec §6, the 3.6.1 prompt above, and the code of steps 3.6 and 3.6.1: src/imports/core/conventions.py, checks.py and reconciliation.py, and src/imports/results.py.
+Read: docs/decisions/0024-extractor-owned-source-checks.md, docs/import-pipeline.md#validation-checks, docs/extractor-requirements.md#source-validation, docs/contracts/document-extraction-v1.yaml, spec §6, and the code of steps 3.6 and 3.6.1: src/imports/core/checks.py, conventions.py, reconciliation.py and results.py, src/imports/results.py, and the save_draft call in src/imports/jobs.py.
 
-The final review of step 3.6.1 left six findings open. Each one below gives its severity, its reproduction, what happens now, and the behaviour it must have. For each, write a regression test first, in the layer named, and see it fail for the reason given. Then fix it, and keep a test of the valid layout beside it. The tests of steps 3.6 and 3.6.1 must keep passing, unchanged in what they assert. Add no issue code, and change neither the contract nor the schema.
-
-Critical:
-1. Extra adjacent signs. With negative_style minus_sign, an incoming 45.50 GEL cites "12.11.2026 | Refund | 45.50+- | GEL"; with trailing_minus, "45.50--". Now: no issue, and the first counts as +45.50, the second as -45.50, both into a clean reconciliation. The reading ignores a sign next to it that it doesn't take (conventions.py, _unclear_sign). Expected: a sign the reading doesn't take, on either side and next to it, leaves the sign unclear: sign_mismatch, no count, and insufficient data for the ledger. Unit, test_conventions.py, test_checks.py and test_reconciliation.py: "45.50+-", "45.50--" and "-45.50+", beside valid single signs such as "-45.50", "+45.50" and "45.50-" under trailing_minus.
-2. Grouped runs after punctuation. A text fragment "12.11.2026 Refund,1  234.50 GEL", or "Refund '1  234.50 GEL'", for an incoming 234.50. Now: _RUN can't start at a digit after the comma or the apostrophe (conventions.py), so 234.50 is read alone, raises nothing and reconciles clean. The same text with a space for the comma rejects it. Expected: a run is read whole wherever its first digit stands, after punctuation too: amount_not_in_excerpt, no count. Unit, test_conventions.py, test_checks.py and test_reconciliation.py: both reproductions and a citation of the suffix alone, beside valid declared grouping such as "1,234.50" and ordinary decimal amounts next to punctuation.
-3. Alternative role words. A transfer's fragment ends "Commission fee 2.00 USD". The transfer is cited apart, and "fee 2.00" is cited for components. Now, with no fee component: no fee_mismatch, fees_agree is true, and the ledger reconciles clean; with the right component, 2.00 USD, fee_mismatch. A clause keeps only its first role word ("Commission"), so an excerpt quoting a later one ("fee") states no fee (checks.py, _clauses_in, _fees_stated, _role_amounts). Likewise a valid income breakdown with "tax withheld 4.50 GEL" fails when its components cite "withheld 4.50 GEL". Expected: keep every word of a role that leads to the number until the citations are checked, then count each number once, by its fragment and its place there. Unit, test_checks.py and test_reconciliation.py: a missing and a matching fee, full, clipped and overlapping citations, and withholding words such as "tax", "withheld" and "tax withheld".
-4. Payments across lines. A text fragment holds "Effective 01.12.2026" and, on the next line, "Interest 20.00 GEL on 01.01.2027". Terms that take effect on 1 December claim the payment due on 1 December. Now: no issue; the actual due date, 1 January, raises amount_not_in_excerpt for terms. The binding pairs the amount with a date on another line (checks.py, _payments_in, _pairs). Expected: in multiline text, a due date and an amount bind only within their own line: amount_not_in_excerpt for terms for the December claim, nothing for the January one. Unit, test_checks.py: both claims, several successive payment lines, and the single-row layouts that bind now.
-5. Income contradicted by its own row. Fully cite "30.11.2026 Interest gross 50.00 GEL, net 45.50 GEL", and claim 50.00 with a gross component of 50.00, or with no components; the same with "gross 50.00 GEL less tax 4.50 GEL, net 45.50 GEL". Now: no issue, components_shown is true with the gross alone, and opening 500 plus the 50.00 reconciles to 550. A net or a deduction the row states is read only for the components the item supplies (checks.py, _deductions_shown; reconciliation.py, _net_income). Expected: read the net and the deductions of the income's own cited row whatever its components: a credit that net contradicts is unsupported (amount_not_in_excerpt for the amount, or for components when it uses the exception), never counted, and the ledger has insufficient data. Unit, test_checks.py and test_reconciliation.py: gross only, no components, and both rows, beside the supported breakdown (45.50 with gross 50.00 and withholding 4.50) and a plain credit with no net or deduction stated, such as "30.11.2026 | Interest | 2.15 | GEL", which still counts.
-
-Important:
-6. Another row's currency. A text fragment holds "30.11.2026 | Interest | 2.15 | GEL" and, on the next line, "29.11.2026 | Interest | 6.00 | USD". The GEL interest cites the first line exactly. Now: currency_ambiguous, blocking, counted.currency is None, and its ledger has insufficient data; without the second line, or with it in GEL, it passes. The amount's row is the whole fragment (checks.py, amount_rows_said). Expected: the amount's currency is read in its own physical line, all of it even when the citation clips the currency, and never in another line. Unit, test_checks.py and test_reconciliation.py: LF and CRLF, both orders of the lines, and a contradicting currency within the same line, which stays currency_ambiguous.
-
-Also:
-- A fee or a withholding that no citation of the item quotes at all stays outside the item's evidence: the excerpts are the boundary. Discovering one in the whole fragment would charge a multiline fragment's other operations to the item.
-- Each check and its count read one rule: a value the checks don't support is never counted.
-- Update docs/import-pipeline.md#validation-checks with each rule.
-- Run every check in AGENTS.md, and both verification commands of the step.
+Focus:
+- The API validates structured data and arithmetic only. Remove every word list and all reading of excerpts, cells, columns and conventions, with the five issue codes that came from it. An excerpt is only looked up in its cited fragments, as a plain substring.
+- invalid_value is one issue per reason, scale_exceeded or invalid_date, and names every field at fault. Values inside components or terms are reported as components or terms.
+- Reconciliation counts an operation's magnitude by its direction, and never infers one. Net income counts once when its components add up. The uncounted reason fees goes.
+- Keep the contract's models, and keep storing carry_out, cells and fragments. No migration, no new dependency.
+- Contract 1.1.0 changes prose only. A request with version 1.0 is still accepted, with a test.
+- Tests whose only subject is how the API reads document text go. Rewrite any test that also covers behaviour that stays. If you are unsure about one, keep it and ask.
+- The same structured item gets the same issues with an English, a Russian and a Georgian excerpt.
 ```
 
 #### 3.7 Ledger matching
@@ -787,8 +778,9 @@ Read: docs/import-pipeline.md#ledger-matching, docs/accounting.md#transfers-and-
 Focus:
 - Apply the matching rules in the order import-pipeline.md gives them. Scoring is pure (imports/core/matching.py). The queries run under the owner's RLS context, inside the complete transaction.
 - The same amount and date only makes a candidate. It is never linked automatically, and two genuine same-day entries stay separate.
-- The two legs of a transfer in one document become one item with two pieces of evidence.
 - Write the A08 recordings for the controlled extractor, and start test_a08_duplicates.py with the candidate assertions before commit. Add the matching case to test_a12: Boris never sees Alice's records as candidates.
+
+Plan first: before writing code, show me how the two legs of a transfer or an exchange in one document are joined, for every case under "Open design" in the step, and wait for my OK.
 ```
 
 #### 3.8 Review API

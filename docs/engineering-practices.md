@@ -8,7 +8,7 @@ When this document and the spec or another design document disagree, the spec an
 
 ### Clean Code
 
-- **Names come from the domain.** A reader can tell from a name whether a function calculates a balance (`balance_as_of`), validates a draft (`check_amount_against_excerpt`) or posts a transaction (`post_operation`). Use the terms in the [glossary](README.md#glossary). Avoid `data`, `info`, `manager`, `helper`, `util` and `process`.
+- **Names come from the domain.** A reader can tell from a name whether a function calculates a balance (`balance_as_of`), validates a draft item (`check_item`) or posts a transaction (`post_operation`). Use the terms in the [glossary](README.md#glossary). Avoid `data`, `info`, `manager`, `helper`, `util` and `process`.
 - **A function does one thing at one level of abstraction.**
   - A long rule becomes a few named steps, not one function with section comments.
   - As a guide, keep a function under about 40 lines and at most four parameters. Past that, split it, or group the parameters into a frozen dataclass.

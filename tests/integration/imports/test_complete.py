@@ -328,25 +328,6 @@ async def test_the_extractors_issues_are_stored_as_reported(
     ]
 
 
-async def test_a_spreadsheets_amounts_must_be_its_cells_stored_values(
-    client: TestClient,
-    alice: dict[str, str],
-    saved: ControlledExtractor,
-    api_uow: UnitOfWork,
-) -> None:
-    """The extractor says the document is an XLSX, but its rows carry no cells."""
-    complete = recorded(CSV_BANK_A, "complete")
-    complete["document"]["detected_format"] = "xlsx"
-
-    saved.complete(complete)
-
-    issues = await issues_by_seq(api_uow, owner_of(client, alice), saved.job_id())
-    assert {
-        seq: "amount_not_in_excerpt" in codes
-        for seq, codes in codes_by_seq(issues).items()
-    } == dict.fromkeys(range(1, 8), True)
-
-
 async def test_a_section_that_does_not_reconcile_has_a_discrepancy_on_its_balances(
     client: TestClient,
     alice: dict[str, str],
@@ -393,74 +374,6 @@ async def test_a_section_that_does_not_reconcile_has_a_discrepancy_on_its_balanc
         [UNMAPPED, discrepancy],
     )
     assert codes_by_seq(issues)[2] == ["account_unmapped"]
-
-
-async def test_an_earlier_chunks_fragment_is_read_with_that_chunks_conventions(
-    client: TestClient,
-    alice: dict[str, str],
-    extractor: ControlledExtractor,
-    api_uow: UnitOfWork,
-) -> None:
-    """The card payment is extracted in chunk 2 from row 7 of chunk 1, which reads
-    12.11.2026 as DMY and -45.50 with a decimal point. Chunk 2 has the other
-    conventions, MDY and a decimal comma: they never apply to row 7."""
-    uploaded(client, alice)
-    extractor.claim()
-    first = recorded(CSV_BANK_A, "chunk-1")
-    payment = first["items"].pop(2)
-    extractor.put_chunk(1, first)
-    second = recorded(CSV_BANK_A, "chunk-2")
-    second["carry_out"]["date_convention"] = {"order": "MDY", "separator": "."}
-    second["carry_out"]["number_convention"] = {
-        "decimal_separator": ",",
-        "thousands_separator": ".",
-        "negative_style": "minus_sign",
-    }
-    second["items"] = [{**payment, "item_no": 1}]
-    assert extractor.put_chunk(2, second).status_code == 201
-
-    extractor.complete()
-
-    issues = await issues_by_seq(api_uow, owner_of(client, alice), extractor.job_id())
-    assert issues[3] == [UNMAPPED]
-
-
-async def test_a_transfer_its_row_shows_in_dollars_is_not_counted_as_gel(
-    client: TestClient,
-    alice: dict[str, str],
-    extractor: ControlledExtractor,
-    api_uow: UnitOfWork,
-) -> None:
-    """Without the hold, and with the transfer shown in "$" but read as GEL, the
-    balances would look clean. The currency is checked before anything counts."""
-    uploaded(client, alice)
-    extractor.claim()
-    extractor.put_chunk(1)
-    body = recorded(CSV_BANK_A, "chunk-2")
-    transfer, _, interest, closing = body["items"]
-    row = "20.11.2026 | Transfer to deposit | -300.00 | $"
-    body["fragments"][0]["text"] = row
-    transfer["evidence"][0]["excerpt"] = row
-    body["items"] = [
-        {**entry, "item_no": item_no}
-        for item_no, entry in enumerate((transfer, interest, closing), start=1)
-    ]
-    extractor.put_chunk(2, body)
-
-    extractor.complete()
-
-    issues = await issues_by_seq(api_uow, owner_of(client, alice), extractor.job_id())
-    insufficient = {
-        **UNRESOLVED,
-        "detail": {**UNRESOLVED["detail"], "uncounted_items": "1"},
-    }
-    assert issues[1] == [UNMAPPED, insufficient]
-    assert issues[6] == [UNMAPPED, insufficient]
-    assert codes_by_seq(issues)[4] == [
-        "currency_ambiguous",
-        "account_unmapped",
-        "reconciliation_insufficient_data",
-    ]
 
 
 OF_NO_SECTION: Json = {
@@ -593,7 +506,7 @@ async def test_an_amount_of_a_million_digits_still_reaches_review(
     issues = await issues_by_seq(api_uow, owner_of(client, alice), extractor.job_id())
     assert (response.status_code, response.json()["stage"]) == (200, "review")
     assert {
-        "code": "amount_not_in_excerpt",
+        "code": "invalid_value",
         "severity": "blocking",
         "source": "api",
         "fields": ["amount"],

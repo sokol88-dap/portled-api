@@ -20,7 +20,7 @@ import httpx2
 JOBS = "/internal/v1/jobs"
 CLAIM = f"{JOBS}/claim"
 # The version of its snapshot of the contract.
-CONTRACT_VERSION = "1.0"
+CONTRACT_VERSION = "1.1"
 DOCUMENT_EXTRACTION = "document_extraction"
 FIXTURES = Path(__file__).parent.parent / "fixtures"
 RECORDINGS = FIXTURES / "extraction_results"

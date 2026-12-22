@@ -127,7 +127,7 @@ def test_the_app_serves_each_operation_under_the_internal_prefix() -> None:
 
 
 def test_the_api_sends_the_contracts_version() -> None:
-    assert CONTRACT_VERSION == api_version()
+    assert CONTRACT_VERSION == api_version() == "1.1"
 
 
 def claim_request_example() -> dict[str, Any]:

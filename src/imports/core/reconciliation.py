@@ -3,21 +3,20 @@ opening balance plus the signed movements must equal the closing balance
 (docs/import-pipeline.md#validation-checks).
 
 The balances are the ``balance_snapshot`` items with a ``balance_role``. Items are
-fed one chunk at a time, each with what ``checks.counted`` lets count of it: its
-amount signed as its evidence shows it, and its currency if its evidence and its
-context support it. So a section that spans chunks is reconciled whole, and only
-running totals are kept.
+fed one chunk at a time, each with what ``checks.counted`` lets count of it: an
+operation's magnitude signed by its direction or a balance as stated, and its
+currency unless it is ambiguous. So a section that spans chunks is reconciled whole,
+and only running totals are kept.
 
 Nothing that could move a balance is dropped. An item the ledgers can't count,
 for a reason it names, leaves every ledger it could belong to with insufficient
 data, never a clean result or a discrepancy: an operation or a balance without an
-account, a currency, an amount a ledger column holds, or one agreed sign; an
-operation whose components may or may not be in its amount, or whose evidence
-states a fee its components don't; an unclassified item with an amount; and an
-item of no section the merged sections name, which could be in any section's
-ledger of its account and currency. Two balances of one role and ledger that
-differ are a conflict, never one replacing the other, unless the dates their
-evidence shows tell them apart as successive.
+account, a currency or an amount a ledger column holds; an operation without a
+direction, or whose components may or may not be in its amount; an unclassified
+item with an amount; and an item of no section the merged sections name, which
+could be in any section's ledger of its account and currency. Two balances of one
+role and ledger that differ are a conflict, never one replacing the other, unless
+their dates tell them apart as successive.
 """
 
 from collections import Counter
@@ -30,7 +29,6 @@ from src.common.decimals import (
     LEDGER_CONTEXT,
     STORABLE_DECIMAL_STRING,
     format_decimal,
-    is_storable,
 )
 from src.imports.core.checks import Counted, IssueCode, ItemIssue, api_issue
 from src.imports.core.results import DraftItem, MergedItem
@@ -85,10 +83,10 @@ class _Uncounted:
 
 @dataclass(slots=True)
 class _Stated:
-    """The balances of one role a ledger states: by each date their evidence
-    shows, and, for those whose evidence shows none, up to two of their amounts,
-    enough to tell whether any differs from another. ``first`` and ``last`` are
-    the amounts fed first and last."""
+    """The balances of one role a ledger states: by each date they have, and, for
+    those without one, up to two of their amounts, enough to tell whether any
+    differs from another. ``first`` and ``last`` are the amounts fed first and
+    last."""
 
     by_day: dict[str, Decimal] = field(default_factory=dict[str, Decimal])
     undated: set[Decimal] = field(default_factory=set[Decimal])
@@ -98,16 +96,15 @@ class _Stated:
 
     def conflicts(self, on: str | None, amount: Decimal) -> bool:
         """Whether a balance of ``amount`` on ``on`` differs from one it can't be
-        told to be of another period than: one of its date, or one of an
-        unshown date, or, without a date of its own, any."""
+        told to be of another period than: one of its date, or one without a
+        date, or, without a date of its own, any."""
         if on is None:
             return bool(self.every - {amount})
         return self.by_day.get(on, amount) != amount or bool(self.undated - {amount})
 
     def conflict_day(self, on: str | None, amount: Decimal) -> str | None:
         """The date a conflict is established on: the balance's own, or else the
-        earliest a differing balance's evidence shows. ``None`` if neither has
-        one."""
+        earliest a differing balance has. ``None`` if neither has one."""
         if on is not None:
             return on
         return min((day for day, v in self.by_day.items() if v != amount), default=None)
@@ -123,14 +120,14 @@ class _Stated:
             self.by_day.setdefault(on, amount)
 
     def earliest(self) -> Decimal | None:
-        """The balance of the earliest date its evidence shows, whatever order
-        they come in, or else the first."""
+        """The balance of the earliest date, whatever order they come in, or else
+        the first."""
         if not self.by_day:
             return self.first
         return self.by_day[min(self.by_day)]
 
     def latest(self) -> Decimal | None:
-        """The balance of the latest date its evidence shows, or else the last."""
+        """The balance of the latest date, or else the last."""
         if not self.by_day:
             return self.last
         return self.by_day[max(self.by_day)]
@@ -148,9 +145,9 @@ class _Ledger:
     states a balance at each one's start and end: the first opening and the last
     closing bound them all. A balance without a role between them is left out.
     ``stated`` keeps each role's balances, and ``conflicts`` the date of each
-    role stated twice with different amounts that no shown dates tell apart, if
-    the evidence establishes one. The opening is the earliest one shown, and the
-    closing the latest, whatever order the statement gives its periods in."""
+    role stated twice with different amounts that no dates tell apart, if either
+    has one. The opening is the earliest one, and the closing the latest, whatever
+    order the statement gives its periods in."""
 
     movements: Decimal = Decimal(0)
     balance_seqs: list[int] = field(default_factory=list[int])
@@ -274,10 +271,8 @@ class Reconciliation:
 
     def _add_movement(self, seq: int, item: DraftItem, counted: Counted) -> None:
         reason = _uncountable(item, counted)
-        if reason is None and item.components and not _net_income(item, counted):
+        if reason is None and item.components and not _is_net_income(item, counted):
             reason = "components"
-        if reason is None and not counted.fees_agree:
-            reason = "fees"
         if reason is not None:
             self._uncount(seq, item, counted.currency, reason)
             return
@@ -297,7 +292,7 @@ class Reconciliation:
         *,
         moves: bool = True,
     ) -> None:
-        """An unsupported currency is unknown: it could be any ledger's."""
+        """An ambiguous currency is unknown: it could be any ledger's."""
         where = (self._section_of(item), item.account_ref, currency)
         self._uncounted.append(_Uncounted(seq, where, reason, moves))
 
@@ -321,24 +316,18 @@ def _uncountable(item: DraftItem, counted: Counted) -> str | None:
         return "amount"
     if counted.currency is None:
         return "currency"
-    if counted.signed is None or not is_storable(counted.signed):
+    if counted.signed is None:
         return "sign"
     return None
 
 
-def _net_income(item: DraftItem, counted: Counted) -> bool:
+def _is_net_income(item: DraftItem, counted: Counted) -> bool:
     """Whether the item is income whose amount is its one gross less its
-    withholdings and fees, all in its currency, and the excerpts citing its
-    components show each one: the net, counted once. Otherwise nothing says
-    whether a component is in the amount, added to it, or booked on another
-    line."""
+    withholdings and fees, all in its currency: the net, counted once. Otherwise
+    nothing says whether a component is in the amount, added to it, or booked on
+    another line."""
     signed = counted.signed
-    if (
-        item.type not in _INCOME
-        or not counted.components_shown
-        or signed is None
-        or signed.is_signed()
-    ):
+    if item.type not in _INCOME or signed is None or signed.is_signed():
         return False
     gross = [c for c in item.components if c.component == "gross"]
     others = [c for c in item.components if c.component != "gross"]
@@ -350,8 +339,7 @@ def _net_income(item: DraftItem, counted: Counted) -> bool:
         for c in item.components
     ):
         return False
-    # A deduction is its magnitude, as its checks read it: one written negative
-    # never adds to the gross.
+    # A deduction is its magnitude: one written negative never adds to the gross.
     with localcontext(LEDGER_CONTEXT):
         net = Decimal(gross[0].amount) - sum(
             (Decimal(c.amount).copy_abs() for c in others), Decimal(0)

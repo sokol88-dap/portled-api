@@ -155,7 +155,7 @@ def test_an_empty_queue_gets_204(extractor: ControlledExtractor) -> None:
     response = extractor.claim()
 
     assert response.status_code == 204
-    assert response.headers[VERSION_HEADER] == "1.0"
+    assert response.headers[VERSION_HEADER] == "1.1"
     assert contract_errors(response) == []
 
 
@@ -168,7 +168,7 @@ def test_a_claim_returns_the_queued_job_with_its_lease_and_an_empty_checkpoint(
 
     assert response.status_code == 200
     assert contract_errors(response) == []
-    assert response.headers[VERSION_HEADER] == "1.0"
+    assert response.headers[VERSION_HEADER] == "1.1"
     claimed = response.json()
     assert (claimed["job_id"], claimed["job_type"]) == (
         import_id,
@@ -533,15 +533,25 @@ def claim_body(**extractor: object) -> dict[str, Any]:
     }
 
 
-@pytest.mark.parametrize("version", ["1.1", "1.10", "1.9999"])
+@pytest.mark.parametrize("version", ["1.2", "1.10", "1.9999"])
 def test_a_newer_contract_version_gets_400(
     client: TestClient, identity_provider: IdentityProvider, version: str
 ) -> None:
     response = claim_with(client, identity_provider, claim_body(), version)
 
     assert reason(response) == (400, "unsupported_contract_version")
-    assert response.headers[VERSION_HEADER] == "1.0"
+    assert response.headers[VERSION_HEADER] == "1.1"
     assert contract_errors(response) == []
+
+
+@pytest.mark.parametrize("version", ["1.0", "1.1"])
+def test_every_contract_version_up_to_the_apis_is_accepted(
+    client: TestClient, identity_provider: IdentityProvider, version: str
+) -> None:
+    response = claim_with(client, identity_provider, claim_body(), version)
+
+    assert response.status_code == 204
+    assert response.headers[VERSION_HEADER] == "1.1"
 
 
 def fields_of(response: httpx2.Response) -> list[tuple[str, str]]:
@@ -618,7 +628,7 @@ def test_without_a_token_the_answer_is_401_whatever_else_is_wrong(
     )
 
     assert reason(response) == (401, "not_authenticated")
-    assert response.headers[VERSION_HEADER] == "1.0"
+    assert response.headers[VERSION_HEADER] == "1.1"
     assert contract_errors(response) == []
 
 
@@ -917,8 +927,8 @@ def test_behind_a_root_path_every_internal_response_names_the_version(
 
     assert [response.status_code for response in responses] == [204, 401]
     assert [response.headers.get(VERSION_HEADER) for response in responses] == [
-        "1.0",
-        "1.0",
+        "1.1",
+        "1.1",
     ]
 
 

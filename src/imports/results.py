@@ -15,16 +15,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.catalog import repository as catalog
 from src.common.ids import OwnerId, new_id
-from src.imports.core.checks import (
-    Cited,
-    DraftContext,
-    ItemIssue,
-    check_item,
-    counted,
-)
+from src.imports.core.checks import DraftContext, ItemIssue, check_item, counted
 from src.imports.core.reconciliation import Reconciliation
 from src.imports.core.results import (
-    CarryContext,
     ChunkDraft,
     ChunkResult,
     DraftAccount,
@@ -88,89 +81,62 @@ class SavedDraft:
 
 
 async def save_draft(
-    session: AsyncSession, draft_of: DraftOf, chunk_count: int, *, spreadsheet: bool
+    session: AsyncSession, draft_of: DraftOf, chunk_count: int
 ) -> SavedDraft:
     """Merge the attempt's chunks into draft items, with their evidence and the
     issues of their checks, and its account refs.
 
     The chunks are read one at a time, three times, so a large attempt is never all
     in memory: for the merged sections and accounts, which every item's checks
-    need; then with the fragments their items cite, for each section's
-    reconciliation, which counts an item only as far as its checks support it;
-    and last for the items, written with their issues. A fragment is read with
-    the conventions of the chunk that sent it, kept from the first pass, even
-    when a later chunk's item cites it.
+    need; then for each section's reconciliation; and last, with the fragments
+    their items cite, for the items, written with their issues.
     """
     merging = DraftMerge()
-    carries: dict[int, CarryContext] = {}
     for chunk_no in range(1, chunk_count + 1):
-        chunk = await _chunk_draft(session, draft_of.attempt_id, chunk_no)
-        carries[chunk_no] = chunk.carry_out
-        merging.add(chunk)
+        merging.add(await _chunk_draft(session, draft_of.attempt_id, chunk_no))
     mapped = await _insert_account_refs(session, draft_of, merging.accounts)
     context = DraftContext(
         sections={section.ref: section for section in merging.sections},
         accounts={account.ref: account for account in merging.accounts},
         mapped_refs=mapped,
-        spreadsheet=spreadsheet,
     )
     reconciliation = Reconciliation(context.sections)
     item_count = 0
     for chunk_no in range(1, chunk_count + 1):
         chunk = await _chunk_draft(session, draft_of.attempt_id, chunk_no)
         items = numbered(chunk, item_count)
-        fragments = await _fragments(session, draft_of.attempt_id, _cited(items))
-        cited = _as_cited(fragments, carries)
         for entry in items:
-            reconciliation.add(entry, counted(entry.item, cited, context))
+            reconciliation.add(entry, counted(entry.item, context))
         item_count += len(items)
     reconciled = reconciliation.issues()
     item_count = 0
     for chunk_no in range(1, chunk_count + 1):
         chunk = await _chunk_draft(session, draft_of.attempt_id, chunk_no)
         items = numbered(chunk, item_count)
-        await _insert_checked_items(
-            session, draft_of, _Checking(carries, context, reconciled), items
-        )
+        await _insert_checked_items(session, draft_of, context, reconciled, items)
         item_count += len(items)
     return SavedDraft(item_count, merging.sections)
-
-
-@dataclass(frozen=True, slots=True)
-class _Checking:
-    """What the checks of a chunk's items read beside their fragments: each chunk's
-    conventions, the attempt's draft, and its reconciliation's issues by ``seq``."""
-
-    carries: Mapping[int, CarryContext]
-    draft: DraftContext
-    reconciled: Mapping[int, list[ItemIssue]]
 
 
 async def _insert_checked_items(
     session: AsyncSession,
     draft_of: DraftOf,
-    checking: _Checking,
+    context: DraftContext,
+    reconciled: Mapping[int, list[ItemIssue]],
     items: Sequence[MergedItem],
 ) -> None:
-    fragments = await _fragments(session, draft_of.attempt_id, _cited(items))
-    cited = _as_cited(fragments, checking.carries)
+    """The items with the issues of their checks, and those of their
+    reconciliation, by ``seq``."""
+    stored = await _fragments(session, draft_of.attempt_id, _cited(items))
+    fragments = {ref: found.fragment for ref, found in stored.items()}
     issues = [
         [
-            *check_item(entry.item, cited, checking.draft),
-            *checking.reconciled.get(entry.seq, []),
+            *check_item(entry.item, fragments, context),
+            *reconciled.get(entry.seq, []),
         ]
         for entry in items
     ]
-    await _insert_items(session, draft_of, items, fragments, issues)
-
-
-def _as_cited(
-    fragments: Mapping[str, _StoredFragment], carries: Mapping[int, CarryContext]
-) -> dict[str, Cited]:
-    return {
-        ref: Cited(stored.fragment, carries[stored.chunk_no])
-        for ref, stored in fragments.items()
-    }
+    await _insert_items(session, draft_of, items, stored, issues)
 
 
 def _cited(items: Sequence[MergedItem]) -> set[str]:
@@ -279,7 +245,6 @@ async def _chunk_draft(
     found = (
         await session.execute(
             select(
-                import_chunks.c.result["carry_out"].label("carry_out"),
                 import_chunks.c.result["sections"].label("sections"),
                 import_chunks.c.result["accounts"].label("accounts"),
                 import_chunks.c.result["items"].label("items"),
@@ -291,7 +256,6 @@ async def _chunk_draft(
     ).one()
     return ChunkDraft(
         chunk_no=chunk_no,
-        carry_out=found.carry_out,
         sections=found.sections,
         accounts=found.accounts,
         items=found.items,
@@ -399,11 +363,9 @@ def _belonging(draft_of: DraftOf) -> dict[str, object]:
 
 @dataclass(frozen=True, slots=True)
 class _StoredFragment:
-    """A saved fragment of the attempt, as its chunk sent it, with its ID and the
-    chunk's number."""
+    """A saved fragment of the attempt, as its chunk sent it, with its ID."""
 
     id: UUID
-    chunk_no: int
     fragment: Fragment
 
 
@@ -413,7 +375,7 @@ async def _fragments(
     """Each of the attempt's fragments named in ``refs``."""
     columns = [document_fragments.c[name] for name in _FRAGMENT_COLUMNS]
     found = await session.execute(
-        select(document_fragments.c.id, document_fragments.c.chunk_no, *columns).where(
+        select(document_fragments.c.id, *columns).where(
             document_fragments.c.attempt_id == attempt_id,
             document_fragments.c.ref == any_(_texts(refs)),
         )
@@ -421,7 +383,6 @@ async def _fragments(
     return {
         row["ref"]: _StoredFragment(
             row["id"],
-            row["chunk_no"],
             Fragment.model_validate({name: row[name] for name in _FRAGMENT_COLUMNS}),
         )
         for row in found.mappings()
