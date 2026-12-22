@@ -106,10 +106,7 @@ def test_an_item_cites_only_fragments_of_its_chunk_or_earlier_ones() -> None:
 def draft(body: Json) -> ChunkDraft:
     """What the completion reads back of a saved chunk."""
     return ChunkDraft.model_validate(
-        {
-            name: body[name]
-            for name in ("chunk_no", "carry_out", "sections", "accounts", "items")
-        }
+        {name: body[name] for name in ("chunk_no", "sections", "accounts", "items")}
     )
 
 

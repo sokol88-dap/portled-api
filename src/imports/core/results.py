@@ -45,7 +45,7 @@ CHUNKS_PER_ATTEMPT: Final = 1000
 
 Ref = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")]
 CurrencyCode = Annotated[str, StringConstraints(pattern=r"^[A-Z]{3}$")]
-# As the document states them, checked against their excerpts at review.
+# The pattern admits a day no calendar has, which the checks flag for review.
 Date = Annotated[str, StringConstraints(pattern=r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")]
 DecimalString = Annotated[str, StringConstraints(pattern=r"^-?[0-9]+(\.[0-9]+)?$")]
 Code = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9_]{0,63}$")]
@@ -409,11 +409,9 @@ def _cited(item: DraftItem) -> Iterator[tuple[str, str]]:
 
 
 class ChunkDraft(ContractModel):
-    """What a saved chunk adds to the draft, without its fragments, and the
-    conventions its items were read with."""
+    """What a saved chunk adds to the draft, without its fragments."""
 
     chunk_no: int
-    carry_out: CarryContext
     sections: list[DraftSection]
     accounts: list[DraftAccount]
     items: list[DraftItem]

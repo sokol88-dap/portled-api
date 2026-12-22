@@ -9,7 +9,7 @@ Portled is five components ([ADR-0019](decisions/0019-document-extraction-servic
 | Component | Responsibility | Reaches |
 |---|---|---|
 | **portled-api** (this repository) | Identity mapping and authorization, the catalog, the ledger, valuation, uploads and downloads of originals, the job queue, extraction results, final validation, matching, review, commit, storage cleanup | PostgreSQL, the object store, Keycloak's discovery document and JWKS |
-| **portled-doc-extractor** | Downloading a claimed original, format detection, reading, OCR, chunking, the PydanticAI agent, evidence, preliminary checks, structured results ([extractor-requirements.md](extractor-requirements.md)) | The API's `/internal/v1`, one object at a time through presigned URLs, Keycloak's token endpoint, the model provider with the owner's consent |
+| **portled-doc-extractor** | Downloading a claimed original, format detection, reading, OCR, chunking, the PydanticAI agent, evidence, validation against the source, structured results ([extractor-requirements.md](extractor-requirements.md)) | The API's `/internal/v1`, one object at a time through presigned URLs, Keycloak's token endpoint, the model provider with the owner's consent |
 | **PostgreSQL 18** | Every durable state of the API: the ledger, imports and the job queue | — |
 | **Keycloak** | People, the extractor's service client, credentials and tokens ([ADR-0017](decisions/0017-keycloak-oidc-local-authorization.md)) | Its own database |
 | **S3-compatible object store** | Original documents, in one private bucket ([ADR-0020](decisions/0020-originals-in-s3-object-storage.md)) | — |
@@ -142,7 +142,7 @@ src/
   portfolio/       positions, quotes, valuation, summary
     core/          PURE: valuation, availability, grouping
   imports/         intake, object store, downloads, the job queue and leases, the internal API, results, checks, matching, review, commit
-    core/          PURE (pydantic allowed): result wire models, stages, checkpoint keys, checks, conventions, reconciliation, matching, rediff
+    core/          PURE (pydantic allowed): result wire models, stages, checkpoint keys, checks, currencies, reconciliation, matching, rediff
     object_store.py      OriginalStore and its S3 implementation, the only module that imports the S3 library
     jobs.py              claim, leases, heartbeats, retries: the only caller of the job definer functions
     internal_routes.py   /internal/v1, behind the service caller dependency
@@ -286,7 +286,7 @@ Readers and the extraction model live in the extractor ([extractor-requirements.
 
 ## Coding conventions
 
-- **Names come from the domain.** A function name says whether it calculates a balance (`balance_as_of`), validates a draft (`check_amount_against_excerpt`) or posts a transaction (`post_operation`).
+- **Names come from the domain.** A function name says whether it calculates a balance (`balance_as_of`), validates a draft item (`check_item`) or posts a transaction (`post_operation`).
 - **Handlers stay short.** A route parses, calls one service function and builds the response.
 - **Comments explain why.** A complex rule, such as how the opening anchor is chosen, gets a comment that explains the reason and links to the matching section in [accounting.md](accounting.md).
 - **Money is `Decimal` everywhere.**

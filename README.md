@@ -9,7 +9,7 @@ Portfolio Ledger API
 - **Object storage**, any S3-compatible store, keeps the original documents in a private bucket. Locally it is Garage, from step 3.2.
 - **portled-doc-extractor**, a separate service in its own repository, reads and extracts uploaded documents. It takes jobs from this API over an internal HTTP API, downloads each original through a short-lived URL, and returns structured results for the owner to review. It can stay off for months: the API keeps working and the jobs wait.
 
-The design and its reasons are in [ADR-0017](docs/decisions/0017-keycloak-oidc-local-authorization.md), [ADR-0019](docs/decisions/0019-document-extraction-service.md) to [ADR-0023](docs/decisions/0023-controlled-extractor-in-ci.md), [architecture.md](docs/architecture.md) and [security.md](docs/security.md).
+The design and its reasons are in [ADR-0017](docs/decisions/0017-keycloak-oidc-local-authorization.md), [ADR-0019](docs/decisions/0019-document-extraction-service.md) to [ADR-0024](docs/decisions/0024-extractor-owned-source-checks.md), [architecture.md](docs/architecture.md) and [security.md](docs/security.md).
 
 ## Running it locally
 
@@ -37,7 +37,7 @@ The full list is in [AGENTS.md](AGENTS.md#checks). The end-to-end tests against 
 
 ## Documentation
 
-- [Specification](portfolio-ledger-spec-en.md): the requirements (v1.4)
+- [Specification](portfolio-ledger-spec-en.md): the requirements (v1.5)
 - [docs/](docs/README.md): architecture, data model, security, accounting, API, import pipeline, operations, testing and ADRs
 - [Internal contract](docs/contracts/document-extraction-v1.yaml) with portled-doc-extractor, and the [requirements handed over to it](docs/extractor-requirements.md)
 - [Development plan](docs/development-plan.md): the step-by-step build plan, with a "Done when" check for each step and the A01–A16 acceptance matrix

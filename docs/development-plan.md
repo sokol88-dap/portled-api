@@ -2,7 +2,7 @@
 
 This is the ordered build plan for the Portfolio Ledger service. The behaviour it implements is defined in the [specification](../portfolio-ledger-spec-en.md). The design decisions behind each step are in the other documents in this folder.
 
-- **Spec version:** 1.4, 15 December 2026
+- **Spec version:** 1.5, 22 December 2026
 - **Plan status:** in progress. Stages 0 and 1 are done, with authentication rebuilt on Keycloak ([ADR-0017](decisions/0017-keycloak-oidc-local-authorization.md)). Steps 2.1–2.11 are done. Stages 3 and 4 were replanned on 2026-12-15 for the separate extraction service, portled-doc-extractor ([ADR-0019](decisions/0019-document-extraction-service.md)). Steps 3.1 to 3.3 are done. The next step is 3.4.
 
 ## How to use this plan
@@ -543,7 +543,8 @@ flowchart LR
     S34 --> S35["3.5 Chunks, checkpoints"]
     S35 --> S36["3.6 Validation"]
     S36 --> S361["3.6.1 Validation hardening"]
-    S361 --> S37["3.7 Matching"]
+    S361 --> S362["3.6.2 Extractor-owned source checks"]
+    S362 --> S37["3.7 Matching"]
     S37 --> S38["3.8 Review"]
     S38 --> S39["3.9 Commit"]
     S39 --> S310["3.10 Re-extraction"]
@@ -806,13 +807,15 @@ uv run --locked pytest -n auto
 
 ### 3.6 Financial validation and reconciliation
 
+> **Superseded in part.** [ADR-0024](decisions/0024-extractor-owned-source-checks.md) and [step 3.6.2](#362-extractor-owned-source-checks) remove this step's checks of the document's text. Its reconciliation, issues and `review` stage stay. What follows describes the step as it was built.
+
 **Goal.** The API decides, from the stored excerpts and fragments, whether each extracted value is supported, reconciles each section, and moves a completed attempt to `review` with every issue attached.
 
 **Prerequisites.** Step 3.5.
 
 **Scope.**
 - In: `imports/core/checks.py`, `conventions.py` and `reconciliation.py`; the issues the extractor reports, kept as reported; `account_unmapped`; the checks inside `complete`, which now ends in `review`.
-- Out: the bounded model retry and the OCR confirmation, which need the model or the image: they are the extractor's ([extractor-requirements.md](extractor-requirements.md#preliminary-validation)). Matching (3.7).
+- Out: the bounded model retry and the OCR confirmation, which need the model or the image: they are the extractor's ([extractor-requirements.md](extractor-requirements.md#source-validation)). Matching (3.7).
 
 **Files.** New: revision `0021_draft_item_issues.py` (`draft_items.issues`), `src/imports/core/checks.py`, `imports/core/conventions.py`, `imports/core/reconciliation.py`, `tests/unit/imports/test_checks.py`, `test_conventions.py`, `test_reconciliation.py`, `tests/integration/db/test_downgrade_to_0020.py`. Changed: `src/imports/results.py`, `imports/jobs.py`, `imports/repository.py`, `imports/tables.py`, `imports/core/results.py`, `tests/integration/imports/test_complete.py`, `tests/acceptance/test_a16_extractor_offline.py`, the CSV fixture and its recordings (an ambiguous currency, a section with opening and closing balances), and the tests that count its items.
 
@@ -839,6 +842,8 @@ uv run --locked pytest -n auto
 **Dependencies on portled-doc-extractor.** None. The extractor's preliminary checks (E5) are independent of these.
 
 ### 3.6.1 Financial validation hardening
+
+> **Superseded in part.** [ADR-0024](decisions/0024-extractor-owned-source-checks.md) and [step 3.6.2](#362-extractor-owned-source-checks) remove this step's checks of the document's text, which are now the extractor's. Its rules for items without a section and for successive balances stay. What follows describes the step as it was built.
 
 **Goal.** No financial value that its evidence leaves unsupported, ambiguous or contradicted passes the checks of step 3.6 or counts in their reconciliation. This closes the ten gaps the final review of step 3.6 found.
 
@@ -878,46 +883,52 @@ uv run --locked pytest -n auto
 
 **Dependencies on portled-doc-extractor.** None.
 
-### 3.6.2 Financial evidence and reconciliation edge cases
+### 3.6.2 Extractor-owned source checks
 
-**Goal.** No financial value that an extra sign, a grouped number, a role word, another line or another row of its evidence leaves unsupported, ambiguous or contradicted passes the checks of steps 3.6 and 3.6.1 or counts in their reconciliation. This closes the six findings the final review of step 3.6.1 left open.
+**Goal.** The API validates only the contract's structured data and the accounting arithmetic. It stores document text and shows it to the owner, but never interprets it. Everything that needs knowledge of the document belongs to portled-doc-extractor ([ADR-0024](decisions/0024-extractor-owned-source-checks.md)).
 
-**Prerequisites.** Step 3.6.1. The prompt is [3.6.2 in build-prompts.md](build-prompts.md#362-financial-evidence-and-reconciliation-edge-cases), with each reproduction.
+This step replaces an earlier 3.6.2, "Financial evidence and reconciliation edge cases", which would have added more text parsing to the API. Its six open findings are now [required cases of the extractor](extractor-requirements.md#required-cases).
+
+**Prerequisites.** Step 3.6.1. [ADR-0024](decisions/0024-extractor-owned-source-checks.md), and spec v1.5. The prompt is [3.6.2 in build-prompts.md](build-prompts.md#362-extractor-owned-source-checks).
 
 **Scope.**
-- In: the readings, checks and reconciliation of steps 3.6 and 3.6.1, and what `imports/results.py` feeds them, for extra adjacent signs, grouped runs after punctuation, alternative fee and withholding words, the lines of multiline text, and income whose own cited row states another net or a deduction.
-- Out: new issue codes, changes to the contract or the schema, and matching (3.7). So is any fee or withholding that no citation of the item quotes at all: the excerpts stay the boundary of what an item states ([Validation checks](import-pipeline.md#validation-checks)).
+- In: the new issue `invalid_value`; `currency_ambiguous`, `sign_mismatch` and `evidence_missing` from structured data; reconciliation from structured data; removing the five issue codes that came from reading text, which [ADR-0024](decisions/0024-extractor-owned-source-checks.md) lists, with all the code behind them; contract 1.1, which changes prose only; the extractor's source validation as requirements.
+- Out: the extractor's own code, matching (3.7), any contract field or schema change, a migration, and a new dependency.
 
-**Files.** Changed: `src/imports/core/conventions.py`, `imports/core/checks.py`, `imports/core/reconciliation.py`, `imports/results.py` if what it feeds them changes, `tests/unit/imports/test_conventions.py`, `test_checks.py`, `test_reconciliation.py`, and [Validation checks](import-pipeline.md#validation-checks).
+**Files.** New: `src/imports/core/currencies.py`, `tests/unit/imports/test_currencies.py`, `docs/decisions/0024-extractor-owned-source-checks.md`. Changed: `src/imports/core/checks.py`, `imports/core/reconciliation.py`, `imports/core/results.py`, `imports/results.py`, `imports/jobs.py`, `imports/internal_routes.py`, `docs/contracts/document-extraction-v1.yaml`, `tests/support/controlled_extractor.py`, and the tests of these. Removed: `src/imports/core/conventions.py`, `tests/unit/imports/test_conventions.py`.
 
 **Implementation requirements.**
-- A sign next to a reading that the reading doesn't take, on either side, leaves the sign unclear: never positive, never negative, never counted. One declared sign stays valid.
-- A run of grouped digits is read whole wherever its first digit stands, after punctuation too, so no part of it is an amount.
-- Every word of a fee's or a withholding's role is kept until the citations are checked. Only then is each number counted once, by its fragment and its place there.
-- In multiline text, a payment's due date and amount are bound within their own line, and the amount's currency is read in its own line, however little of it the excerpt quotes.
-- An income's own cited row decides its credit: a net or a deduction that row states contradicts any other credit, whatever components the item supplies, and its ledger has insufficient data.
+- Follow [Validation checks](import-pipeline.md#validation-checks). An excerpt is only looked up in its cited fragments, as a plain substring.
+- Reconciliation counts the structured values. It never infers a direction, and it loads no fragments.
+- The API still stores `carry_out`, cells and fragments, and returns the carry context to a resuming extractor.
+- A request with contract version 1.0 is still accepted.
 
-**Tests to write first.** For each reproduction in the prompt, a regression test that fails before the fix, and a test of the valid layout beside it. The tests of steps 3.6 and 3.6.1 keep passing, unchanged in what they assert.
+**Tests to write first.**
+- Unit, `test_checks.py`: each API issue code has a case that raises it and one that doesn't, with each reason of `invalid_value` and an excerpt that no cited fragment holds. The same item with an English, a Russian and a Georgian excerpt gets the same issues, for interest and for an operation with a fee.
+- Unit, `test_reconciliation.py`: an operation without a direction is uncounted with `sign`; net income counts once; income whose components don't add up is uncounted; a discrepancy is still found.
+- Integration, `test_complete.py`: an amount of a million digits gets `invalid_value` with `scale_exceeded`, and still reaches `review`.
+- Contract: the API sends version 1.1.
 
-**Acceptance criteria.** A16 still passes: every job reaches `review`, and the synthetic CSV keeps its issues.
+**Acceptance criteria.** A16 passes with its expected issues unchanged.
 
 **Done when.**
-- Each regression test passes, and so do the tests of steps 3.6 and 3.6.1.
-- [Validation checks](import-pipeline.md#validation-checks) states each rule above.
+- The tests above pass.
+- Nothing in `src/imports` reads words, number or date formats, column meanings or cell values from document text. The contract's models only validate and store them.
+- No removed code or name is left in `src`, `tests` or the current docs. Accepted ADRs, and the descriptions and prompts of steps 3.6 and 3.6.1, may keep them.
 
 **Verification.**
 ```bash
-uv run --locked pytest tests/unit/imports tests/integration/imports tests/acceptance/test_a16_extractor_offline.py
+uv run --locked pytest tests/unit/imports tests/contract tests/integration/imports tests/acceptance/test_a16_extractor_offline.py
 uv run --locked pytest -n auto
 ```
 
-**Dependencies on portled-doc-extractor.** None.
+**Dependencies on portled-doc-extractor.** None to build this step. From here the extractor alone verifies values against the source (E5), so real documents need E5 before the owner can rely on their drafts.
 
 ### 3.7 Ledger matching
 
 **Goal.** Duplicates and the matching side of a transfer are found within the owner's records only.
 
-**Prerequisites.** Step 3.6.1.
+**Prerequisites.** Step 3.6.2.
 
 **Scope.**
 - In: `imports/core/matching.py` scores the matches. Its repository queries run under the owner's RLS context. It matches on, in order: an exact re-upload, an external ID, the receipt of a pending transfer, the same amount and date (as candidates only, never linked automatically), and the two sides of a transfer in one document, merged into one item. Matching runs inside `complete`.
@@ -926,6 +937,18 @@ uv run --locked pytest -n auto
 **Files.** New: `src/imports/core/matching.py`, `tests/unit/imports/test_matching.py`, `tests/acceptance/test_a08_duplicates.py`, recordings for the A08 fixtures. Changed: `src/imports/repository.py`, `imports/results.py`, `tests/acceptance/test_a12_api_worker_isolation.py`.
 
 **Implementation requirements.** The rules of [Ledger matching](import-pipeline.md#ledger-matching), in their order. Scoring is pure. The candidate queries run under the owner's context only.
+
+**Open design: joining the two legs.** Since contract 1.1 an exchange arrives as two `fx` items, and a transfer between two accounts of the document as two `transfer` items, one for each leg ([Items and legs](extractor-requirements.md#items-and-legs)). The ledger posts each as one operation. Settle how the legs are joined before writing code, with rule 5 of [Ledger matching](import-pipeline.md#ledger-matching) and what review, commit and re-extraction do with joined legs. The design must handle:
+- **An exchange has two amounts and two currencies,** and a draft item holds one of each.
+- **Reconciliation runs again at review.** It needs both legs, or the other account's or currency's balances no longer add up.
+- **An exchange listed under each currency.** Its legs cite different rows, often with no shared reference.
+- **Several exchanges in one text fragment.** A wrong join would still reconcile.
+- **Equal transfers on different dates,** such as a standing order. A receipt is never dated before its sending.
+- **A fee taken from the amount on the way.** The two sides then differ, and must not post as two transfers.
+- **A re-uploaded document.** Both legs belong to one recorded operation, and a second link to one target gets `409 candidate_already_linked`.
+- **Two legs in one account with one external ID.** `operation_sources` holds that ID once.
+- **A re-extraction that changes one leg.** No earlier decision may cover the changed leg.
+- **A leg that stays alone.** One `fx` leg can't be posted, so it is never clear. When several joins are possible, the owner needs a way to choose, which step 3.8's `create`, `link` and `skip` don't give.
 
 **Tests to write first.** Unit: each rule, and two genuine same-day entries kept apart. Acceptance: the candidate lists of A08 before commit; in A12, Boris's import never offers Alice's records.
 
@@ -1218,7 +1241,7 @@ Every step of the earlier Stages 3 and 4 has a destination. "Extractor" means [p
 | 3.3 CSV, XLSX and XLS readers | Extractor E2 | All of it. The failure reasons reach the API through `fail` (3.4). |
 | 3.4 PDF reader with OCR | Extractor E3 | All of it, with the OCR marker, `PORTLED_REQUIRE_OCR_TESTS` and the in-image OCR test. This repository proves the image end to end at 4.2. |
 | 3.5 Extraction agent and chunk persistence | Extractor E4, **3.5**, **3.3**, **3.4** | `DocumentDraft`, instructions, tools, chunking, carry context and the controlled model: extractor E4. Chunk persistence, attempts and the final merge: 3.5. The consent check: 3.3 at claim, 3.4 at heartbeat. A10's worker part: 3.5. |
-| 3.6 Validation checks | **3.6**, extractor E5 | The authoritative checks and reconciliation: 3.6. Preliminary source checks, OCR confirmation and the bounded model retry: extractor E5. |
+| 3.6 Validation checks | **3.6**, **3.6.2**, extractor E5 | The checks of the structured data and reconciliation: 3.6, as 3.6.2 leaves them. Every check against the source, OCR confirmation and the bounded model retry: extractor E5 ([ADR-0024](decisions/0024-extractor-owned-source-checks.md)). |
 | 3.7 Ledger matching | **3.7** | Unchanged. It runs inside `complete`. |
 | 3.8 Review API | **3.8** | Unchanged. |
 | 3.9 Atomic commit | **3.9** | Unchanged. |
@@ -1247,7 +1270,7 @@ Every step of the earlier Stages 3 and 4 has a destination. "Extractor" means [p
 | Controlled model in CI ([ADR-0012](decisions/0012-controlled-model-in-ci.md)) | 3.5 | The controlled extractor here ([ADR-0023](decisions/0023-controlled-extractor-in-ci.md)) | Extractor (E4); API (3.3–3.11) |
 | Cloud processing consent (open decision #3) | 3.5 | Checked by the API at claim, heartbeat, renewal and chunk; obeyed by the extractor | API (3.3, 3.4) and extractor (E1) |
 | Chunk persistence and resume | 3.5 | Chunks through the internal API; checkpoint in the claim | API (3.5) and extractor (E4) |
-| Excerpt checks | 3.6 | Twice: preliminary and authoritative | Extractor (E5) and API (3.6) |
+| Checks of values against the source | 3.6 | Once, in the extractor. The API only looks an excerpt up in its fragments. | Extractor (E5); API (3.6.2) |
 | OCR correction confirmation, bounded model retry | 3.6 | — | Extractor (E5) |
 | Reconciliation, `insufficient_data` | 3.6 | — | API (3.6) |
 | Matching, review, commit, re-extraction | 3.7–3.10 | — | API |
@@ -1415,7 +1438,7 @@ Each item below has a working default that the plan builds on. The user, as prod
 | RLS context leaking through pooled connections | Only transaction-local `set_config` is used; sessions come only from the unit of work; pool-reuse test, now with consecutive jobs | [data-model.md](data-model.md#owner-context-per-transaction) |
 | Ambiguous lot attribution | No FIFO default; flagged `unresolved` for review; resolved later by a correction | [accounting.md](accounting.md#lots-and-cost-lineage) |
 | Decimal precision for crypto | `NUMERIC(38,18)`; input with more than 18 decimals rejected; rounding only on output | [data-model.md](data-model.md#conventions) |
-| Unreliable model output | The extractor's checks and bounded retry; the API's own checks of every value; the owner reviews everything; a separate real-model evaluation | [import-pipeline.md](import-pipeline.md#validation-checks) |
+| Unreliable model output | The extractor verifies every value against the source, with a bounded retry; the API checks structure, bounds, citations and arithmetic; the owner reviews everything beside its excerpt; a separate real-model evaluation. An invented value the extractor misses is caught only by reconciliation or the owner. | [extractor-requirements.md](extractor-requirements.md#source-validation), [import-pipeline.md](import-pipeline.md#validation-checks), [ADR-0024](decisions/0024-extractor-owned-source-checks.md) |
 | Delayed revocation of access tokens | Five-minute tokens; `users disable` ends access at the next request; refresh-token rotation; disabling the extractor's client stops new service tokens | [security.md](security.md#revocation) |
 | An identity provider outage | Keys cached and used up to an hour past their lifetime; `503` and recovery without a restart | [security.md](security.md#signing-keys) |
 | Prompt injection through document text | Document text is treated as data; tools are read-only; the extractor has no path to the ledger; the application owns every write | [security.md](security.md#llm-data-handling-and-prompt-injection) |

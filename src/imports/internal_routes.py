@@ -43,7 +43,7 @@ from src.imports.jobs import JobQueue
 from src.ledger.idempotency import Reply
 
 INTERNAL_PREFIX: Final = "/internal/v1"
-CONTRACT_VERSION: Final = "1.0"
+CONTRACT_VERSION: Final = "1.1"
 VERSION_HEADER: Final = "Portled-Contract-Version"
 _REPLAYED_HEADER = "Idempotent-Replayed"
 _MINOR = int(CONTRACT_VERSION.partition(".")[2])

@@ -33,7 +33,7 @@ Update this table when a stage's *Done when* checks pass in CI.
 | 6 | [api.md](api.md) | Conventions, errors and reason codes, auth for each endpoint, the internal job API, examples, spec additions and OpenAPI |
 | 7 | [import-pipeline.md](import-pipeline.md) | Stages, intake and object storage, storage recovery, the job queue, leases and retries, results and checkpoints, checks, matching, review, commit, re-extraction and consent |
 | 8 | [contracts/document-extraction-v1.yaml](contracts/document-extraction-v1.yaml) | The internal contract with portled-doc-extractor: endpoints, schemas, leases, retries, idempotency, limits and versioning. This repository owns it. |
-| 9 | [extractor-requirements.md](extractor-requirements.md) | What portled-doc-extractor must do: modes, protocol duties, readers, chunking, the agent, model configuration, preliminary checks, image, tests and evaluation |
+| 9 | [extractor-requirements.md](extractor-requirements.md) | What portled-doc-extractor must do: modes, protocol duties, readers, chunking, the agent, model configuration, source validation, image, tests and evaluation |
 | 10 | [operations.md](operations.md) | Environment variables, Compose, object storage, running the extractor, Keycloak (realm, people, the extractor's client, tokens, production, troubleshooting), upgrades, backups, the image, CI, vulnerability scanning, model selection and queue metrics |
 | 11 | [testing.md](testing.md) | Test layers, database and object store fixtures, the controlled extractor, contract tests, running the tests, the A01–A16 matrix and the extraction evaluation |
 | 12 | [engineering-practices.md](engineering-practices.md) | How code is written and reviewed: Clean Code, SOLID, KISS, DRY, YAGNI, PEP 8, docstrings, type annotations, and which tool enforces each practice |
@@ -61,11 +61,12 @@ Update this table when a stage's *Done when* checks pass in CI.
 | [0016](decisions/0016-settings-groups.md) | Settings of one concern form a group. Its session, throttle and token groups are gone since [0017](decisions/0017-keycloak-oidc-local-authorization.md). Its `jobs` group moves to `ApiSettings`, and its `extraction` group to the extractor, since [0019](decisions/0019-document-extraction-service.md). |
 | [0017](decisions/0017-keycloak-oidc-local-authorization.md) | Keycloak as the identity provider, standard OpenID Connect, local token validation, and authorization inside Portled. Services reach `/internal/v1` since [0022](decisions/0022-service-authentication-for-internal-endpoints.md). |
 | [0018](decisions/0018-async-sqlalchemy-with-asyncpg.md) | Async SQLAlchemy, with asyncpg by default or psycopg, and each image built with one of them. There is no asyncio worker here since [0019](decisions/0019-document-extraction-service.md). |
-| [0019](decisions/0019-document-extraction-service.md) | Document extraction runs as a separate service, portled-doc-extractor, with no database access and no shared code |
+| [0019](decisions/0019-document-extraction-service.md) | Document extraction runs as a separate service, portled-doc-extractor, with no database access and no shared code. The API no longer repeats its source checks since [0024](decisions/0024-extractor-owned-source-checks.md). |
 | [0020](decisions/0020-originals-in-s3-object-storage.md) | Originals in a private S3-compatible bucket, read by the extractor through presigned URLs; Garage for local development |
 | [0021](decisions/0021-internal-job-api-over-postgresql-queue.md) | A versioned internal job API over a PostgreSQL job queue: claims, leases with fencing tokens, heartbeats, checkpoints, retries, no broker |
 | [0022](decisions/0022-service-authentication-for-internal-endpoints.md) | The extractor's Keycloak client and role, a service-caller dependency for `/internal/v1`, and local HTTP mode's host aliases |
 | [0023](decisions/0023-controlled-extractor-in-ci.md) | A controlled extractor in this repository's CI, the extractor's image pinned by digest end to end |
+| [0024](decisions/0024-extractor-owned-source-checks.md) | The extractor owns every check against the source, and the API never interprets document text |
 
 **Writing a new ADR.** Copy the shape of an existing one: Status, Spec reference, Context, Decision, Consequences, and Alternatives considered where there were any. Give it the next number. Never rewrite an accepted ADR. Add a new one that supersedes it.
 
