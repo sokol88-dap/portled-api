@@ -48,6 +48,15 @@ ERROR_STATUSES = {
     "POST /api/v1/imports": ["400", "401", "403", "404", "409", "413", "422", "503"],
     "GET /api/v1/imports": AUTHENTICATED,
     "GET /api/v1/imports/{import_id}": ABOUT_A_RECORD,
+    "GET /api/v1/imports/{import_id}/items": ABOUT_A_RECORD,
+    "PATCH /api/v1/imports/{import_id}/items/{item_id}": [
+        "401",
+        "403",
+        "404",
+        "409",
+        "422",
+        "503",
+    ],
     "GET /api/v1/imports/{import_id}/file": ["401", "403", "404", "409", "422", "503"],
 }
 OPERATION_TYPES = {

@@ -7,7 +7,9 @@ from fastapi import FastAPI
 from src.api.errors import ErrorEnvelope
 from src.common.errors import (
     ASSET_IDENTIFIER_EXISTS,
+    CANDIDATE_ALREADY_LINKED,
     IDEMPOTENCY_KEY_REUSED,
+    IMPORT_NOT_IN_REVIEW,
     INSUFFICIENT_QUANTITY,
     LOT_ALLOCATION_CONFLICT,
     LOT_NOT_AVAILABLE,
@@ -72,12 +74,20 @@ _CONFLICT_DESCRIPTIONS = {
         " adopt_as_opening wasn't sent."
     ),
     STALE_REVISION: (
-        "stale_revision: expected_revision isn't the operation's current revision."
-        " current_revision names it."
+        "stale_revision: expected_revision isn't the current revision of the"
+        " operation or the import. current_revision names it."
     ),
     ORIGINAL_UNAVAILABLE: (
         "original_unavailable: the stored original is missing or damaged. Upload"
         " the same file again, or ask the operator to restore it."
+    ),
+    IMPORT_NOT_IN_REVIEW: (
+        "import_not_in_review: the import is still being extracted, or was"
+        " committed, or failed."
+    ),
+    CANDIDATE_ALREADY_LINKED: (
+        "candidate_already_linked: another item, or joined pair, of the import is"
+        " linked to the same record."
     ),
 }
 _OBJECT_STORE_UNAVAILABLE = (

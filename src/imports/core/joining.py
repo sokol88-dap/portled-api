@@ -4,7 +4,14 @@ Only structured fields are compared."""
 
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import (
+    Callable,
+    Collection,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from dataclasses import dataclass, replace
 from datetime import date
 from decimal import Decimal, localcontext
@@ -47,12 +54,20 @@ class Joins:
 type _Legs = tuple[list[ItemFacts], list[ItemFacts]]
 
 
-def join_legs(legs: Sequence[ItemFacts], cash_ins: Sequence[ItemFacts]) -> Joins:
+def join_legs(
+    legs: Sequence[ItemFacts],
+    cash_ins: Sequence[ItemFacts],
+    alone: Collection[int] = (),
+) -> Joins:
     """Legs are joined only where the document proves it, in this order: one
-    reference, one row, and, for transfers, naming each other's accounts."""
+    reference, one row, and, for transfers, naming each other's accounts. A leg the
+    owner decided ``alone``, by ``seq``, is joined to none."""
     joined: dict[int, int] = {}
     referred = _join_by_reference(legs, joined)
     _join_by_row(legs, joined, referred)
+    for seq in alone:
+        if (other := joined.pop(seq, None)) is not None:
+            del joined[other]
     by_seq = {leg.seq: leg for leg in legs}
     unjoined = _Unjoined([leg for leg in legs if leg.seq not in joined])
     plausible = {leg.seq: unjoined.partners(leg) for leg in unjoined.legs}
@@ -63,6 +78,8 @@ def join_legs(legs: Sequence[ItemFacts], cash_ins: Sequence[ItemFacts]) -> Joins
             continue
         [other] = plausible[leg.seq]
         receipt = by_seq[other]
+        if leg.seq in alone or other in alone:
+            continue
         if len(plausible[other]) == 1 and _name_each_other(leg, receipt):
             _pair(joined, leg, receipt)
     possible = {
@@ -194,19 +211,74 @@ def _between_two_accounts(outgoing: ItemFacts, incoming: ItemFacts) -> bool:
     )
 
 
+def may_join(first: ItemFacts, second: ItemFacts) -> bool:
+    """Whether the owner may join two legs: one is the other's possible leg, by the
+    rules that offer it as a candidate, and one operation could post them. So legs
+    that share a reference or a row must still be two sides of one movement."""
+    if not (first.is_leg and second.is_leg) or first.type != second.type:
+        return False
+    if first.direction == second.direction:
+        return False
+    outgoing, incoming = (
+        (first, second) if first.direction == "out" else (second, first)
+    )
+    tied = _shares_a_reference_or_row(outgoing, incoming)
+    if outgoing.type == "fx":
+        assets = (outgoing.asset, incoming.asset)
+        return (
+            None not in assets
+            and outgoing.asset != incoming.asset
+            and (tied or _are_near(outgoing, incoming, NEAR_DAYS))
+        )
+    if not _delivers(outgoing, incoming):
+        return False
+    if tied:
+        return True
+    name_each_other = (outgoing.counter, incoming.counter) == (
+        incoming.account,
+        outgoing.account,
+    )
+    return _are_near(outgoing, incoming, RECEIPT_DAYS) and (
+        outgoing.quantity == incoming.quantity or name_each_other
+    )
+
+
+def _shares_a_reference_or_row(first: ItemFacts, second: ItemFacts) -> bool:
+    if first.external_id is not None and first.external_id == second.external_id:
+        return True
+    return not set(first.rows).isdisjoint(second.rows)
+
+
+def _are_near(outgoing: ItemFacts, incoming: ItemFacts, days: int) -> bool:
+    return (
+        _name_no_third(outgoing, incoming)
+        and days_apart(outgoing.day, incoming.day) <= days
+    )
+
+
+def _name_no_third(outgoing: ItemFacts, incoming: ItemFacts) -> bool:
+    return outgoing.counter in (None, incoming.account) and incoming.counter in (
+        None,
+        outgoing.account,
+    )
+
+
+def _delivers(sent: ItemFacts, received: ItemFacts) -> bool:
+    """One asset between two accounts, no more of it received than sent."""
+    return (
+        _between_two_accounts(sent, received)
+        and sent.quantity is not None
+        and received.quantity is not None
+        and received.quantity <= sent.quantity
+    )
+
+
 def _may_receive(sent: ItemFacts, received: ItemFacts) -> bool:
     """Whether a shared reference or row may tie a sending and a ``cash_in``: the
     limits that legs naming each other's accounts keep, with less received than
     sent allowed. ``_sharing_tied`` reads no row more than ``RECEIPT_DAYS``
     away."""
-    return (
-        _between_two_accounts(sent, received)
-        and sent.counter in (None, received.account)
-        and received.counter in (None, sent.account)
-        and sent.quantity is not None
-        and received.quantity is not None
-        and received.quantity <= sent.quantity
-    )
+    return _name_no_third(sent, received) and _delivers(sent, received)
 
 
 def _name_each_other(outgoing: ItemFacts, incoming: ItemFacts) -> bool:

@@ -29,6 +29,8 @@ CHUNK_OUT_OF_ORDER: Final = "chunk_out_of_order"
 CHUNK_CONFLICT: Final = "chunk_conflict"
 CHUNKS_MISSING: Final = "chunks_missing"
 PAYLOAD_TOO_LARGE: Final = "payload_too_large"
+IMPORT_NOT_IN_REVIEW: Final = "import_not_in_review"
+CANDIDATE_ALREADY_LINKED: Final = "candidate_already_linked"
 
 MISSING: Final = "missing"
 EXTRA_FORBIDDEN: Final = "extra_forbidden"
@@ -71,6 +73,11 @@ DUPLICATE_FRAGMENT_REF: Final = "duplicate_fragment_ref"
 UNKNOWN_FRAGMENT_REF: Final = "unknown_fragment_ref"
 DUPLICATE_ITEM_NO: Final = "duplicate_item_no"
 ITEM_NUMBERS_NOT_CONTIGUOUS: Final = "item_numbers_not_contiguous"
+NOT_APPLICABLE: Final = "not_applicable"
+NOT_CLASSIFIED: Final = "not_classified"
+NOT_JOINABLE: Final = "not_joinable"
+NOT_ACTIVE: Final = "not_active"
+UNKNOWN_ACCOUNT_REF: Final = "unknown_account_ref"
 
 
 class NotFound(Exception):
@@ -162,3 +169,17 @@ class CloudProcessingDisabled(Exception):
 
     def __init__(self) -> None:
         super().__init__(CLOUD_PROCESSING_DISABLED)
+
+
+class ImportNotInReview(Exception):
+    """A review change on an import in another stage."""
+
+    def __init__(self) -> None:
+        super().__init__(IMPORT_NOT_IN_REVIEW)
+
+
+class CandidateAlreadyLinked(Exception):
+    """Another item, or joined pair, of the import is linked to the record."""
+
+    def __init__(self) -> None:
+        super().__init__(CANDIDATE_ALREADY_LINKED)

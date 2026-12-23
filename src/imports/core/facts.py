@@ -123,6 +123,12 @@ class ItemFacts:
         )
 
     @property
+    def needs_other_leg(self) -> bool:
+        """Whether no operation can post the item alone: an exchange takes two
+        legs, and a receipt alone doesn't say when it was sent."""
+        return self.type == "fx" or (self.type == "transfer" and self.direction == "in")
+
+    @property
     def receives(self) -> bool:
         return (
             self.kind == "operation"
@@ -176,9 +182,15 @@ def item_facts(
         locators=frozenset(
             fragments[cited.fragment_ref].locator for cited in entry.evidence
         ),
-        reupload_key=reupload_key(item.kind, item.type, item.model_dump(mode="json")),
-        postable=_is_postable(item, context, asset_id, quantity, day),
+        reupload_key=_extracted_key(entry.extracted or item),
+        postable=_is_postable(entry, context, asset_id, quantity, day),
     )
+
+
+def _extracted_key(item: DraftItem) -> ReuploadKey:
+    """Of what the document states, whatever the owner has edited since: that is
+    what an earlier import of the file is compared by."""
+    return reupload_key(item.kind, item.type, item.model_dump(mode="json"))
 
 
 def reupload_key(
@@ -253,7 +265,7 @@ def _is_single_row(fragment: Fragment) -> bool:
 
 
 def _is_postable(
-    item: DraftItem,
+    entry: MergedItem,
     context: ItemContext,
     asset_id: UUID | None,
     quantity: Decimal | None,
@@ -261,6 +273,7 @@ def _is_postable(
 ) -> bool:
     """Whether the item states what posting it takes. Its issues, such as an
     unmapped account, are another matter: they block a clear decision."""
+    item = entry.item
     if item.kind == "contract_terms":
         terms = item.terms
         return (
@@ -280,7 +293,9 @@ def _is_postable(
         return False
     # Nothing says whether a component is in the amount, so the operation may
     # hold a fee that is already recorded: reconciliation doesn't count it either.
-    if item.components and not is_net_income(item, counted(item, context.draft)):
+    if item.components and not is_net_income(
+        item, counted(item, context.draft, entry.edited)
+    ):
         return False
     if item.type in BETWEEN_BUCKETS:
         return True

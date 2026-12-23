@@ -23,9 +23,11 @@ from src.imports.core.facts import (
     item_facts,
     reupload_key,
 )
+from src.imports.core.joining import may_join
 from src.imports.core.matching import (
     Candidate,
     Committed,
+    Decision,
     Outcome,
     ProposedDecision,
     Records,
@@ -238,8 +240,14 @@ def committed(
     )
 
 
-def matched(*items: ItemFacts, records: Records = NOTHING) -> dict[int, Outcome]:
-    by_id = {outcome.item_id: outcome for outcome in match(items, records)}
+def matched(
+    *items: ItemFacts,
+    records: Records = NOTHING,
+    decisions: dict[int, Decision] | None = None,
+) -> dict[int, Outcome]:
+    by_id = {
+        outcome.item_id: outcome for outcome in match(items, records, decisions or {})
+    }
     return {item.seq: by_id[item.item_id] for item in items}
 
 
@@ -1935,6 +1943,61 @@ def test_a_re_upload_links_balances_and_terms(
     assert candidates(outcomes) == {1: [record(Rule.REUPLOAD, RECORD, target_kind)]}
 
 
+@pytest.mark.parametrize(
+    ("item", "target_kind", "records"),
+    [
+        (
+            replace(cash(1), kind="balance_snapshot"),
+            TargetKind.OPERATION,
+            Records(
+                legs=(leg(RECORD, "-100"),),
+                committed=(committed(RECORD, 1, type="cash_out", direction="out"),),
+            ),
+        ),
+        (
+            stated(1, kind="unclassified"),
+            TargetKind.BALANCE_SNAPSHOT,
+            Records(
+                snapshots=(
+                    RecordedSnapshot(
+                        RECORD, CURRENT, GEL, Decimal(100), date(2026, 11, 10)
+                    ),
+                ),
+                committed=(
+                    committed(
+                        RECORD,
+                        1,
+                        linked_as=TargetKind.BALANCE_SNAPSHOT,
+                        kind="unclassified",
+                    ),
+                ),
+            ),
+        ),
+    ],
+    ids=["a-payment-edited-to-a-balance", "a-row-once-committed-as-a-balance"],
+)
+def test_a_re_uploaded_record_of_another_kind_is_only_a_candidate(
+    item: ItemFacts, target_kind: TargetKind, records: Records
+) -> None:
+    """The document's facts are the same, but the item can't link the record. It may
+    still be recorded already, so nothing is created."""
+    outcomes = matched(item, records=records)
+
+    assert outcomes[1].proposal is None
+    assert candidates(outcomes) == {1: [record(Rule.REUPLOAD, RECORD, target_kind)]}
+
+
+def test_a_row_once_committed_as_a_balance_links_it_when_edited_to_one() -> None:
+    snapshot = RecordedSnapshot(RECORD, CURRENT, GEL, Decimal(100), date(2026, 11, 10))
+    earlier = committed(
+        RECORD, 1, linked_as=TargetKind.BALANCE_SNAPSHOT, kind="unclassified"
+    )
+    records = Records(snapshots=(snapshot,), committed=(earlier,))
+    edited = replace(stated(1, kind="unclassified"), kind="balance_snapshot")
+
+    assert matched(edited, records=records)[1].proposal == link(RECORD)
+
+
 # Rule 2: a stable external ID.
 
 
@@ -3489,3 +3552,296 @@ def test_the_searches_cover_each_rules_days() -> None:
         )
     ]
     assert wanted.external_ids == [(CURRENT, "T-1")]
+
+
+# What the owner has decided (docs/import-pipeline.md#what-a-decision-changes).
+
+SKIP = Decision("skip", 2, reason="Not mine")
+CREATED = Decision("create", 2)
+
+
+def linked_to(target: UUID) -> Decision:
+    return Decision("link", 2, Target(TargetKind.OPERATION, target))
+
+
+def paired(*seqs: int, decision: Decision = CREATED) -> dict[int, Decision]:
+    first, second = seqs
+    return {
+        first: replace(decision, with_seq=second),
+        second: replace(decision, with_seq=first),
+    }
+
+
+PAID = Records(
+    legs=[leg(RECORD, "-100.00", of="cash_out")],
+    sources=[SourceRef(RECORD, CURRENT, "T-1")],
+)
+
+
+def test_a_decided_link_withdraws_a_rivals_proposal() -> None:
+    items = [cash(1, external_id="T-1"), cash(2, amount="70")]
+
+    undecided = matched(*items, records=PAID)
+    decided = matched(*items, records=PAID, decisions={2: linked_to(RECORD)})
+
+    assert undecided[1].proposal == link(RECORD)
+    assert decided[1].proposal is None
+    assert candidates(decided)[1] == [record(Rule.EXTERNAL_ID)]
+
+
+def test_what_a_decided_link_states_is_offered_to_no_other_row() -> None:
+    items = [cash(1), cash(2)]
+    records = Records(legs=PAID.legs)
+
+    undecided = matched(*items, records=records)
+    decided = matched(*items, records=records, decisions={1: linked_to(RECORD)})
+
+    assert candidates(undecided)[2] == [record(Rule.SAME_AMOUNT)]
+    assert proposals(decided) == {1: link(RECORD), 2: create()}
+
+
+@pytest.mark.parametrize(
+    "decision", [SKIP, CREATED, linked_to(OTHER_RECORD)], ids=["skip", "new", "other"]
+)
+def test_a_rival_decided_otherwise_leaves_the_record_to_the_other_claimant(
+    decision: Decision,
+) -> None:
+    items = [cash(1, external_id="T-1"), cash(2, external_id="T-1")]
+
+    undecided = matched(*items, records=PAID)
+    decided = matched(*items, records=PAID, decisions={2: decision})
+
+    assert proposals(undecided) == {1: None, 2: None}
+    assert decided[1].proposal == link(RECORD)
+
+
+def test_a_skipped_item_keeps_its_records_and_gets_no_proposal() -> None:
+    items = [cash(1, external_id="T-1"), cash(2, amount="70")]
+
+    outcomes = matched(*items, records=PAID, decisions={1: SKIP, 2: SKIP})
+
+    assert proposals(outcomes) == {1: None, 2: None}
+    assert candidates(outcomes)[1] == [record(Rule.EXTERNAL_ID)]
+
+
+def test_a_skipped_sending_no_longer_holds_back_a_cash_in() -> None:
+    items = [sent(1), cash(2, "in", account_ref="savings")]
+
+    skipped = matched(*items, decisions={1: SKIP})
+
+    assert matched(*items)[2].candidates == (other_leg(1),)
+    assert skipped[2] == Outcome(uid(2), (), create())
+    # The owner may still change their mind.
+    assert skipped[1] == Outcome(uid(1), (other_leg(2),), None)
+
+
+def test_a_skipped_leg_keeps_its_own_possible_legs_and_is_no_others() -> None:
+    items = [sent(1, **UNNAMED), received(2, **UNNAMED), received(3, **UNNAMED)]
+
+    outcomes = matched(*items, decisions={2: SKIP})
+
+    assert candidates(outcomes) == {
+        1: [other_leg(3)],
+        2: [other_leg(1)],
+        3: [other_leg(1)],
+    }
+    # A pair the owner joined is taken.
+    taken = matched(*items, decisions={2: SKIP, **paired(1, 3)})
+    assert candidates(taken)[2] == []
+
+
+def test_two_legs_skipped_as_a_pair_are_each_others_possible_leg() -> None:
+    items = [sent(1), received(2)]
+
+    outcomes = matched(*items, decisions=paired(1, 2, decision=SKIP))
+
+    assert outcomes == {
+        1: Outcome(uid(1), (other_leg(2),), None),
+        2: Outcome(uid(2), (other_leg(1),), None),
+    }
+
+
+def test_a_balance_linked_to_its_snapshot_keeps_it_as_a_candidate() -> None:
+    snapshots = [
+        RecordedSnapshot(target, CURRENT, GEL, Decimal(100), date(2026, 11, day))
+        for target, day in ((RECORD, 10), (OTHER_RECORD, 11))
+    ]
+    kind = TargetKind.BALANCE_SNAPSHOT
+    decision = replace(CREATED, decision="link", target=Target(kind, RECORD))
+    items = [stated(seq, kind="balance_snapshot") for seq in (1, 2)]
+
+    outcomes = matched(
+        *items, records=Records(snapshots=snapshots), decisions={1: decision}
+    )
+
+    here, other = (
+        record(Rule.SAME_AMOUNT, target, kind) for target in (RECORD, OTHER_RECORD)
+    )
+    assert candidates(outcomes) == {1: [here, other], 2: [other]}
+    assert outcomes[1].proposal == link(RECORD)
+
+
+def test_a_sending_created_alone_still_holds_back_its_possible_receipt() -> None:
+    """The owner called it a pending transfer, which says nothing of the cash_in."""
+    items = [sent(1), cash(2, "in", account_ref="savings")]
+
+    outcomes = matched(*items, decisions={1: CREATED})
+
+    assert outcomes[2] == Outcome(uid(2), (other_leg(1),), None)
+
+
+def test_a_pair_the_owner_joined_is_no_other_items_possible_leg() -> None:
+    """One sending and two equal receipts: the owner chose the second."""
+    items = [
+        sent(1, counter_account_ref=None),
+        received(2, counter_account_ref=None),
+        received(3, counter_account_ref=None),
+    ]
+
+    undecided = matched(*items)
+    decided = matched(*items, decisions=paired(1, 3))
+
+    assert candidates(undecided)[1] == [other_leg(2), other_leg(3)]
+    assert proposals(decided) == {1: create(3), 2: None, 3: create(1)}
+    assert candidates(decided) == {1: [], 2: [], 3: []}
+
+
+def test_a_leg_decided_alone_is_joined_to_none_but_still_offered() -> None:
+    items = [sent(1), received(2)]
+
+    outcomes = matched(*items, decisions={1: CREATED})
+
+    assert proposals(matched(*items)) == {1: create(2), 2: create(1)}
+    assert outcomes[2] == Outcome(uid(2), (other_leg(1),), None)
+
+
+def test_two_legs_with_one_reference_decided_alone_are_not_joined() -> None:
+    items = [sent(1, external_id="TR-7"), received(2, external_id="TR-7")]
+
+    outcomes = matched(*items, decisions={1: CREATED, 2: linked_to(RECORD)})
+
+    assert proposals(outcomes) == {1: None, 2: link(RECORD)}
+
+
+def test_a_link_of_a_pair_to_a_pending_transfer_keeps_what_its_receipt_states() -> None:
+    records = Records(pending=[pending(RECORD), pending(OTHER_RECORD)])
+    items = [sent(1), received(2, booked_on="2026-11-12")]
+
+    outcomes = matched(
+        *items, records=records, decisions=paired(1, 2, decision=linked_to(RECORD))
+    )
+
+    assert outcomes[1].proposal == link(RECORD, 2, received_on="2026-11-12", revision=1)
+    assert outcomes[2].proposal == link(RECORD, 1, received_on="2026-11-12", revision=1)
+
+
+def test_a_row_decided_otherwise_stands_in_no_pairs_way() -> None:
+    """Row 3 could be the transfer's sending, until the owner says it is not."""
+    records = Records(
+        legs=[
+            leg(RECORD, "-100.00", role="transfer_out"),
+            leg(RECORD, "100.00", account=SAVINGS, role="transfer_in", number=2),
+        ],
+        sources=[SourceRef(RECORD, SAVINGS, "TR-1")],
+    )
+    items = [sent(1), received(2, external_id="TR-1"), cash(3)]
+
+    undecided = matched(*items, records=records)
+    decided = matched(*items, records=records, decisions={3: CREATED})
+
+    assert undecided[1].proposal is None
+    assert decided[1].proposal == link(RECORD, 2)
+
+
+# Which legs the owner may join.
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        (sent(1), received(2)),
+        (sent(1), received(2, booked_on="2026-11-20")),
+        (sent(1), received(2, amount="98")),
+        (sent(1, **UNNAMED), received(2, **UNNAMED)),
+        (sent(1, **UNNAMED), received(2, amount="98", **UNNAMED)),
+        (sent(1), received(2, booked_on="2026-11-21")),
+        (sent(1), received(2, booked_on="2026-11-09")),
+        (sent(1), received(2, amount="101")),
+        (sent(1), received(2, currency="USD")),
+        (sent(1), received(2, account_ref="broker")),
+        (sent(1), received(2, account_ref="current")),
+        (sent(1), received(2, counter_account_ref="broker")),
+        (sent(1), received(2, currency=None)),
+        (sent(1), sent(2, account_ref="savings")),
+        (sent(1), exchanged(2, "in", "GEL", account_ref="savings")),
+        (exchanged(1, "out", "GEL"), exchanged(2, "in", "USD")),
+        (
+            exchanged(1, "out", "GEL"),
+            exchanged(2, "in", "USD", booked_on="2026-11-13"),
+        ),
+        (
+            exchanged(1, "out", "GEL"),
+            exchanged(2, "in", "USD", booked_on="2026-11-14"),
+        ),
+        (exchanged(1, "out", "GEL"), exchanged(2, "in", "GEL")),
+        (
+            exchanged(1, "out", "GEL", counter_account_ref="broker"),
+            exchanged(2, "in", "USD"),
+        ),
+        (sent(1), cash(2, "in", account_ref="savings", external_id="X")),
+    ],
+    ids=[
+        "named",
+        "ten-days-later",
+        "named-with-a-fee",
+        "unnamed",
+        "unnamed-with-a-fee",
+        "eleven-days-later",
+        "received-before-sent",
+        "more-received",
+        "another-asset",
+        "not-the-named-account",
+        "one-account",
+        "names-a-third-account",
+        "no-asset",
+        "two-sendings",
+        "two-types",
+        "exchange",
+        "exchange-three-days-apart",
+        "exchange-four-days-apart",
+        "exchange-of-one-currency",
+        "exchange-that-names-a-third-account",
+        "a-cash-in",
+    ],
+)
+def test_the_owner_may_join_exactly_the_legs_matching_joins_or_offers(
+    first: ItemFacts, second: ItemFacts
+) -> None:
+    outcomes = matched(first, second)
+    joined = outcomes[1].proposal == create(2)
+    offered_legs = {found.item_id for found in outcomes[1].candidates}
+    # A cash_in may be a receipt, but a join takes one type: the owner edits it.
+    offered = second.item_id in offered_legs and second.is_leg
+
+    assert may_join(first, second) == (joined or offered)
+    assert may_join(second, first) == may_join(first, second)
+
+
+@pytest.mark.parametrize("shared", [{"external_id": "X-1"}, {"rows": [Row("x")]}])
+def test_shared_evidence_joins_legs_that_one_operation_can_post(shared: Json) -> None:
+    sending = sent(1, **shared)
+
+    assert may_join(sending, received(2, booked_on="2026-12-24", **shared))
+    assert may_join(
+        sending, received(2, amount="98", counter_account_ref="broker", **shared)
+    )
+    assert not may_join(sending, received(2, amount="101", **shared))
+    assert not may_join(sending, received(2, booked_on="2026-11-09", **shared))
+    assert not may_join(sending, received(2, currency="USD", **shared))
+    assert may_join(
+        exchanged(1, "out", "GEL", **shared),
+        exchanged(2, "in", "USD", booked_on="2026-12-24", **shared),
+    )
+    assert not may_join(
+        exchanged(1, "out", "GEL", **shared), exchanged(2, "in", "GEL", **shared)
+    )

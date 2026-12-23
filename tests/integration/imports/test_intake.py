@@ -77,6 +77,7 @@ def test_an_upload_gets_202_with_its_location_and_a_queued_import(
     assert client.get(f"{IMPORTS}/{import_id}", headers=alice).json() == {
         "id": import_id,
         "stage": "queued",
+        "revision": 1,
         "account_id": None,
         "language": None,
         "original_filename": "statement.csv",

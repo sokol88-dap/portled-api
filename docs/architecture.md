@@ -142,7 +142,7 @@ src/
   portfolio/       positions, quotes, valuation, summary
     core/          PURE: valuation, availability, grouping
   imports/         intake, object store, downloads, the job queue and leases, the internal API, results, checks, matching, review, commit
-    core/          PURE (pydantic allowed): result wire models, stages, checkpoint keys, checks, currencies, reconciliation, draft item facts, joining, matching, rediff
+    core/          PURE (pydantic allowed): result wire models, stages, checkpoint keys, checks, currencies, reconciliation, draft item facts, joining, matching, review, rediff
     object_store.py      OriginalStore and its S3 implementation, the only module that imports the S3 library
     jobs.py              claim, leases, heartbeats, retries: the only caller of the job definer functions
     internal_routes.py   /internal/v1, behind the service caller dependency

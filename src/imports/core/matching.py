@@ -10,7 +10,7 @@ proposal.
 
 from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date
 from decimal import Decimal
@@ -67,6 +67,15 @@ class TargetKind(StrEnum):
     DEPOSIT_TERMS = "deposit_terms"
 
 
+# The kind of record that an item of each kind can be linked to.
+TARGET_KINDS: Final[Mapping[str, TargetKind]] = {
+    "operation": TargetKind.OPERATION,
+    "unclassified": TargetKind.OPERATION,
+    "balance_snapshot": TargetKind.BALANCE_SNAPSHOT,
+    "contract_terms": TargetKind.DEPOSIT_TERMS,
+}
+
+
 class Candidate(BaseModel):
     """A record the item may state, or another draft item that may be its other
     leg, as ``draft_items.candidates`` stores it. ``difference`` is what was sent
@@ -105,6 +114,23 @@ class Outcome:
 class Target:
     kind: TargetKind
     id: UUID
+
+
+@dataclass(frozen=True, slots=True)
+class Decision:
+    """The owner's decision on an item, made at the import's ``revision``. Of a
+    joined pair, each item has the same one, and names the other in ``with_seq``."""
+
+    decision: Literal["create", "link", "skip"]
+    revision: int
+    target: Target | None = None
+    with_seq: int | None = None
+    reason: str | None = None
+    adopt_as_opening: bool = False
+
+
+# A draft nobody has reviewed yet.
+_UNDECIDED: Final[Mapping[int, Decision]] = {}
 
 
 @dataclass(frozen=True, slots=True)
@@ -190,35 +216,62 @@ def _searched(
     return [SearchedQuantity(*key, *days) for key, days in ranges.items()]
 
 
-def match(items: Sequence[ItemFacts], records: Records) -> list[Outcome]:
+def match(
+    items: Sequence[ItemFacts],
+    records: Records,
+    decisions: Mapping[int, Decision] = _UNDECIDED,
+) -> list[Outcome]:
     """Each item's candidates and proposal. A unit is one item, or two legs joined:
-    it is proposed one decision, and one record is linked by one unit."""
+    it is proposed one decision, and one record is linked by one unit.
+
+    ``decisions``, by ``seq``, are facts to the undecided items. A decided link
+    holds its record. A pair the owner decided is joined, and an item decided alone
+    isn't. A skipped item states nothing to the others."""
     recorded = _Recorded(records)
-    joins = join_legs(
-        [item for item in items if item.is_leg],
-        [item for item in items if item.receives and item.type == "cash_in"],
-    )
-    stating = Counter((item.reupload_key, item.account_id) for item in items)
+    skipped = {seq for seq, each in decisions.items() if each.decision == "skip"}
+    pairs = {
+        seq: each.with_seq
+        for seq, each in decisions.items()
+        if each.with_seq is not None and seq not in skipped
+    }
+    unpaired = [item for item in items if item.seq not in pairs]
+    joins = _joins([i for i in unpaired if i.seq not in skipped], decisions)
+    # The legs a skipped item could still have, in case the owner changes their
+    # mind. Read for its own candidates only.
+    skipped_joins = _joins(unpaired, decisions) if skipped else joins
+    undecided = [item for item in items if item.seq not in decisions]
+    stating = Counter((item.reupload_key, item.account_id) for item in undecided)
     found = {
         item.seq: recorded.by_rules(
             item, repeated=stating[item.reupload_key, item.account_id] > 1
         )
         for item in items
     }
-    units = _units(items, joins.joined)
-    linked = _linked(units, found, joins, recorded, _Rows(items))
-    _set_aside_stated(units, linked, found, recorded)
+    units = _units(items, {**joins.joined, **pairs})
+    linked = {
+        unit[0].seq: decision.target
+        for unit in units
+        if (decision := decisions.get(unit[0].seq)) is not None
+        and decision.target is not None
+    }
+    open_units = [unit for unit in units if unit[0].seq not in decisions]
+    linked |= _linked(
+        open_units, found, joins, recorded, _Rows(undecided), set(linked.values())
+    )
+    _set_aside_stated(units, linked, found, recorded, decisions)
     linking = {item.seq for unit in units if unit[0].seq in linked for item in unit}
     outcomes: list[Outcome] = []
     for unit in units:
         target = linked.get(unit[0].seq)
         for item in unit:
             found[item.seq] += recorded.near(item, own=target)
-        proposal = _proposal(unit, target, found, joins)
+        is_skipped = unit[0].seq in skipped
+        proposal = None if is_skipped else _proposal(unit, target, found, joins)
+        offering = skipped_joins if is_skipped else joins
         for item in unit:
             others = [other for other in unit if other is not item]
             candidates = _candidates(
-                item, others, proposal, found[item.seq], joins, linking
+                item, others, proposal, found[item.seq], offering, linking
             )
             decided = proposal
             if proposal is not None and others:
@@ -227,6 +280,14 @@ def match(items: Sequence[ItemFacts], records: Records) -> list[Outcome]:
                 )
             outcomes.append(Outcome(item.item_id, candidates, decided))
     return outcomes
+
+
+def _joins(items: Sequence[ItemFacts], decisions: Mapping[int, Decision]) -> Joins:
+    return join_legs(
+        [item for item in items if item.is_leg],
+        [item for item in items if item.receives and item.type == "cash_in"],
+        alone=decisions.keys(),
+    )
 
 
 # The ledger rules.
@@ -315,7 +376,8 @@ class _Recorded:
     def _reuploaded(self, item: ItemFacts, *, repeated: bool) -> list[_Found]:
         """Rule 1. Several rows of the same facts, or several records, are told
         apart by their locators: only the row a record was committed from claims
-        it."""
+        it. The owner may have edited the kind, then or now, so a record of another
+        kind than the item states is only a candidate."""
         committed = self._from_file(item.reupload_key, item.account_id)
         told_apart = committed.targets
         if repeated or len(told_apart) > 1:
@@ -325,7 +387,11 @@ class _Recorded:
         if linked is not None and linked not in shown:
             shown = [linked, *shown]
         return [
-            _Found(Rule.REUPLOAD, target, proposable=target == linked)
+            _Found(
+                Rule.REUPLOAD,
+                target,
+                proposable=target == linked and target.kind == TARGET_KINDS[item.kind],
+            )
             for target in shown
         ]
 
@@ -554,16 +620,22 @@ class _Recorded:
         return self._fitting(item, target) is not None
 
     def _fitting(self, item: ItemFacts, target: Target) -> int | None:
-        """How many days from the item the operation moved the item's quantity, if
-        it did nearby."""
-        nearest = min(
-            (
-                days_apart(item.day, leg.effective_on)
+        """How many days from the item the operation moved the item's quantity, or
+        the snapshot observed it, if it did nearby."""
+        holding = _holding(item)
+        if target.kind == TargetKind.BALANCE_SNAPSHOT and holding is not None:
+            days = [
+                snapshot.observed_on
+                for snapshot in self._snapshots.get(holding, [])
+                if snapshot.id == target.id
+            ]
+        else:
+            days = [
+                leg.effective_on
                 for leg in self._operations.get(target.id, [])
                 if self._may_be(item, leg)
-            ),
-            default=None,
-        )
+            ]
+        nearest = min((days_apart(item.day, day) for day in days), default=None)
         return None if nearest is None or nearest > NEAR_DAYS else nearest
 
     def _may_be(self, item: ItemFacts, leg: RecordedLeg) -> bool:
@@ -673,9 +745,11 @@ def _linked(
     joins: Joins,
     recorded: _Recorded,
     rows: _Rows,
+    held: Collection[Target],
 ) -> dict[int, Target]:
     """The record each unit links, by the ``seq`` of its first item. A record two
-    units claim is linked by neither."""
+    units claim is linked by neither, and one that the owner linked, ``held``, by no
+    other."""
     claims = [{_claim(found[item.seq]) for item in unit} - {None} for unit in units]
     claimants = Counter(target for claimed in claims for target in claimed)
     linked: dict[int, Target] = {}
@@ -684,7 +758,7 @@ def _linked(
             continue
         [target] = claimed
         assert target is not None
-        if claimants[target] != 1:
+        if claimants[target] != 1 or target in held:
             continue
         alone = len(unit) == 1
         # An exchange takes both its legs, and a leg that may have another isn't
@@ -709,10 +783,11 @@ def _set_aside_stated(
     linked: dict[int, Target],
     found: Mapping[int, list[_Found]],
     recorded: _Recorded,
+    decisions: Mapping[int, Decision],
 ) -> None:
-    """Set aside what the units of rules 1 and 2 state, and then take out of
-    ``linked`` each receipt that only rule 3 links while a recorded entry states
-    its row too: that is a second possible match.
+    """Set aside what the units of rules 1 and 2, and the owner's links, state.
+    Then take out of ``linked`` each receipt that only rule 3 links while a recorded
+    entry states its row too: that is a second possible match.
 
     A link of rule 3 alone has nothing to set aside, so the order of the units
     doesn't matter: its receipt is not recorded, and a row that could be its
@@ -722,7 +797,7 @@ def _set_aside_stated(
         target = linked.get(unit[0].seq)
         if target is None:
             continue
-        if _only_received(unit, target, found):
+        if unit[0].seq not in decisions and _only_received(unit, target, found):
             receipts.append(unit)
         else:
             for item in unit:
@@ -795,7 +870,7 @@ def _proposal(
 def _posts_alone(item: ItemFacts) -> bool:
     """An exchange takes two legs. A transfer alone is one that was sent to another
     of the owner's accounts: the receipt alone doesn't say when it was sent."""
-    if item.type == "fx":
+    if item.needs_other_leg:
         return False
     if item.type != "transfer":
         return True

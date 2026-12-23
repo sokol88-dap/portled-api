@@ -17,12 +17,14 @@ from src.api.schemas import AccountHolder, Date, TotalStr
 from src.common.errors import (
     ASSET_IDENTIFIER_EXISTS,
     ATTEMPT_MISMATCH,
+    CANDIDATE_ALREADY_LINKED,
     CHUNK_CONFLICT,
     CHUNK_OUT_OF_ORDER,
     CHUNKS_MISSING,
     CLOUD_PROCESSING_DISABLED,
     EXTRA_FORBIDDEN,
     IDEMPOTENCY_KEY_REUSED,
+    IMPORT_NOT_IN_REVIEW,
     INSUFFICIENT_QUANTITY,
     INTERNAL_SERVER_ERROR,
     LEASE_LOST,
@@ -36,11 +38,13 @@ from src.common.errors import (
     VALIDATION_ERROR,
     AssetIdentifierExists,
     AttemptMismatch,
+    CandidateAlreadyLinked,
     ChunkConflict,
     ChunkOutOfOrder,
     ChunksMissing,
     CloudProcessingDisabled,
     IdempotencyKeyReused,
+    ImportNotInReview,
     InvalidFields,
     LeaseLost,
     NotFound,
@@ -222,7 +226,7 @@ async def stale_revision(_request: Request, error: StaleRevision) -> JSONRespons
     return JSONResponse(
         envelope(
             STALE_REVISION,
-            "The operation's current revision isn't expected_revision.",
+            "expected_revision isn't the current revision.",
             current_revision=error.current_revision,
         ),
         status_code=HTTPStatus.CONFLICT,
@@ -262,6 +266,27 @@ async def object_store_unavailable(
             OBJECT_STORE_UNAVAILABLE, "The object store can't be reached. Retry later."
         ),
         status_code=HTTPStatus.SERVICE_UNAVAILABLE,
+    )
+
+
+async def import_not_in_review(
+    _request: Request, _error: ImportNotInReview
+) -> JSONResponse:
+    return JSONResponse(
+        envelope(IMPORT_NOT_IN_REVIEW, "The import isn't waiting for its review."),
+        status_code=HTTPStatus.CONFLICT,
+    )
+
+
+async def candidate_already_linked(
+    _request: Request, _error: CandidateAlreadyLinked
+) -> JSONResponse:
+    return JSONResponse(
+        envelope(
+            CANDIDATE_ALREADY_LINKED,
+            "Another item of the import is linked to this record.",
+        ),
+        status_code=HTTPStatus.CONFLICT,
     )
 
 

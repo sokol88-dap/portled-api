@@ -25,7 +25,8 @@ class Correction:
 
 
 class StaleRevision(Exception):
-    """The correction was written against a revision that is no longer current."""
+    """The change was written against a revision that isn't current: of an operation,
+    or of an import under review."""
 
     def __init__(self, current_revision: int) -> None:
         super().__init__(STALE_REVISION)
@@ -33,7 +34,7 @@ class StaleRevision(Exception):
 
 
 def refuse_stale_revision(*, expected: int, current: int) -> None:
-    """Refuse a correction of any revision but the current one, behind it or ahead."""
+    """Refuse a change of any revision but the current one, behind it or ahead."""
     if expected != current:
         raise StaleRevision(current)
 

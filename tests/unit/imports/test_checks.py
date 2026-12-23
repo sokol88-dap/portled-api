@@ -81,11 +81,13 @@ def issues_of(
     body: Json,
     fragments: Sequence[Fragment] = (row(ROW),),
     draft: DraftContext = IN_GEL,
+    edited: frozenset[str] = frozenset(),
 ) -> list[ItemIssue]:
     return check_item(
         DraftItem.model_validate(body),
         {fragment.ref: fragment for fragment in fragments},
         draft,
+        edited,
     )
 
 
@@ -754,3 +756,62 @@ def test_an_issue_the_extractor_reports_changes_nothing_counted() -> None:
     reported = [{"code": "ambiguous_layout", "fields": ["direction"]}]
 
     assert counted_of(operation(extractor_issues=reported)) == counted_of(operation())
+
+
+# What the owner states at review (docs/import-pipeline.md#what-an-edit-settles).
+
+
+def test_a_field_the_owner_edited_needs_no_citation() -> None:
+    uncited = operation(evidence=cited(ROW, ["kind", "type", "booked_on"]))
+
+    [missing] = issues_of(uncited, edited=frozenset({"currency"}))
+
+    assert (missing.code, missing.fields) == (
+        IssueCode.EVIDENCE_MISSING,
+        ("amount", "direction"),
+    )
+
+
+def test_the_owners_currency_wins_over_the_items_context() -> None:
+    stated = operation(currency="USD")
+    by_owner = frozenset({"currency"})
+
+    assert codes(issues_of(stated)) == [IssueCode.CURRENCY_AMBIGUOUS]
+    assert issues_of(stated, edited=by_owner) == []
+    assert counted(DraftItem.model_validate(stated), IN_GEL).currency is None
+    assert counted(DraftItem.model_validate(stated), IN_GEL, by_owner).currency == "USD"
+
+
+def test_an_amount_whose_currency_the_owner_cleared_is_ambiguous() -> None:
+    found = issues_of(operation(currency=None), edited=frozenset({"currency"}))
+
+    assert codes(found) == [IssueCode.CURRENCY_AMBIGUOUS]
+
+
+def test_edits_that_contradict_each_other_are_a_sign_mismatch() -> None:
+    found = issues_of(
+        operation(type="cash_in"), edited=frozenset({"type", "direction"})
+    )
+
+    assert codes(found) == [IssueCode.SIGN_MISMATCH]
+
+
+@pytest.mark.parametrize(
+    ("named", "edited", "remains"),
+    [
+        (["amount"], {"amount"}, False),
+        (["amount", "currency"], {"amount", "currency", "type"}, False),
+        (["amount", "currency"], {"amount"}, True),
+        (["amount"], {"currency"}, True),
+        ([], {"amount"}, True),
+    ],
+    ids=["its-field", "every-field", "one-of-two", "another-field", "names-none"],
+)
+def test_an_extractors_issue_is_settled_once_the_owner_states_every_field_it_names(
+    named: list[str], edited: set[str], remains: bool
+) -> None:
+    reported: Json = {"code": "model_retry_exhausted", "fields": named}
+
+    found = issues_of(operation(extractor_issues=[reported]), edited=frozenset(edited))
+
+    assert codes(found) == ([IssueCode.MODEL_RETRY_EXHAUSTED] if remains else [])

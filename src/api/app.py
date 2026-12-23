@@ -37,11 +37,13 @@ from src.common.clock import Clock, SystemClock
 from src.common.errors import (
     AssetIdentifierExists,
     AttemptMismatch,
+    CandidateAlreadyLinked,
     ChunkConflict,
     ChunkOutOfOrder,
     ChunksMissing,
     CloudProcessingDisabled,
     IdempotencyKeyReused,
+    ImportNotInReview,
     InvalidFields,
     LeaseLost,
     NotFound,
@@ -134,6 +136,8 @@ def create_app(
             ChunkOutOfOrder: errors.chunk_out_of_order,
             ChunksMissing: errors.chunks_missing,
             CloudProcessingDisabled: errors.cloud_processing_disabled,
+            ImportNotInReview: errors.import_not_in_review,
+            CandidateAlreadyLinked: errors.candidate_already_linked,
         },
     )
     app.include_router(readiness_router(engine))

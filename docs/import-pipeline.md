@@ -380,7 +380,7 @@ Each draft item ends with its **candidates** and at most one **proposal**. Block
 
 The rules are applied in order. The first of rules 1 to 3 that finds a record decides what may be linked.
 
-1. **Exact reupload.** The records that earlier imports of the same stored file committed, found through `evidence_refs.file_id` and `evidence_links`, whose item stated the same facts, at this item's account. Several rows with the same facts, or several such records, are told apart by the locators of their evidence: only the row whose locators a record was committed from claims it, such as the one committed of two identical rows. If the locators don't tell, the records are candidates only.
+1. **Exact reupload.** The records that earlier imports of the same stored file committed, found through `evidence_refs.file_id` and `evidence_links`, whose item stated the same facts, at this item's account. Several rows with the same facts, or several such records, are told apart by the locators of their evidence: only the row whose locators a record was committed from claims it, such as the one committed of two identical rows. If the locators don't tell, the records are candidates only. So is a record of another kind than [the item can link](#which-decisions-are-possible): the facts compared are the extracted ones, and the owner may have edited the item's kind, in this import or in the earlier one.
 2. **Stable external ID** on `(account, source_system, external_id)` in `operation_sources`. `source_system` is `statement` for every import: the contract sends none, and an account belongs to one institution. The link is proposed only if the operation has a leg at that account with the item's asset, quantity and direction. Otherwise it is a candidate only: banks reuse one ID for a payment and its fee. An `unclassified` item is never proposed one.
 3. **Receiving side of a pending transfer.**
    - Conditions: an incoming `transfer` or `cash_in`, and a pending transfer to this account with the same asset and quantity, sent on the item's date or up to 10 days before it.
@@ -424,7 +424,7 @@ A statement may list a transfer's receipt as a payment in, which the extractor t
 
 A `cash_in` that nothing ties to the transfer, and one beside a transfer already joined to a `transfer` leg, stay as they are. This holds back only `create`: a link by rules 1 to 3 stands. A row whose other side links a record is explained by that record, so it is listed only where nothing else keeps a row from `create`.
 
-At review the owner resolves it by changing the `cash_in`'s type to `transfer` (step 3.8). Matching then runs again, and joins the two or offers them.
+At review the owner resolves it by changing the `cash_in`'s type to `transfer`. Matching then runs again, and joins the two or offers them.
 
 ### Proposals
 
@@ -468,19 +468,67 @@ A leg that only fits the record, with no rule that would link it for this leg, m
 {"decision": "link", "target_id": "0193…", "received_on": "2026-11-14", "expected_revision": 1, "with_item_id": "0193…"}
 ```
 
-`decision` is `create` or `link`. `received_on` and `expected_revision` come only with the receipt of a pending transfer. Step 3.8 runs matching again after each review change that affects it.
+`decision` is `create` or `link`. `received_on` and `expected_revision` come only with the receipt of a pending transfer. Matching runs again after each [review](#review) change, given [what the owner has decided](#what-a-decision-changes).
 
 ## Review
 
 - An item is **clear** when it has no blocking issues and exactly one proposal (create, or link to a single target). A [joined pair](#joining-two-legs) is clear when both its items are. The client can confirm all clear items together. At commit, a clear item without an explicit decision takes its proposal.
 - `PATCH /imports/{id}/items/{item_id}`:
-  1. Lock the import job. Check `expected_revision` if one was sent.
-  2. Apply the change:
+  1. Lock the import job, so the changes of one import take turns. Refuse, in this order: an import or item that is missing or another owner's, or an item of an earlier attempt (`404`); an import in another stage (`409 import_not_in_review`); an `expected_revision`, if one was sent, that isn't the current one, behind it or ahead (`409 stale_revision`).
+  2. Apply the change, which may hold any of these:
      - **Field edits.** Edits are stored separately from the extracted values, so both stay visible.
      - **Account mapping.** It applies to the item's `account_ref` across the whole import, and the response lists every other item it affected.
      - **Decision.** One of `create`, `link` with `target_id`, or `skip` with `reason`. `create` takes an optional `with_item_id`, which [joins two legs](#joining-two-legs), so the owner can choose between possible joins. A decision on a joined item is the pair's.
-  3. Increment `import_jobs.revision`. Store `decided_revision` on the item.
-  4. Re-run the checks for that item and its section's reconciliation, then re-run matching for the items affected.
+  3. Increment `import_jobs.revision` by one, however much the change does. Store it as `decided_revision` on the items decided.
+  4. After an edit or a mapping, check and reconcile the items again, then match them again. After a decision alone, only match them again: no check reads it.
+
+A refused change writes nothing. The response holds the new revision, the item, and every other item whose result, decision or account changed.
+
+**Running the checks again.** An item's check, a section's reconciliation and a match can each depend on any other item, so the stored results after a change are those a full evaluation of the edited draft gives. `imports/results.py` reads the saved chunks again, one at a time as at completion, with the owner's edits and mappings laid over them, and writes only the items whose result changed. It reads the chunks and not `evidence_refs`, because the merge widens some excerpts, and `evidence_missing` must read each citation as the extractor sent it.
+
+### What an edit settles
+
+`edits` can name any field of the item but `description`, `reason` and `section_ref`. Its values follow the [API's own types](api.md#conventions), so an owner can't save an invalid one. `null` clears a field. A later edit keeps the earlier ones of other fields.
+
+An edited field is the owner's statement, not the document's:
+- It needs no citation, so it never has `evidence_missing`.
+- A currency the owner states is not ambiguous beside another currency of its section or account.
+- An issue the extractor raised goes once the owner has edited **every** field it names. While one of them is as extracted, or if it names none, the whole issue stays.
+
+Sending the extracted value again confirms it, which settles the same issues. The other checks still run: a type and a direction that contradict each other are a `sign_mismatch`, whoever states them. A [reupload](#rules) is recognised by the extracted values, so an edit never hides a record of the same file.
+
+### Accounts at review
+
+- **`account_id`** maps the item's `account_ref`. An `account_ref` that the document's list of accounts lacks gets its row with the mapping.
+- **An item with no `account_ref`**, which the contract allows, takes a ref that is already mapped to the account and doesn't state another currency than the item's, so it is reconciled with the account's other rows. If there is none, the import gets a new ref, `owner:<uuid>`. The item's `edits.account_ref` names it. Clearing `account_ref` in the same change moves one item away from the account it shares.
+- **`edits.account_ref`** and **`edits.counter_account_ref`** take another ref of the import. The item's own extracted ref is always taken, even if the document's list of accounts lacks it. Any other unknown one gets `422 unknown_account_ref`.
+- **`edits.counter_account_id`** names the owner's account on the other side, which a statement of one account seldom lists. It becomes a `counter_account_ref` in the same way. Without it, a lone sending could never be created as a pending transfer.
+
+### Which decisions are possible
+
+Candidates and blocking issues never refuse a decision: the owner overrules them. What the ledger could never post is refused with `422`:
+
+| Decision | Refused when |
+|---|---|
+| `create` | The item is `unclassified`, or an operation without a type: `not_classified` at `decision`. An `fx` leg or an incoming `transfer` that is joined to no other leg: `missing` at `with_item_id`. |
+| `create` with `with_item_id` | The two are not an `out` and an `in` leg of one type that matching could offer each other, by the rules of [Joining two legs](#joining-two-legs), a smaller receipt included: `not_joinable`. Legs that share a reference or a row are offered whatever else they say, but joined only if one operation can post them: a transfer between two accounts that delivers no more than was sent, and not before, or an exchange of two assets. |
+| `link` | `target_id` is not one of the owner's records of the item's kind: `404`. An `operation` or an `unclassified` item links an operation, a `balance_snapshot` a balance snapshot, `contract_terms` deposit terms. The record is voided or superseded: `not_active`. Another item or pair is linked to it: `409 candidate_already_linked`. |
+| `adopt_as_opening` | The item is not a balance: `not_applicable`. It is stored, and step 3.9 applies it. |
+
+**Pairs.** A decision covers the item's partner: the one `with_item_id` names, or the one an earlier decision joined it to, or, for an undecided item, the one its proposal does. Each leg stores the same decision, and names the other in `decision_with_item_id`. `with_item_id: null`, with any decision, decides the item alone. Two legs that no proposal joins are linked to one record in two changes: `create` with `with_item_id`, then `link` on either leg. A former partner that a change leaves out of the pair is undecided again. One that was skipped stays skipped, because a skip needs no partner.
+
+**Later changes keep a decision** unless it would now be refused: a pair whose legs can no longer be joined, a `create` that nothing could post any more, or a link to a record of another kind than the item's. That decision is cleared, on both legs of a pair, and the response lists the items.
+
+### What a decision changes
+
+Matching reads the owner's decisions as facts about the items not yet decided:
+- **A link** holds its record, as a unit that links by rule 1 or 2 does. No other unit is proposed the record, and what the item states of it is no other row's `same_amount` candidate.
+- **A pair the owner decided** is joined, and neither leg is another item's possible leg.
+- **An item decided alone** is joined to none. It is still offered as a possible leg: creating a sending as a pending transfer doesn't say that a `cash_in` beside it is not its receipt.
+- **A skipped item** claims no record, holds back no other item, and has no proposal. It keeps its own candidates, possible legs included, in case the owner changes their mind.
+- **Only undecided items compete.** A row that was created, skipped or linked elsewhere no longer keeps another from the one record both claimed.
+
+A decided link's `proposed_decision` is that link. When rule 3 finds the pending transfer it names, it holds `received_on`, and the `expected_revision` of the latest matching.
 
 ## Commit
 
