@@ -15,9 +15,9 @@ If a document here disagrees with the spec, the spec wins. Fix the document.
 |---|---|---|
 | 0. Foundation | Tooling, config, roles and baseline migration, test DB, app and readiness, Docker and Compose, CI | Done: steps 0.1–0.7 merged |
 | 1. Identity and catalog | RLS, Keycloak and local users, access tokens, institutions, accounts, assets, deposit terms, settings | Done: steps 1.1–1.8 merged, authentication rebuilt on Keycloak ([ADR-0017](decisions/0017-keycloak-oidc-local-authorization.md)) |
-| 2. Manual accounting | Ledger, transfers, lots, restrictions, snapshots, corrections, valuation | In progress: steps 2.1–2.11 |
-| 3. Documents | Retiring the bundled worker, object storage and intake, service authentication, the job queue and leases, results and checkpoints, checks, matching, review, commit, re-extraction | Not started. Replanned on 2026-12-15 for the separate extraction service ([ADR-0019](decisions/0019-document-extraction-service.md)). |
-| 4. Build and acceptance | API image hardening, Compose smoke test with the extractor's image, A01–A16, evaluation evidence, handoff | In progress: step 4.1 merged. Step 4.2 is not done: it [waits for the extractor's published image](development-plan.md#42-integration-smoke-tests-and-restart-persistence). Step 4.3 is not done: the acceptance tests that need no image are complete, and the [evaluation report](development-plan.md#43-full-acceptance-matrix-and-evaluation-evidence) hasn't been supplied. |
+| 2. Manual accounting | Ledger, transfers, lots, restrictions, snapshots, corrections, valuation | Done: steps 2.1–2.11 merged |
+| 3. Documents | Retiring the bundled worker, object storage and intake, service authentication, the job queue and leases, results and checkpoints, checks, matching, review, commit, re-extraction | Done: steps 3.1–3.11 merged, tested with the controlled extractor. Replanned on 2026-12-15 for the separate extraction service ([ADR-0019](decisions/0019-document-extraction-service.md)). Step 3.12 is deferred. |
+| 4. Build and acceptance | API image hardening, Compose smoke test with the extractor's image, A01–A16, evaluation evidence, handoff | In progress: step 4.1 merged. Step 4.2 is not done: it [waits for the extractor's published image](development-plan.md#42-integration-smoke-tests-and-restart-persistence). Step 4.3 is not done: the acceptance tests that need no image are complete, and the [evaluation report](development-plan.md#43-full-acceptance-matrix-and-evaluation-evidence) hasn't been supplied. Step 4.4 is not done: the README and the [handoff](handoff.md) are written, and the dry run [waits for the extractor's repository](development-plan.md#44-readme-quickstart-and-handoff). |
 
 Update this table when a stage's *Done when* checks pass in CI.
 
@@ -36,8 +36,9 @@ Update this table when a stage's *Done when* checks pass in CI.
 | 9 | [extractor-requirements.md](extractor-requirements.md) | What portled-doc-extractor must do: modes, protocol duties, readers, chunking, the agent, model configuration, source validation, image, tests and evaluation |
 | 10 | [operations.md](operations.md) | Environment variables, Compose, object storage, running the extractor, Keycloak (realm, people, the extractor's client, tokens, production, troubleshooting), upgrades, backups, the image, CI, vulnerability scanning, model selection and queue metrics |
 | 11 | [testing.md](testing.md) | Test layers, database and object store fixtures, the controlled extractor, contract tests, running the tests, the A01–A16 matrix with the test that proves each assertion, and the extraction evaluation |
-| 12 | [engineering-practices.md](engineering-practices.md) | How code is written and reviewed: Clean Code, SOLID, KISS, DRY, YAGNI, PEP 8, docstrings, type annotations, and which tool enforces each practice |
-| 13 | [build-prompts.md](build-prompts.md) | The prompt for each step, plus the ship, review, CI-fix, stage-gate, contract and hand-over prompts. The standing rules for every AI agent are in [`AGENTS.md`](../AGENTS.md), and the agent skills are in `.agents/skills/`. |
+| 12 | [handoff.md](handoff.md) | What was run and verified, with its output, what waits for portled-doc-extractor, what only the user can supply, and the outstanding limitations |
+| 13 | [engineering-practices.md](engineering-practices.md) | How code is written and reviewed: Clean Code, SOLID, KISS, DRY, YAGNI, PEP 8, docstrings, type annotations, and which tool enforces each practice |
+| 14 | [build-prompts.md](build-prompts.md) | The prompt for each step, plus the ship, review, CI-fix, stage-gate, contract and hand-over prompts. The standing rules for every AI agent are in [`AGENTS.md`](../AGENTS.md), and the agent skills are in `.agents/skills/`. |
 
 ## Architecture decision records
 

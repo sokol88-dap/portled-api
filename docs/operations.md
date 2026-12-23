@@ -342,7 +342,7 @@ docker compose exec keycloak /opt/keycloak/bin/kcadm.sh set-password -r portled 
   --username alice --temporary
 ```
 
-The last command asks for the temporary password twice, without echo, so it never appears in a command line or the shell history. Choose a long random one, for example from `python3 -c 'import secrets; print(secrets.token_urlsafe(18))'`, and give it to Alice through a channel you trust. She replaces it at her first sign-in. Once SMTP is set, **Credentials → Reset password → Send email** avoids handling a password at all.
+The last command asks for the temporary password once, without echo, so it never appears in a command line or the shell history. Choose a long random one, for example from `python3 -c 'import secrets; print(secrets.token_urlsafe(18))'`, and give it to Alice through a channel you trust. She replaces it at her first sign-in. Once SMTP is set, **Credentials → Reset password → Send email** avoids handling a password at all.
 
 ### Getting an access token
 
@@ -503,7 +503,7 @@ Step 3.1 removes the bundled worker ([ADR-0019](decisions/0019-document-extracti
    docker compose exec db /docker-entrypoint-initdb.d/10-bootstrap-roles.sh
    ```
    - The restart makes `db` see the new bootstrap file. Docker binds a mounted file when the container starts, and the update replaced the file. Until the restart, `db` sees the old file, or on Docker Desktop no file at all, and the bootstrap fails.
-   - The restart closes every connection to the server, the API's and Keycloak's, so choose a quiet moment. A sign-in during the restart fails. The API's first request after it can fail, and `/health/ready` answer `503` once, while its pool replaces the closed connections.
+   - The restart closes every connection to the server, the API's and Keycloak's, so choose a quiet moment. A sign-in during the restart fails. The first requests after it can fail, at the API and at Keycloak, and `/health/ready` answer `503` once, while their pools replace the closed connections.
 4. Remove the `originals` volume, which no service mounts any more and which never held a file, since no step before 3.2 stored one: `docker volume rm portled_originals`.
 
 On a clean installation, the bootstrap creates the role NOLOGIN from the start and the migrations leave it with nothing.

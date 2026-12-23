@@ -3,7 +3,7 @@
 This is the ordered build plan for the Portfolio Ledger service. The behaviour it implements is defined in the [specification](../portfolio-ledger-spec-en.md). The design decisions behind each step are in the other documents in this folder.
 
 - **Spec version:** 1.5, 22 December 2026
-- **Plan status:** in progress. Stages 0 and 1 are done, with authentication rebuilt on Keycloak ([ADR-0017](decisions/0017-keycloak-oidc-local-authorization.md)). Steps 2.1–2.11 are done. Stages 3 and 4 were replanned on 2026-12-15 for the separate extraction service, portled-doc-extractor ([ADR-0019](decisions/0019-document-extraction-service.md)). Steps 3.1 to 3.11 and 4.1 are merged. Step 4.2 is not done: its API-only smoke tests are built, and the rest [waits for the extractor's published image](#42-integration-smoke-tests-and-restart-persistence). Step 4.3 is not done: every assertion of A01–A16 that needs no extractor image has a test, and the evaluation report [waits for the extractor](#43-full-acceptance-matrix-and-evaluation-evidence).
+- **Plan status:** in progress. Stages 0 and 1 are done, with authentication rebuilt on Keycloak ([ADR-0017](decisions/0017-keycloak-oidc-local-authorization.md)). Steps 2.1–2.11 are done. Stages 3 and 4 were replanned on 2026-12-15 for the separate extraction service, portled-doc-extractor ([ADR-0019](decisions/0019-document-extraction-service.md)). Steps 3.1 to 3.11 and 4.1 are merged. Step 4.2 is not done: its API-only smoke tests are built, and the rest [waits for the extractor's published image](#42-integration-smoke-tests-and-restart-persistence). Step 4.3 is not done: every assertion of A01–A16 that needs no extractor image has a test, and the evaluation report [waits for the extractor](#43-full-acceptance-matrix-and-evaluation-evidence). Step 4.4 is not done: the README and the [handoff](handoff.md) are written, and this repository's dry run is recorded. The dry run with both repositories and the extractor's part of the handoff [wait for the extractor](#44-readme-quickstart-and-handoff).
 
 ## How to use this plan
 
@@ -1284,6 +1284,19 @@ gh run list --workflow ci.yml --limit 1
 **Dependencies on portled-doc-extractor.** The evaluation report (E8).
 
 ### 4.4 README, quickstart and handoff
+
+**Status: not done.** On 2026-12-24 portled-doc-extractor has no published repository, README or image, so only the part that needs none is built.
+
+| Part of the step | State |
+|---|---|
+| The README: first run, two people, A01, an upload with the extractor stopped, review, commit, evidence, upgrade, tests, model | Built: [README.md](../README.md) |
+| The dry run from a fresh clone of this repository | Done, recorded in [handoff.md](handoff.md#definition-of-done-walkthrough). The controlled extractor stood in for the extractor. |
+| The handoff | Written: [handoff.md](handoff.md), with a TODO for each item only the user can supply |
+| Starting the extractor from the README, and the link to the extractor's README | Waits for its repository and README |
+| The dry run from fresh clones of both repositories | Waits for its repository and image |
+| The extractor's digest, release and contract version, its formats, and the evaluation in the handoff | Wait for steps [4.2](#42-integration-smoke-tests-and-restart-persistence) and [4.3](#43-full-acceptance-matrix-and-evaluation-evidence) |
+
+To finish it, the user supplies what the handoff [lists](handoff.md#what-only-the-user-can-supply). Then link the extractor's README from step 6 of the quickstart, repeat the dry run with both clones, and replace each TODO.
 
 **Goal.** A new developer can go from two clean checkouts to a committed statement using only the READMEs.
 
