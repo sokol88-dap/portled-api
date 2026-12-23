@@ -1,0 +1,664 @@
+{
+  "attempt_id": "0193b0ab-0d10-7c22-8e11-2a3b4c5d6e7f",
+  "chunk_no": 2,
+  "locator": "Statement!A8:E17",
+  "carry_out": {
+    "section_ref": "s2",
+    "account_ref": "acc-4428",
+    "currency": "GEL",
+    "column_meanings": [
+      {
+        "column": "A",
+        "meaning": "booked_on"
+      },
+      {
+        "column": "B",
+        "meaning": "description"
+      },
+      {
+        "column": "C",
+        "meaning": "amount"
+      },
+      {
+        "column": "D",
+        "meaning": "currency"
+      },
+      {
+        "column": "E",
+        "meaning": "external_id"
+      }
+    ],
+    "account_refs_seen": [
+      "acc-4410",
+      "acc-4428"
+    ],
+    "number_convention": {
+      "decimal_separator": ".",
+      "thousands_separator": ",",
+      "negative_style": "minus_sign"
+    },
+    "date_convention": {
+      "order": "DMY",
+      "separator": "."
+    }
+  },
+  "fragments": [
+    {
+      "ref": "r8",
+      "kind": "cells",
+      "locator": "Statement!A8:E8",
+      "sheet": "Statement",
+      "cell_range": "A8:E8",
+      "row_start": 8,
+      "row_end": 8,
+      "text": "Date | Description | Amount | Currency | Reference",
+      "cells": [
+        {
+          "cell": "A8",
+          "value": "Date",
+          "value_type": "text",
+          "number_format": null
+        },
+        {
+          "cell": "B8",
+          "value": "Description",
+          "value_type": "text",
+          "number_format": null
+        },
+        {
+          "cell": "C8",
+          "value": "Amount",
+          "value_type": "text",
+          "number_format": null
+        },
+        {
+          "cell": "D8",
+          "value": "Currency",
+          "value_type": "text",
+          "number_format": null
+        },
+        {
+          "cell": "E8",
+          "value": "Reference",
+          "value_type": "text",
+          "number_format": null
+        }
+      ],
+      "ocr": false
+    },
+    {
+      "ref": "r9",
+      "kind": "cells",
+      "locator": "Statement!A9:E9",
+      "sheet": "Statement",
+      "cell_range": "A9:E9",
+      "row_start": 9,
+      "row_end": 9,
+      "text": "10.11.2026 | Transfer to savings account 4428 | -400.00 | GEL | A-3",
+      "cells": [
+        {
+          "cell": "A9",
+          "value": "2026-11-10",
+          "value_type": "date",
+          "number_format": "dd.mm.yyyy"
+        },
+        {
+          "cell": "B9",
+          "value": "Transfer to savings account 4428",
+          "value_type": "text",
+          "number_format": null
+        },
+        {
+          "cell": "C9",
+          "value": "-400",
+          "value_type": "number",
+          "number_format": "#,##0.00"
+        },
+        {
+          "cell": "D9",
+          "value": "GEL",
+          "value_type": "text",
+          "number_format": null
+        },
+        {
+          "cell": "E9",
+          "value": "A-3",
+          "value_type": "text",
+          "number_format": null
+        }
+      ],
+      "ocr": false
+    },
+    {
+      "ref": "r10",
+      "kind": "cells",
+      "locator": "Statement!A10:D10",
+      "sheet": "Statement",
+      "cell_range": "A10:D10",
+      "row_start": 10,
+      "row_end": 10,
+      "text": "30.11.2026 | Closing balance | 1,300.00 | GEL",
+      "cells": [
+        {
+          "cell": "A10",
+          "value": "2026-11-30",
+          "value_type": "date",
+          "number_format": "dd.mm.yyyy"
+        },
+        {
+          "cell": "B10",
+          "value": "Closing balance",
+          "value_type": "text",
+          "number_format": null
+        },
+        {
+          "cell": "C10",
+          "value": "1300",
+          "value_type": "number",
+          "number_format": "#,##0.00"
+        },
+        {
+          "cell": "D10",
+          "value": "GEL",
+          "value_type": "text",
+          "number_format": null
+        }
+      ],
+      "ocr": false
+    },
+    {
+      "ref": "r12",
+      "kind": "cells",
+      "locator": "Statement!A12:B12",
+      "sheet": "Statement",
+      "cell_range": "A12:B12",
+      "row_start": 12,
+      "row_end": 12,
+      "text": "Account | Savings account 4428",
+      "cells": [
+        {
+          "cell": "A12",
+          "value": "Account",
+          "value_type": "text",
+          "number_format": null
+        },
+        {
+          "cell": "B12",
+          "value": "Savings account 4428",
+          "value_type": "text",
+          "number_format": null
+        }
+      ],
+      "ocr": false
+    },
+    {
+      "ref": "r13",
+      "kind": "cells",
+      "locator": "Statement!A13:E13",
+      "sheet": "Statement",
+      "cell_range": "A13:E13",
+      "row_start": 13,
+      "row_end": 13,
+      "text": "Date | Description | Amount | Currency | Reference",
+      "cells": [
+        {
+          "cell": "A13",
+          "value": "Date",
+          "value_type": "text",
+          "number_format": null
+        },
+        {
+          "cell": "B13",
+          "value": "Description",
+          "value_type": "text",
+          "number_format": null
+        },
+        {
+          "cell": "C13",
+          "value": "Amount",
+          "value_type": "text",
+          "number_format": null
+        },
+        {
+          "cell": "D13",
+          "value": "Currency",
+          "value_type": "text",
+          "number_format": null
+        },
+        {
+          "cell": "E13",
+          "value": "Reference",
+          "value_type": "text",
+          "number_format": null
+        }
+      ],
+      "ocr": false
+    },
+    {
+      "ref": "r14",
+      "kind": "cells",
+      "locator": "Statement!A14:D14",
+      "sheet": "Statement",
+      "cell_range": "A14:D14",
+      "row_start": 14,
+      "row_end": 14,
+      "text": "01.11.2026 | Opening balance | 5,000.00 | GEL",
+      "cells": [
+        {
+          "cell": "A14",
+          "value": "2026-11-01",
+          "value_type": "date",
+          "number_format": "dd.mm.yyyy"
+        },
+        {
+          "cell": "B14",
+          "value": "Opening balance",
+          "value_type": "text",
+          "number_format": null
+        },
+        {
+          "cell": "C14",
+          "value": "5000",
+          "value_type": "number",
+          "number_format": "#,##0.00"
+        },
+        {
+          "cell": "D14",
+          "value": "GEL",
+          "value_type": "text",
+          "number_format": null
+        }
+      ],
+      "ocr": false
+    },
+    {
+      "ref": "r15",
+      "kind": "cells",
+      "locator": "Statement!A15:E15",
+      "sheet": "Statement",
+      "cell_range": "A15:E15",
+      "row_start": 15,
+      "row_end": 15,
+      "text": "10.11.2026 | Transfer from current account 4410 | 400.00 | GEL | A-3",
+      "cells": [
+        {
+          "cell": "A15",
+          "value": "2026-11-10",
+          "value_type": "date",
+          "number_format": "dd.mm.yyyy"
+        },
+        {
+          "cell": "B15",
+          "value": "Transfer from current account 4410",
+          "value_type": "text",
+          "number_format": null
+        },
+        {
+          "cell": "C15",
+          "value": "400",
+          "value_type": "number",
+          "number_format": "#,##0.00"
+        },
+        {
+          "cell": "D15",
+          "value": "GEL",
+          "value_type": "text",
+          "number_format": null
+        },
+        {
+          "cell": "E15",
+          "value": "A-3",
+          "value_type": "text",
+          "number_format": null
+        }
+      ],
+      "ocr": false
+    },
+    {
+      "ref": "r16",
+      "kind": "cells",
+      "locator": "Statement!A16:E16",
+      "sheet": "Statement",
+      "cell_range": "A16:E16",
+      "row_start": 16,
+      "row_end": 16,
+      "text": "30.11.2026 | Interest | 18.00 | GEL | A-4",
+      "cells": [
+        {
+          "cell": "A16",
+          "value": "2026-11-30",
+          "value_type": "date",
+          "number_format": "dd.mm.yyyy"
+        },
+        {
+          "cell": "B16",
+          "value": "Interest",
+          "value_type": "text",
+          "number_format": null
+        },
+        {
+          "cell": "C16",
+          "value": "18",
+          "value_type": "number",
+          "number_format": "#,##0.00"
+        },
+        {
+          "cell": "D16",
+          "value": "GEL",
+          "value_type": "text",
+          "number_format": null
+        },
+        {
+          "cell": "E16",
+          "value": "A-4",
+          "value_type": "text",
+          "number_format": null
+        }
+      ],
+      "ocr": false
+    },
+    {
+      "ref": "r17",
+      "kind": "cells",
+      "locator": "Statement!A17:D17",
+      "sheet": "Statement",
+      "cell_range": "A17:D17",
+      "row_start": 17,
+      "row_end": 17,
+      "text": "30.11.2026 | Closing balance | 5,418.00 | GEL",
+      "cells": [
+        {
+          "cell": "A17",
+          "value": "2026-11-30",
+          "value_type": "date",
+          "number_format": "dd.mm.yyyy"
+        },
+        {
+          "cell": "B17",
+          "value": "Closing balance",
+          "value_type": "text",
+          "number_format": null
+        },
+        {
+          "cell": "C17",
+          "value": "5418",
+          "value_type": "number",
+          "number_format": "#,##0.00"
+        },
+        {
+          "cell": "D17",
+          "value": "GEL",
+          "value_type": "text",
+          "number_format": null
+        }
+      ],
+      "ocr": false
+    }
+  ],
+  "sections": [
+    {
+      "ref": "s1",
+      "title": null,
+      "account_refs": [
+        "acc-4410"
+      ],
+      "currency": "GEL",
+      "period_start": null,
+      "period_end": "2026-11-30"
+    },
+    {
+      "ref": "s2",
+      "title": "Savings account 4428",
+      "account_refs": [
+        "acc-4428"
+      ],
+      "currency": "GEL",
+      "period_start": "2026-11-01",
+      "period_end": "2026-11-30"
+    }
+  ],
+  "accounts": [
+    {
+      "ref": "acc-4428",
+      "label": "Savings account 4428",
+      "number_tail": "4428",
+      "currency": "GEL",
+      "institution_hint": "Bank A",
+      "suggested_account_id": null
+    }
+  ],
+  "items": [
+    {
+      "item_no": 1,
+      "section_ref": "s1",
+      "kind": "operation",
+      "type": "transfer",
+      "account_ref": "acc-4410",
+      "counter_account_ref": "acc-4428",
+      "booked_on": "2026-11-10",
+      "amount": "-400.00",
+      "currency": "GEL",
+      "direction": "out",
+      "description": "Transfer to savings account 4428",
+      "external_id": "A-3",
+      "evidence": [
+        {
+          "fields": [
+            "kind",
+            "type",
+            "booked_on",
+            "amount",
+            "currency",
+            "direction",
+            "counter_account_ref",
+            "external_id"
+          ],
+          "fragment_refs": [
+            "r9"
+          ],
+          "excerpt": "10.11.2026 | Transfer to savings account 4428 | -400.00 | GEL | A-3"
+        },
+        {
+          "fields": [
+            "account_ref"
+          ],
+          "fragment_refs": [
+            "r3"
+          ],
+          "excerpt": "Account | Current account 4410"
+        }
+      ]
+    },
+    {
+      "item_no": 2,
+      "section_ref": "s1",
+      "kind": "balance_snapshot",
+      "account_ref": "acc-4410",
+      "booked_on": "2026-11-30",
+      "amount": "1300.00",
+      "currency": "GEL",
+      "balance_role": "closing",
+      "evidence": [
+        {
+          "fields": [
+            "kind",
+            "booked_on",
+            "amount",
+            "currency",
+            "balance_role"
+          ],
+          "fragment_refs": [
+            "r10"
+          ],
+          "excerpt": "30.11.2026 | Closing balance | 1,300.00 | GEL"
+        },
+        {
+          "fields": [
+            "account_ref"
+          ],
+          "fragment_refs": [
+            "r3"
+          ],
+          "excerpt": "Account | Current account 4410"
+        }
+      ]
+    },
+    {
+      "item_no": 3,
+      "section_ref": "s2",
+      "kind": "balance_snapshot",
+      "account_ref": "acc-4428",
+      "booked_on": "2026-11-01",
+      "amount": "5000.00",
+      "currency": "GEL",
+      "balance_role": "opening",
+      "evidence": [
+        {
+          "fields": [
+            "kind",
+            "booked_on",
+            "amount",
+            "currency",
+            "balance_role"
+          ],
+          "fragment_refs": [
+            "r14"
+          ],
+          "excerpt": "01.11.2026 | Opening balance | 5,000.00 | GEL"
+        },
+        {
+          "fields": [
+            "account_ref"
+          ],
+          "fragment_refs": [
+            "r12"
+          ],
+          "excerpt": "Account | Savings account 4428"
+        }
+      ]
+    },
+    {
+      "item_no": 4,
+      "section_ref": "s2",
+      "kind": "operation",
+      "type": "transfer",
+      "account_ref": "acc-4428",
+      "counter_account_ref": "acc-4410",
+      "booked_on": "2026-11-10",
+      "amount": "400.00",
+      "currency": "GEL",
+      "direction": "in",
+      "description": "Transfer from current account 4410",
+      "external_id": "A-3",
+      "evidence": [
+        {
+          "fields": [
+            "kind",
+            "type",
+            "booked_on",
+            "amount",
+            "currency",
+            "direction",
+            "counter_account_ref",
+            "external_id"
+          ],
+          "fragment_refs": [
+            "r15"
+          ],
+          "excerpt": "10.11.2026 | Transfer from current account 4410 | 400.00 | GEL | A-3"
+        },
+        {
+          "fields": [
+            "account_ref"
+          ],
+          "fragment_refs": [
+            "r12"
+          ],
+          "excerpt": "Account | Savings account 4428"
+        }
+      ]
+    },
+    {
+      "item_no": 5,
+      "section_ref": "s2",
+      "kind": "operation",
+      "type": "interest",
+      "account_ref": "acc-4428",
+      "booked_on": "2026-11-30",
+      "amount": "18.00",
+      "currency": "GEL",
+      "direction": "in",
+      "description": "Interest",
+      "external_id": "A-4",
+      "evidence": [
+        {
+          "fields": [
+            "kind",
+            "type",
+            "booked_on",
+            "amount",
+            "currency",
+            "direction",
+            "external_id"
+          ],
+          "fragment_refs": [
+            "r16"
+          ],
+          "excerpt": "30.11.2026 | Interest | 18.00 | GEL | A-4"
+        },
+        {
+          "fields": [
+            "account_ref"
+          ],
+          "fragment_refs": [
+            "r12"
+          ],
+          "excerpt": "Account | Savings account 4428"
+        }
+      ]
+    },
+    {
+      "item_no": 6,
+      "section_ref": "s2",
+      "kind": "balance_snapshot",
+      "account_ref": "acc-4428",
+      "booked_on": "2026-11-30",
+      "amount": "5418.00",
+      "currency": "GEL",
+      "balance_role": "closing",
+      "evidence": [
+        {
+          "fields": [
+            "kind",
+            "booked_on",
+            "amount",
+            "currency",
+            "balance_role"
+          ],
+          "fragment_refs": [
+            "r17"
+          ],
+          "excerpt": "30.11.2026 | Closing balance | 5,418.00 | GEL"
+        },
+        {
+          "fields": [
+            "account_ref"
+          ],
+          "fragment_refs": [
+            "r12"
+          ],
+          "excerpt": "Account | Savings account 4428"
+        }
+      ]
+    }
+  ],
+  "skipped_regions": [],
+  "usage": {
+    "input_tokens": 1800,
+    "output_tokens": 420,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0,
+    "model_requests": 1,
+    "duration_ms": 3100
+  }
+}

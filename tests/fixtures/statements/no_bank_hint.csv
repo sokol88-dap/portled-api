@@ -1,0 +1,7 @@
+Account;Everyday account 2201
+Period;01/11/2026;30/11/2026
+Date;Details;Debit;Credit;Balance;Currency
+01/11/2026;Opening balance;;;350,00;EUR
+04/11/2026;Invoice 118 paid;;1 250,00;1 600,00;EUR
+12/11/2026;Groceries;84,30;;1 515,70;EUR
+30/11/2026;Closing balance;;;1 515,70;EUR

@@ -1,0 +1,337 @@
+{
+  "attempt_id": "0193b0ab-0d10-7c22-8e11-2a3b4c5d6e7f",
+  "chunk_no": 1,
+  "locator": "pages:1",
+  "carry_out": {
+    "section_ref": "s1",
+    "account_ref": "acc-9043",
+    "currency": "GBP",
+    "column_meanings": [
+      {
+        "column": "1",
+        "meaning": "booked_on"
+      },
+      {
+        "column": "2",
+        "meaning": "description"
+      },
+      {
+        "column": "3",
+        "meaning": "amount"
+      },
+      {
+        "column": "4",
+        "meaning": "currency"
+      }
+    ],
+    "account_refs_seen": [
+      "acc-9043"
+    ],
+    "number_convention": {
+      "decimal_separator": ".",
+      "thousands_separator": null,
+      "negative_style": "minus_sign"
+    },
+    "date_convention": {
+      "order": "DMY",
+      "separator": "."
+    }
+  },
+  "fragments": [
+    {
+      "ref": "p1-t1",
+      "kind": "text",
+      "locator": "p1-t1",
+      "page": 1,
+      "bbox": {
+        "x0": "59.3",
+        "y0": "770.1",
+        "x1": "99.1",
+        "y1": "780.2"
+      },
+      "text": "Bank D",
+      "ocr": true,
+      "ocr_confidence_pct": 92
+    },
+    {
+      "ref": "p1-t2",
+      "kind": "text",
+      "locator": "p1-t2",
+      "page": 1,
+      "bbox": {
+        "x0": "59.0",
+        "y0": "742.5",
+        "x1": "187.4",
+        "y1": "755.0"
+      },
+      "text": "Savings account 9043",
+      "ocr": true,
+      "ocr_confidence_pct": 96
+    },
+    {
+      "ref": "p1-t3",
+      "kind": "text",
+      "locator": "p1-t3",
+      "page": 1,
+      "bbox": {
+        "x0": "59.5",
+        "y0": "719.7",
+        "x1": "246.7",
+        "y1": "730.3"
+      },
+      "text": "Period 01.11.2026 to 30.11.2026",
+      "ocr": true,
+      "ocr_confidence_pct": 96
+    },
+    {
+      "ref": "p1-tbl1-r1",
+      "kind": "table_row",
+      "locator": "p1-tbl1-r1",
+      "page": 1,
+      "bbox": {
+        "x0": "59.8",
+        "y0": "693.6",
+        "x1": "516.0",
+        "y1": "706.8"
+      },
+      "text": "Date | Description | Amount | Currency",
+      "ocr": true,
+      "ocr_confidence_pct": 96
+    },
+    {
+      "ref": "p1-tbl1-r2",
+      "kind": "table_row",
+      "locator": "p1-tbl1-r2",
+      "page": 1,
+      "bbox": {
+        "x0": "59.0",
+        "y0": "672.9",
+        "x1": "490.8",
+        "y1": "684.7"
+      },
+      "text": "01.11.2026 | Opening balance | 80.00 | GBP",
+      "ocr": true,
+      "ocr_confidence_pct": 95
+    },
+    {
+      "ref": "p1-tbl1-r3",
+      "kind": "table_row",
+      "locator": "p1-tbl1-r3",
+      "page": 1,
+      "bbox": {
+        "x0": "59.3",
+        "y0": "651.3",
+        "x1": "491.0",
+        "y1": "663.1"
+      },
+      "text": "09.11.2026 | Cash paid in | 120.00 | GBP",
+      "ocr": true,
+      "ocr_confidence_pct": 96
+    },
+    {
+      "ref": "p1-tbl1-r4",
+      "kind": "table_row",
+      "locator": "p1-tbl1-r4",
+      "page": 1,
+      "bbox": {
+        "x0": "60.2",
+        "y0": "631.2",
+        "x1": "491.0",
+        "y1": "641.5"
+      },
+      "text": "18.11.2026 | Cash withdrawal | -50.00 | GBP",
+      "ocr": true,
+      "ocr_confidence_pct": 85
+    },
+    {
+      "ref": "p1-tbl1-r5",
+      "kind": "table_row",
+      "locator": "p1-tbl1-r5",
+      "page": 1,
+      "bbox": {
+        "x0": "59.5",
+        "y0": "608.1",
+        "x1": "491.3",
+        "y1": "619.9"
+      },
+      "text": "30.11.2026 | Closing balance | 150.00 | GBP",
+      "ocr": true,
+      "ocr_confidence_pct": 96
+    }
+  ],
+  "sections": [
+    {
+      "ref": "s1",
+      "title": "Savings account 9043",
+      "account_refs": [
+        "acc-9043"
+      ],
+      "currency": "GBP",
+      "period_start": "2026-11-01",
+      "period_end": "2026-11-30"
+    }
+  ],
+  "accounts": [
+    {
+      "ref": "acc-9043",
+      "label": "Savings account 9043",
+      "number_tail": "9043",
+      "currency": "GBP",
+      "institution_hint": "Bank D",
+      "suggested_account_id": null
+    }
+  ],
+  "items": [
+    {
+      "item_no": 1,
+      "section_ref": "s1",
+      "kind": "balance_snapshot",
+      "account_ref": "acc-9043",
+      "booked_on": "2026-11-01",
+      "amount": "80.00",
+      "currency": "GBP",
+      "balance_role": "opening",
+      "evidence": [
+        {
+          "fields": [
+            "kind",
+            "booked_on",
+            "amount",
+            "currency",
+            "balance_role"
+          ],
+          "fragment_refs": [
+            "p1-tbl1-r2"
+          ],
+          "excerpt": "01.11.2026 | Opening balance | 80.00 | GBP"
+        },
+        {
+          "fields": [
+            "account_ref"
+          ],
+          "fragment_refs": [
+            "p1-t2"
+          ],
+          "excerpt": "Savings account 9043"
+        }
+      ]
+    },
+    {
+      "item_no": 2,
+      "section_ref": "s1",
+      "kind": "operation",
+      "type": "cash_in",
+      "account_ref": "acc-9043",
+      "booked_on": "2026-11-09",
+      "amount": "120.00",
+      "currency": "GBP",
+      "direction": "in",
+      "description": "Cash paid in",
+      "evidence": [
+        {
+          "fields": [
+            "kind",
+            "type",
+            "booked_on",
+            "amount",
+            "currency",
+            "direction"
+          ],
+          "fragment_refs": [
+            "p1-tbl1-r3"
+          ],
+          "excerpt": "09.11.2026 | Cash paid in | 120.00 | GBP"
+        },
+        {
+          "fields": [
+            "account_ref"
+          ],
+          "fragment_refs": [
+            "p1-t2"
+          ],
+          "excerpt": "Savings account 9043"
+        }
+      ]
+    },
+    {
+      "item_no": 3,
+      "section_ref": "s1",
+      "kind": "operation",
+      "type": "cash_out",
+      "account_ref": "acc-9043",
+      "booked_on": "2026-11-18",
+      "amount": "-50.00",
+      "currency": "GBP",
+      "direction": "out",
+      "description": "Cash withdrawal",
+      "evidence": [
+        {
+          "fields": [
+            "kind",
+            "type",
+            "booked_on",
+            "amount",
+            "currency",
+            "direction"
+          ],
+          "fragment_refs": [
+            "p1-tbl1-r4"
+          ],
+          "excerpt": "18.11.2026 | Cash withdrawal | -50.00 | GBP"
+        },
+        {
+          "fields": [
+            "account_ref"
+          ],
+          "fragment_refs": [
+            "p1-t2"
+          ],
+          "excerpt": "Savings account 9043"
+        }
+      ]
+    },
+    {
+      "item_no": 4,
+      "section_ref": "s1",
+      "kind": "balance_snapshot",
+      "account_ref": "acc-9043",
+      "booked_on": "2026-11-30",
+      "amount": "150.00",
+      "currency": "GBP",
+      "balance_role": "closing",
+      "evidence": [
+        {
+          "fields": [
+            "kind",
+            "booked_on",
+            "amount",
+            "currency",
+            "balance_role"
+          ],
+          "fragment_refs": [
+            "p1-tbl1-r5"
+          ],
+          "excerpt": "30.11.2026 | Closing balance | 150.00 | GBP"
+        },
+        {
+          "fields": [
+            "account_ref"
+          ],
+          "fragment_refs": [
+            "p1-t2"
+          ],
+          "excerpt": "Savings account 9043"
+        }
+      ]
+    }
+  ],
+  "skipped_regions": [],
+  "usage": {
+    "input_tokens": 1800,
+    "output_tokens": 420,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0,
+    "model_requests": 1,
+    "duration_ms": 3100
+  }
+}

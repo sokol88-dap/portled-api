@@ -1117,7 +1117,7 @@ uv run --locked pytest -n auto
 - In: synthetic fixtures for a CSV with no bank hint, an XLS, an XLSX with two accounts and repeated headers, a text PDF, a scanned PDF, an ambiguous currency and an unreadable file, each with its recorded results; `test_a07_unfamiliar_layouts.py`, the import variant of `test_a05_backfill_adoption.py`, and `tests/acceptance/test_stage3_documents.py`, the Stage 3 demo's twin.
 - Out: reading itself, which is tested in the extractor's repository. The extractor's image in CI (4.2).
 
-**Files.** New: `tests/fixtures/statements/*`, `tests/fixtures/extraction_results/*`, `tests/acceptance/test_a07_unfamiliar_layouts.py`, `tests/acceptance/test_stage3_documents.py`. Changed: `tests/acceptance/test_a05_backfill_adoption.py`.
+**Files.** New: `tests/fixtures/statements/*`, `tests/fixtures/extraction_results/*`, `tests/acceptance/test_a07_unfamiliar_layouts.py`, `tests/acceptance/test_stage3_documents.py`. Changed: `tests/acceptance/test_a05_backfill_adoption.py`, `tests/contract/test_document_extraction_contract.py`, `tests/support/controlled_extractor.py`, `tests/support/drafts.py`, `docs/testing.md`.
 
 **Implementation requirements.**
 - The statements and their recordings come from the extractor's synthetic fixtures and its output on them, copied with a note of the extractor commit. Until the extractor produces them, write the recordings by hand and say so in the report.
@@ -1397,8 +1397,8 @@ Its automated twin is `tests/acceptance/test_stage3_documents.py`.
 2. With the extractor stopped, upload: `curl -H @"$TOKENS/auth-header" -F file=@tests/fixtures/statements/bank_a_deposit_gel.xlsx "$API/imports"`. `GET /imports/{id}` shows `queued`, `GET /imports/{id}/file` returns the same bytes, and `/health/ready` is `200`.
 3. Start the extractor once, in its own project: `docker compose run --rm extractor --drain`, with its controlled model unless you choose a real one. It exits when the queue is empty.
 4. `GET /imports/{id}` now shows `review`. Inspect the items with `GET /imports/{id}/items`.
-5. Map the account with `PATCH`.
-6. Commit with `POST /imports/{id}/commit`.
+5. Create the statement's account, a `term_deposit` in GEL at Bank A opened on 2026-10-01, and map it with `PATCH /imports/{id}/items/{item_id} {"account_id": "<account-id>"}` on any item. It applies to the whole import.
+6. Commit with `POST /imports/{id}/commit {"expected_revision": <revision>}`, the revision `GET /imports/{id}` shows. Every item takes its proposal: four are created. `GET /positions?as_of=2026-10-31` shows 2,020 GEL at the account.
 7. Open the operation with `GET /operations/{id}` and follow its evidence to `GET /imports/{id}/file`.
 
 ---

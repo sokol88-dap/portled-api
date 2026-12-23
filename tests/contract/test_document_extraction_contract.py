@@ -822,6 +822,11 @@ def test_the_complete_response_example_is_valid_in_the_contract_and_the_api() ->
 
 
 RECORDINGS = sorted(RECORDINGS_DIRECTORY.glob("*/*.json"))
+# How an extraction ends. Every other recording is one of its chunks.
+ENDINGS: dict[str, type[BaseModel]] = {
+    "complete": results.CompleteRequest,
+    "fail": FailRequest,
+}
 
 
 @pytest.mark.parametrize(
@@ -831,10 +836,9 @@ RECORDINGS = sorted(RECORDINGS_DIRECTORY.glob("*/*.json"))
 )
 def test_each_recording_is_valid_in_the_contract_and_the_api(path: Path) -> None:
     body = json.loads(path.read_text())
-    name = "CompleteRequest" if path.stem == "complete" else "ChunkResult"
-    model = results.CompleteRequest if path.stem == "complete" else results.ChunkResult
+    model = ENDINGS.get(path.stem, results.ChunkResult)
 
-    assert violations(f"{SCHEMAS}/{name}", body) == []
+    assert violations(f"{SCHEMAS}/{model.__name__}", body) == []
     assert accepted_by(model, body)
 
 

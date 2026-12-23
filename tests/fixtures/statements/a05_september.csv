@@ -1,0 +1,7 @@
+Bank A,Statement of account
+Account,Current account 5150
+Period,01.09.2026,30.09.2026
+Date,Description,Amount,Currency
+01.09.2026,Opening balance,0.00,GEL
+15.09.2026,Salary,100.00,GEL
+30.09.2026,Closing balance,100.00,GEL

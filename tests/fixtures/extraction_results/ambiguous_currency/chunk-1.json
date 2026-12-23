@@ -1,0 +1,267 @@
+{
+  "attempt_id": "0193b0ab-0d10-7c22-8e11-2a3b4c5d6e7f",
+  "chunk_no": 1,
+  "locator": "rows:1-6",
+  "carry_out": {
+    "section_ref": "s1",
+    "account_ref": "acc-6180",
+    "currency": null,
+    "column_meanings": [
+      {
+        "column": "A",
+        "meaning": "booked_on"
+      },
+      {
+        "column": "B",
+        "meaning": "description"
+      },
+      {
+        "column": "C",
+        "meaning": "amount"
+      },
+      {
+        "column": "D",
+        "meaning": "currency"
+      }
+    ],
+    "account_refs_seen": [
+      "acc-6180"
+    ],
+    "number_convention": {
+      "decimal_separator": ".",
+      "thousands_separator": null,
+      "negative_style": "minus_sign"
+    },
+    "date_convention": {
+      "order": "YMD",
+      "separator": "-"
+    }
+  },
+  "fragments": [
+    {
+      "ref": "r1",
+      "kind": "rows",
+      "locator": "rows:1",
+      "row_start": 1,
+      "row_end": 1,
+      "text": "Bank E | Travel card 6180",
+      "ocr": false
+    },
+    {
+      "ref": "r2",
+      "kind": "rows",
+      "locator": "rows:2",
+      "row_start": 2,
+      "row_end": 2,
+      "text": "Date | Description | Amount | Currency",
+      "ocr": false
+    },
+    {
+      "ref": "r3",
+      "kind": "rows",
+      "locator": "rows:3",
+      "row_start": 3,
+      "row_end": 3,
+      "text": "2026-11-01 | Opening balance | 100.00 | $",
+      "ocr": false
+    },
+    {
+      "ref": "r4",
+      "kind": "rows",
+      "locator": "rows:4",
+      "row_start": 4,
+      "row_end": 4,
+      "text": "2026-11-03 | Top-up | 50.00 | $",
+      "ocr": false
+    },
+    {
+      "ref": "r5",
+      "kind": "rows",
+      "locator": "rows:5",
+      "row_start": 5,
+      "row_end": 5,
+      "text": "2026-11-17 | Museum ticket | -20.00 | $",
+      "ocr": false
+    },
+    {
+      "ref": "r6",
+      "kind": "rows",
+      "locator": "rows:6",
+      "row_start": 6,
+      "row_end": 6,
+      "text": "2026-11-30 | Closing balance | 130.00 | $",
+      "ocr": false
+    }
+  ],
+  "sections": [
+    {
+      "ref": "s1",
+      "title": "Travel card 6180",
+      "account_refs": [
+        "acc-6180"
+      ],
+      "currency": null,
+      "period_start": "2026-11-01",
+      "period_end": "2026-11-30"
+    }
+  ],
+  "accounts": [
+    {
+      "ref": "acc-6180",
+      "label": "Travel card 6180",
+      "number_tail": "6180",
+      "currency": null,
+      "institution_hint": "Bank E",
+      "suggested_account_id": null
+    }
+  ],
+  "items": [
+    {
+      "item_no": 1,
+      "section_ref": "s1",
+      "kind": "balance_snapshot",
+      "account_ref": "acc-6180",
+      "booked_on": "2026-11-01",
+      "amount": "100.00",
+      "currency": null,
+      "balance_role": "opening",
+      "evidence": [
+        {
+          "fields": [
+            "kind",
+            "booked_on",
+            "amount",
+            "balance_role"
+          ],
+          "fragment_refs": [
+            "r3"
+          ],
+          "excerpt": "2026-11-01 | Opening balance | 100.00 | $"
+        },
+        {
+          "fields": [
+            "account_ref"
+          ],
+          "fragment_refs": [
+            "r1"
+          ],
+          "excerpt": "Bank E | Travel card 6180"
+        }
+      ]
+    },
+    {
+      "item_no": 2,
+      "section_ref": "s1",
+      "kind": "operation",
+      "type": "cash_in",
+      "account_ref": "acc-6180",
+      "booked_on": "2026-11-03",
+      "amount": "50.00",
+      "currency": null,
+      "direction": "in",
+      "description": "Top-up",
+      "evidence": [
+        {
+          "fields": [
+            "kind",
+            "type",
+            "booked_on",
+            "amount",
+            "direction"
+          ],
+          "fragment_refs": [
+            "r4"
+          ],
+          "excerpt": "2026-11-03 | Top-up | 50.00 | $"
+        },
+        {
+          "fields": [
+            "account_ref"
+          ],
+          "fragment_refs": [
+            "r1"
+          ],
+          "excerpt": "Bank E | Travel card 6180"
+        }
+      ]
+    },
+    {
+      "item_no": 3,
+      "section_ref": "s1",
+      "kind": "operation",
+      "type": "cash_out",
+      "account_ref": "acc-6180",
+      "booked_on": "2026-11-17",
+      "amount": "-20.00",
+      "currency": null,
+      "direction": "out",
+      "description": "Museum ticket",
+      "evidence": [
+        {
+          "fields": [
+            "kind",
+            "type",
+            "booked_on",
+            "amount",
+            "direction"
+          ],
+          "fragment_refs": [
+            "r5"
+          ],
+          "excerpt": "2026-11-17 | Museum ticket | -20.00 | $"
+        },
+        {
+          "fields": [
+            "account_ref"
+          ],
+          "fragment_refs": [
+            "r1"
+          ],
+          "excerpt": "Bank E | Travel card 6180"
+        }
+      ]
+    },
+    {
+      "item_no": 4,
+      "section_ref": "s1",
+      "kind": "balance_snapshot",
+      "account_ref": "acc-6180",
+      "booked_on": "2026-11-30",
+      "amount": "130.00",
+      "currency": null,
+      "balance_role": "closing",
+      "evidence": [
+        {
+          "fields": [
+            "kind",
+            "booked_on",
+            "amount",
+            "balance_role"
+          ],
+          "fragment_refs": [
+            "r6"
+          ],
+          "excerpt": "2026-11-30 | Closing balance | 130.00 | $"
+        },
+        {
+          "fields": [
+            "account_ref"
+          ],
+          "fragment_refs": [
+            "r1"
+          ],
+          "excerpt": "Bank E | Travel card 6180"
+        }
+      ]
+    }
+  ],
+  "skipped_regions": [],
+  "usage": {
+    "input_tokens": 1800,
+    "output_tokens": 420,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0,
+    "model_requests": 1,
+    "duration_ms": 3100
+  }
+}

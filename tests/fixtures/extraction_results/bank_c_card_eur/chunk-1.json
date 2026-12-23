@@ -1,0 +1,394 @@
+{
+  "attempt_id": "0193b0ab-0d10-7c22-8e11-2a3b4c5d6e7f",
+  "chunk_no": 1,
+  "locator": "pages:1-2",
+  "carry_out": {
+    "section_ref": "s1",
+    "account_ref": "acc-3305",
+    "currency": "EUR",
+    "column_meanings": [
+      {
+        "column": "1",
+        "meaning": "booked_on"
+      },
+      {
+        "column": "2",
+        "meaning": "description"
+      },
+      {
+        "column": "3",
+        "meaning": "amount"
+      },
+      {
+        "column": "4",
+        "meaning": "currency"
+      }
+    ],
+    "account_refs_seen": [
+      "acc-3305"
+    ],
+    "number_convention": {
+      "decimal_separator": ".",
+      "thousands_separator": null,
+      "negative_style": "parentheses"
+    },
+    "date_convention": {
+      "order": "DMY",
+      "separator": "/"
+    }
+  },
+  "fragments": [
+    {
+      "ref": "p1-t1",
+      "kind": "text",
+      "locator": "p1-t1",
+      "page": 1,
+      "bbox": {
+        "x0": "60.0",
+        "y0": "777.5",
+        "x1": "101.3",
+        "y1": "789.5"
+      },
+      "text": "Bank C",
+      "ocr": false
+    },
+    {
+      "ref": "p1-t2",
+      "kind": "text",
+      "locator": "p1-t2",
+      "page": 1,
+      "bbox": {
+        "x0": "60.0",
+        "y0": "753.5",
+        "x1": "161.4",
+        "y1": "765.5"
+      },
+      "text": "Card account 3305",
+      "ocr": false
+    },
+    {
+      "ref": "p1-t3",
+      "kind": "text",
+      "locator": "p1-t3",
+      "page": 1,
+      "bbox": {
+        "x0": "60.0",
+        "y0": "729.5",
+        "x1": "234.8",
+        "y1": "741.5"
+      },
+      "text": "Period 01/11/2026 to 30/11/2026",
+      "ocr": false
+    },
+    {
+      "ref": "p1-tbl1-r1",
+      "kind": "table_row",
+      "locator": "p1-tbl1-r1",
+      "page": 1,
+      "bbox": {
+        "x0": "60.0",
+        "y0": "705.9",
+        "x1": "513.9",
+        "y1": "715.9"
+      },
+      "text": "Date | Description | Amount | Currency",
+      "ocr": false
+    },
+    {
+      "ref": "p1-tbl1-r2",
+      "kind": "table_row",
+      "locator": "p1-tbl1-r2",
+      "page": 1,
+      "bbox": {
+        "x0": "60.0",
+        "y0": "685.9",
+        "x1": "491.1",
+        "y1": "695.9"
+      },
+      "text": "01/11/2026 | Opening balance | 220.00 | EUR",
+      "ocr": false
+    },
+    {
+      "ref": "p1-tbl1-r3",
+      "kind": "table_row",
+      "locator": "p1-tbl1-r3",
+      "page": 1,
+      "bbox": {
+        "x0": "60.0",
+        "y0": "665.9",
+        "x1": "491.1",
+        "y1": "675.9"
+      },
+      "text": "06/11/2026 | Shop refund | 35.00 | EUR",
+      "ocr": false
+    },
+    {
+      "ref": "p1-tbl1-r4",
+      "kind": "table_row",
+      "locator": "p1-tbl1-r4",
+      "page": 1,
+      "bbox": {
+        "x0": "60.0",
+        "y0": "645.9",
+        "x1": "491.1",
+        "y1": "655.9"
+      },
+      "text": "14/11/2026 | Train ticket | (62.40) | EUR",
+      "ocr": false
+    },
+    {
+      "ref": "p2-tbl1-r1",
+      "kind": "table_row",
+      "locator": "p2-tbl1-r1",
+      "page": 2,
+      "bbox": {
+        "x0": "60.0",
+        "y0": "777.9",
+        "x1": "513.9",
+        "y1": "787.9"
+      },
+      "text": "Date | Description | Amount | Currency",
+      "ocr": false
+    },
+    {
+      "ref": "p2-tbl1-r2",
+      "kind": "table_row",
+      "locator": "p2-tbl1-r2",
+      "page": 2,
+      "bbox": {
+        "x0": "60.0",
+        "y0": "757.9",
+        "x1": "491.1",
+        "y1": "767.9"
+      },
+      "text": "22/11/2026 | Card fee | (1.60) | EUR",
+      "ocr": false
+    },
+    {
+      "ref": "p2-tbl1-r3",
+      "kind": "table_row",
+      "locator": "p2-tbl1-r3",
+      "page": 2,
+      "bbox": {
+        "x0": "60.0",
+        "y0": "737.9",
+        "x1": "491.1",
+        "y1": "747.9"
+      },
+      "text": "30/11/2026 | Closing balance | 191.00 | EUR",
+      "ocr": false
+    }
+  ],
+  "sections": [
+    {
+      "ref": "s1",
+      "title": "Card account 3305",
+      "account_refs": [
+        "acc-3305"
+      ],
+      "currency": "EUR",
+      "period_start": "2026-11-01",
+      "period_end": "2026-11-30"
+    }
+  ],
+  "accounts": [
+    {
+      "ref": "acc-3305",
+      "label": "Card account 3305",
+      "number_tail": "3305",
+      "currency": "EUR",
+      "institution_hint": "Bank C",
+      "suggested_account_id": null
+    }
+  ],
+  "items": [
+    {
+      "item_no": 1,
+      "section_ref": "s1",
+      "kind": "balance_snapshot",
+      "account_ref": "acc-3305",
+      "booked_on": "2026-11-01",
+      "amount": "220.00",
+      "currency": "EUR",
+      "balance_role": "opening",
+      "evidence": [
+        {
+          "fields": [
+            "kind",
+            "booked_on",
+            "amount",
+            "currency",
+            "balance_role"
+          ],
+          "fragment_refs": [
+            "p1-tbl1-r2"
+          ],
+          "excerpt": "01/11/2026 | Opening balance | 220.00 | EUR"
+        },
+        {
+          "fields": [
+            "account_ref"
+          ],
+          "fragment_refs": [
+            "p1-t2"
+          ],
+          "excerpt": "Card account 3305"
+        }
+      ]
+    },
+    {
+      "item_no": 2,
+      "section_ref": "s1",
+      "kind": "operation",
+      "type": "cash_in",
+      "account_ref": "acc-3305",
+      "booked_on": "2026-11-06",
+      "amount": "35.00",
+      "currency": "EUR",
+      "direction": "in",
+      "description": "Shop refund",
+      "evidence": [
+        {
+          "fields": [
+            "kind",
+            "type",
+            "booked_on",
+            "amount",
+            "currency",
+            "direction"
+          ],
+          "fragment_refs": [
+            "p1-tbl1-r3"
+          ],
+          "excerpt": "06/11/2026 | Shop refund | 35.00 | EUR"
+        },
+        {
+          "fields": [
+            "account_ref"
+          ],
+          "fragment_refs": [
+            "p1-t2"
+          ],
+          "excerpt": "Card account 3305"
+        }
+      ]
+    },
+    {
+      "item_no": 3,
+      "section_ref": "s1",
+      "kind": "operation",
+      "type": "cash_out",
+      "account_ref": "acc-3305",
+      "booked_on": "2026-11-14",
+      "amount": "-62.40",
+      "currency": "EUR",
+      "direction": "out",
+      "description": "Train ticket",
+      "evidence": [
+        {
+          "fields": [
+            "kind",
+            "type",
+            "booked_on",
+            "amount",
+            "currency",
+            "direction"
+          ],
+          "fragment_refs": [
+            "p1-tbl1-r4"
+          ],
+          "excerpt": "14/11/2026 | Train ticket | (62.40) | EUR"
+        },
+        {
+          "fields": [
+            "account_ref"
+          ],
+          "fragment_refs": [
+            "p1-t2"
+          ],
+          "excerpt": "Card account 3305"
+        }
+      ]
+    },
+    {
+      "item_no": 4,
+      "section_ref": "s1",
+      "kind": "operation",
+      "type": "fee",
+      "account_ref": "acc-3305",
+      "booked_on": "2026-11-22",
+      "amount": "-1.60",
+      "currency": "EUR",
+      "direction": "out",
+      "description": "Card fee",
+      "evidence": [
+        {
+          "fields": [
+            "kind",
+            "type",
+            "booked_on",
+            "amount",
+            "currency",
+            "direction"
+          ],
+          "fragment_refs": [
+            "p2-tbl1-r2"
+          ],
+          "excerpt": "22/11/2026 | Card fee | (1.60) | EUR"
+        },
+        {
+          "fields": [
+            "account_ref"
+          ],
+          "fragment_refs": [
+            "p1-t2"
+          ],
+          "excerpt": "Card account 3305"
+        }
+      ]
+    },
+    {
+      "item_no": 5,
+      "section_ref": "s1",
+      "kind": "balance_snapshot",
+      "account_ref": "acc-3305",
+      "booked_on": "2026-11-30",
+      "amount": "191.00",
+      "currency": "EUR",
+      "balance_role": "closing",
+      "evidence": [
+        {
+          "fields": [
+            "kind",
+            "booked_on",
+            "amount",
+            "currency",
+            "balance_role"
+          ],
+          "fragment_refs": [
+            "p2-tbl1-r3"
+          ],
+          "excerpt": "30/11/2026 | Closing balance | 191.00 | EUR"
+        },
+        {
+          "fields": [
+            "account_ref"
+          ],
+          "fragment_refs": [
+            "p1-t2"
+          ],
+          "excerpt": "Card account 3305"
+        }
+      ]
+    }
+  ],
+  "skipped_regions": [],
+  "usage": {
+    "input_tokens": 1800,
+    "output_tokens": 420,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0,
+    "model_requests": 1,
+    "duration_ms": 3100
+  }
+}

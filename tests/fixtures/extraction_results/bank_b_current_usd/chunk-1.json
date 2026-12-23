@@ -1,0 +1,478 @@
+{
+  "attempt_id": "0193b0ab-0d10-7c22-8e11-2a3b4c5d6e7f",
+  "chunk_no": 1,
+  "locator": "Statement!A1:E7",
+  "carry_out": {
+    "section_ref": "s1",
+    "account_ref": "acc-7702",
+    "currency": "USD",
+    "column_meanings": [
+      {
+        "column": "A",
+        "meaning": "booked_on"
+      },
+      {
+        "column": "B",
+        "meaning": "description"
+      },
+      {
+        "column": "C",
+        "meaning": "amount"
+      },
+      {
+        "column": "D",
+        "meaning": "currency"
+      },
+      {
+        "column": "E",
+        "meaning": "external_id"
+      }
+    ],
+    "account_refs_seen": [
+      "acc-7702"
+    ],
+    "number_convention": {
+      "decimal_separator": ".",
+      "thousands_separator": ",",
+      "negative_style": "minus_sign"
+    },
+    "date_convention": {
+      "order": "YMD",
+      "separator": "-"
+    }
+  },
+  "fragments": [
+    {
+      "ref": "r1",
+      "kind": "cells",
+      "locator": "Statement!A1:B1",
+      "sheet": "Statement",
+      "cell_range": "A1:B1",
+      "row_start": 1,
+      "row_end": 1,
+      "text": "Bank B | Account statement",
+      "cells": [
+        {
+          "cell": "A1",
+          "value": "Bank B",
+          "value_type": "text",
+          "number_format": null
+        },
+        {
+          "cell": "B1",
+          "value": "Account statement",
+          "value_type": "text",
+          "number_format": null
+        }
+      ],
+      "ocr": false
+    },
+    {
+      "ref": "r2",
+      "kind": "cells",
+      "locator": "Statement!A2:B2",
+      "sheet": "Statement",
+      "cell_range": "A2:B2",
+      "row_start": 2,
+      "row_end": 2,
+      "text": "Account | Current account 7702",
+      "cells": [
+        {
+          "cell": "A2",
+          "value": "Account",
+          "value_type": "text",
+          "number_format": null
+        },
+        {
+          "cell": "B2",
+          "value": "Current account 7702",
+          "value_type": "text",
+          "number_format": null
+        }
+      ],
+      "ocr": false
+    },
+    {
+      "ref": "r3",
+      "kind": "cells",
+      "locator": "Statement!A3:E3",
+      "sheet": "Statement",
+      "cell_range": "A3:E3",
+      "row_start": 3,
+      "row_end": 3,
+      "text": "Booked on | Description | Amount | Currency | Reference",
+      "cells": [
+        {
+          "cell": "A3",
+          "value": "Booked on",
+          "value_type": "text",
+          "number_format": null
+        },
+        {
+          "cell": "B3",
+          "value": "Description",
+          "value_type": "text",
+          "number_format": null
+        },
+        {
+          "cell": "C3",
+          "value": "Amount",
+          "value_type": "text",
+          "number_format": null
+        },
+        {
+          "cell": "D3",
+          "value": "Currency",
+          "value_type": "text",
+          "number_format": null
+        },
+        {
+          "cell": "E3",
+          "value": "Reference",
+          "value_type": "text",
+          "number_format": null
+        }
+      ],
+      "ocr": false
+    },
+    {
+      "ref": "r4",
+      "kind": "cells",
+      "locator": "Statement!A4:D4",
+      "sheet": "Statement",
+      "cell_range": "A4:D4",
+      "row_start": 4,
+      "row_end": 4,
+      "text": "2026-10-01 | Opening balance | 1,000.00 | USD",
+      "cells": [
+        {
+          "cell": "A4",
+          "value": "2026-10-01",
+          "value_type": "date",
+          "number_format": "yyyy-mm-dd"
+        },
+        {
+          "cell": "B4",
+          "value": "Opening balance",
+          "value_type": "text",
+          "number_format": null
+        },
+        {
+          "cell": "C4",
+          "value": "1000.0",
+          "value_type": "number",
+          "number_format": "#,##0.00"
+        },
+        {
+          "cell": "D4",
+          "value": "USD",
+          "value_type": "text",
+          "number_format": null
+        }
+      ],
+      "ocr": false
+    },
+    {
+      "ref": "r5",
+      "kind": "cells",
+      "locator": "Statement!A5:E5",
+      "sheet": "Statement",
+      "cell_range": "A5:E5",
+      "row_start": 5,
+      "row_end": 5,
+      "text": "2026-10-07 | Payment received | 640.00 | USD | B-501",
+      "cells": [
+        {
+          "cell": "A5",
+          "value": "2026-10-07",
+          "value_type": "date",
+          "number_format": "yyyy-mm-dd"
+        },
+        {
+          "cell": "B5",
+          "value": "Payment received",
+          "value_type": "text",
+          "number_format": null
+        },
+        {
+          "cell": "C5",
+          "value": "640.0",
+          "value_type": "number",
+          "number_format": "#,##0.00"
+        },
+        {
+          "cell": "D5",
+          "value": "USD",
+          "value_type": "text",
+          "number_format": null
+        },
+        {
+          "cell": "E5",
+          "value": "B-501",
+          "value_type": "text",
+          "number_format": null
+        }
+      ],
+      "ocr": false
+    },
+    {
+      "ref": "r6",
+      "kind": "cells",
+      "locator": "Statement!A6:E6",
+      "sheet": "Statement",
+      "cell_range": "A6:E6",
+      "row_start": 6,
+      "row_end": 6,
+      "text": "2026-10-21 | Account fee | -6.50 | USD | B-502",
+      "cells": [
+        {
+          "cell": "A6",
+          "value": "2026-10-21",
+          "value_type": "date",
+          "number_format": "yyyy-mm-dd"
+        },
+        {
+          "cell": "B6",
+          "value": "Account fee",
+          "value_type": "text",
+          "number_format": null
+        },
+        {
+          "cell": "C6",
+          "value": "-6.5",
+          "value_type": "number",
+          "number_format": "#,##0.00"
+        },
+        {
+          "cell": "D6",
+          "value": "USD",
+          "value_type": "text",
+          "number_format": null
+        },
+        {
+          "cell": "E6",
+          "value": "B-502",
+          "value_type": "text",
+          "number_format": null
+        }
+      ],
+      "ocr": false
+    },
+    {
+      "ref": "r7",
+      "kind": "cells",
+      "locator": "Statement!A7:D7",
+      "sheet": "Statement",
+      "cell_range": "A7:D7",
+      "row_start": 7,
+      "row_end": 7,
+      "text": "2026-10-31 | Closing balance | 1,633.50 | USD",
+      "cells": [
+        {
+          "cell": "A7",
+          "value": "2026-10-31",
+          "value_type": "date",
+          "number_format": "yyyy-mm-dd"
+        },
+        {
+          "cell": "B7",
+          "value": "Closing balance",
+          "value_type": "text",
+          "number_format": null
+        },
+        {
+          "cell": "C7",
+          "value": "1633.5",
+          "value_type": "number",
+          "number_format": "#,##0.00"
+        },
+        {
+          "cell": "D7",
+          "value": "USD",
+          "value_type": "text",
+          "number_format": null
+        }
+      ],
+      "ocr": false
+    }
+  ],
+  "sections": [
+    {
+      "ref": "s1",
+      "title": "Current account 7702",
+      "account_refs": [
+        "acc-7702"
+      ],
+      "currency": "USD",
+      "period_start": "2026-10-01",
+      "period_end": "2026-10-31"
+    }
+  ],
+  "accounts": [
+    {
+      "ref": "acc-7702",
+      "label": "Current account 7702",
+      "number_tail": "7702",
+      "currency": "USD",
+      "institution_hint": "Bank B",
+      "suggested_account_id": null
+    }
+  ],
+  "items": [
+    {
+      "item_no": 1,
+      "section_ref": "s1",
+      "kind": "balance_snapshot",
+      "account_ref": "acc-7702",
+      "booked_on": "2026-10-01",
+      "amount": "1000.00",
+      "currency": "USD",
+      "balance_role": "opening",
+      "evidence": [
+        {
+          "fields": [
+            "kind",
+            "booked_on",
+            "amount",
+            "currency",
+            "balance_role"
+          ],
+          "fragment_refs": [
+            "r4"
+          ],
+          "excerpt": "2026-10-01 | Opening balance | 1,000.00 | USD"
+        },
+        {
+          "fields": [
+            "account_ref"
+          ],
+          "fragment_refs": [
+            "r2"
+          ],
+          "excerpt": "Account | Current account 7702"
+        }
+      ]
+    },
+    {
+      "item_no": 2,
+      "section_ref": "s1",
+      "kind": "operation",
+      "type": "cash_in",
+      "account_ref": "acc-7702",
+      "booked_on": "2026-10-07",
+      "amount": "640.00",
+      "currency": "USD",
+      "direction": "in",
+      "description": "Payment received",
+      "external_id": "B-501",
+      "evidence": [
+        {
+          "fields": [
+            "kind",
+            "type",
+            "booked_on",
+            "amount",
+            "currency",
+            "direction",
+            "external_id"
+          ],
+          "fragment_refs": [
+            "r5"
+          ],
+          "excerpt": "2026-10-07 | Payment received | 640.00 | USD | B-501"
+        },
+        {
+          "fields": [
+            "account_ref"
+          ],
+          "fragment_refs": [
+            "r2"
+          ],
+          "excerpt": "Account | Current account 7702"
+        }
+      ]
+    },
+    {
+      "item_no": 3,
+      "section_ref": "s1",
+      "kind": "operation",
+      "type": "fee",
+      "account_ref": "acc-7702",
+      "booked_on": "2026-10-21",
+      "amount": "-6.50",
+      "currency": "USD",
+      "direction": "out",
+      "description": "Account fee",
+      "external_id": "B-502",
+      "evidence": [
+        {
+          "fields": [
+            "kind",
+            "type",
+            "booked_on",
+            "amount",
+            "currency",
+            "direction",
+            "external_id"
+          ],
+          "fragment_refs": [
+            "r6"
+          ],
+          "excerpt": "2026-10-21 | Account fee | -6.50 | USD | B-502"
+        },
+        {
+          "fields": [
+            "account_ref"
+          ],
+          "fragment_refs": [
+            "r2"
+          ],
+          "excerpt": "Account | Current account 7702"
+        }
+      ]
+    },
+    {
+      "item_no": 4,
+      "section_ref": "s1",
+      "kind": "balance_snapshot",
+      "account_ref": "acc-7702",
+      "booked_on": "2026-10-31",
+      "amount": "1633.50",
+      "currency": "USD",
+      "balance_role": "closing",
+      "evidence": [
+        {
+          "fields": [
+            "kind",
+            "booked_on",
+            "amount",
+            "currency",
+            "balance_role"
+          ],
+          "fragment_refs": [
+            "r7"
+          ],
+          "excerpt": "2026-10-31 | Closing balance | 1,633.50 | USD"
+        },
+        {
+          "fields": [
+            "account_ref"
+          ],
+          "fragment_refs": [
+            "r2"
+          ],
+          "excerpt": "Account | Current account 7702"
+        }
+      ]
+    }
+  ],
+  "skipped_regions": [],
+  "usage": {
+    "input_tokens": 1800,
+    "output_tokens": 420,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0,
+    "model_requests": 1,
+    "duration_ms": 3100
+  }
+}
