@@ -293,10 +293,10 @@ Each kind of failure ends the same way:
    - items, into `draft_items`, numbered by `seq` in chunk and item order. `fields` holds the item without its number, its evidence, its extractor issues and the fields with columns of their own. `issues` holds the extractor's issues and those of the [validation checks](#validation-checks).
    - their evidence, into `evidence_refs`, one per cited fragment. A fragment one item cites more than once supports the fields of every citation. Its excerpt is theirs while they agree. When they differ, each supported only its own fields, so the fragment's whole text becomes the excerpt, which supports them all.
 
-   The chunks are read one at a time, without their fragments, which are stored apart, so a large attempt's chunks are never all in memory. Matching (step 4) does hold a few facts of every item at once. The chunks are read three times (`imports/results.py::save_draft`): first for the merged sections and account refs, which every item's checks need; then for each section's reconciliation; and last, with the fragments their items cite, for the items, which are checked and written once, with their issues. `UNIQUE (owner_id, attempt_id, seq)` and `UNIQUE (owner_id, draft_item_id, fragment_id)` guard the merge, so it happens once. The job row's lock serializes two completions of one lease: the second gets the stored answer. The completion locks the job's original before the job, the order in which marking an original missing or corrupt locks them, so the two never deadlock.
+   The chunks are read one at a time, without their fragments, which are stored apart, so a large attempt's chunks are never all in memory. Matching (step 4) does hold a few facts of every item at once. The chunks are read three times (`imports/results.py::save_draft`): first for the merged sections and account refs, which every item's checks need; then for each section's reconciliation; and last, with the fragments their items cite, for the items, which are checked and written once, with their issues. A [re-extraction](#re-extraction) reads the chunks of both drafts once more, to compare them before it writes the new one. `UNIQUE (owner_id, attempt_id, seq)` and `UNIQUE (owner_id, draft_item_id, fragment_id)` guard the merge, so it happens once. The job row's lock serializes two completions of one lease: the second gets the stored answer. The completion locks the job's original before the job, the order in which marking an original missing or corrupt locks them, so the two never deadlock.
 3. Record `detected_format` on the stored file, and the coverage, usage and finishing time on the attempt.
-4. Run the [validation checks](#validation-checks) as the items are written in step 2, then [matching](#ledger-matching), once every item is in, because any two of them may be one transfer or exchange. On a re-extraction, run the [rediff](#re-extraction).
-5. Set the attempt `completed`, the job to `review`, and end the lease as `completed` with its digest and response.
+4. Run the [validation checks](#validation-checks) as the items are written in step 2, then [matching](#ledger-matching), once every item is in, because any two of them may be one transfer or exchange. On a re-extraction, the [rediff](#re-extraction) runs before the items are written, so they are checked and matched with the edits, account mappings and decisions it keeps.
+5. Set the attempt `completed`, the job to `review`, at a new revision after a re-extraction, and end the lease as `completed` with its digest and response.
 
 A job in `review` has no lease, and no claim takes it: the claim looks only at jobs in `queued`, `reading`, `extracting` or `checking`.
 
@@ -485,9 +485,9 @@ The commit itself matches again under its locks, when nothing it reads can chang
 
 ## Review
 
-- An item is **clear** when it has no blocking issues and exactly one proposal (create, or link to a single target). A [joined pair](#joining-two-legs) is clear when both its items are. The client can confirm all clear items together. At commit, a clear item without an explicit decision takes its proposal, and the commit stores it as the item's decision.
+- An item is **clear** when it has no blocking issues and exactly one proposal (create, or link to a single target), unless a [re-extraction](#re-extraction) changed it. A [joined pair](#joining-two-legs) is clear when both its items are. The client can confirm all clear items together. At commit, a clear item without an explicit decision takes its proposal, and the commit stores it as the item's decision.
 - `PATCH /imports/{id}/items/{item_id}`:
-  1. Lock the import job, so the changes of one import take turns. Refuse, in this order: an import or item that is missing or another owner's, or an item of an earlier attempt (`404`); an import in another stage (`409 import_not_in_review`); an `expected_revision`, if one was sent, that isn't the current one, behind it or ahead (`409 stale_revision`).
+  1. Lock the import job, so the changes of one import take turns. Refuse, in this order: an import or item that is missing or another owner's, or an item of an earlier attempt, a withdrawn one included (`404`); an import in another stage (`409 import_not_in_review`); an `expected_revision`, if one was sent, that isn't the current one, behind it or ahead (`409 stale_revision`).
   2. Apply the change, which may hold any of these:
      - **Field edits.** Edits are stored separately from the extracted values, so both stay visible.
      - **Account mapping.** It applies to the item's `account_ref` across the whole import, and the response lists every other item it affected.
@@ -631,7 +631,7 @@ That makes it possible to open the supporting fragment from the operation, as th
 
 ## Re-extraction
 
-`POST /imports/{id}/reextract` takes `{expected_revision}`. It moves the job from `review` back to `queued`, with `next_claim_at = now()` and `technical_failures = 0`. The job's attempt is `completed`, so the next claim starts a new attempt, under the owner's consent at that time. When the new attempt completes, `imports/core/rediff.py` compares its items with the previous attempt's, using a **fingerprint**: kind, type, resolved account, dates, amount, currency and the locator of the primary evidence.
+`POST /imports/{id}/reextract` takes `{expected_revision}`. It moves the job from `review` back to `queued`, with `next_claim_at = now()` and `technical_failures = 0`, and answers `202 {import_id, stage: "queued"}`. The next claim starts a new attempt, under the owner's consent at that time. When the new attempt completes, `imports/core/rediff.py` compares its items with the previous attempt's, using a **fingerprint**: kind, type, resolved account, dates, amount, currency and the locator of the primary evidence.
 
 A [joined pair](#joining-two-legs)'s decision is kept only if both legs are unchanged. Otherwise both are cleared.
 
@@ -640,9 +640,34 @@ A [joined pair](#joining-two-legs)'s decision is kept only if both legs are unch
 | Same fingerprint and same evidence | The earlier decision and edits are kept. |
 | Same item, but a field or the evidence changed | The decision is cleared. The item goes back to review with `changed_since_revision`. |
 | In the old draft but missing from the new one | Marked `withdrawn` and excluded from the commit. |
-| Only in the new draft | Marked `pending`. |
+| Only in the new draft | Marked `pending`, with `changed_since_revision` if an earlier re-extraction withdrew an item. |
 
 A committed import cannot be re-extracted into a second posting. Re-extraction is refused after commit (`409 import_not_in_review`), and commit is protected against reposting.
+
+**The request** is refused, in this order: an import that is missing or another owner's (`404`), one in another stage (`409 import_not_in_review`), a stale `expected_revision` (`409 stale_revision`), and one whose original is marked missing or damaged (`409 original_unavailable`): the job could only fail, and the owner would lose their review with it. It locks the original before the import, the order in which marking an original unavailable locks them.
+
+**Until the new attempt completes**, the import has no current draft: the request clears `current_attempt_id`. So `GET /imports/{id}/items` is empty, `chunks_saved` counts only the new attempt's chunks, and no review change or commit is possible. The earlier attempt keeps its rows. If the re-extraction fails for good, the import is `failed` like any other, and the owner uploads the file again.
+
+**What is compared.** Both drafts are read as the extractor stated them, without the owner's edits. The previous attempt is the job's latest completed one, so an attempt that was superseded or failed in between doesn't count.
+- The primary evidence is the first fragment the item cites for its amount or its quantity, or else the first it cites at all. Its locator is the item's **place**: an item may also cite the heading that names its account.
+- A **field** is anything else the item states, such as its direction, units, counter account, external ID or description. The amount, the quantity and the price are compared by value. The names an attempt gives its own parts don't count: refs of fragments and sections, and an account's ref while it is mapped to the same account of the owner's. An unmapped account is compared by its ref and by what the document states of it: label, number, currency and institution. Nor do the extractor's issues.
+- The **evidence** is each cited fragment's locator, the fields it supports and its excerpt.
+- The fingerprint isn't stored. It holds the resolved account, which an account mapping changes during review, so the completion computes it for both drafts.
+
+**Which item is the same.** Items that are unchanged are paired first. Rows that nothing tells apart are unchanged only while both drafts have as many of them. Otherwise nothing says whose decision is whose, so they count as changed. Any other item of the new draft is **changed** if an item of the old draft had its place, or its facts (the fingerprint without the locator) at another place. That holds however many there are: when a row the owner skipped comes back as two items, both go back to review, and neither is new. So where a place is coarse, such as a whole page, an item that really is new there needs a decision too. An item is **new** only when no old item had its place or its facts, and no earlier re-extraction of the import withdrew an item. Once one did, an item that isn't in the old draft may be a withdrawn one that is back, and the owner may have skipped it. So it stays `pending` and has `changed_since_revision`, like a changed one. It isn't compared with the withdrawn items, so every item that isn't unchanged gets it.
+
+An old item is **withdrawn** when no new one stands for it. What isn't unchanged is paired in the document's order, each item once: by the same fingerprint, then by the same facts at another place, then by the same place with other facts. The old items that are left are withdrawn.
+
+**Account mappings.** A ref that both attempts state alike (label, number, currency and institution) keeps the account it was mapped to, whatever the extractor suggests now, and so does an account the owner added. A ref that is stated differently may name another account of the document, so its mapping isn't kept. A ref that wasn't mapped takes the extractor's suggestion, as at a first extraction. An item whose edits name a ref that is stated differently, or that is mapped to another account than before, counts as changed. That includes one that wasn't mapped before: the owner never chose the account it stands for now.
+
+**What is kept.**
+- An unchanged item also keeps its `decided_revision`, and a `changed_since_revision` that it already had.
+- A changed item loses its edits too, because they corrected another extraction. `changed_since_revision` is the import's revision when it was extracted again.
+- An unchanged leg whose partner changed or is missing keeps its edits. It has `changed_since_revision` as well, because its decision was the pair's.
+- An undecided item with `changed_since_revision` is never [clear](#review), so the commit doesn't take its proposal: the owner may have skipped it before.
+- A withdrawn item stays in its own attempt, with the decision it had. `GET /imports/{id}/items?status=withdrawn` lists those that the current extraction withdrew from the one before. They can't be changed.
+
+The completion then checks and matches the new draft with the kept edits, mappings and decisions, and raises the import's revision by one, whether or not an item changed. So a commit based on the earlier draft gets `409 stale_revision`. The new items have IDs of their own, and a change to one of the earlier draft gets `404`.
 
 ## Cloud processing consent
 

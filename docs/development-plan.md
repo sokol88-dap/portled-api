@@ -1083,7 +1083,11 @@ uv run --locked pytest -n auto
 - In: `POST /imports/{id}/reextract`, an addition to the spec, with `expected_revision`. It moves the job from `review` to `queued`; the next claim starts a new attempt, under the owner's consent at that time. `imports/core/rediff.py` compares fingerprints when the new attempt completes. Changed items go back to review with `changed_since_revision`.
 - Out: anything after commit: a committed import is never re-extracted.
 
-**Files.** New: `src/imports/core/rediff.py`, `tests/unit/imports/test_rediff.py`, `tests/integration/imports/test_reextract.py`. Changed: `src/imports/service.py`, `imports/routes.py`, `imports/results.py`, `imports/jobs.py`.
+**Files.**
+- New: `src/imports/core/rediff.py`, `src/migrations/versions/0025_re_extraction.py`, `tests/unit/imports/test_rediff.py`, `tests/integration/imports/test_reextract.py`, `tests/integration/db/test_downgrade_to_0024.py`.
+- Changed in `src/imports/`: `commit.py`, `core/review.py`, `drafts.py`, `jobs.py`, `repository.py`, `results.py`, `review.py`, `routes.py`, `schemas.py`, `service.py`, `tables.py`.
+- Changed tests: `tests/integration/api/test_openapi.py`.
+- Docs: `api.md`, `data-model.md`, `development-plan.md`, `import-pipeline.md`, `operations.md`, `testing.md`.
 
 **Implementation requirements.** [Re-extraction](import-pipeline.md#re-extraction). The fingerprints exactly as defined there. Re-extraction resets `technical_failures` and `next_claim_at`, and is refused outside `review`.
 

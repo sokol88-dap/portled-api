@@ -29,6 +29,7 @@ from src.imports.core.matching import (
     TargetKind,
 )
 from src.imports.core.review import (
+    ItemStatus,
     decide,
     is_linked_elsewhere,
     refusal,
@@ -67,23 +68,27 @@ async def list_items(
     filters: schemas.ItemFilters,
     after: tuple[int, UUID] | None,
 ) -> tuple[list[StoredItem], Mapping[str, AccountRef]]:
-    """Up to ``filters.limit + 1`` items of the import's current attempt, so the
-    caller can tell if more follow, and the accounts they name."""
+    """Up to ``filters.limit + 1`` items of the import's current attempt, or those
+    that it withdrew from the one before, so the caller can tell if more follow, and
+    the accounts they name."""
     async with uow.owner_transaction(owner, isolation="REPEATABLE READ") as session:
         found = await repository.find_import(session, import_id)
         if found is None:
             raise NotFound()
-        if found.attempt_id is None:
+        attempt_id = found.attempt_id
+        if attempt_id is not None and filters.status == ItemStatus.WITHDRAWN:
+            attempt_id = await repository.draft_before(session, attempt_id)
+        if attempt_id is None:
             return [], {}
         items = await drafts.list_items(
             session,
-            found.attempt_id,
+            attempt_id,
             kind=filters.kind,
             status=filters.status,
             after=after,
             limit=filters.limit,
         )
-        return items, await drafts.account_refs(session, found.attempt_id)
+        return items, await drafts.account_refs(session, attempt_id)
 
 
 async def change_item(

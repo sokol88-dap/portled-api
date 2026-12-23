@@ -1,13 +1,15 @@
 """Queries on an attempt's extraction results, in the caller's owner transaction,
-and the draft they make, with the issues of its checks and its matching
+and the draft they make, with the issues of its checks and its matching, and what a
+re-extraction keeps of the owner's review
 (docs/import-pipeline.md#extraction-results-and-checkpoints,
 docs/import-pipeline.md#validation-checks,
-docs/import-pipeline.md#ledger-matching)."""
+docs/import-pipeline.md#ledger-matching,
+docs/import-pipeline.md#re-extraction)."""
 
 import json
 from collections import defaultdict
 from collections.abc import AsyncIterator, Collection, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from itertools import batched
 from typing import Any, Final
@@ -33,6 +35,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.catalog import repository as catalog
 from src.common.ids import OwnerId, new_id
+from src.imports import drafts
 from src.imports.core import matching
 from src.imports.core.checks import DraftContext, ItemIssue, check_item, counted
 from src.imports.core.facts import (
@@ -43,6 +46,16 @@ from src.imports.core.facts import (
     reupload_key,
 )
 from src.imports.core.reconciliation import Reconciliation
+from src.imports.core.rediff import (
+    Extracted,
+    Reviewed,
+    as_stated,
+    carried_over,
+    extracted,
+    rediff,
+    remapped_accounts,
+    restated_accounts,
+)
 from src.imports.core.results import (
     ChunkDraft,
     ChunkResult,
@@ -82,6 +95,8 @@ _FRAGMENT_COLUMNS: Final = tuple(Fragment.model_fields)
 _ACCOUNT_COLUMNS: Final[set[str]] = {"ref", "label", "suggested_account_id"}
 # The matched items written by one statement.
 _WRITE_BATCH: Final = 1000
+# The review of a draft that nobody has reviewed yet.
+_UNREVIEWED: Final = Reviewed(edits={}, decisions={}, changed_since={})
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,13 +110,24 @@ class SavedChunk:
 
 
 @dataclass(frozen=True, slots=True)
+class EarlierDraft:
+    """The draft a re-extraction replaces: its attempt, and the import's revision
+    when it was extracted again."""
+
+    attempt_id: UUID
+    revision: int
+
+
+@dataclass(frozen=True, slots=True)
 class DraftOf:
-    """Where a merged draft belongs."""
+    """Where a merged draft belongs, and the one it ``replaces``, if the import was
+    extracted before."""
 
     owner: OwnerId
     file_id: UUID
     job_id: UUID
     attempt_id: UUID
+    replaces: EarlierDraft | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,35 +155,106 @@ async def save_draft(
     session: AsyncSession, draft_of: DraftOf, chunk_count: int
 ) -> SavedDraft:
     """Merge the attempt's chunks into draft items, with their evidence and the
-    issues of their checks, and its account refs, and match the items.
+    issues of their checks, and its account refs, and match the items. They start
+    with what is left of the owner's review of the draft they replace, if there is
+    one, whose missing items are withdrawn.
 
     The chunks are read one at a time, three times, so a large attempt's chunks are
     never all in memory: for the merged sections and accounts, which every item's
     checks need; then for each section's reconciliation; and last, with the
     fragments their items cite, for the items, written with their issues. Matching
     then holds the facts of every item at once, as any two may be one transfer or
-    exchange.
+    exchange. A re-extraction reads the chunks of both drafts once more, to compare
+    their items.
     """
     merging = await _merged(session, draft_of.attempt_id, chunk_count)
-    mapped = await _insert_account_refs(session, draft_of, merging.accounts)
-    reading = _reading(draft_of.attempt_id, chunk_count, merging, mapped, edits={})
+    if draft_of.replaces is None:
+        mapped = await _insert_account_refs(session, draft_of, merging.accounts, {})
+        reading = _reading(draft_of.attempt_id, chunk_count, merging, mapped, edits={})
+        reviewed = _UNREVIEWED
+    else:
+        reading, reviewed = await _compared(
+            session, draft_of, chunk_count, merging, draft_of.replaces
+        )
     reconciled = await _reconciled(session, reading)
-    item_count = 0
+    item_ids_by_seq: dict[int, UUID] = {}
     facts: list[ItemFacts] = []
     async for items in _items(session, reading):
         stored = await _fragments(session, reading.attempt_id, _cited(items))
         fragments = _as_sent(stored)
         issues = _issues(reading, reconciled, items, fragments)
         item_ids = [new_id() for _ in items]
-        await _insert_items(session, draft_of, items, item_ids, stored, issues)
+        await _insert_items(
+            session, draft_of, items, item_ids, stored, issues, reviewed
+        )
         facts += await _facts(session, reading, items, item_ids, fragments)
-        item_count += len(items)
-    outcomes = await matched(session, draft_of.file_id, facts, decisions={})
+        seqs = [entry.seq for entry in items]
+        item_ids_by_seq |= zip(seqs, item_ids, strict=True)
+    # Once every item is in, because each leg of a pair names the other.
+    await drafts.store_new_decisions(session, reviewed.decisions, item_ids_by_seq)
+    outcomes = await matched(session, draft_of.file_id, facts, reviewed.decisions)
     # A new item has no candidate and no proposal to replace.
     await store_matches(
         session, [found for found in outcomes if found.candidates or found.proposal]
     )
-    return SavedDraft(item_count, merging.sections)
+    return SavedDraft(len(item_ids_by_seq), merging.sections)
+
+
+async def _compared(
+    session: AsyncSession,
+    draft_of: DraftOf,
+    chunk_count: int,
+    merging: DraftMerge,
+    earlier: EarlierDraft,
+) -> tuple[Reading, Reviewed]:
+    """Compare the attempt's items with the ``earlier`` draft's, and withdraw those
+    that are missing. Returns the draft as its owner has already mapped and edited
+    it, and what is left of their review.
+
+    An account the document states as before keeps the owner's mapping, so an item
+    whose account they mapped still has the same one."""
+    refs = await drafts.account_refs(session, earlier.attempt_id)
+    before = await reading_of(
+        session, earlier.attempt_id, drafts.mapped_accounts(refs), edits={}
+    )
+    restated = restated_accounts(
+        before.context.accounts, {account.ref: account for account in merging.accounts}
+    )
+    kept = {ref: found for ref, found in before.mapped.items() if ref not in restated}
+    mapped = await _insert_account_refs(session, draft_of, merging.accounts, kept)
+    after = _reading(draft_of.attempt_id, chunk_count, merging, mapped, edits={})
+    items = await _extracted(session, after)
+    # As matching, it takes seconds for a large attempt.
+    found = await anyio.to_thread.run_sync(
+        rediff, await _extracted(session, before), items
+    )
+    if await drafts.has_withdrawn(session, draft_of.job_id):
+        # An item that looks new may be a withdrawn one that is back, which the
+        # ``earlier`` draft doesn't show, and the owner may have refused it.
+        others = {item.seq for item in items} - found.unchanged.keys()
+        found = replace(found, changed=frozenset(others))
+    draft = await drafts.read_draft(session, earlier.attempt_id)
+    await drafts.withdraw(session, [draft.item_ids[seq] for seq in found.withdrawn])
+    reviewed = carried_over(
+        found,
+        Reviewed(draft.edits, draft.decisions, draft.changed_since),
+        earlier.revision,
+        restated | remapped_accounts(before.mapped, mapped),
+    )
+    return replace(after, edits=reviewed.edits), reviewed
+
+
+async def _extracted(session: AsyncSession, reading: Reading) -> list[Extracted]:
+    """Every item as a re-extraction compares it. ``reading`` has no edits."""
+    stated = as_stated(reading.context.accounts)
+    found: list[Extracted] = []
+    async for items in _items(session, reading):
+        stored = await _fragments(session, reading.attempt_id, _cited(items))
+        fragments = _as_sent(stored)
+        found += [
+            extracted(entry, fragments, reading.mapped, stated) for entry in items
+        ]
+    return found
 
 
 async def reading_of(
@@ -630,12 +727,15 @@ async def _chunk_draft(
 
 
 async def _insert_account_refs(
-    session: AsyncSession, draft_of: DraftOf, accounts: Sequence[DraftAccount]
+    session: AsyncSession,
+    draft_of: DraftOf,
+    accounts: Sequence[DraftAccount],
+    kept: Mapping[str, UUID],
 ) -> dict[str, UUID]:
-    """The account of each ref mapped to one of the owner's accounts. A suggested
-    account the owner's row policies don't show is dropped."""
-    if not accounts:
-        return {}
+    """The account of each ref mapped to one of the owner's accounts. ``kept`` are
+    the mappings of the draft before, which win over a suggestion, and may name refs
+    that the document's list of accounts lacks. A suggested account the owner's row
+    policies don't show is dropped."""
     suggested = {
         account.suggested_account_id
         for account in accounts
@@ -647,21 +747,34 @@ async def _insert_account_refs(
         for account in accounts
         if account.suggested_account_id is not None
         and account.suggested_account_id in owned
-    }
-    await session.execute(
-        import_account_refs.insert(),
-        [
-            {
-                **_belonging(draft_of),
-                "id": new_id(),
-                "ref": account.ref,
-                "label": account.label,
-                "inferred": account.model_dump(mode="json", exclude=_ACCOUNT_COLUMNS),
-                "mapped_account_id": mapped.get(account.ref),
-            }
+    } | dict(kept)
+    listed = {account.ref for account in accounts}
+    rows: list[tuple[str, str | None, dict[str, object]]] = [
+        *(
+            (
+                account.ref,
+                account.label,
+                account.model_dump(mode="json", exclude=_ACCOUNT_COLUMNS),
+            )
             for account in accounts
-        ],
-    )
+        ),
+        *((ref, None, {}) for ref in kept if ref not in listed),
+    ]
+    if rows:
+        await session.execute(
+            import_account_refs.insert(),
+            [
+                {
+                    **_belonging(draft_of),
+                    "id": new_id(),
+                    "ref": ref,
+                    "label": label,
+                    "inferred": inferred,
+                    "mapped_account_id": mapped.get(ref),
+                }
+                for ref, label, inferred in rows
+            ],
+        )
     return mapped
 
 
@@ -672,10 +785,12 @@ async def _insert_items(
     item_ids: Sequence[UUID],
     fragments: Mapping[str, _StoredFragment],
     issues: Sequence[Sequence[ItemIssue]],
+    reviewed: Reviewed,
 ) -> None:
-    """The draft items of one chunk, each with its ID and its ``issues``, and their
-    evidence, from ``fragments``. A fragment the item cited with other excerpts is
-    supported by its whole text."""
+    """The draft items of one chunk as they were extracted, each with its ID, its
+    ``issues`` and the edits ``reviewed`` keeps, and their evidence, from
+    ``fragments``. A fragment the item cited with other excerpts is supported by its
+    whole text."""
     if not items:
         return
     await session.execute(
@@ -686,16 +801,19 @@ async def _insert_items(
                 "id": item_id,
                 "seq": entry.seq,
                 "chunk_no": entry.chunk_no,
-                "section_ref": entry.item.section_ref,
-                "kind": entry.item.kind,
-                "type": entry.item.type,
-                "account_ref": entry.item.account_ref,
-                "fields": entry.item.model_dump(mode="json", exclude=_KEPT_APART),
+                "section_ref": item.section_ref,
+                "kind": item.kind,
+                "type": item.type,
+                "account_ref": item.account_ref,
+                "fields": item.model_dump(mode="json", exclude=_KEPT_APART),
+                "edits": reviewed.edits.get(entry.seq, {}),
+                "changed_since_revision": reviewed.changed_since.get(entry.seq),
                 "issues": _stored(item_issues),
                 # Matching writes them once every item is in.
                 "candidates": [],
             }
             for item_id, entry, item_issues in zip(item_ids, items, issues, strict=True)
+            for item in [entry.extracted or entry.item]
         ],
     )
     await session.execute(

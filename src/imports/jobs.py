@@ -12,7 +12,7 @@ import logging
 import secrets
 import time
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from enum import Enum, auto
 from http import HTTPStatus
@@ -90,7 +90,7 @@ from src.imports.internal_schemas import (
 )
 from src.imports.object_store import OriginalStore, PresignedUrl
 from src.imports.repository import HeldJob, Lease, LeaseEnd, StorageState, StoredFile
-from src.imports.results import DraftOf, SavedChunk
+from src.imports.results import DraftOf, EarlierDraft, SavedChunk
 from src.ledger.idempotency import Reply
 
 logger = logging.getLogger(__name__)
@@ -456,6 +456,9 @@ async def complete(
     match them, record what the extractor found, move the job to review and end the
     lease, all at once. The same body again, as ``sent``, gets the stored answer.
 
+    A job extracted before keeps what still holds of its owner's review, and gets a
+    new revision, because its draft is another one.
+
     Its original is locked before its job, in the order marking the original
     unavailable locks them.
     """
@@ -473,6 +476,11 @@ async def complete(
         if request.chunk_count != saved:
             raise ChunksMissing(saved + 1)
         draft_of = DraftOf(leased.owner_id, file_id, job_id, request.attempt_id)
+        revision = held.job.revision
+        earlier_id = await repository.draft_before(session, request.attempt_id)
+        if earlier_id is not None:
+            draft_of = replace(draft_of, replaces=EarlierDraft(earlier_id, revision))
+            revision += 1
         draft = await results.save_draft(session, draft_of, saved)
         await repository.record_detected_format(
             session, file_id, request.document.detected_format
@@ -489,7 +497,7 @@ async def complete(
                 ],
             },
         )
-        await repository.move_to_review(session, job_id)
+        await repository.move_to_review(session, job_id, revision)
         body = CompleteResponse(
             job_id=job_id,
             attempt_id=request.attempt_id,

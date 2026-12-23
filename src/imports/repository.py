@@ -125,6 +125,7 @@ class HeldJob:
     stage: ImportStage
     current_lease_id: UUID | None
     technical_failures: int
+    revision: int
     account_hint_id: UUID | None
     language: str | None
     file: StoredFile
@@ -160,7 +161,8 @@ class Import:
     id: UUID
     stage: ImportStage
     revision: int
-    # The attempt whose items the owner sees: none before the first claim.
+    # The attempt whose items the owner sees: none while the import waits for its
+    # first claim, or for the claim that extracts it again.
     attempt_id: UUID | None
     account_id: UUID | None
     language: str | None
@@ -502,14 +504,17 @@ async def fail_leased_job(
     )
 
 
-async def lock_file(session: AsyncSession, file_id: UUID) -> None:
+async def lock_file(session: AsyncSession, file_id: UUID) -> StorageState:
     """Lock the file before any of its jobs: marking it missing or corrupt locks the
-    file, then every open job of it."""
-    await session.execute(
-        select(stored_files.c.id)
-        .where(stored_files.c.id == file_id)
-        .with_for_update(key_share=True)
-    )
+    file, then every open job of it. Returns the state it is locked in."""
+    state = (
+        await session.execute(
+            select(stored_files.c.storage_state)
+            .where(stored_files.c.id == file_id)
+            .with_for_update(key_share=True)
+        )
+    ).scalar_one()
+    return StorageState(state)
 
 
 async def file_of_job(session: AsyncSession, job_id: UUID) -> UUID:
@@ -533,6 +538,7 @@ async def lock_job(session: AsyncSession, job_id: UUID) -> HeldJob:
                 import_jobs.c.stage,
                 import_jobs.c.current_lease_id,
                 import_jobs.c.technical_failures,
+                import_jobs.c.revision,
                 import_jobs.c.account_hint_id,
                 import_jobs.c.language,
                 *_LABELLED_FILE_COLUMNS,
@@ -548,6 +554,7 @@ async def lock_job(session: AsyncSession, job_id: UUID) -> HeldJob:
         stage=ImportStage(found.stage),
         current_lease_id=found.current_lease_id,
         technical_failures=found.technical_failures,
+        revision=found.revision,
         account_hint_id=found.account_hint_id,
         language=found.language,
         file=_labelled_file(found),
@@ -662,13 +669,48 @@ async def record_detected_format(
     )
 
 
-async def move_to_review(session: AsyncSession, job_id: UUID) -> None:
-    """Checked, with no lease, and waiting for its owner. No claim takes a job in
-    review."""
+async def draft_before(session: AsyncSession, attempt_id: UUID) -> UUID | None:
+    """The latest completed attempt of the same job before this one, if there is
+    one: a job that is extracted once has none."""
+    this = import_attempts.alias("this")
+    return await session.scalar(
+        select(import_attempts.c.id)
+        .join(this, this.c.job_id == import_attempts.c.job_id)
+        .where(
+            this.c.id == attempt_id,
+            import_attempts.c.attempt_no < this.c.attempt_no,
+            import_attempts.c.status == AttemptStatus.COMPLETED,
+        )
+        .order_by(import_attempts.c.attempt_no.desc())
+        .limit(1)
+    )
+
+
+async def move_to_review(session: AsyncSession, job_id: UUID, revision: int) -> None:
+    """Checked, with no lease, and waiting for its owner to review it at
+    ``revision``. No claim takes a job in review."""
     await session.execute(
         update(import_jobs)
         .where(import_jobs.c.id == job_id)
-        .values(stage=ImportStage.REVIEW, current_lease_id=None)
+        .values(stage=ImportStage.REVIEW, current_lease_id=None, revision=revision)
+    )
+
+
+async def extract_again(
+    session: AsyncSession, import_id: UUID, next_claim_at: datetime
+) -> None:
+    """Back in the queue as if just uploaded. Its completed attempt is no longer the
+    current one, so the import has no items and no saved chunks until the next claim
+    starts another."""
+    await session.execute(
+        update(import_jobs)
+        .where(import_jobs.c.id == import_id)
+        .values(
+            stage=ImportStage.QUEUED,
+            next_claim_at=next_claim_at,
+            technical_failures=0,
+            current_attempt_id=None,
+        )
     )
 
 

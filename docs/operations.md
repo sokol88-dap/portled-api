@@ -742,7 +742,7 @@ The first release has no message broker ([ADR-0021](decisions/0021-internal-job-
 | Metric | Source | What it shows |
 |---|---|---|
 | Queue depth | claimable jobs: `stage` in (`queued`, `reading`, `extracting`, `checking`) with no live lease and `next_claim_at` passed | Work waiting |
-| Oldest queued job age | `now() - min(queued_at)` of those jobs | How long an owner waits for the first result |
+| Oldest queued job age | `now() - min(queued_at)` of those jobs | How long an owner waits for the first result. An import that waits to be [extracted again](import-pipeline.md#re-extraction) counts from its upload. |
 | Claim request rate, and the share of empty claims | `job.claimed` and `job.claim_empty` per minute | Polling load, and idle extractors |
 | Claim latency | `duration_ms` on `job.claimed` and `job.claim_empty`, p50 and p95 | The cost of `claim_extraction_job` in the database |
 | Database load of the queue | `pg_stat_statements` for the claim and lease statements: calls, mean time, rows; lock waits on `import_jobs` | Whether coordination competes with accounting |
