@@ -19,11 +19,18 @@ from src.common.ids import new_id
 from src.db.errors import violated_constraint
 from src.db.uow import UnitOfWork
 from src.imports import jobs
+from src.imports.core.results import ChunkResult, CompleteRequest
 from src.imports.core.retries import RetryPolicy
 from src.imports.internal_schemas import ClaimRequest
 from src.imports.jobs import JobQueue, LeaseTerms
 from src.imports.object_store import OriginalStore
-from src.imports.tables import import_attempts, import_jobs, job_leases
+from src.imports.tables import (
+    draft_items,
+    evidence_refs,
+    import_attempts,
+    import_jobs,
+    job_leases,
+)
 from src.ledger.tables import (
     balance_snapshots,
     idempotency_keys,
@@ -37,6 +44,7 @@ from src.ledger.tables import (
     operations,
 )
 from src.portfolio.tables import quotes
+from support.controlled_extractor import recorded, statement
 
 if TYPE_CHECKING:
     from conftest import Ledger, MakeLedger, MakeUser, UploadDirectly
@@ -210,6 +218,71 @@ async def test_claims_of_alices_and_boriss_jobs_share_a_pooled_connection_safely
         ([boriss_job], [boriss_job], [boriss_job]),
         ([], [], []),
     ]
+
+
+# A statement that is recorded as one chunk.
+ONE_CHUNK = "a08_statement"
+
+
+async def extract_next(queue: JobQueue) -> UUID:
+    """Claim the next job, save its chunk and complete it, as an extractor's requests
+    do. Returns the job, which is in review."""
+    claimed = await jobs.claim(queue, EXTRACTOR, CLAIM_REQUEST)
+    assert claimed is not None
+    token = claimed.lease.token
+    attempt = {"attempt_id": str(claimed.attempt.attempt_id)}
+    chunk = {**recorded(ONE_CHUNK, "chunk-1"), **attempt}
+    completion = {**recorded(ONE_CHUNK, "complete"), **attempt}
+    await jobs.save_chunk(
+        queue, token, claimed.job_id, 1, ChunkResult.model_validate(chunk), chunk
+    )
+    completed = await jobs.complete(
+        queue,
+        token,
+        claimed.job_id,
+        CompleteRequest.model_validate(completion),
+        completion,
+    )
+    assert completed.body["stage"] == "review"
+    return claimed.job_id
+
+
+async def visible_results(session: AsyncSession) -> tuple[set[UUID], ...]:
+    """The jobs whose items, and whose evidence, the transaction sees."""
+    return (
+        set(await session.scalars(select(draft_items.c.job_id))),
+        set(await session.scalars(select(evidence_refs.c.job_id))),
+    )
+
+
+@pytest.mark.usefixtures("empty_queue")
+async def test_jobs_of_alice_and_boris_completed_in_turn_on_a_pooled_connection_stay_apart(
+    single_connection_engine: AsyncEngine,
+    make_user: MakeUser,
+    upload_directly: UploadDirectly,
+    original_store: OriginalStore,
+    clock: FixedClock,
+) -> None:
+    """Each completion writes its results in the owner of its own job, right after
+    the other owner's job used the same connection."""
+    uow = UnitOfWork(single_connection_engine)
+    alice, boris = await make_user("alice"), await make_user("boris")
+    alices_job = await upload_directly(alice, statement(ONE_CHUNK))
+    boriss_job = await upload_directly(boris, statement(ONE_CHUNK))
+    queue = JobQueue(uow, original_store, clock, CLAIM_TERMS, RETRIES)
+
+    completed = [await extract_next(queue) for _ in range(2)]
+
+    assert completed == [alices_job, boriss_job]
+    seen: list[tuple[set[UUID], ...]] = []
+    for transaction in (
+        uow.owner_transaction(alice),
+        uow.owner_transaction(boris),
+        uow.system_transaction(),
+    ):
+        async with transaction as session:
+            seen.append(await visible_results(session))
+    assert seen == [({alices_job},) * 2, ({boriss_job},) * 2, (set(),) * 2]
 
 
 @pytest.fixture

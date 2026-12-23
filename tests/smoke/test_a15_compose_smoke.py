@@ -9,6 +9,7 @@ import os
 import subprocess
 from collections.abc import Iterator
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -236,6 +237,20 @@ def project(api_container: str) -> ComposeProject:
             *(f"--env-file={path}" for path in env_files.split(",")),
             *(f"--file={path}" for path in config_files.split(",")),
         ),
+    )
+
+
+def test_the_api_started_only_after_the_migrations_had_succeeded(
+    project: ComposeProject, api_container: str
+) -> None:
+    """Readiness alone can't show it: an API that starts first waits for them too."""
+    [migrate] = project.run("ps", "--all", "--quiet", "migrate").split()
+    migrated = json.loads(docker("inspect", "--format", "{{json .State}}", migrate))
+    api = json.loads(docker("inspect", "--format", "{{json .State}}", api_container))
+
+    assert (migrated["Status"], migrated["ExitCode"]) == ("exited", 0)
+    assert datetime.fromisoformat(migrated["FinishedAt"]) <= datetime.fromisoformat(
+        api["StartedAt"]
     )
 
 

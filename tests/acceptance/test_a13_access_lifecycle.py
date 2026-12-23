@@ -245,18 +245,26 @@ async def test_the_extractors_service_token_gets_403_and_creates_no_user(
     )
 
 
-def test_alices_token_gets_403_at_an_internal_endpoint(
-    client: TestClient, alices_token: str
+async def test_alices_token_gets_403_at_an_internal_endpoint(
+    client: TestClient,
+    api_uow: UnitOfWork,
+    identity_provider: IdentityProvider,
+    alices_token: str,
 ) -> None:
     response = ControlledExtractor(client, alices_token).claim()
 
     assert reason(response) == (403, "access_denied")
+    assert not await is_provisioned(api_uow, identity_provider.issuer, "alice-subject")
 
 
-def test_invalid_service_credentials_get_401(
-    client: TestClient, identity_provider: IdentityProvider, unpublished_key: SigningKey
+async def test_invalid_service_credentials_get_401(
+    client: TestClient,
+    api_uow: UnitOfWork,
+    identity_provider: IdentityProvider,
+    unpublished_key: SigningKey,
 ) -> None:
     forged = identity_provider.access_token(
+        "service-account-subject",
         claims={"azp": "portled-doc-extractor", "roles": ["portled-extractor"]},
         key=unpublished_key,
     )
@@ -264,3 +272,6 @@ def test_invalid_service_credentials_get_401(
     response = ControlledExtractor(client, forged).claim()
 
     assert reason(response) == (401, "invalid_token")
+    assert not await is_provisioned(
+        api_uow, identity_provider.issuer, "service-account-subject"
+    )

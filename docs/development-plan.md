@@ -3,7 +3,7 @@
 This is the ordered build plan for the Portfolio Ledger service. The behaviour it implements is defined in the [specification](../portfolio-ledger-spec-en.md). The design decisions behind each step are in the other documents in this folder.
 
 - **Spec version:** 1.5, 22 December 2026
-- **Plan status:** in progress. Stages 0 and 1 are done, with authentication rebuilt on Keycloak ([ADR-0017](decisions/0017-keycloak-oidc-local-authorization.md)). Steps 2.1–2.11 are done. Stages 3 and 4 were replanned on 2026-12-15 for the separate extraction service, portled-doc-extractor ([ADR-0019](decisions/0019-document-extraction-service.md)). Steps 3.1 to 3.11 and 4.1 are merged. Step 4.2 is not done: its API-only smoke tests are built, and the rest [waits for the extractor's published image](#42-integration-smoke-tests-and-restart-persistence).
+- **Plan status:** in progress. Stages 0 and 1 are done, with authentication rebuilt on Keycloak ([ADR-0017](decisions/0017-keycloak-oidc-local-authorization.md)). Steps 2.1–2.11 are done. Stages 3 and 4 were replanned on 2026-12-15 for the separate extraction service, portled-doc-extractor ([ADR-0019](decisions/0019-document-extraction-service.md)). Steps 3.1 to 3.11 and 4.1 are merged. Step 4.2 is not done: its API-only smoke tests are built, and the rest [waits for the extractor's published image](#42-integration-smoke-tests-and-restart-persistence). Step 4.3 is not done: every assertion of A01–A16 that needs no extractor image has a test, and the evaluation report [waits for the extractor](#43-full-acceptance-matrix-and-evaluation-evidence).
 
 ## How to use this plan
 
@@ -1232,6 +1232,28 @@ docker compose start
 **Dependencies on portled-doc-extractor.** A published image and its contract version. If none exists yet, the step stops after the API-only smoke tests and says so: it is not done.
 
 ### 4.3 Full acceptance matrix and evaluation evidence
+
+**Status: not done.** On 2026-12-23 the extractor's evaluation report (E8) hasn't been supplied and its image isn't published, so only the part that needs neither is built.
+
+| Part of the step | State |
+|---|---|
+| The table of each assertion of A01–A16 and the test that proves it | Built: [testing.md](testing.md#acceptance-evidence) |
+| A test for every assertion that needs no extractor image | Built: `tests/acceptance/*`, `tests/smoke/test_a15_compose_smoke.py`, and the integration tests the table names |
+| The parts of A07, A15 and A16 that run the extractor's image | Wait for the image, in [step 4.2](#42-integration-smoke-tests-and-restart-persistence) |
+| `docs/reports/extraction-eval-<date>.md` | Waits for the report |
+
+All of this repository's checks use controlled responses, and none calls a real model. So extraction quality is not measured yet.
+
+To finish it, the user supplies:
+1. **The report of a real-model run** of the extractor's evaluation, made in its repository, with everything its [requirements](extractor-requirements.md#evaluation) and the [template](testing.md#extraction-quality-evaluation) list:
+   - the extractor's commit and image digest
+   - the model, its effort, and the instruction and schema versions
+   - the dataset size: documents by format, pages or sheets, labelled facts and held-out layouts
+   - recall and precision; the accuracy of amount, date, currency and type; evidence accuracy; manual edits; duration, tokens and cost per document
+   - observations, and which of the extractor's checks used a controlled response and which a real model
+2. **The extractor's published image**, as step 4.2 asks: its name, and the contract version it was built with.
+
+Then commit the report under `docs/reports/`, finish step 4.2, and replace each **Waiting** in the table with its test.
 
 **Goal.** All of A01–A16 are automated here, and the extractor's real-model evaluation is recorded.
 

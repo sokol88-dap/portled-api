@@ -747,7 +747,7 @@ To move an action to a new release, look up the release's commit, never its tag 
 The model and its provider are the extraction service's configuration, not this API's ([extractor-requirements.md](extractor-requirements.md#model-configuration)). The default is `anthropic:claude-opus-5-5` at effort `high` ([open decision #9](development-plan.md#open-decisions-and-additions-to-the-spec)).
 
 - The provider's key goes in the extractor's environment. This repository holds none.
-- To compare models or effort levels, run the extractor's evaluation for each candidate. Choose using accuracy, the number of manual edits, and cost per document ([extractor-requirements.md](extractor-requirements.md#evaluation)). Step 4.3 commits the chosen run's report under `docs/reports/`.
+- To compare models or effort levels, run the extractor's evaluation for each candidate. Choose using accuracy, the number of manual edits, and cost per document ([extractor-requirements.md](extractor-requirements.md#evaluation)). Step 4.3 commits the chosen run's report under `docs/reports/`. None has been supplied on 2026-12-23.
 - An extractor that sends content to a provider outside the PC declares `inference_location: external`. The API then gives it only jobs whose owners allow cloud processing ([security.md](security.md#llm-data-handling-and-prompt-injection)).
 
 ## Job queue metrics and scaling

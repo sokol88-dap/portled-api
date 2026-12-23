@@ -23,6 +23,7 @@ from support.drafts import (
     committed,
     drafts,
     extract,
+    items_of,
     record_source,
     send_commit,
 )
@@ -851,6 +852,37 @@ def extractor(
     client: TestClient, identity_provider: IdentityProvider
 ) -> ControlledExtractor:
     return ControlledExtractor(client, identity_provider.service_token())
+
+
+@pytest.mark.usefixtures("empty_queue")
+def test_the_results_of_identical_bytes_hold_only_their_owners_items_and_accounts(
+    client: TestClient,
+    alice: dict[str, str],
+    boris: dict[str, str],
+    extractor: ControlledExtractor,
+) -> None:
+    accounts = {
+        name: statement_accounts(client, headers)
+        for name, headers in (("alice", alice), ("boris", boris))
+    }
+    jobs = {
+        name: extract(client, extractor, headers, "a08_statement", accounts[name])
+        for name, headers in (("alice", alice), ("boris", boris))
+    }
+
+    results = {
+        name: items_of(client, headers, jobs[name])
+        for name, headers in (("alice", alice), ("boris", boris))
+    }
+
+    for name, items in results.items():
+        assert [item["seq"] for item in items] == [1, 2, 3, 4], name
+        assert {item["account"]["account_id"] for item in items} == {
+            accounts[name]["acc-4321"],
+            accounts[name]["acc-8765"],
+        }, name
+    ids = {name: {item["id"] for item in items} for name, items in results.items()}
+    assert ids["alice"].isdisjoint(ids["boris"])
 
 
 @pytest.mark.usefixtures("empty_queue")

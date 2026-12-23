@@ -93,7 +93,7 @@ The RSA keys are made once per test process, because making one takes a while.
 
 `tests/smoke/test_a15_compose_smoke.py` uses the stack as its operator would, through HTTP and `docker compose`, in this order:
 
-1. The API is ready. Its container runs as uid 10001, can write only to `/tmp`, and passes its healthcheck.
+1. The API is ready. Its container runs as uid 10001, can write only to `/tmp`, and passes its healthcheck. It started only after the `migrate` container had finished with status 0.
 2. Alice signs in at Keycloak, reaches her own user with the access token, makes an account and uploads two synthetic statements for it, a CSV and a PDF. No extractor runs, so both imports stay `queued`, and both originals download unchanged.
 3. `docker compose down`, without `-v`, removes every container of the project. `docker compose up --detach --wait --no-build` starts it again on the same image. Alice signs in with the same password, and gets the same user, account, imports and originals. They come from the volumes of PostgreSQL, which holds Keycloak's data too, and of the object store.
 
@@ -247,7 +247,7 @@ CI measures which lines and branches of `src` the tests run, with `coverage` thr
 
 ## Acceptance matrix
 
-The steps that deliver each scenario are listed in [development-plan.md](development-plan.md#acceptance-matrix).
+The steps that deliver each scenario are listed in [development-plan.md](development-plan.md#acceptance-matrix). [Acceptance evidence](#acceptance-evidence) names the test that proves each assertion.
 
 | ID | Test | What it checks |
 |---|---|---|
@@ -267,6 +267,104 @@ The steps that deliver each scenario are listed in [development-plan.md](develop
 | A14 | `tests/acceptance/test_a14_postgres_isolation.py` | A `SELECT` without `WHERE` returns only the owner's rows. A foreign reference is rejected. With no owner, there are zero rows and writes fail. A pooled connection is reused safely. Consecutive jobs of two owners are claimed and completed on one pooled connection under `portled_api`, without leaking context. The retired worker role can't sign in and holds no privilege. |
 | A15 | `tests/smoke/test_a15_compose_smoke.py` + `.github/workflows/ci.yml` | Every check passes. Migrations run before the API. Readiness, sign-in through Keycloak, a request with an access token, uploads that stay `queued` and download while no extractor runs, and persistence of the database and the object store across `docker compose down` and `up`. Still missing: a statement reaching `review` with the extractor's pinned image ([End-to-end tests with the extractor](#end-to-end-tests-with-the-extractor)). |
 | A16 | `tests/acceptance/test_a16_extractor_offline.py` (+ `tests/smoke/test_extractor_end_to_end.py`, [not built yet](#end-to-end-tests-with-the-extractor)) | With no extractor for 180 days on the `FixedClock`: readiness `200`, accounting requests work, uploads get `202` and stay `queued` with no technical failure, originals download. Then two controlled extractors: every job reaches `review`, one lease per job at a time, a takeover after a stop, a stale instance refused, repeated chunks and completions without effect, no duplicate evidence or items. |
+
+### Acceptance evidence
+
+Each separate assertion of the matrix, and of the expected results in [spec §8](../portfolio-ledger-spec-en.md#8-acceptance-criteria), with the test that fails if it breaks. A test named alone is in its scenario's file in `tests/acceptance/`, or for A15 in `tests/smoke/test_a15_compose_smoke.py`. Any other gives its path under `tests/`.
+
+**Every check here uses controlled responses.** The [controlled extractor](#controlled-extractor) sends recorded or test-built results, and no check in this repository, in CI or by hand, calls a real model. So this table shows that the parts work together, not how well a model extracts. Only the extractor's [real-model evaluation](#extraction-quality-evaluation) measures that, and its report hasn't been supplied yet.
+
+| ID | Assertion | Proved by |
+|---|---|---|
+| A01 | 0 USD and 700 GEL at the current account, 2,020 GEL on deposit | `test_0_usd_and_700_gel_stay_current_and_2020_gel_are_on_deposit` |
+|  | Known total 2,720 GEL | `test_the_known_total_is_2720_gel_with_no_quote_needed` |
+|  | One FX conversion, one transfer, 20 GEL of income | `test_the_ledger_holds_one_conversion_one_transfer_and_20_gel_of_income` |
+|  | The 80 GEL is stored only with the terms | `test_the_80_gel_expected_is_kept_only_with_the_deposit_terms` |
+| A02 | 12 June: 6 at Broker C, 4 in transit, 0 at Broker D | `test_at_the_end_of_12_june_broker_c_holds_6_and_broker_d_none`<br>`test_at_the_end_of_12_june_t2_holds_4_in_transit_from_broker_c_to_broker_d` |
+|  | 14 June: 4 available and 2 blocked at Broker C, 4 available at Broker D | `test_on_14_june_2_of_the_6_shares_at_broker_c_are_blocked` |
+|  | Total 10 | `test_the_total_is_10_on_every_date` |
+|  | The transferred lot links to the purchase, with a cost of 400 RUB | `test_the_4_shares_at_broker_d_carry_400_rub_of_the_original_purchase` |
+| A03 | Before the first statement, the quantity is unknown and coverage partial | `test_before_the_first_statement_the_quantity_is_unknown`<br>`test_before_the_first_statement_the_summary_coverage_is_partial` |
+|  | Then 75,000, then 78,000, each with its source and date | `test_the_latest_statement_on_or_before_the_date_is_reported_with_its_source` |
+|  | No income is created | `test_the_difference_between_the_statements_creates_no_income` |
+| A04 | A = 0.595, B = 0.400, total 0.995 | `test_a_keeps_0_595_eth_and_b_receives_0_400_of_a_0_995_total` |
+|  | The transfer and its fee can be traced | `test_the_transfer_and_its_fee_are_traced_from_wallet_b` |
+|  | B keeps its ID and history after the rename | `test_wallet_b_keeps_its_id_and_history_after_the_rename` |
+| A05 | 120 on 1 October, by hand and imported | `test_adopting_the_earlier_opening_keeps_the_october_balance_at_120`<br>`test_adopting_the_imported_opening_keeps_the_october_balance_at_120` |
+|  | The old opening becomes a checkpoint, by hand and imported | `test_the_former_opening_becomes_a_checkpoint_that_repeats_it`<br>`test_the_import_demotes_the_former_opening_to_a_checkpoint` |
+|  | A 125 statement shows a calculated 120 and +5, by hand and imported | `test_a_statement_of_125_shows_a_difference_of_plus_5`<br>`test_an_imported_statement_of_125_shows_a_difference_of_plus_5` |
+| A06 | 200.00 USD before the change, with partial coverage and without the later quote | `test_before_the_change_the_default_report_is_200_usd` |
+|  | 540.00 GEL by default after it, with partial coverage and without the later quote | `test_after_saving_gel_and_signing_in_again_the_default_is_540_gel` |
+|  | 200.00 USD with the override, then GEL by default again | `test_the_one_off_override_is_200_usd_and_the_default_stays_gel` |
+|  | Native balances, other preferences and Boris's CAD are unchanged | `test_the_balances_the_other_preferences_and_boris_are_unchanged` |
+| A07 | In all five formats, each accepted amount, date, currency and type is traced to its source | `test_every_accepted_fact_is_traced_to_its_row_in_the_statement`<br>`test_a_fact_names_its_place_in_the_terms_of_its_format` |
+|  | No bank hint | `test_a_statement_without_a_bank_waits_only_for_its_account` |
+|  | Two accounts | `test_a_statement_of_two_accounts_posts_to_each_and_one_transfer_between_them` |
+|  | Repeated headers | `test_a_repeated_header_is_no_item_and_parts_no_account` |
+|  | An ambiguous currency can be reviewed | `test_an_ambiguous_currency_is_shown_and_blocks_the_commit`<br>`test_the_owner_names_the_ambiguous_currency_and_the_statement_reconciles` |
+|  | The opening balance persists until it is confirmed | `test_an_opening_balance_waits_for_the_owner_to_confirm_it` |
+|  | An unreadable file gets a specific reason | `test_an_unreadable_statement_fails_with_what_its_owner_can_do`<br>`integration/imports/test_failures.py::test_a_permanent_failure_fails_the_job_with_its_reason` |
+|  | A download carries the detected content type | `test_a_download_has_the_content_type_that_was_detected` |
+|  | The same through the extractor's image | **Waiting** for the extractor's image ([step 4.2](development-plan.md#42-integration-smoke-tests-and-restart-persistence)) |
+| A08 | A reupload gives one transfer with both pieces of evidence | `test_a_file_uploaded_again_after_its_commit_posts_nothing_more` |
+|  | So does an overlapping statement | `test_an_overlapping_statement_posts_only_what_is_new` |
+|  | So does the receiving leg | `test_the_receiving_statement_completes_the_transfer_the_other_bank_sent` |
+|  | A repeated commit adds nothing | `test_a_repeated_commit_adds_no_movement_whatever_its_key` |
+|  | Two genuine same-day entries stay separate | `test_two_genuine_entries_of_one_day_stay_two_operations` |
+| A09 | The same key and payload at once give one record | `test_the_same_key_and_payload_sent_at_once_post_one_operation` |
+|  | A changed payload gets `409` | `test_the_same_key_with_another_payload_is_refused` |
+|  | Concurrent over-debits leave the units correct | `test_two_debits_that_together_exceed_the_balance_leave_it_correct` |
+|  | A failure in a commit posts nothing, and the retry succeeds | `test_a_failure_at_the_nth_posting_leaves_nothing_and_the_next_commit_succeeds` |
+| A10 | A correction keeps the original and its reason, and restates the balance | `test_a_corrected_debit_keeps_its_original_and_restates_the_balance` |
+|  | So does a void | `test_a_voided_fee_keeps_its_original_and_restates_the_balance` |
+|  | A stale revision gets `409` | `test_a_retry_on_the_stale_revision_gets_409_and_changes_nothing` |
+|  | A stopped extractor is taken over after its lease expires, and the job resumes from the saved chunk without duplicate chunks, evidence or items | `test_an_extractor_stopped_after_a_chunk_is_taken_over_and_resumed` |
+| A11 | The closed account's history, on an earlier date and today | `test_the_account_is_closed_today_and_was_open_on_an_earlier_date`<br>`test_the_owner_queries_the_closed_accounts_holdings_on_an_earlier_date`<br>`test_the_owner_lists_and_opens_the_closed_accounts_operations` |
+|  | An older statement and its original can be attached | `test_an_older_statement_is_attached_and_reconciled`<br>`test_the_owner_downloads_the_original_of_the_closed_accounts_statement` |
+|  | So can backfilled history | `test_backfilled_history_adopts_an_earlier_opening_at_the_closed_account` |
+|  | Nothing dated after the closing day (`422 account_closed`) | `test_nothing_dated_after_the_closing_day_is_added` |
+|  | No credentials: `401` | `test_a_request_without_credentials_gets_401` |
+|  | Another owner: `404`, and nothing in the lists | `test_another_owner_gets_404_for_the_closed_account_its_operations_and_original`<br>`test_another_owner_finds_nothing_of_the_closed_accounts_contents` |
+| A12 | Identical bytes and identical keys are independent | `test_identical_bytes_and_keys_from_alice_and_boris_make_independent_imports`<br>`test_the_same_command_key_from_alice_and_boris_posts_two_operations`<br>`test_identical_bytes_and_command_keys_commit_independently` |
+|  | A foreign account, operation, original or import: `404` | `test_boris_gets_for_alices_record_the_404_of_a_record_that_does_not_exist`<br>`test_boris_gets_for_alices_operation_the_404_of_one_that_does_not_exist`<br>`test_boris_gets_for_alices_import_and_original_the_404_of_a_missing_one`<br>`test_boris_gets_for_alices_commit_the_404_of_a_missing_import` |
+|  | A foreign draft: `404` | `integration/imports/test_review.py::test_boris_gets_404_for_alices_import_and_items` |
+|  | A foreign reference in a command or a review: `404`, and both ledgers stay as they were | `test_a_command_of_boris_naming_alices_record_gets_404_and_changes_neither_ledger`<br>`test_boris_cannot_link_his_item_to_alices_operation` |
+|  | An owner override: `422` | `test_boris_cannot_list_alices_records_by_naming_her`<br>`test_boris_cannot_query_alices_ledger_by_naming_her`<br>`test_boris_cannot_post_to_alices_ledger_by_naming_her`<br>`test_boris_cannot_upload_into_alices_files_by_naming_her` |
+|  | At `/internal/v1` too | `integration/imports/test_claim.py::test_an_owner_id_or_an_unknown_field_gets_422` |
+|  | Lists and summaries hold only the caller's records | `test_each_list_holds_only_its_callers_records`<br>`test_each_ledger_query_holds_only_its_callers_records` |
+|  | So do candidates | `test_boriss_import_is_never_offered_alices_records` |
+|  | So do extraction results | `test_the_results_of_identical_bytes_hold_only_their_owners_items_and_accounts` |
+|  | A job's context holds only its owner's catalog | `integration/imports/test_job_context.py::test_a_jobs_context_holds_its_owners_catalog_and_nothing_of_anothers` |
+| A13 | Each token reaches only its own user and rows | `test_each_token_reaches_only_its_owners_user_and_rows`<br>`test_each_token_queries_only_its_owners_positions` |
+|  | Every token of one identity reaches one user | `test_a_second_token_of_the_same_identity_reaches_the_same_user`<br>`smoke/test_oidc_end_to_end.py::test_every_sign_in_of_one_person_reaches_the_same_user` |
+|  | No token: `401` | `test_a_request_without_credentials_gets_401` |
+|  | A tampered, expired or foreign-audience token and an ID token: `401`, and no user | `test_a_tampered_token_gets_401_and_creates_no_user`<br>`test_a_token_not_valid_for_portled_gets_401_and_creates_no_user` |
+|  | A token without the role: `403`, and no user | `test_an_identity_without_the_portled_role_gets_403_and_creates_no_user` |
+|  | Alice, disabled, gets `403`, and Boris keeps his access | `test_disabling_alice_ends_her_access_and_leaves_boris_his` |
+|  | The extractor's token at `/api/v1`: `403`, and no user | `test_the_extractors_service_token_gets_403_and_creates_no_user` |
+|  | Alice's token at `/internal/v1`: `403`, and no user | `test_alices_token_gets_403_at_an_internal_endpoint` |
+|  | Invalid service credentials: `401`, and no user | `test_invalid_service_credentials_get_401` |
+| A14 | A `SELECT` without `WHERE` returns only the owner's rows | `test_a_select_without_where_returns_only_the_owners_rows`<br>`test_each_ledger_table_shows_only_the_owners_rows`<br>`integration/db/test_rls_coverage.py::test_every_table_with_an_owner_id_is_isolated` |
+|  | A foreign row or reference is rejected | `test_a_transfer_leg_on_another_owners_account_is_rejected_by_the_composite_foreign_key`<br>`test_a_movement_written_for_another_owner_is_rejected_by_with_check` |
+|  | With no owner, zero rows, and writes fail | `test_with_no_owner_a_select_returns_no_rows`<br>`test_with_no_owner_a_write_fails` |
+|  | A pooled connection is reused safely | `test_a_pooled_connection_serves_alice_boris_and_no_owner_without_leaking` |
+|  | Two owners' jobs are claimed on one pooled connection without leaking context | `test_claims_of_alices_and_boriss_jobs_share_a_pooled_connection_safely` |
+|  | And completed | `test_jobs_of_alice_and_boris_completed_in_turn_on_a_pooled_connection_stay_apart` |
+|  | The retired worker role can't sign in and holds no privilege | `integration/db/test_role_privileges.py::test_the_retired_worker_role_cannot_sign_in`<br>`integration/db/test_role_privileges.py::test_the_retired_worker_role_has_no_privileges` |
+| A15 | Every check passes, on pull requests and pushes | `ci.yml`, job `checks`; the image scan is in job `image` |
+|  | The stack runs the image that was built | `ci.yml`, job `image`: it builds the image, then `docker compose up --no-build` |
+|  | Migrations finish before the API starts | `test_the_api_started_only_after_the_migrations_had_succeeded` |
+|  | Readiness | `test_api_is_ready_once_migrations_have_run`<br>`integration/api/test_health.py::test_ready_is_503_before_migrations_and_200_after` |
+|  | Sign-in through Keycloak, and a request with an access token | `smoke/test_oidc_end_to_end.py::test_a_person_signs_in_with_pkce_and_reaches_their_own_user` |
+|  | While no extractor runs, uploads stay `queued` and download | `test_uploads_stay_queued_and_download_while_no_extractor_runs` |
+|  | The database and the object store persist across `down` and `up` | `test_the_account_the_originals_and_the_imports_survive_down_and_up` |
+|  | A statement reaches `review` with the extractor's pinned image | **Waiting** for the extractor's image ([step 4.2](development-plan.md#42-integration-smoke-tests-and-restart-persistence)) |
+| A16 | 180 days without an extractor: readiness `200`, uploads stay `queued`, originals download | `test_without_an_extractor_uploads_stay_queued_and_originals_download` |
+|  | Accounting requests work, and uploads get `202` | `test_without_an_extractor_accounting_requests_work_and_uploads_are_accepted` |
+|  | No technical failure is counted | `test_after_180_days_without_an_extractor_every_job_is_claimed_unharmed` |
+|  | Then every job reaches `review`, through a takeover after a stop. The stale instance is refused, repeated chunks and completions change nothing, and no evidence or item is duplicated. | `test_two_extractors_take_every_job_to_review_through_a_stop` |
+|  | One lease per job at a time | `integration/imports/test_claim.py::test_a_second_claim_gets_204_while_the_lease_is_live`<br>`integration/imports/test_claim_concurrency.py::test_ten_claims_for_five_jobs_lease_each_job_exactly_once` |
+|  | The same with the extractor's image | **Waiting** for the extractor's image ([step 4.2](development-plan.md#42-integration-smoke-tests-and-restart-persistence)) |
 
 ### Concurrency tests
 
@@ -326,7 +424,7 @@ Step 3.11 wrote these statements and their recordings by hand (open decision #19
 
 ## Extraction quality evaluation
 
-The evaluation moved to the extraction service, which runs the model ([extractor-requirements.md](extractor-requirements.md#evaluation)). This repository keeps the evidence: at step 4.3 it commits the extractor's report under `docs/reports/`, with the extractor's commit and image digest, and the handoff says which checks used controlled responses. What follows is the method that report follows.
+The evaluation moved to the extraction service, which runs the model ([extractor-requirements.md](extractor-requirements.md#evaluation)). This repository keeps the evidence: step 4.3 commits the extractor's report under `docs/reports/`, with the extractor's commit and image digest. On 2026-12-23 the report hasn't been supplied, so [step 4.3 isn't done](development-plan.md#43-full-acceptance-matrix-and-evaluation-evidence), and `docs/reports/` doesn't exist. All of this repository's checks use controlled responses, and none calls a real model. What follows is the method that report follows.
 
 The controlled model only proves that the pieces are wired together. Extraction quality is measured separately against a real model, as [spec §8](../portfolio-ledger-spec-en.md#8-acceptance-criteria) requires.
 
