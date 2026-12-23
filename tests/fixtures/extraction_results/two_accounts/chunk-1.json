@@ -1,0 +1,407 @@
+{
+  "attempt_id": "0193b0ab-0d10-7c22-8e11-2a3b4c5d6e7f",
+  "chunk_no": 1,
+  "locator": "Statement!A1:E7",
+  "carry_out": {
+    "section_ref": "s1",
+    "account_ref": "acc-4410",
+    "currency": "GEL",
+    "column_meanings": [
+      {
+        "column": "A",
+        "meaning": "booked_on"
+      },
+      {
+        "column": "B",
+        "meaning": "description"
+      },
+      {
+        "column": "C",
+        "meaning": "amount"
+      },
+      {
+        "column": "D",
+        "meaning": "currency"
+      },
+      {
+        "column": "E",
+        "meaning": "external_id"
+      }
+    ],
+    "account_refs_seen": [
+      "acc-4410"
+    ],
+    "number_convention": {
+      "decimal_separator": ".",
+      "thousands_separator": ",",
+      "negative_style": "minus_sign"
+    },
+    "date_convention": {
+      "order": "DMY",
+      "separator": "."
+    }
+  },
+  "fragments": [
+    {
+      "ref": "r1",
+      "kind": "cells",
+      "locator": "Statement!A1:B1",
+      "sheet": "Statement",
+      "cell_range": "A1:B1",
+      "row_start": 1,
+      "row_end": 1,
+      "text": "Bank A | Statement of accounts",
+      "cells": [
+        {
+          "cell": "A1",
+          "value": "Bank A",
+          "value_type": "text",
+          "number_format": null
+        },
+        {
+          "cell": "B1",
+          "value": "Statement of accounts",
+          "value_type": "text",
+          "number_format": null
+        }
+      ],
+      "ocr": false
+    },
+    {
+      "ref": "r3",
+      "kind": "cells",
+      "locator": "Statement!A3:B3",
+      "sheet": "Statement",
+      "cell_range": "A3:B3",
+      "row_start": 3,
+      "row_end": 3,
+      "text": "Account | Current account 4410",
+      "cells": [
+        {
+          "cell": "A3",
+          "value": "Account",
+          "value_type": "text",
+          "number_format": null
+        },
+        {
+          "cell": "B3",
+          "value": "Current account 4410",
+          "value_type": "text",
+          "number_format": null
+        }
+      ],
+      "ocr": false
+    },
+    {
+      "ref": "r4",
+      "kind": "cells",
+      "locator": "Statement!A4:E4",
+      "sheet": "Statement",
+      "cell_range": "A4:E4",
+      "row_start": 4,
+      "row_end": 4,
+      "text": "Date | Description | Amount | Currency | Reference",
+      "cells": [
+        {
+          "cell": "A4",
+          "value": "Date",
+          "value_type": "text",
+          "number_format": null
+        },
+        {
+          "cell": "B4",
+          "value": "Description",
+          "value_type": "text",
+          "number_format": null
+        },
+        {
+          "cell": "C4",
+          "value": "Amount",
+          "value_type": "text",
+          "number_format": null
+        },
+        {
+          "cell": "D4",
+          "value": "Currency",
+          "value_type": "text",
+          "number_format": null
+        },
+        {
+          "cell": "E4",
+          "value": "Reference",
+          "value_type": "text",
+          "number_format": null
+        }
+      ],
+      "ocr": false
+    },
+    {
+      "ref": "r5",
+      "kind": "cells",
+      "locator": "Statement!A5:D5",
+      "sheet": "Statement",
+      "cell_range": "A5:D5",
+      "row_start": 5,
+      "row_end": 5,
+      "text": "01.11.2026 | Opening balance | 900.00 | GEL",
+      "cells": [
+        {
+          "cell": "A5",
+          "value": "2026-11-01",
+          "value_type": "date",
+          "number_format": "dd.mm.yyyy"
+        },
+        {
+          "cell": "B5",
+          "value": "Opening balance",
+          "value_type": "text",
+          "number_format": null
+        },
+        {
+          "cell": "C5",
+          "value": "900",
+          "value_type": "number",
+          "number_format": "#,##0.00"
+        },
+        {
+          "cell": "D5",
+          "value": "GEL",
+          "value_type": "text",
+          "number_format": null
+        }
+      ],
+      "ocr": false
+    },
+    {
+      "ref": "r6",
+      "kind": "cells",
+      "locator": "Statement!A6:E6",
+      "sheet": "Statement",
+      "cell_range": "A6:E6",
+      "row_start": 6,
+      "row_end": 6,
+      "text": "03.11.2026 | Salary | 1,500.00 | GEL | A-1",
+      "cells": [
+        {
+          "cell": "A6",
+          "value": "2026-11-03",
+          "value_type": "date",
+          "number_format": "dd.mm.yyyy"
+        },
+        {
+          "cell": "B6",
+          "value": "Salary",
+          "value_type": "text",
+          "number_format": null
+        },
+        {
+          "cell": "C6",
+          "value": "1500",
+          "value_type": "number",
+          "number_format": "#,##0.00"
+        },
+        {
+          "cell": "D6",
+          "value": "GEL",
+          "value_type": "text",
+          "number_format": null
+        },
+        {
+          "cell": "E6",
+          "value": "A-1",
+          "value_type": "text",
+          "number_format": null
+        }
+      ],
+      "ocr": false
+    },
+    {
+      "ref": "r7",
+      "kind": "cells",
+      "locator": "Statement!A7:E7",
+      "sheet": "Statement",
+      "cell_range": "A7:E7",
+      "row_start": 7,
+      "row_end": 7,
+      "text": "05.11.2026 | Rent | -700.00 | GEL | A-2",
+      "cells": [
+        {
+          "cell": "A7",
+          "value": "2026-11-05",
+          "value_type": "date",
+          "number_format": "dd.mm.yyyy"
+        },
+        {
+          "cell": "B7",
+          "value": "Rent",
+          "value_type": "text",
+          "number_format": null
+        },
+        {
+          "cell": "C7",
+          "value": "-700",
+          "value_type": "number",
+          "number_format": "#,##0.00"
+        },
+        {
+          "cell": "D7",
+          "value": "GEL",
+          "value_type": "text",
+          "number_format": null
+        },
+        {
+          "cell": "E7",
+          "value": "A-2",
+          "value_type": "text",
+          "number_format": null
+        }
+      ],
+      "ocr": false
+    }
+  ],
+  "sections": [
+    {
+      "ref": "s1",
+      "title": "Current account 4410",
+      "account_refs": [
+        "acc-4410"
+      ],
+      "currency": "GEL",
+      "period_start": "2026-11-01",
+      "period_end": null
+    }
+  ],
+  "accounts": [
+    {
+      "ref": "acc-4410",
+      "label": "Current account 4410",
+      "number_tail": "4410",
+      "currency": "GEL",
+      "institution_hint": "Bank A",
+      "suggested_account_id": null
+    }
+  ],
+  "items": [
+    {
+      "item_no": 1,
+      "section_ref": "s1",
+      "kind": "balance_snapshot",
+      "account_ref": "acc-4410",
+      "booked_on": "2026-11-01",
+      "amount": "900.00",
+      "currency": "GEL",
+      "balance_role": "opening",
+      "evidence": [
+        {
+          "fields": [
+            "kind",
+            "booked_on",
+            "amount",
+            "currency",
+            "balance_role"
+          ],
+          "fragment_refs": [
+            "r5"
+          ],
+          "excerpt": "01.11.2026 | Opening balance | 900.00 | GEL"
+        },
+        {
+          "fields": [
+            "account_ref"
+          ],
+          "fragment_refs": [
+            "r3"
+          ],
+          "excerpt": "Account | Current account 4410"
+        }
+      ]
+    },
+    {
+      "item_no": 2,
+      "section_ref": "s1",
+      "kind": "operation",
+      "type": "cash_in",
+      "account_ref": "acc-4410",
+      "booked_on": "2026-11-03",
+      "amount": "1500.00",
+      "currency": "GEL",
+      "direction": "in",
+      "description": "Salary",
+      "external_id": "A-1",
+      "evidence": [
+        {
+          "fields": [
+            "kind",
+            "type",
+            "booked_on",
+            "amount",
+            "currency",
+            "direction",
+            "external_id"
+          ],
+          "fragment_refs": [
+            "r6"
+          ],
+          "excerpt": "03.11.2026 | Salary | 1,500.00 | GEL | A-1"
+        },
+        {
+          "fields": [
+            "account_ref"
+          ],
+          "fragment_refs": [
+            "r3"
+          ],
+          "excerpt": "Account | Current account 4410"
+        }
+      ]
+    },
+    {
+      "item_no": 3,
+      "section_ref": "s1",
+      "kind": "operation",
+      "type": "cash_out",
+      "account_ref": "acc-4410",
+      "booked_on": "2026-11-05",
+      "amount": "-700.00",
+      "currency": "GEL",
+      "direction": "out",
+      "description": "Rent",
+      "external_id": "A-2",
+      "evidence": [
+        {
+          "fields": [
+            "kind",
+            "type",
+            "booked_on",
+            "amount",
+            "currency",
+            "direction",
+            "external_id"
+          ],
+          "fragment_refs": [
+            "r7"
+          ],
+          "excerpt": "05.11.2026 | Rent | -700.00 | GEL | A-2"
+        },
+        {
+          "fields": [
+            "account_ref"
+          ],
+          "fragment_refs": [
+            "r3"
+          ],
+          "excerpt": "Account | Current account 4410"
+        }
+      ]
+    }
+  ],
+  "skipped_regions": [],
+  "usage": {
+    "input_tokens": 1800,
+    "output_tokens": 420,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0,
+    "model_requests": 1,
+    "duration_ms": 3100
+  }
+}

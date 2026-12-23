@@ -1,6 +1,7 @@
-"""A05 (spec §8): backfill and adopting an earlier anchor, entered by hand.
+"""A05 (spec §8): backfill and adopting an earlier anchor.
 
-The variant that imports the older history comes with step 3.11.
+The older history is entered by hand, or imported from Bank A's statement for
+September. The history it is added to is entered by hand in both variants.
 """
 
 from dataclasses import dataclass
@@ -10,6 +11,9 @@ from typing import TYPE_CHECKING, Any
 import httpx2
 import pytest
 from fastapi.testclient import TestClient
+
+from support.controlled_extractor import ControlledExtractor
+from support.drafts import committed, extract, items_of, review
 
 if TYPE_CHECKING:
     from conftest import IdentityProvider
@@ -208,3 +212,133 @@ def test_a_statement_of_125_shows_a_difference_of_plus_5(backfill: Backfill) -> 
     stated = created(backfill.record(OCTOBER_1, "125", "statement"))
 
     assert reconciled(stated) == (Decimal(120), Decimal(125), Decimal(5), "anchored")
+
+
+# The import variant.
+
+
+@dataclass(frozen=True, slots=True)
+class Imports:
+    """The same account's statements, imported and mapped to it."""
+
+    backfill: Backfill
+    extractor: ControlledExtractor
+
+    def extract(self, statement: str) -> str:
+        """The import, in review."""
+        return extract(
+            self.backfill.client,
+            self.extractor,
+            self.backfill.alice,
+            statement,
+            {"acc-5150": self.backfill.account_id},
+        )
+
+    def commit(self, import_id: str) -> Json:
+        return committed(self.backfill.client, self.backfill.alice, import_id)
+
+    def bring_in_september(self) -> Json:
+        """The statement for September: its opening balance, the zero of 31 August,
+        adopted, its credit, and its closing balance, which is S1's."""
+        client, alice = self.backfill.client, self.backfill.alice
+        [s1] = self.backfill.snapshots()
+        import_id = self.extract("a05_september")
+        opening, _, closing = items_of(client, alice, import_id)
+        review(
+            client,
+            alice,
+            import_id,
+            opening,
+            decision="create",
+            adopt_as_opening=True,
+        )
+        review(client, alice, import_id, closing, decision="link", target_id=s1["id"])
+        return self.commit(import_id)
+
+
+@pytest.fixture
+def imports(
+    client: TestClient,
+    backfill: Backfill,
+    identity_provider: IdentityProvider,
+    empty_queue: None,
+) -> Imports:
+    return Imports(
+        backfill, ControlledExtractor(client, identity_provider.service_token())
+    )
+
+
+def test_the_recorded_opening_stands_until_the_import_is_committed(
+    backfill: Backfill, imports: Imports
+) -> None:
+    before = backfill.snapshots()
+
+    imports.extract("a05_september")
+
+    assert backfill.snapshots() == before
+    assert backfill.balance(OCTOBER_1) == Decimal(120)
+
+
+def test_the_statements_closing_balance_is_offered_the_recorded_opening(
+    backfill: Backfill, imports: Imports
+) -> None:
+    """It could be the balance recorded already, so the owner decides."""
+    [s1] = backfill.snapshots()
+
+    import_id = imports.extract("a05_september")
+
+    closing = items_of(backfill.client, backfill.alice, import_id)[2]
+    assert [found["target_id"] for found in closing["candidates"]] == [s1["id"]]
+    assert closing["proposal"] is None
+
+
+def test_adopting_the_imported_opening_keeps_the_october_balance_at_120(
+    backfill: Backfill, imports: Imports
+) -> None:
+    result = imports.bring_in_september()
+
+    assert (result["created"], result["linked"], result["skipped"]) == (2, 1, 0)
+    assert backfill.balance("2026-08-31") == Decimal(0)
+    assert backfill.balance("2026-09-30") == Decimal(100)
+    assert backfill.balance(OCTOBER_1) == Decimal(120)
+
+
+def test_the_import_demotes_the_former_opening_to_a_checkpoint(
+    backfill: Backfill, imports: Imports
+) -> None:
+    [s1] = backfill.snapshots()
+
+    result = imports.bring_in_september()
+
+    s2, former, s1_prime = backfill.snapshots()
+    assert [s2["id"]] == result["snapshot_ids"]
+    assert (s2["purpose"], s2["observed_on"], s2["active"]) == (
+        "opening",
+        "2026-08-31",
+        True,
+    )
+    assert (former["id"], former["active"]) == (s1["id"], False)
+    assert {field: s1_prime[field] for field in REPEATED} == {
+        field: s1[field] for field in REPEATED
+    }
+    assert (s1_prime["purpose"], s1_prime["active"]) == ("statement", True)
+    assert s1_prime["supersedes_id"] == s1["id"]
+    assert s1_prime["reason"] == "demoted_by_backfill"
+    assert reconciled(s1_prime) == (Decimal(100), Decimal(100), Decimal(0), "anchored")
+
+
+def test_an_imported_statement_of_125_shows_a_difference_of_plus_5(
+    backfill: Backfill, imports: Imports
+) -> None:
+    imports.bring_in_september()
+
+    result = imports.commit(imports.extract("a05_october"))
+
+    [stated] = [
+        snapshot
+        for snapshot in backfill.snapshots()
+        if snapshot["id"] in result["snapshot_ids"]
+    ]
+    assert stated["observed_on"] == OCTOBER_1
+    assert reconciled(stated) == (Decimal(120), Decimal(125), Decimal(5), "anchored")
+    assert backfill.balance(OCTOBER_1) == Decimal(120)

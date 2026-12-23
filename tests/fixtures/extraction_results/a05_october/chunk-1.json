@@ -1,0 +1,145 @@
+{
+  "attempt_id": "0193b0ab-0d10-7c22-8e11-2a3b4c5d6e7f",
+  "chunk_no": 1,
+  "locator": "rows:1-4",
+  "carry_out": {
+    "section_ref": "s1",
+    "account_ref": "acc-5150",
+    "currency": "GEL",
+    "column_meanings": [
+      {
+        "column": "A",
+        "meaning": "booked_on"
+      },
+      {
+        "column": "B",
+        "meaning": "description"
+      },
+      {
+        "column": "C",
+        "meaning": "balance"
+      },
+      {
+        "column": "D",
+        "meaning": "currency"
+      }
+    ],
+    "account_refs_seen": [
+      "acc-5150"
+    ],
+    "number_convention": {
+      "decimal_separator": ".",
+      "thousands_separator": null,
+      "negative_style": "minus_sign"
+    },
+    "date_convention": {
+      "order": "DMY",
+      "separator": "."
+    }
+  },
+  "fragments": [
+    {
+      "ref": "r1",
+      "kind": "rows",
+      "locator": "rows:1",
+      "row_start": 1,
+      "row_end": 1,
+      "text": "Bank A | Balance statement",
+      "ocr": false
+    },
+    {
+      "ref": "r2",
+      "kind": "rows",
+      "locator": "rows:2",
+      "row_start": 2,
+      "row_end": 2,
+      "text": "Account | Current account 5150",
+      "ocr": false
+    },
+    {
+      "ref": "r3",
+      "kind": "rows",
+      "locator": "rows:3",
+      "row_start": 3,
+      "row_end": 3,
+      "text": "Date | Description | Balance | Currency",
+      "ocr": false
+    },
+    {
+      "ref": "r4",
+      "kind": "rows",
+      "locator": "rows:4",
+      "row_start": 4,
+      "row_end": 4,
+      "text": "01.10.2026 | Closing balance | 125.00 | GEL",
+      "ocr": false
+    }
+  ],
+  "sections": [
+    {
+      "ref": "s1",
+      "title": "Current account 5150",
+      "account_refs": [
+        "acc-5150"
+      ],
+      "currency": "GEL",
+      "period_start": null,
+      "period_end": null
+    }
+  ],
+  "accounts": [
+    {
+      "ref": "acc-5150",
+      "label": "Current account 5150",
+      "number_tail": "5150",
+      "currency": "GEL",
+      "institution_hint": "Bank A",
+      "suggested_account_id": null
+    }
+  ],
+  "items": [
+    {
+      "item_no": 1,
+      "section_ref": "s1",
+      "kind": "balance_snapshot",
+      "account_ref": "acc-5150",
+      "booked_on": "2026-10-01",
+      "amount": "125.00",
+      "currency": "GEL",
+      "balance_role": "closing",
+      "evidence": [
+        {
+          "fields": [
+            "kind",
+            "booked_on",
+            "amount",
+            "currency",
+            "balance_role"
+          ],
+          "fragment_refs": [
+            "r4"
+          ],
+          "excerpt": "01.10.2026 | Closing balance | 125.00 | GEL"
+        },
+        {
+          "fields": [
+            "account_ref"
+          ],
+          "fragment_refs": [
+            "r2"
+          ],
+          "excerpt": "Account | Current account 5150"
+        }
+      ]
+    }
+  ],
+  "skipped_regions": [],
+  "usage": {
+    "input_tokens": 1800,
+    "output_tokens": 420,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0,
+    "model_requests": 1,
+    "duration_ms": 3100
+  }
+}

@@ -49,9 +49,14 @@ def recorded_chunks(fixture: str) -> list[Json]:
     return [recorded(fixture, f"chunk-{n}") for n in range(1, count + 1)]
 
 
+def statement_file(name: str) -> Path:
+    """A synthetic statement of tests/fixtures/statements, whatever its format."""
+    [found] = (FIXTURES / "statements").glob(f"{name}.*")
+    return found
+
+
 def statement(name: str) -> bytes:
-    """A synthetic statement of tests/fixtures/statements."""
-    return (FIXTURES / "statements" / f"{name}.csv").read_bytes()
+    return statement_file(name).read_bytes()
 
 
 class OriginalRefused(Exception):
@@ -212,12 +217,16 @@ class ControlledExtractor:
 
     def run(self) -> httpx2.Response:
         """Claim unless it holds a job, read the original, save each chunk the
-        checkpoint lacks, and complete: the whole loop of the extractor."""
+        checkpoint lacks, and complete, or report the failure recorded for a file it
+        can't read: the whole loop of the extractor."""
         if self.claimed is None:
             claimed = self.claim()
             assert claimed.status_code == 200, claimed.status_code
         self.heartbeat("reading")
         self.download()
+        if (RECORDINGS / self.fixture / "fail.json").exists():
+            failure = recorded(self.fixture, "fail")
+            return self.fail(failure["reason"], failure["detail_code"])
         chunks = recorded_chunks(self.fixture)
         self.heartbeat("extracting", chunks_total=len(chunks))
         for chunk_no in range(self.checkpoint()["next_chunk_no"], len(chunks) + 1):

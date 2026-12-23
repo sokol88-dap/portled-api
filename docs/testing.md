@@ -162,19 +162,19 @@ The API's tests never run the real extractor ([ADR-0023](decisions/0023-controll
 - It signs in with `identity_provider.service_token(...)`, a token of the client `portled-doc-extractor` with the role `portled-extractor`, made as Keycloak makes them. Other arguments give a token without the role, or a token of another client, and `access_token()` a person's, for the refusal tests.
 - `claim()` sends the contract's claim, with `Portled-Contract-Version`, and keeps the body of a `200` in `claimed`. Step 3.3 builds `claim()` and `download()`. Step 3.4 adds `heartbeat(phase)`, `renew_url()`, which `download()` then uses, `context()`, `fail(reason)` and `release()`, each with the lease token in `Lease-Token`. Step 3.5 adds `put_chunk(n)`, `put_chunk_as_text(n, text)` for a body as written, key order and whitespace included, and `complete()`.
 - `download()` fetches the presigned URL from the real store, with no `Authorization` header, and checks the size and SHA-256. A refusal raises `OriginalRefused` with the store's status only, never the URL.
-- It sends recorded results from `tests/fixtures/extraction_results/<fixture>/` (by default `csv_bank_a`), or results a test builds, each with its own claimed `attempt_id` in place of the recording's placeholder. `recorded(fixture, name)` and `recorded_chunks(fixture)` load them, and `statement(name)` the synthetic statement they were written from.
+- It sends recorded results from `tests/fixtures/extraction_results/<fixture>/` (by default `csv_bank_a`), or results a test builds, each with its own claimed `attempt_id` in place of the recording's placeholder. `recorded(fixture, name)` and `recorded_chunks(fixture)` load them, `statement(name)` the bytes of the synthetic statement they were written from, and `statement_file(name)` its path, whatever its format.
 - It can stop after any request, forget its token, repeat a request, drop a response, or wait for its lease to expire on the `FixedClock`. That is how every recovery case is injected.
 
-`tests/support/drafts.py` imports a recorded statement (`extract`) or items a test builds (`import_items`), and commits it over HTTP (`send_commit`, `committed`). `commit_by_hand` writes only the evidence links and external IDs a commit records, so matching can be tested against records a test chose.
+`tests/support/drafts.py` imports a recorded statement (`extract`) or items a test builds (`import_items`), reads and reviews its items (`items_of`, `review`), and commits it over HTTP (`send_commit`, `committed`). `commit_by_hand` writes only the evidence links and external IDs a commit records, so matching can be tested against records a test chose.
 
-`run()` is the extractor's whole loop: it claims unless it holds a job, reads the original, saves each chunk the claim's checkpoint lacks, and completes. It is the acceptance tests' replacement for the worker loop of the earlier plan. Until step 3.6 a run ends at `checking`.
+`run()` is the extractor's whole loop: it claims unless it holds a job, reads the original, saves each chunk the claim's checkpoint lacks, and completes. For a fixture whose recording is a `fail`, it reports that reason once it has read the original. It is the acceptance tests' replacement for the worker loop of the earlier plan. Until step 3.6 a run ends at `checking`.
 
 ## Contract tests
 
 `tests/contract/` checks that the API and [`contracts/document-extraction-v1.yaml`](contracts/document-extraction-v1.yaml) agree. It arrives with step 3.3 and grows with each step that adds an endpoint.
 
 - **Routes.** Every path and method in the YAML file is routed under `/internal/v1`, and no other route is. The internal router's own routes are compared with the YAML's operations, less `NOT_YET_ROUTED`, the operations of later steps, which each step shrinks until it is empty. Through the app, without a token, each routed operation gets `401` and each later one `404`.
-- **Requests.** Every example in the YAML file, and every recorded result, validates against both the YAML schemas (with `jsonschema`) and the API's request models. A model that accepts something the contract forbids, or the reverse, fails.
+- **Requests.** Every example in the YAML file, and every recorded result (chunk, completion or `fail`), validates against both the YAML schemas (with `jsonschema`) and the API's request models. A model that accepts something the contract forbids, or the reverse, fails.
 - **Responses.** The integration tests of the internal API validate each response body against the YAML schema of its status, with `response_violations` in `tests/support/contract.py`. It also checks each declared header: present, and valid against its schema. `Idempotent-Replayed` is required only on a replayed response, as the contract describes it. A violation names a location and a JSON Schema keyword, never a value, which can be a token or a URL.
 - **Formats.** `uuid`, `uri` and `date-time` are checked, not only declared. jsonschema checks the last two only with extras this project doesn't install, so `tests/support/contract.py` registers checkers of its own for them.
 - **Version.** `info.version` in the YAML file matches the version the API sends in `Portled-Contract-Version`.
@@ -277,10 +277,29 @@ A change committed in the middle of a read is placed exactly, not raced. `after_
 
 ## Fixtures
 
-- **Synthetic statements** live in `tests/fixtures/statements/`. They are **synthetic or anonymised only**. The API never parses them, so until step 3.11 small CSV files written by the tests are enough. Step 3.11 copies the extractor's synthetic fixtures in every format (CSV, XLS, XLSX, a text PDF and a scanned PDF), with a note of the extractor commit that generated them.
+- **Synthetic statements** live in `tests/fixtures/statements/`. They are **synthetic or anonymised only**. The API never parses them. Each is a genuine file of its format, and none names a person or a computer in its metadata. Step 3.11 added [one for each layout of A07](#statements-in-every-format), written in this repository because the extractor has produced none yet.
 - **Institutions** in statements, fixtures and tests have fictional names made of a role and a letter: `Bank A` in A01, and `Broker B`, `Broker C` and `Broker D` in A02. A real bank, broker, exchange or pension fund is never named.
-- **Recorded extraction results** live in `tests/fixtures/extraction_results/<fixture>/chunk-<n>.json` and `complete.json`, each a request body of the contract. Their `attempt_id` is a placeholder, which the controlled extractor replaces. Step 3.5 wrote `csv_bank_a/` by hand from `tests/fixtures/statements/csv_bank_a.csv` (open decision #19): two chunks, of three items and of four, with a fragment per row, an opening and a closing balance, and a section that spans both chunks. Step 3.6 added a pending card hold in `$`, an `unclassified` item without a currency, so the CSV reaches review with `account_unmapped` on every item, `currency_ambiguous` on the hold, and `reconciliation_insufficient_data` on the hold and both balances: the hold may have moved the balance, and nothing can tell. Without the hold, its section reconciles. The extractor's output on the same statement replaces them once it runs. A contract test validates every one of them, so a contract change can't leave stale recordings behind ([ADR-0023](decisions/0023-controlled-extractor-in-ci.md)).
+- **Recorded extraction results** live in `tests/fixtures/extraction_results/<fixture>/`, named after their statement: `chunk-<n>.json` and `complete.json`, or `fail.json` for a file that can't be read. Each is a request body of the contract. Their `attempt_id` is a placeholder, which the controlled extractor replaces. Step 3.5 wrote `csv_bank_a/` by hand from `tests/fixtures/statements/csv_bank_a.csv` (open decision #19): two chunks, of three items and of four, with a fragment per row, an opening and a closing balance, and a section that spans both chunks. Step 3.6 added a pending card hold in `$`, an `unclassified` item without a currency, so the CSV reaches review with `account_unmapped` on every item, `currency_ambiguous` on the hold, and `reconciliation_insufficient_data` on the hold and both balances: the hold may have moved the balance, and nothing can tell. Without the hold, its section reconciles. The extractor's output on the same statement replaces them once it runs. A contract test validates every one of them, so a contract change can't leave stale recordings behind ([ADR-0023](decisions/0023-controlled-extractor-in-ci.md)).
 - **Private real documents** are never committed. `tests/fixtures/private/` is git-ignored and excluded from Docker builds.
+
+### Statements in every format
+
+Step 3.11 wrote these statements and their recordings by hand (open decision #19). The items and conventions are stated by hand, and the fragments were read out of the files with throwaway tools outside this repository. No extractor and no model produced them, so there is no extractor commit to note. The extractor's own fixtures and its output on them replace them once it runs.
+
+| Statement | What it covers |
+|---|---|
+| `no_bank_hint.csv` | No bank is named. Semicolons, decimal commas, and a debit, a credit and a balance column. |
+| `bank_b_current_usd.xls` | A BIFF workbook, with dates and amounts stored as numbers |
+| `bank_a_deposit_gel.xlsx` | One deposit on one sheet. The [Stage 3 demo](development-plan.md#stage-3-demo) uploads it. |
+| `two_accounts.xlsx` | Two accounts on one sheet, a header above each and once more within the first. A transfer between them. Two chunks, the second starting at the repeated header. |
+| `bank_c_card_eur.pdf` | A text layer on two pages, with the table's header on both, and negative amounts in parentheses |
+| `bank_d_scan_gbp.pdf` | One page that is only an image |
+| `ambiguous_currency.csv` | Every amount is in `$`, so every item has `currency: null` |
+| `password_protected.pdf` | The unreadable file. Its recording is a `fail` with `password_protected`. The password is `synthetic`. |
+| `a05_september.csv`, `a05_october.csv` | The import variant of A05: the older history, then the balance of 125 GEL |
+
+- **The recordings match the files.** Each fragment holds the text, the cells or the box of one row as a reader finds it in the file. The scan's text, boxes and confidence are what Tesseract reads on it. A changed statement needs its recording changed with it: no test here opens an XLS or a PDF, because the API never does.
+- **Every row that states a fact is one item**, and every statement reconciles but `a05_october.csv`, which states only a closing balance. Only an unmapped account, or the currency of `$`, holds an item back.
 
 ## Extraction quality evaluation
 

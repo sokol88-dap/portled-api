@@ -1,4 +1,4 @@
-"""Importing a recorded statement, reading its draft items, and committing it: over
+"""Importing a recorded statement, reviewing its draft items, and committing it: over
 HTTP, or by hand, for a test that needs only the links a commit writes."""
 
 from collections.abc import Mapping, Sequence
@@ -18,7 +18,7 @@ from src.imports.tables import (
     import_account_refs,
 )
 from src.ledger.tables import operation_sources
-from support.controlled_extractor import ControlledExtractor, recorded, statement
+from support.controlled_extractor import ControlledExtractor, recorded, statement_file
 
 IMPORTS = "/api/v1/imports"
 # The fields the one citation of an item that ``import_items`` extracts supports.
@@ -38,9 +38,10 @@ type Json = dict[str, Any]
 
 
 def upload_statement(client: httpx2.Client, headers: dict[str, str], name: str) -> str:
+    file = statement_file(name)
     response = client.post(
         IMPORTS,
-        files={"file": ("statement.csv", statement(name))},
+        files={"file": (file.name, file.read_bytes())},
         headers=headers,
     )
     assert response.status_code == 202, response.text
@@ -124,6 +125,32 @@ def import_items(
     completed = extractor.complete(recorded("a08_statement", "complete"))
     assert completed.status_code == 200, completed.text
     return extractor.job_id()
+
+
+def items_of(
+    client: httpx2.Client, headers: dict[str, str], import_id: str
+) -> list[Json]:
+    """The draft items of the import, in the document's order."""
+    response = client.get(f"{IMPORTS}/{import_id}/items", headers=headers)
+    assert response.status_code == 200, response.text
+    items: list[Json] = response.json()["items"]
+    return items
+
+
+def review(
+    client: httpx2.Client,
+    headers: dict[str, str],
+    import_id: str,
+    item: Json,
+    **change: object,
+) -> Json:
+    """The item after a change of the review that must be accepted."""
+    response = client.patch(
+        f"{IMPORTS}/{import_id}/items/{item['id']}", json=change, headers=headers
+    )
+    assert response.status_code == 200, response.text
+    changed: Json = response.json()["item"]
+    return changed
 
 
 def send_commit(

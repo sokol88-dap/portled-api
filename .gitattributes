@@ -1,0 +1,4 @@
+# Never converted or checked as text: a statement's bytes are what the tests upload.
+tests/fixtures/statements/*.pdf binary
+tests/fixtures/statements/*.xls binary
+tests/fixtures/statements/*.xlsx binary

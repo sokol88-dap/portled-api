@@ -1,0 +1,483 @@
+{
+  "attempt_id": "0193b0ab-0d10-7c22-8e11-2a3b4c5d6e7f",
+  "chunk_no": 1,
+  "locator": "Deposit GEL!A1:D8",
+  "carry_out": {
+    "section_ref": "s1",
+    "account_ref": "acc-57",
+    "currency": "GEL",
+    "column_meanings": [
+      {
+        "column": "A",
+        "meaning": "booked_on"
+      },
+      {
+        "column": "B",
+        "meaning": "description"
+      },
+      {
+        "column": "C",
+        "meaning": "amount"
+      },
+      {
+        "column": "D",
+        "meaning": "currency"
+      }
+    ],
+    "account_refs_seen": [
+      "acc-57"
+    ],
+    "number_convention": {
+      "decimal_separator": ".",
+      "thousands_separator": ",",
+      "negative_style": "minus_sign"
+    },
+    "date_convention": {
+      "order": "DMY",
+      "separator": "."
+    }
+  },
+  "fragments": [
+    {
+      "ref": "r1",
+      "kind": "cells",
+      "locator": "Deposit GEL!A1:B1",
+      "sheet": "Deposit GEL",
+      "cell_range": "A1:B1",
+      "row_start": 1,
+      "row_end": 1,
+      "text": "Bank A | Deposit statement",
+      "cells": [
+        {
+          "cell": "A1",
+          "value": "Bank A",
+          "value_type": "text",
+          "number_format": null
+        },
+        {
+          "cell": "B1",
+          "value": "Deposit statement",
+          "value_type": "text",
+          "number_format": null
+        }
+      ],
+      "ocr": false
+    },
+    {
+      "ref": "r2",
+      "kind": "cells",
+      "locator": "Deposit GEL!A2:B2",
+      "sheet": "Deposit GEL",
+      "cell_range": "A2:B2",
+      "row_start": 2,
+      "row_end": 2,
+      "text": "Account | Term deposit 57",
+      "cells": [
+        {
+          "cell": "A2",
+          "value": "Account",
+          "value_type": "text",
+          "number_format": null
+        },
+        {
+          "cell": "B2",
+          "value": "Term deposit 57",
+          "value_type": "text",
+          "number_format": null
+        }
+      ],
+      "ocr": false
+    },
+    {
+      "ref": "r3",
+      "kind": "cells",
+      "locator": "Deposit GEL!A3:C3",
+      "sheet": "Deposit GEL",
+      "cell_range": "A3:C3",
+      "row_start": 3,
+      "row_end": 3,
+      "text": "Period | 01.10.2026 | 31.10.2026",
+      "cells": [
+        {
+          "cell": "A3",
+          "value": "Period",
+          "value_type": "text",
+          "number_format": null
+        },
+        {
+          "cell": "B3",
+          "value": "2026-10-01",
+          "value_type": "date",
+          "number_format": "dd.mm.yyyy"
+        },
+        {
+          "cell": "C3",
+          "value": "2026-10-31",
+          "value_type": "date",
+          "number_format": "dd.mm.yyyy"
+        }
+      ],
+      "ocr": false
+    },
+    {
+      "ref": "r4",
+      "kind": "cells",
+      "locator": "Deposit GEL!A4:D4",
+      "sheet": "Deposit GEL",
+      "cell_range": "A4:D4",
+      "row_start": 4,
+      "row_end": 4,
+      "text": "Date | Description | Amount | Currency",
+      "cells": [
+        {
+          "cell": "A4",
+          "value": "Date",
+          "value_type": "text",
+          "number_format": null
+        },
+        {
+          "cell": "B4",
+          "value": "Description",
+          "value_type": "text",
+          "number_format": null
+        },
+        {
+          "cell": "C4",
+          "value": "Amount",
+          "value_type": "text",
+          "number_format": null
+        },
+        {
+          "cell": "D4",
+          "value": "Currency",
+          "value_type": "text",
+          "number_format": null
+        }
+      ],
+      "ocr": false
+    },
+    {
+      "ref": "r5",
+      "kind": "cells",
+      "locator": "Deposit GEL!A5:D5",
+      "sheet": "Deposit GEL",
+      "cell_range": "A5:D5",
+      "row_start": 5,
+      "row_end": 5,
+      "text": "01.10.2026 | Opening balance | 0.00 | GEL",
+      "cells": [
+        {
+          "cell": "A5",
+          "value": "2026-10-01",
+          "value_type": "date",
+          "number_format": "dd.mm.yyyy"
+        },
+        {
+          "cell": "B5",
+          "value": "Opening balance",
+          "value_type": "text",
+          "number_format": null
+        },
+        {
+          "cell": "C5",
+          "value": "0",
+          "value_type": "number",
+          "number_format": "#,##0.00"
+        },
+        {
+          "cell": "D5",
+          "value": "GEL",
+          "value_type": "text",
+          "number_format": null
+        }
+      ],
+      "ocr": false
+    },
+    {
+      "ref": "r6",
+      "kind": "cells",
+      "locator": "Deposit GEL!A6:D6",
+      "sheet": "Deposit GEL",
+      "cell_range": "A6:D6",
+      "row_start": 6,
+      "row_end": 6,
+      "text": "02.10.2026 | Cash paid in | 2,000.00 | GEL",
+      "cells": [
+        {
+          "cell": "A6",
+          "value": "2026-10-02",
+          "value_type": "date",
+          "number_format": "dd.mm.yyyy"
+        },
+        {
+          "cell": "B6",
+          "value": "Cash paid in",
+          "value_type": "text",
+          "number_format": null
+        },
+        {
+          "cell": "C6",
+          "value": "2000",
+          "value_type": "number",
+          "number_format": "#,##0.00"
+        },
+        {
+          "cell": "D6",
+          "value": "GEL",
+          "value_type": "text",
+          "number_format": null
+        }
+      ],
+      "ocr": false
+    },
+    {
+      "ref": "r7",
+      "kind": "cells",
+      "locator": "Deposit GEL!A7:D7",
+      "sheet": "Deposit GEL",
+      "cell_range": "A7:D7",
+      "row_start": 7,
+      "row_end": 7,
+      "text": "31.10.2026 | Interest | 20.00 | GEL",
+      "cells": [
+        {
+          "cell": "A7",
+          "value": "2026-10-31",
+          "value_type": "date",
+          "number_format": "dd.mm.yyyy"
+        },
+        {
+          "cell": "B7",
+          "value": "Interest",
+          "value_type": "text",
+          "number_format": null
+        },
+        {
+          "cell": "C7",
+          "value": "20",
+          "value_type": "number",
+          "number_format": "#,##0.00"
+        },
+        {
+          "cell": "D7",
+          "value": "GEL",
+          "value_type": "text",
+          "number_format": null
+        }
+      ],
+      "ocr": false
+    },
+    {
+      "ref": "r8",
+      "kind": "cells",
+      "locator": "Deposit GEL!A8:D8",
+      "sheet": "Deposit GEL",
+      "cell_range": "A8:D8",
+      "row_start": 8,
+      "row_end": 8,
+      "text": "31.10.2026 | Closing balance | 2,020.00 | GEL",
+      "cells": [
+        {
+          "cell": "A8",
+          "value": "2026-10-31",
+          "value_type": "date",
+          "number_format": "dd.mm.yyyy"
+        },
+        {
+          "cell": "B8",
+          "value": "Closing balance",
+          "value_type": "text",
+          "number_format": null
+        },
+        {
+          "cell": "C8",
+          "value": "2020",
+          "value_type": "number",
+          "number_format": "#,##0.00"
+        },
+        {
+          "cell": "D8",
+          "value": "GEL",
+          "value_type": "text",
+          "number_format": null
+        }
+      ],
+      "ocr": false
+    }
+  ],
+  "sections": [
+    {
+      "ref": "s1",
+      "title": "Term deposit 57",
+      "account_refs": [
+        "acc-57"
+      ],
+      "currency": "GEL",
+      "period_start": "2026-10-01",
+      "period_end": "2026-10-31"
+    }
+  ],
+  "accounts": [
+    {
+      "ref": "acc-57",
+      "label": "Term deposit 57",
+      "number_tail": "57",
+      "currency": "GEL",
+      "institution_hint": "Bank A",
+      "suggested_account_id": null
+    }
+  ],
+  "items": [
+    {
+      "item_no": 1,
+      "section_ref": "s1",
+      "kind": "balance_snapshot",
+      "account_ref": "acc-57",
+      "booked_on": "2026-10-01",
+      "amount": "0.00",
+      "currency": "GEL",
+      "balance_role": "opening",
+      "evidence": [
+        {
+          "fields": [
+            "kind",
+            "booked_on",
+            "amount",
+            "currency",
+            "balance_role"
+          ],
+          "fragment_refs": [
+            "r5"
+          ],
+          "excerpt": "01.10.2026 | Opening balance | 0.00 | GEL"
+        },
+        {
+          "fields": [
+            "account_ref"
+          ],
+          "fragment_refs": [
+            "r2"
+          ],
+          "excerpt": "Account | Term deposit 57"
+        }
+      ]
+    },
+    {
+      "item_no": 2,
+      "section_ref": "s1",
+      "kind": "operation",
+      "type": "cash_in",
+      "account_ref": "acc-57",
+      "booked_on": "2026-10-02",
+      "amount": "2000.00",
+      "currency": "GEL",
+      "direction": "in",
+      "description": "Cash paid in",
+      "evidence": [
+        {
+          "fields": [
+            "kind",
+            "type",
+            "booked_on",
+            "amount",
+            "currency",
+            "direction"
+          ],
+          "fragment_refs": [
+            "r6"
+          ],
+          "excerpt": "02.10.2026 | Cash paid in | 2,000.00 | GEL"
+        },
+        {
+          "fields": [
+            "account_ref"
+          ],
+          "fragment_refs": [
+            "r2"
+          ],
+          "excerpt": "Account | Term deposit 57"
+        }
+      ]
+    },
+    {
+      "item_no": 3,
+      "section_ref": "s1",
+      "kind": "operation",
+      "type": "interest",
+      "account_ref": "acc-57",
+      "booked_on": "2026-10-31",
+      "amount": "20.00",
+      "currency": "GEL",
+      "direction": "in",
+      "description": "Interest",
+      "evidence": [
+        {
+          "fields": [
+            "kind",
+            "type",
+            "booked_on",
+            "amount",
+            "currency",
+            "direction"
+          ],
+          "fragment_refs": [
+            "r7"
+          ],
+          "excerpt": "31.10.2026 | Interest | 20.00 | GEL"
+        },
+        {
+          "fields": [
+            "account_ref"
+          ],
+          "fragment_refs": [
+            "r2"
+          ],
+          "excerpt": "Account | Term deposit 57"
+        }
+      ]
+    },
+    {
+      "item_no": 4,
+      "section_ref": "s1",
+      "kind": "balance_snapshot",
+      "account_ref": "acc-57",
+      "booked_on": "2026-10-31",
+      "amount": "2020.00",
+      "currency": "GEL",
+      "balance_role": "closing",
+      "evidence": [
+        {
+          "fields": [
+            "kind",
+            "booked_on",
+            "amount",
+            "currency",
+            "balance_role"
+          ],
+          "fragment_refs": [
+            "r8"
+          ],
+          "excerpt": "31.10.2026 | Closing balance | 2,020.00 | GEL"
+        },
+        {
+          "fields": [
+            "account_ref"
+          ],
+          "fragment_refs": [
+            "r2"
+          ],
+          "excerpt": "Account | Term deposit 57"
+        }
+      ]
+    }
+  ],
+  "skipped_regions": [],
+  "usage": {
+    "input_tokens": 1800,
+    "output_tokens": 420,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0,
+    "model_requests": 1,
+    "duration_ms": 3100
+  }
+}

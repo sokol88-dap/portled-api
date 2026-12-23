@@ -1,0 +1,6 @@
+Bank E,Travel card 6180
+Date,Description,Amount,Currency
+2026-11-01,Opening balance,100.00,$
+2026-11-03,Top-up,50.00,$
+2026-11-17,Museum ticket,-20.00,$
+2026-11-30,Closing balance,130.00,$
