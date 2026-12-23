@@ -137,6 +137,7 @@ def test_a_snapshot_is_recorded_and_listed_as_it_was_stated(
         "reason": None,
         "active": True,
         "reconciliation": None,
+        "evidence": [],
     }
     assert wallet.snapshots() == [recorded]
 

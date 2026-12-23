@@ -470,11 +470,32 @@ class Revision(BaseModel):
     payload: dict[str, JsonValue]
 
 
+class Evidence(BaseModel):
+    """What one fragment of an imported document says of the record: the fields it
+    supports, its text, and where it stands. ``file_url`` is the import's original
+    file, to open the fragment in."""
+
+    import_id: UUID
+    fields: list[str]
+    excerpt: str
+    locator: str
+    page: int | None
+    bbox: dict[str, str] | None
+    sheet: str | None
+    cell_range: str | None
+    row_start: int | None
+    row_end: int | None
+    file_url: str
+
+
 class OperationDetail(Operation):
-    """An operation as its current revision states it, and every revision it has
-    had, the original first."""
+    """An operation as its current revision states it, every revision it has had,
+    the original first, and the evidence of the imports that posted it or were
+    linked to it. A reply an ``Idempotency-Key`` replays from before imports were
+    committed has no ``evidence``."""
 
     revisions: list[Revision]
+    evidence: list[Evidence] = Field(default_factory=list[Evidence])
 
 
 class CorrectionRequest(RequestModel):
@@ -589,7 +610,8 @@ class Reconciliation(BaseModel):
 class BalanceSnapshot(BaseModel):
     """An observation as it was recorded. It is ``active`` until another one
     supersedes it. An active statement at a ledger-mode account carries its
-    ``reconciliation``; every other snapshot has none."""
+    ``reconciliation``; every other snapshot has none. ``evidence`` is that of the
+    imports that recorded it or were linked to it."""
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -609,3 +631,4 @@ class BalanceSnapshot(BaseModel):
     reason: str | None
     active: bool
     reconciliation: Reconciliation | None
+    evidence: list[Evidence]

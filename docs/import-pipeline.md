@@ -36,7 +36,7 @@ sequenceDiagram
     A-->>X: 200 stage review
     O->>A: GET items, PATCH decisions
     O->>A: POST commit
-    A->>PG: one tx: posting_handler, evidence links, committed
+    A->>PG: one tx: locks, matching, posting_handler, evidence links, committed
 ```
 
 | Part | Who | Where described |
@@ -410,7 +410,7 @@ In every case two transfer legs have one asset and quantity, two accounts, and n
 
 Any other leg that could be the partner is a candidate only, so the item has no proposal:
 - an opposite leg that shares the reference or the row, whatever else it says
-- for a transfer, the same asset in another account, received 0 to 10 days after it was sent, with neither leg naming a third account, and either the same quantity, or a smaller receipt between legs that name each other or share a reference or a row. That is a fee taken on the way. The candidate shows the difference, and the two never post as two transfers. If the owner confirms them, step 3.9 posts the received quantity, and the difference as a fee at the sender.
+- for a transfer, the same asset in another account, received 0 to 10 days after it was sent, with neither leg naming a third account, and either the same quantity, or a smaller receipt between legs that name each other or share a reference or a row. That is a fee taken on the way. The candidate shows the difference, and the two never post as two transfers. If the owner confirms them, the [commit](#commit) posts the received quantity, and the difference as a fee at the sender.
 - for an exchange, another asset within ±3 days, with neither leg naming a third account
 
 So an exchange listed under each currency, with no shared reference or row, is never joined, even when only one pairing is possible: a wrong exchange still reconciles, so nothing later would catch it. Several exchanges in one text fragment, and equal transfers on several dates, such as a standing order, are candidates too.
@@ -441,7 +441,7 @@ A leg that stays alone:
 - An `out` transfer may be `create`, a pending transfer, only when its own account is mapped and its counter account is mapped to another of the owner's accounts, unless a [`cash_in` of the document](#a-receipt-the-document-calls-cash_in) may be its receipt.
 - An `in` transfer is never `create`: its sending date is unknown.
 
-Two legs in one account with one external ID both resolve to one operation, and step 3.9 stores the ID once. A pair that only the owner joined, at review, is not proven by the document, so a reupload offers each leg its record and proposes neither.
+Two legs in one account with one external ID both resolve to one operation, and the commit stores the ID once. A pair that only the owner joined, at review, is not proven by the document, so a reupload offers each leg its record and proposes neither.
 
 #### What fits a leg
 
@@ -470,9 +470,22 @@ A leg that only fits the record, with no rule that would link it for this leg, m
 
 `decision` is `create` or `link`. `received_on` and `expected_revision` come only with the receipt of a pending transfer. Matching runs again after each [review](#review) change, given [what the owner has decided](#what-a-decision-changes).
 
+### Matching after a bulk commit
+
+A commit can write thousands of rows, and PostgreSQL learns of them only when it next analyzes the tables. Until then the planner takes the owner to have the few rows its statistics show. A join of two tables that just grew is then planned as a nested loop that reads all the owner's rows again for each row of the other side, so matching a statement of N items reads N² rows or more.
+
+So matching looks a record's parts up table by table, each by one array of IDs, and puts them together in Python: what was [committed from the same file](#rules), the legs with their operations, the pending transfers, and the balances with those that supersede them. Whatever plan such a lookup gets, it reads the owner's rows once.
+
+The parts then come from several statements. At a completion and at a review change matching holds no lock on the owner's accounts, so another transaction may commit between two of them. Each part is read so that no two revisions are mixed:
+- **A leg's type, and a transfer's receiver and revision,** come from the revision the leg belongs to, which never changes. So a receipt is matched with the revision whose facts were read. If the owner corrects the transfer meanwhile, the [commit](#commit) finds the receipt outdated.
+- **An operation voided, or a balance superseded, meanwhile** is left out.
+- **The evidence links of a file** are read by one statement, so another import's commit is seen whole or not at all.
+
+The commit itself matches again under its locks, when nothing it reads can change ([Outdated proposals](#outdated-proposals)).
+
 ## Review
 
-- An item is **clear** when it has no blocking issues and exactly one proposal (create, or link to a single target). A [joined pair](#joining-two-legs) is clear when both its items are. The client can confirm all clear items together. At commit, a clear item without an explicit decision takes its proposal.
+- An item is **clear** when it has no blocking issues and exactly one proposal (create, or link to a single target). A [joined pair](#joining-two-legs) is clear when both its items are. The client can confirm all clear items together. At commit, a clear item without an explicit decision takes its proposal, and the commit stores it as the item's decision.
 - `PATCH /imports/{id}/items/{item_id}`:
   1. Lock the import job, so the changes of one import take turns. Refuse, in this order: an import or item that is missing or another owner's, or an item of an earlier attempt (`404`); an import in another stage (`409 import_not_in_review`); an `expected_revision`, if one was sent, that isn't the current one, behind it or ahead (`409 stale_revision`).
   2. Apply the change, which may hold any of these:
@@ -513,7 +526,7 @@ Candidates and blocking issues never refuse a decision: the owner overrules them
 | `create` | The item is `unclassified`, or an operation without a type: `not_classified` at `decision`. An `fx` leg or an incoming `transfer` that is joined to no other leg: `missing` at `with_item_id`. |
 | `create` with `with_item_id` | The two are not an `out` and an `in` leg of one type that matching could offer each other, by the rules of [Joining two legs](#joining-two-legs), a smaller receipt included: `not_joinable`. Legs that share a reference or a row are offered whatever else they say, but joined only if one operation can post them: a transfer between two accounts that delivers no more than was sent, and not before, or an exchange of two assets. |
 | `link` | `target_id` is not one of the owner's records of the item's kind: `404`. An `operation` or an `unclassified` item links an operation, a `balance_snapshot` a balance snapshot, `contract_terms` deposit terms. The record is voided or superseded: `not_active`. Another item or pair is linked to it: `409 candidate_already_linked`. |
-| `adopt_as_opening` | The item is not a balance: `not_applicable`. It is stored, and step 3.9 applies it. |
+| `adopt_as_opening` | The item is not a balance: `not_applicable`. It is stored, and the commit applies it. |
 
 **Pairs.** A decision covers the item's partner: the one `with_item_id` names, or the one an earlier decision joined it to, or, for an undecided item, the one its proposal does. Each leg stores the same decision, and names the other in `decision_with_item_id`. `with_item_id: null`, with any decision, decides the item alone. Two legs that no proposal joins are linked to one record in two changes: `create` with `with_item_id`, then `link` on either leg. A former partner that a change leaves out of the pair is undecided again. One that was skipped stays skipped, because a skip needs no partner.
 
@@ -532,29 +545,81 @@ A decided link's `proposed_decision` is that link. When rule 3 finds the pending
 
 ## Commit
 
-`POST /imports/{id}/commit` with `{expected_revision}` and an `Idempotency-Key` runs in **one transaction**:
+`POST /imports/{id}/commit` with `{expected_revision}` and an optional `Idempotency-Key` runs in **one transaction** (`imports/commit.py`, with its rules in `imports/core/commit.py`):
 
-1. Lock the import job. If it is not in stage `review`:
+1. Claim the idempotency key, before any lock ([ADR-0013](decisions/0013-idempotency-in-write-transaction.md)). A retry with the same key and body gets the stored reply, also once the import is committed. Then lock the import job and check it:
+   - missing, or another owner's: `404`
    - already committed: `409 import_already_committed`, even with a new key
-   - any other stage: `409 import_not_in_review`
-
-   Then check `expected_revision` and claim the idempotency key.
-2. Work out each item's effective decision. If any item has none, return `409 unresolved_items` with the IDs.
-3. Collect every account, lot and operation the batch touches, and lock them in the [global order](accounting.md#concurrency-and-locking).
-4. Process the items in date order:
-   - **Operations** go to `posting_handler.post_operation`, with `source = ImportSource(job, evidence)`. A [joined pair](#joining-two-legs) is one operation: its legs are the debit and credit of an `fx`, or the sending and receiving of a transfer, and both legs' evidence supports it.
-   - **Snapshots** go to `record_snapshot`, honouring `adopt_as_opening`.
+   - any other stage than `review`: `409 import_not_in_review`
+   - another `expected_revision` than the current one: `409 stale_revision`
+2. Work out each item's effective decision: the owner's, or the proposal of a [clear](#review) item. If any item has none, the commit posts nothing, matches the import again ([Outdated proposals](#outdated-proposals)) and returns `409 unresolved_items` with the IDs in `item_ids`.
+3. Turn each item to create into the record it posts ([Items that can't be posted](#items-that-cant-be-posted)). A currency the owner hasn't used yet gets its fiat asset, all of them in one call.
+4. Collect every operation, account and lot the batch touches, and lock them in the [global order](accounting.md#concurrency-and-locking).
+5. Under those locks, check that the records the owner linked are still active (`422 not_active` at `target_id`), and match again ([Outdated proposals](#outdated-proposals)).
+6. Post the records in date order, whichever way the statement lists its rows ([Posting order](#posting-order)).
+   - **Operations** go to `posting_handler.post_operation`, with `source = ImportSource(job, document_date)`. A [joined pair](#joining-two-legs) is one operation: its legs are the debit and credit of an `fx`, or the sending and receiving of a transfer. A smaller receipt posts the received quantity, and the difference as a fee at the sender.
+   - **Snapshots** go to `record_snapshot`. A balance with the role `opening` is observed the day before its stated date ([statement checkpoints](accounting.md#statement-checkpoints)). It is recorded as a `statement`, unless `adopt_as_opening` makes it an `opening`. Its `source` is the file's name.
    - **Contract terms** go to `catalog.service.add_terms_version`.
-   - **Links** go to `evidence_links`. A link to a pending transfer that supplies a receipt date becomes a transfer correction, checked against the revision captured at matching time.
-5. Write the `evidence_links` and `operation_sources` rows, an external ID once for each account. Set the stage to `committed`, with `commit_result` holding the counts of created, linked and skipped items. Store the idempotency response.
+   - **A link to a pending transfer that supplies a receipt date** becomes a transfer correction, checked against the revision captured at matching time. Any other link posts nothing.
+7. Check every holding the batch touched once, its balances first and then its lots ([deferred checks](accounting.md#deferred-checks)). A batch that really ends a day short gets `409 insufficient_quantity`, and one that leaves a draw its lots don't bear out `409 lot_allocation_conflict`. What only part of the batch would leave is never refused.
+8. Write the `evidence_links` of every item created or linked, and the `operation_sources` rows. An external ID is kept once for each account, by the first operation that has it. Store the accepted proposal of each undecided item as its decision: `create`, or `link` with its target, on both legs of a pair, with the import's revision as `decided_revision`. So no item of a committed import is left `pending`. Set the stage to `committed`, with `committed_at`, and `commit_result` holding the counts of created, linked and skipped items. Store the idempotency reply.
+
+The reply is `200 {created, linked, skipped, operation_ids, snapshot_ids, terms_ids}`. The counts are of items, so both legs of a pair count. The IDs are those of the records the commit created, in the order it posted them.
 
 If anything fails, the whole transaction rolls back. The import stays in `review` with its decisions intact and can be committed again safely (A09). In tests, a failure is injected partway through by a monkeypatched handler that raises on the N-th item.
 
-After the commit, `GET /operations/{id}` lists each piece of evidence with:
+### Posting order
+
+The ledger names the lots of a draw as it is posted, from the legs that are in by then, and the check at the end of the batch asks whether they were the only ones it could be. So the order decides which lots a draw gets, and `imports/core/commit_order.py::in_order` never takes it from the rows of the statement alone.
+
+1. **By day**, an operation on the day of its earliest leg. Within a day, balances and terms go first, then credits, purchases, transfers and exchanges, sales, and debits last. Only then does the document's order count.
+2. **A draw waits for what its lots may come from.** An operation that takes units of a security or a coin out of an account goes after every record of the batch that brings some there by the end of that day, or takes some earlier, and after an adopted opening of an earlier day. So of two transfers in a chain on one day, the one that brings the units goes first. An exchange whose cash came first waits until the day its units left. Cash is in no lot, so it makes nothing wait.
+3. **An adopted opening that the legs don't explain goes before everything.** The recorded legs and the batch's own, up to its day, don't add up to what it holds. The other units may have been there before any draw, so no draw dated on or before the opening has a [single candidate](accounting.md#lots-and-cost-lineage): it is posted `unresolved`, unless it names its lots. The commit tells this once, from the whole batch (`posting_handler.unexplained_openings`), because the legs of a half-posted batch may add up by chance. An opening that the legs do explain, such as a closing balance its statement leads up to, holds no other units. It goes after its day's records, as a balance is of the day's end, and the draws keep their lots.
+
+Records can wait for each other: units sent there and back between two accounts on one day, or an exchange of units credited before it is debited. No order suits them all, so the first of them by rule 1 goes first. The ledger may then refuse the batch with `409 lot_allocation_conflict`, as it refuses those records entered by hand one after the other. The owner enters them by hand, naming their lots, and links the items to them.
+
+A `409 lot_allocation_conflict` of a commit lists the recorded operations it would break in `operation_ids`, and the items of its own in `item_ids`: their operations were rolled back.
+
+### Outdated proposals
+
+The owner's records may change between the last matching and the commit, as when one file is uploaded twice before either import is committed. So the commit matches again under its locks, when no other writer can change those records.
+- **An undecided item whose proposal changed** makes the commit post nothing and answer `409 unresolved_items` with the items' IDs.
+- **An undecided item that isn't clear** is refused in the same way before any lock on the accounts. What it waits for may have been recorded since, such as the sending of a transfer whose receiving statement was uploaded first. So the import is matched again then too, and the answer also names the items whose proposal changed.
+- **The owner's own decision stands**, whatever matching finds now. Only the receipt of a decided link rests on one revision of its transfer. If the transfer has changed, the commit posts nothing and answers `409 stale_revision`.
+
+Each time, the refused transaction rolls back, its idempotency key included. A second one then matches the import and stores what it finds. It raises the import's revision by one, but only if a candidate or a proposal changed, and it changes nothing if a review change has matched the import meanwhile. The owner reads the import again, and commits at the new revision. `current_revision` of a `stale_revision` names it.
+
+### Items that can't be posted
+
+An item that lacks what its record takes gets `422 validation_error`, and every such item of the batch is named at once, as `items.<item_id>.<field>`. A pair names the leg at fault.
+
+| Field | Reason |
+|---|---|
+| `account_id` | `missing`: no account is mapped to the item's `account_ref`. |
+| `counter_account_id` | `missing`: a transfer sent alone doesn't say which of the owner's accounts it goes to. |
+| `booked_on`, `value_on`, `document_date` | `missing`, or `invalid_date` for no calendar date |
+| `amount`, `quantity` | `missing`, `scale_exceeded` or `not_positive` |
+| `currency` | `missing` or `unknown_currency` |
+| `asset_hint` | `missing`, or `unknown_asset` when it is no identifier of exactly one of the owner's assets |
+| `direction` | `missing`, or `not_applicable` when the ledger never books the type that way |
+| `components` | `not_applicable`: the components aren't those of [net income](#validation-checks). The owner clears them, or corrects them. |
+| `terms.…` | The same reasons, at the term |
+| `terms.effective_on` | `duplicate_terms`: several items state terms for one account and day, and each is named. One version would replace the others, so the owner skips or corrects all but one. |
+
+What the ledger refuses of an item, such as a day after its account closed, is named the same way, by the item's own field.
+
+- **Dates.** An operation is booked on the item's `booked_on`, or `value_on` without it, as matching reads it. A trade is booked whole on that day.
+- **Trades.** The units and the cash are both at the item's account.
+- **Income** may name in `asset_hint` the asset it is paid on.
+- **Terms.** `top_ups` is the document's text, which the API never interprets ([ADR-0024](decisions/0024-extractor-owned-source-checks.md)): it is kept word for word in the version's `notes`, and the version's own `top_ups` is `NULL`. A version already recorded for that account and day is replaced whole, so a `top_ups` it had is cleared too ([deposit terms](api.md#deposit-terms)).
+
+### Evidence after the commit
+
+`GET /operations/{id}` and `GET /balance-snapshots` list each piece of evidence with:
 - its `import_id`
 - its locator (sheet and cells, page and bbox, or rows)
-- its excerpt
-- a link to `GET /imports/{id}/file`
+- its excerpt, and the fields it supports
+- `file_url`, a link to `GET /imports/{id}/file`
 
 That makes it possible to open the supporting fragment from the operation, as the definition of done requires.
 

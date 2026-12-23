@@ -9,6 +9,7 @@ from src.common.errors import (
     ASSET_IDENTIFIER_EXISTS,
     CANDIDATE_ALREADY_LINKED,
     IDEMPOTENCY_KEY_REUSED,
+    IMPORT_ALREADY_COMMITTED,
     IMPORT_NOT_IN_REVIEW,
     INSUFFICIENT_QUANTITY,
     LOT_ALLOCATION_CONFLICT,
@@ -16,6 +17,7 @@ from src.common.errors import (
     OPENING_EXISTS,
     ORIGINAL_UNAVAILABLE,
     STALE_REVISION,
+    UNRESOLVED_ITEMS,
 )
 
 ACCESS_TOKEN: dict[str, object] = {"security": [{"oidc": []}, {"bearerToken": []}]}
@@ -84,6 +86,14 @@ _CONFLICT_DESCRIPTIONS = {
     IMPORT_NOT_IN_REVIEW: (
         "import_not_in_review: the import is still being extracted, or was"
         " committed, or failed."
+    ),
+    IMPORT_ALREADY_COMMITTED: (
+        "import_already_committed: the import was committed before, whatever the"
+        " Idempotency-Key. Nothing is posted again."
+    ),
+    UNRESOLVED_ITEMS: (
+        "unresolved_items: item_ids lists the items that need the owner's decision,"
+        " or whose proposal changed because the owner's records did."
     ),
     CANDIDATE_ALREADY_LINKED: (
         "candidate_already_linked: another item, or joined pair, of the import is"

@@ -819,6 +819,37 @@ Focus:
 Plan first: before writing code, show me your plan (files, tables, functions, tests) and wait for my OK.
 ```
 
+#### 3.9.1 Whole-batch lots and commit follow-ups
+
+```text
+Implement step 3.9.1 (Whole-batch lots and commit follow-ups) from docs/development-plan.md.
+
+Read: docs/import-pipeline.md#commit, docs/import-pipeline.md#posting-order, docs/import-pipeline.md#items-that-cant-be-posted, docs/accounting.md#lots-and-cost-lineage, docs/accounting.md#deferred-checks, and the step 3.9 code: src/imports/commit.py, src/imports/core/commit.py and commit_order.py, and src/ledger/posting_handler.py.
+
+The reviews of step 3.9 left five things open. Each one below gives its reproduction and the behaviour it must have. For each reproduction, write a regression test first, in the file named, and see it fail for the reason given. Then fix it. The tests of step 3.9 must keep passing, unchanged in what they assert. Add no migration, no dependency and no setting, and don't change the contract.
+
+Important:
+1. An opening already recorded is judged from the half-posted batch. src/ledger/posting_handler.py, _attribute: unexplained_openings covers only the openings the import adopts. For a recorded one, _attribute still calls _unknown_through at each posting, which counts only the legs posted so far. That contradicts step 7 of docs/import-pipeline.md#commit and rule 3 of its posting order. Reproduce over HTTP, at a ledger-mode account that holds one security, with an opening recorded by hand:
+   A. An opening of 10 units on 31 October. Import: buy 20 on 1 October, sell 10 on 5 October, sell 10 on 6 October. The commit gets 409 lot_allocation_conflict naming the first sale. The same rows commit when the balance of 10 is adopted in the import. Expect the commit to succeed.
+   B. An opening of 7 on 4 November. Import: buy 5 on 1 October, sell 2 on 5 October, buy 4 on 20 October, and a closing balance of 7 on 31 October, adopted. It commits, but the sale is unresolved: lots of 5 and 4, with -2 in no lot. Expect lots of 3 and 4.
+   C. An opening of 7 on 31 October, and the trades of B with nothing adopted. It commits with the same loss as B. Expect lots of 3 and 4.
+   Fix: before posting, work out the verdict for the opening that will anchor each touched holding after the batch, adopted or recorded, from all the legs: those recorded, less those the batch replaces, and those it posts. With deferred, _attribute uses that verdict instead of _unknown_through. Adding the verdict to the current check is not enough for B and C, where the half-posted batch makes the sale uncertain and the whole batch doesn't. Manual entry stays as it is.
+   Tests: A, B and C in tests/integration/imports/test_commit.py, beside test_rows_that_reach_the_closing_balance_only_halfway_do_not_explain_it.
+
+Minor:
+2. Income that names an unknown asset loses it. src/imports/core/commit.py, _income: an asset_hint that names no asset of the owner becomes a related_asset_id of null, and nobody is told. Reproduce: a dividend with an ISIN the owner hasn't registered commits. Expect 422 unknown_asset at items.<item_id>.asset_hint, and a commit once the owner clears the field. Tests: test_commit.py, with both, and the rule in tests/unit/imports/test_commit_rules.py.
+3. A currency that posts no cash gets a fiat asset. src/imports/commit.py, _read_batch: it collects the currency of every item to create. Reproduce: a joined transfer of 4 shares whose items also state an amount of 50 JPY leaves the owner a Yen asset that nothing uses. Expect none. Fix: collect currencies only from items that post cash. Test: test_commit.py.
+4. Two evidence models share a name. src/ledger/schemas.py and src/imports/schemas.py each have an Evidence, so OpenAPI publishes them as src__ledger__schemas__Evidence and src__imports__schemas__Evidence. Before step 3.9 the one of imports was published as Evidence, so a generated client now finds it renamed. Fix: give the ledger's a name of its own, such as RecordEvidence. Test: the schema names in tests/integration/api/test_openapi.py.
+5. Documentation and style:
+   - docs/development-plan.md, the Files list of step 3.9: it names src/imports/service.py::commit, which doesn't exist, and leaves out the real files.
+   - docs/testing.md, Concurrency tests: "The same file" follows another file's name now. It means ledger/test_snapshot_concurrency.py, so name it.
+   - src/ledger/posting_handler.py, the docstring of DeferredChecks: one line is unwrapped.
+
+Also:
+- Update docs/import-pipeline.md and docs/accounting.md where they say how an opening is judged and what income needs.
+- Run every check in AGENTS.md, and the verification commands of the step.
+```
+
 #### 3.10 Re-extraction with preserved decisions
 
 ```text

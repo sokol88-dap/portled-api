@@ -31,6 +31,8 @@ CHUNKS_MISSING: Final = "chunks_missing"
 PAYLOAD_TOO_LARGE: Final = "payload_too_large"
 IMPORT_NOT_IN_REVIEW: Final = "import_not_in_review"
 CANDIDATE_ALREADY_LINKED: Final = "candidate_already_linked"
+UNRESOLVED_ITEMS: Final = "unresolved_items"
+IMPORT_ALREADY_COMMITTED: Final = "import_already_committed"
 
 MISSING: Final = "missing"
 EXTRA_FORBIDDEN: Final = "extra_forbidden"
@@ -78,6 +80,8 @@ NOT_CLASSIFIED: Final = "not_classified"
 NOT_JOINABLE: Final = "not_joinable"
 NOT_ACTIVE: Final = "not_active"
 UNKNOWN_ACCOUNT_REF: Final = "unknown_account_ref"
+UNKNOWN_ASSET: Final = "unknown_asset"
+DUPLICATE_TERMS: Final = "duplicate_terms"
 
 
 class NotFound(Exception):
@@ -176,6 +180,21 @@ class ImportNotInReview(Exception):
 
     def __init__(self) -> None:
         super().__init__(IMPORT_NOT_IN_REVIEW)
+
+
+class ImportAlreadyCommitted(Exception):
+    """A commit of an import that was committed, whatever its ``Idempotency-Key``."""
+
+    def __init__(self) -> None:
+        super().__init__(IMPORT_ALREADY_COMMITTED)
+
+
+class UnresolvedItems(Exception):
+    """A commit of draft items that need their owner's decision: ``item_ids``."""
+
+    def __init__(self, item_ids: tuple[UUID, ...]) -> None:
+        super().__init__(UNRESOLVED_ITEMS)
+        self.item_ids = item_ids
 
 
 class CandidateAlreadyLinked(Exception):

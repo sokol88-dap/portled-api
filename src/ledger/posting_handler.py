@@ -6,7 +6,7 @@ post many operations at once (docs/architecture.md#the-shared-posting-path).
 """
 
 from collections.abc import Collection, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import date
 from itertools import groupby
 from operator import attrgetter
@@ -33,6 +33,7 @@ from src.ledger.core.commands import (
     Command,
     Dividend,
     Fee,
+    ImportSource,
     Interest,
     RecordSnapshot,
     TaxWithheld,
@@ -44,10 +45,12 @@ from src.ledger.core.corrections import (
 )
 from src.ledger.core.invariants import (
     Holding,
+    HoldingKey,
     LotAllocationConflict,
     LotNotAvailable,
     anchor_lot_conflicts,
     checked_buckets,
+    lot_conflicts,
     lot_overdrafts,
     refuse_anchor_shortfall,
     refuse_shortfall,
@@ -94,15 +97,57 @@ class BalanceChange:
     after: Balance
 
 
+@dataclass(slots=True)
+class DeferredChecks:
+    """The balance and lot checks a batch puts off until its last posting is in: only
+    the end of the batch has to leave every day covered, and every draw borne out
+    (docs/accounting.md#deferred-checks). Given to each posting of the batch, then to
+    ``refuse_deferred``.
+
+    ``anchors`` holds the anchor each holding had before the batch first touched it.
+    ``moved`` are the holdings whose anchor the batch has moved. ``unexplained`` are the openings the batch
+    adopts that hold units nobody's legs say, by the day of each
+    (``unexplained_openings``): the draws of the batch up to then take only the lots
+    they name, whichever legs are in when they are posted.
+    """
+
+    anchors: dict[HoldingKey, Anchor | None] = field(
+        default_factory=dict[HoldingKey, Anchor | None]
+    )
+    posted: list[Movement] = field(default_factory=list[Movement])
+    removed: list[Movement] = field(default_factory=list[Movement])
+    moved: set[HoldingKey] = field(default_factory=set[HoldingKey])
+    unexplained: Mapping[HoldingKey, date] = field(
+        default_factory=dict[HoldingKey, date]
+    )
+
+    def add_legs(
+        self,
+        anchors: Mapping[HoldingKey, Anchor | None],
+        posted: Iterable[Movement],
+        removed: Iterable[Movement] = (),
+    ) -> None:
+        for holding, anchor in anchors.items():
+            self.anchors.setdefault(holding, anchor)
+        self.posted.extend(posted)
+        self.removed.extend(removed)
+
+
 async def post_operation(
-    session: AsyncSession, owner: OwnerId, command: Command
+    session: AsyncSession,
+    owner: OwnerId,
+    command: Command,
+    *,
+    source: ImportSource | None = None,
+    deferred: DeferredChecks | None = None,
 ) -> UUID:
     """Post ``command`` as a new operation, and return the operation's ID.
 
     The plan and its checks come first, so a command they refuse writes nothing.
     The lots its units come from are read under the accounts' locks. The
     invariants are checked after the writes, against what the transaction now
-    holds (docs/accounting.md#invariants).
+    holds (docs/accounting.md#invariants). ``source`` is the import the operation
+    comes from. With ``deferred``, they are checked with the rest of their batch.
     """
     plan = plan_operation(command)
     await lock_operations(session, _related_operations(command))
@@ -110,25 +155,39 @@ async def post_operation(
     state = await _read_locked(session, plan.movements)
     plan, opened = _admitted(plan, state)
     await _refuse_unknown_related_asset(session, command)
-    plan = await _attribute(session, plan, state)
+    plan = await _attribute(session, plan, state, deferred)
     operation_id = new_id()
     original = NewRevision(
-        new_id(), 1, "original", command.operation_type, _payload(command)
+        new_id(),
+        1,
+        "original",
+        command.operation_type,
+        _payload(command),
+        source=source,
     )
     await repository.insert_operation(
         session, owner, operation_id, original, occurred_on=plan.occurred_on
     )
     await _write_legs(session, owner, operation_id, original, plan, opened)
     await _link_related(session, owner, operation_id, original.id, command)
-    await _refuse_shortfall(
-        session, state, plan.movements, removed=(), since=plan.occurred_on
-    )
-    await _refuse_lot_conflicts(session, state, plan.movements, operation_id)
+    if deferred is None:
+        await _refuse_shortfall(
+            session, state, plan.movements, removed=(), since=plan.occurred_on
+        )
+        await _refuse_lot_conflicts(session, state, plan.movements, operation_id)
+    else:
+        deferred.add_legs(state.anchors, plan.movements)
     return operation_id
 
 
 async def correct_operation(
-    session: AsyncSession, owner: OwnerId, operation_id: UUID, correction: Correction
+    session: AsyncSession,
+    owner: OwnerId,
+    operation_id: UUID,
+    correction: Correction,
+    *,
+    source: ImportSource | None = None,
+    deferred: DeferredChecks | None = None,
 ) -> tuple[BalanceChange, ...]:
     """Replace or void the operation as a new revision, and return the balances of
     the holdings its old and new legs are at, before and after.
@@ -137,7 +196,8 @@ async def correct_operation(
     the one its replacement relates to, and check its revision; plan the
     replacement; lock the accounts and lots both revisions touch; retire the old
     legs and write the new revision; check the invariants again from the earliest
-    day either revision changes.
+    day either revision changes. ``source`` and ``deferred`` are as in
+    ``post_operation``.
     """
     command = correction.replacement
     locked = (
@@ -166,6 +226,7 @@ async def correct_operation(
         locked.type if command is None else command.operation_type,
         {} if command is None else _payload(command),
         correction.reason,
+        source,
     )
     await repository.insert_revision(session, owner, operation_id, revision)
     new: tuple[Movement, ...] = ()
@@ -173,7 +234,7 @@ async def correct_operation(
     if plan is not None and command is not None:
         # Attributed once the old legs are retired, so the replacement never draws
         # on units the operation itself moved before.
-        plan = await _attribute(session, plan, state)
+        plan = await _attribute(session, plan, state, deferred)
         await _write_legs(session, owner, operation_id, revision, plan, opened)
         await _link_related(session, owner, operation_id, revision.id, command)
         new, occurred_on = plan.movements, plan.occurred_on
@@ -182,8 +243,11 @@ async def correct_operation(
     )
     changed_from = earliest_changed_date(old, new)
     if changed_from is not None:
-        await _refuse_shortfall(session, state, new, old, since=changed_from)
-        await _refuse_lot_conflicts(session, state, [*old, *new], operation_id)
+        if deferred is None:
+            await _refuse_shortfall(session, state, new, old, since=changed_from)
+            await _refuse_lot_conflicts(session, state, [*old, *new], operation_id)
+        else:
+            deferred.add_legs(state.anchors, new, old)
     after = await _balances(session, state)
     return tuple(
         BalanceChange(account_id, asset_id, before[account_id, asset_id], balance)
@@ -192,7 +256,12 @@ async def correct_operation(
 
 
 async def record_snapshot(
-    session: AsyncSession, owner: OwnerId, record: RecordSnapshot
+    session: AsyncSession,
+    owner: OwnerId,
+    record: RecordSnapshot,
+    *,
+    source: ImportSource | None = None,
+    deferred: DeferredChecks | None = None,
 ) -> UUID:
     """Record an observation of an account's asset, and return its ID.
 
@@ -201,6 +270,7 @@ async def record_snapshot(
     at most one opening of each asset is ever active. A snapshot that moves the
     anchor is refused if it leaves a day short that wasn't, or breaks a lot draw
     from the earlier anchor's day on (docs/accounting.md#recording-snapshots).
+    ``source`` and ``deferred`` are as in ``post_operation``.
     """
     await lock_for_posting(session, [record.account_id])
     account = (await repository.posting_accounts(session, [record.account_id])).get(
@@ -218,24 +288,179 @@ async def record_snapshot(
         before, record, opened_on=account.opened_on, closed_on=account.closed_on
     )
     snapshot_id = new_id()
-    await repository.insert_snapshot(session, owner, snapshot_id, record)
+    await repository.insert_snapshot(
+        session,
+        owner,
+        snapshot_id,
+        record,
+        import_job_id=None if source is None else source.import_job_id,
+    )
     if demotion is not None:
         displaced = next(
             entry for entry in stored if entry.snapshot.id == demotion.supersedes_id
         )
-        # The checkpoint is no new observation: it ranks as the opening did.
+        # The checkpoint is no new observation: it ranks as the opening did, comes
+        # from wherever that did, and has the same evidence.
+        checkpoint_id = new_id()
         await repository.insert_snapshot(
             session,
             owner,
-            new_id(),
+            checkpoint_id,
             _demoted(displaced, demotion),
+            import_job_id=displaced.import_job_id,
             recorded_at=displaced.snapshot.recorded_at,
+        )
+        await repository.copy_evidence(
+            session, owner, demotion.supersedes_id, checkpoint_id
         )
     previous = select_anchor(before, account.opened_on)
     anchor = await _anchor(session, record.account_id, record.asset_id, account)
     if anchor != previous:
-        await _refuse_moved_anchor(session, record, account, anchor, previous)
+        holding = record.account_id, record.asset_id
+        if deferred is None:
+            await _refuse_moved_shortfall(session, holding, account, anchor, previous)
+            await _refuse_moved_lots(session, holding, account, anchor, previous)
+        else:
+            deferred.add_legs({holding: previous}, ())
+            deferred.moved.add(holding)
     return snapshot_id
+
+
+async def unexplained_openings(
+    session: AsyncSession,
+    openings: Iterable[RecordSnapshot],
+    posted: Iterable[Movement],
+    removed: Iterable[Movement],
+) -> dict[HoldingKey, date]:
+    """The openings a batch is about to adopt that hold units the legs up to their
+    day don't say, or fewer, with that day: the legs recorded, less those the batch
+    replaces, ``removed``, and those it posts.
+
+    Those units may have been there any day before, so no draw up to then has a
+    single candidate (docs/accounting.md#lots-and-cost-lineage). Told once from the
+    whole batch: posting by posting, the legs so far may add up by chance.
+    """
+    adopted = list(openings)
+    accounts = await repository.posting_accounts(
+        session, {opening.account_id for opening in adopted}
+    )
+    fiat = await repository.fiat_assets(
+        session, {opening.asset_id for opening in adopted}
+    )
+    batch = [
+        *posted,
+        *(replace(leg, quantity=leg.quantity.copy_negate()) for leg in removed),
+    ]
+    unexplained: dict[HoldingKey, date] = {}
+    for opening in adopted:
+        account_id, asset_id, day = (
+            opening.account_id,
+            opening.asset_id,
+            opening.observed_on,
+        )
+        if asset_id in fiat or not measures_holdings(
+            accounts[account_id].tracking_mode
+        ):
+            continue
+        held = await repository.held_through(session, asset_id, {account_id: day})
+        legs = [
+            leg for leg in batch if (leg.holder, leg.asset_id) == (account_id, asset_id)
+        ]
+        anchor = Anchor(day, opening.quantity)
+        if anchor_leg(account_id, [held[account_id], *legs], anchor, through=day):
+            unexplained[account_id, asset_id] = day
+    return unexplained
+
+
+async def refuse_deferred(session: AsyncSession, deferred: DeferredChecks) -> None:
+    """Check each holding the batch touched once, now that all of it is written:
+    its balances against what they were before the batch, and then its lots, in the
+    order a posting by hand is checked (docs/accounting.md#deferred-checks)."""
+    legs = [*deferred.posted, *deferred.removed]
+    accounts = await repository.posting_accounts(
+        session, {account_id for account_id, _ in (*_held(legs), *deferred.anchors)}
+    )
+    fiat = await repository.fiat_assets(
+        session, {asset_id for _, asset_id in (*_held(legs), *deferred.anchors)}
+    )
+    anchors: dict[HoldingKey, Anchor | None] = {}
+    for account_id, asset_id in deferred.anchors:
+        account = accounts[account_id]
+        if measures_holdings(account.tracking_mode):
+            anchors[account_id, asset_id] = await _anchor(
+                session, account_id, asset_id, account
+            )
+    state = _LockedState(accounts, fiat, anchors)
+    await _refuse_deferred_shortfall(session, state, deferred)
+    await _refuse_deferred_lots(session, state, deferred)
+
+
+async def _refuse_deferred_shortfall(
+    session: AsyncSession, state: _LockedState, deferred: DeferredChecks
+) -> None:
+    since = _first_days((*deferred.posted, *deferred.removed))
+    holdings: list[Holding] = []
+    moved_from: dict[HoldingKey, Anchor | None] = {}
+    for key, anchor in state.anchors.items():
+        account_id, asset_id = key
+        account = state.accounts[account_id]
+        checked = checked_buckets(
+            account.tracking_mode, account.allow_negative, asset_id in state.fiat
+        )
+        if key in deferred.moved:
+            moved_from[key] = deferred.anchors[key]
+        nets = await repository.daily_nets(
+            session,
+            account_id,
+            asset_id,
+            anchor_on=None if anchor is None else anchor.on,
+            since=date.min if key in moved_from else since[key],
+        )
+        holdings.append(Holding(account_id, asset_id, anchor, tuple(nets), checked))
+    refuse_shortfall(holdings, deferred.posted, deferred.removed, moved_from)
+
+
+async def _refuse_deferred_lots(
+    session: AsyncSession, state: _LockedState, deferred: DeferredChecks
+) -> None:
+    """Refuse a batch that leaves a draw its lots don't bear out: a recorded one, or
+    one of its own. Checked from the first day it changed each holding: that of its
+    earliest leg there, or of either anchor if it moved the anchor."""
+    since = _first_days(
+        leg
+        for leg in (*deferred.posted, *deferred.removed)
+        # A move between buckets changes no lot's bound and no single candidate.
+        if leg.role not in BETWEEN_BUCKETS
+    )
+    dependent: dict[UUID, None] = {}
+    for key in sorted(since.keys() | (deferred.moved & state.anchors.keys())):
+        account_id, asset_id = key
+        if asset_id in state.fiat:
+            continue
+        # None at a snapshot-mode account too, whose legs never say what it holds.
+        anchor = state.anchors.get(key)
+        days = [since.get(key)]
+        if key in deferred.moved and key in state.anchors:
+            days += [each.on for each in (anchor, deferred.anchors[key]) if each]
+        legs = await repository.lot_legs(
+            session, asset_id, account_id, through=date.max
+        )
+        conflicts = lot_conflicts(
+            account_id, legs, anchor, min(day for day in days if day is not None)
+        )
+        dependent.update(dict.fromkeys(conflicts))
+    if dependent:
+        raise LotAllocationConflict(tuple(dependent))
+
+
+def _first_days(legs: Iterable[Movement]) -> dict[HoldingKey, date]:
+    """The day of the earliest of ``legs`` at each account's asset."""
+    first: dict[HoldingKey, date] = {}
+    for leg in legs:
+        if leg.holder != "transit":
+            key = leg.holder, leg.asset_id
+            first[key] = min(leg.effective_on, first.get(key, leg.effective_on))
+    return first
 
 
 def _related_operations(command: Command | None) -> frozenset[UUID]:
@@ -316,39 +541,52 @@ def _demoted(displaced: StoredSnapshot, demotion: Demotion) -> RecordSnapshot:
     )
 
 
-async def _refuse_moved_anchor(
+async def _refuse_moved_shortfall(
     session: AsyncSession,
-    record: RecordSnapshot,
+    holding: HoldingKey,
     account: PostingAccount,
     anchor: Anchor | None,
     previous: Anchor | None,
 ) -> None:
-    """Refuse an anchor that leaves the holding short at the end of a day, or breaks
-    a lot draw there: it changes every balance after it, and what its lots may hold.
+    """Refuse an anchor that leaves the holding short at the end of a day: it changes
+    every balance after it."""
+    account_id, asset_id = holding
+    fiat = bool(await repository.fiat_assets(session, [asset_id]))
+    checked = checked_buckets(account.tracking_mode, account.allow_negative, fiat)
+    if not checked:
+        return
+    nets = await repository.daily_nets(
+        session,
+        account_id,
+        asset_id,
+        anchor_on=None if anchor is None else anchor.on,
+        since=date.min,
+    )
+    refuse_anchor_shortfall(
+        Holding(account_id, asset_id, anchor, tuple(nets), checked), previous
+    )
+
+
+async def _refuse_moved_lots(
+    session: AsyncSession,
+    holding: HoldingKey,
+    account: PostingAccount,
+    anchor: Anchor | None,
+    previous: Anchor | None,
+) -> None:
+    """Refuse an anchor that breaks a lot draw: it changes what the holding's lots
+    may hold.
 
     Cash is in no lot, and a snapshot-mode account's legs never say what it holds,
     so neither has its lots checked again.
     """
-    fiat = bool(await repository.fiat_assets(session, [record.asset_id]))
-    checked = checked_buckets(account.tracking_mode, account.allow_negative, fiat)
-    if checked:
-        nets = await repository.daily_nets(
-            session,
-            record.account_id,
-            record.asset_id,
-            anchor_on=None if anchor is None else anchor.on,
-            since=date.min,
-        )
-        refuse_anchor_shortfall(
-            Holding(record.account_id, record.asset_id, anchor, tuple(nets), checked),
-            previous,
-        )
-    if fiat or not measures_holdings(account.tracking_mode):
+    account_id, asset_id = holding
+    if not measures_holdings(account.tracking_mode) or await repository.fiat_assets(
+        session, [asset_id]
+    ):
         return
-    legs = await repository.lot_legs(
-        session, record.asset_id, record.account_id, through=date.max
-    )
-    conflicts = anchor_lot_conflicts(record.account_id, legs, anchor, previous)
+    legs = await repository.lot_legs(session, asset_id, account_id, through=date.max)
+    conflicts = anchor_lot_conflicts(account_id, legs, anchor, previous)
     if conflicts:
         raise LotAllocationConflict(conflicts)
 
@@ -458,16 +696,23 @@ def _lots_of(legs: Iterable[Movement]) -> frozenset[UUID]:
 
 
 async def _attribute(
-    session: AsyncSession, plan: PostingPlan, state: _LockedState
+    session: AsyncSession,
+    plan: PostingPlan,
+    state: _LockedState,
+    deferred: DeferredChecks | None,
 ) -> PostingPlan:
     """Name the lots each of the plan's draws comes from, from those at its source.
 
     Each source is read once, up to its latest draw. A draw that names its lots,
     or one from a snapshot-mode account, whose legs never say what it holds, reads
     none. Nor does one from another owner's account, which holds nothing the owner
-    can see: its foreign key refuses the posting later.
+    can see: its foreign key refuses the posting later. Nor does a draw up to an
+    opening that the batch of ``deferred`` adopts and its legs don't explain.
     """
     accounts = state.accounts
+    unexplained: Mapping[HoldingKey, date] = (
+        {} if deferred is None else deferred.unexplained
+    )
     unmeasured = {
         account_id
         for account_id, account in accounts.items()
@@ -501,8 +746,11 @@ async def _attribute(
     uncertain = {
         draw
         for draw in draws
-        if (until := unknown.get((draw.account_id, draw.asset_id))) is not None
-        and draw.on <= until
+        for until in (
+            unknown.get((draw.account_id, draw.asset_id)),
+            unexplained.get((draw.account_id, draw.asset_id)),
+        )
+        if until is not None and draw.on <= until
     }
     return attribute_draws(
         plan,

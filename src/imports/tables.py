@@ -50,6 +50,8 @@ import_jobs = Table(
     Column("technical_failures", Integer, nullable=False),
     Column("last_failure_code", Text),
     Column("revision", Integer, nullable=False),
+    Column("committed_at", TIMESTAMP(timezone=True)),
+    Column("commit_result", JSONB),
 )
 
 job_leases = Table(

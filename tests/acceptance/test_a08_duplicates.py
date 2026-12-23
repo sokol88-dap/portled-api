@@ -1,9 +1,8 @@
 """A08 (spec §8): duplicates and the receiving leg of a transfer.
 
-Covers what each draft item is offered before commit: an exact re-upload, an
-overlapping statement, the receiving statement of a pending transfer, and two
-genuine entries of the same amount on one day. The commit itself is step 3.9's,
-so the tests write by hand what it will record.
+Covers what each draft item is offered before commit, and what its commit posts: an
+exact re-upload, an overlapping statement, the receiving statement of a pending
+transfer, a repeated commit, and two genuine entries of the same amount on one day.
 """
 
 from dataclasses import dataclass
@@ -20,9 +19,11 @@ from support.controlled_extractor import ControlledExtractor, recorded
 from support.drafts import (
     Draft,
     commit_by_hand,
+    committed,
     drafts,
     extract,
     record_source,
+    send_commit,
 )
 
 if TYPE_CHECKING:
@@ -70,6 +71,20 @@ class Owner:
         return created(
             self.client.post(OPERATIONS, json=operation, headers=self.headers)
         )
+
+    def operations(self, kind: str) -> list[Json]:
+        """Every operation of the type, each with its evidence."""
+        listed = self.client.get(
+            OPERATIONS, params={"type": kind}, headers=self.headers
+        )
+        assert listed.status_code == 200, listed.text
+        return [self.operation(found["id"]) for found in listed.json()["items"]]
+
+    def operation(self, operation_id: str) -> Json:
+        response = self.client.get(f"{OPERATIONS}/{operation_id}", headers=self.headers)
+        assert response.status_code == 200, response.text
+        found: Json = response.json()
+        return found
 
     def spend(self, quantity: str, on: str) -> str:
         return self.post(
@@ -157,7 +172,9 @@ def offered(target: str, rule: str) -> Json:
 CREATE = Draft([], {"decision": "create"})
 
 
-@pytest.mark.parametrize("fixture", ["a08_statement", "a08_overlap", "a08_receiving"])
+@pytest.mark.parametrize(
+    "fixture", ["a08_statement", "a08_overlap", "a08_sending", "a08_receiving"]
+)
 def test_the_recordings_state_each_amount_with_the_sign_its_row_shows(
     fixture: str,
 ) -> None:
@@ -264,3 +281,189 @@ async def test_the_receiving_statement_proposes_the_receipt_of_a_pending_transfe
             },
         )
     }
+
+
+def counts(result: Json) -> tuple[int, int, int]:
+    return result["created"], result["linked"], result["skipped"]
+
+
+def sources(operation: Json) -> dict[str, set[str]]:
+    """The rows of each import that support the operation."""
+    found: dict[str, set[str]] = {}
+    for evidence in operation["evidence"]:
+        found.setdefault(evidence["import_id"], set()).add(evidence["locator"])
+    return found
+
+
+def imports(extractor: ControlledExtractor, owner: Owner, fixture: str) -> str:
+    return extract(
+        owner.client, extractor, owner.headers, fixture, suggested=owner.refs
+    )
+
+
+def test_a_file_uploaded_again_after_its_commit_posts_nothing_more(
+    extractor: ControlledExtractor, alice: Owner
+) -> None:
+    first = imports(extractor, alice, "a08_statement")
+    assert counts(committed(alice.client, alice.headers, first)) == (4, 0, 0)
+
+    again = imports(extractor, alice, "a08_statement")
+    result = committed(alice.client, alice.headers, again)
+
+    assert counts(result) == (0, 4, 0)
+    assert result["operation_ids"] == []
+    assert len(alice.operations("cash_out")) == 2
+    [transfer] = alice.operations("transfer")
+    # Both legs' rows, and the headings that name their accounts, from each import.
+    assert sources(transfer) == {
+        job: {"rows:2", "rows:3", "rows:8", "rows:9"} for job in (first, again)
+    }
+
+
+def test_an_overlapping_statement_posts_only_what_is_new(
+    extractor: ControlledExtractor, alice: Owner
+) -> None:
+    first = imports(extractor, alice, "a08_statement")
+    committed(alice.client, alice.headers, first)
+
+    overlap = imports(extractor, alice, "a08_overlap")
+    result = committed(alice.client, alice.headers, overlap)
+
+    # T-102 and both legs of TR-7 are recorded. T-103 and the card payment are new.
+    assert counts(result) == (2, 3, 0)
+    [transfer] = alice.operations("transfer")
+    assert set(sources(transfer)) == {first, overlap}
+    spent = alice.operations("cash_out")
+    assert sorted(found["movements"][0]["quantity"] for found in spent) == [
+        "-12.000000000000000000",
+        "-12.000000000000000000",
+        "-12.000000000000000000",
+        "-45.500000000000000000",
+    ]
+
+
+def test_the_receiving_statement_completes_the_transfer_the_other_bank_sent(
+    extractor: ControlledExtractor, alice: Owner
+) -> None:
+    sending = imports(extractor, alice, "a08_sending")
+    posted = committed(alice.client, alice.headers, sending)
+    assert counts(posted) == (1, 0, 0)
+
+    receiving = imports(extractor, alice, "a08_receiving")
+    result = committed(alice.client, alice.headers, receiving)
+
+    assert counts(result) == (0, 1, 0)
+    [transfer] = alice.operations("transfer")
+    assert [transfer["id"]] == posted["operation_ids"]
+    assert [(leg["role"], leg["effective_on"]) for leg in transfer["movements"]] == [
+        ("transfer_out", "2026-11-12"),
+        ("transit_in", "2026-11-12"),
+        ("transit_out", "2026-11-14"),
+        ("transfer_in", "2026-11-14"),
+    ]
+    assert transfer["revision"] == 2
+    assert set(sources(transfer)) == {sending, receiving}
+
+
+def test_a_repeated_commit_adds_no_movement_whatever_its_key(
+    extractor: ControlledExtractor, alice: Owner
+) -> None:
+    job = imports(extractor, alice, "a08_statement")
+    first = send_commit(alice.client, alice.headers, job, key="commit-1")
+    assert first.status_code == 200, first.text
+
+    repeated = send_commit(alice.client, alice.headers, job, key="commit-1")
+    another_key = send_commit(alice.client, alice.headers, job, key="commit-2")
+    no_key = send_commit(alice.client, alice.headers, job)
+
+    assert (repeated.status_code, repeated.json()) == (200, first.json())
+    assert "Idempotent-Replayed" not in first.headers
+    assert repeated.headers["Idempotent-Replayed"] == "true"
+    for refused in (another_key, no_key):
+        assert refused.status_code == 409
+        assert refused.json()["error"]["reason"] == "import_already_committed"
+    assert len(alice.operations("cash_out")) == 2
+    assert len(alice.operations("transfer")) == 1
+
+
+def test_two_genuine_entries_of_one_day_stay_two_operations(
+    extractor: ControlledExtractor, alice: Owner
+) -> None:
+    job = imports(extractor, alice, "a08_statement")
+
+    committed(alice.client, alice.headers, job)
+
+    coffees = alice.operations("cash_out")
+    assert [
+        (leg["quantity"], leg["effective_on"])
+        for coffee in coffees
+        for leg in coffee["movements"]
+    ] == [("-12.000000000000000000", "2026-11-03")] * 2
+    rows = [sources(coffee)[job] for coffee in coffees]
+    assert sorted(map(sorted, rows)) == [["rows:2", "rows:6"], ["rows:2", "rows:7"]]
+
+
+def test_a_file_uploaded_twice_before_either_commit_posts_once(
+    extractor: ControlledExtractor, alice: Owner
+) -> None:
+    """The second import was matched while the ledger was empty, so it proposes to
+    create what the first has posted since. Its commit is refused once, with the
+    proposals brought up to date, and then only links."""
+    first, second = (
+        imports(extractor, alice, "a08_statement"),
+        imports(extractor, alice, "a08_statement"),
+    )
+    committed(alice.client, alice.headers, first)
+
+    outdated = send_commit(alice.client, alice.headers, second, key="commit")
+    result = send_commit(alice.client, alice.headers, second, key="commit")
+
+    assert outdated.status_code == 409
+    error = outdated.json()["error"]
+    assert error["reason"] == "unresolved_items"
+    assert len(error["item_ids"]) == 4
+    assert result.status_code == 200, result.text
+    assert counts(result.json()) == (0, 4, 0)
+    assert len(alice.operations("cash_out")) == 2
+    [transfer] = alice.operations("transfer")
+    assert set(sources(transfer)) == {first, second}
+
+
+def test_the_supporting_fragment_opens_from_the_operation(
+    extractor: ControlledExtractor, alice: Owner
+) -> None:
+    """The definition of done (spec §8): commit a reviewed statement, and open its
+    supporting fragment from the operation."""
+    job = imports(extractor, alice, "a08_statement")
+    result = committed(alice.client, alice.headers, job)
+
+    coffee = alice.operation(result["operation_ids"][0])
+
+    [row, heading] = coffee["evidence"]
+    assert row == {
+        "import_id": job,
+        "fields": [
+            "kind",
+            "type",
+            "booked_on",
+            "amount",
+            "currency",
+            "direction",
+            "external_id",
+        ],
+        "excerpt": "03.11.2026 | 4321 | Coffee shop | -12.00 | GEL | T-101",
+        "locator": "rows:6",
+        "page": None,
+        "bbox": None,
+        "sheet": None,
+        "cell_range": None,
+        "row_start": 6,
+        "row_end": 6,
+        "file_url": f"/api/v1/imports/{job}/file",
+    }
+    assert heading["locator"] == "rows:2"
+    original = alice.client.get(row["file_url"], headers=alice.headers)
+    assert original.status_code == 200
+    row_no: int = row["row_start"]
+    cited = original.text.splitlines()[row_no - 1]
+    assert row["excerpt"].split(" | ") == cited.split(",")

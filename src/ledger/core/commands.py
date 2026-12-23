@@ -231,6 +231,15 @@ type Command = (
 
 
 @dataclass(frozen=True, slots=True)
+class ImportSource:
+    """The import a record comes from. A record without one is entered by hand.
+    ``document_date`` is the date of the document, if it states one."""
+
+    import_job_id: UUID
+    document_date: date | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class RecordSnapshot:
     """An observed end-of-day balance of one account's asset, its whole holding in
     ``quantity``, with the breakdown its source states, if any.

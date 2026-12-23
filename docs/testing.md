@@ -165,7 +165,7 @@ The API's tests never run the real extractor ([ADR-0023](decisions/0023-controll
 - It sends recorded results from `tests/fixtures/extraction_results/<fixture>/` (by default `csv_bank_a`), or results a test builds, each with its own claimed `attempt_id` in place of the recording's placeholder. `recorded(fixture, name)` and `recorded_chunks(fixture)` load them, and `statement(name)` the synthetic statement they were written from.
 - It can stop after any request, forget its token, repeat a request, drop a response, or wait for its lease to expire on the `FixedClock`. That is how every recovery case is injected.
 
-Until the import commit of step 3.9, `tests/support/drafts.py` writes by hand what a commit records, the evidence links and external IDs of an import's items, so matching can be tested against committed records.
+`tests/support/drafts.py` imports a recorded statement (`extract`) or items a test builds (`import_items`), and commits it over HTTP (`send_commit`, `committed`). `commit_by_hand` writes only the evidence links and external IDs a commit records, so matching can be tested against records a test chose.
 
 `run()` is the extractor's whole loop: it claims unless it holds a job, reads the original, saves each chunk the claim's checkpoint lacks, and completes. It is the acceptance tests' replacement for the worker loop of the earlier plan. Until step 3.6 a run ends at `checking`.
 
@@ -247,7 +247,7 @@ The steps that deliver each scenario are listed in [development-plan.md](develop
 
 ### Concurrency tests
 
-A09 and A14 race real transactions, each on a connection of its own. They are not simulated. The races in `tests/integration` work the same way: first requests of one identity (`auth/test_provisioning.py`), one fiat asset needed at once (`catalog/test_fiat_assets.py`), one identifier registered at once (`catalog/test_assets.py`), two changes that swap identifiers (`catalog/test_asset_concurrency.py`), two transfers in opposite directions between the same accounts, and two charges that book one disclosed component (`ledger/test_posting_concurrency.py`), two openings of one account and asset (`ledger/test_snapshot_concurrency.py`), and two corrections of one revision, or a void and a debit that needs what it voids (`ledger/test_correction_concurrency.py`). The same file places a corrected opening and a credit between the statements of `GET /positions`, `GET /lots` and `GET /balance-snapshots`, as `after_the_first_asset_query` below does, and checks that each read sees both or neither.
+A09 and A14 race real transactions, each on a connection of its own. They are not simulated. The races in `tests/integration` work the same way: first requests of one identity (`auth/test_provisioning.py`), one fiat asset needed at once (`catalog/test_fiat_assets.py`), one identifier registered at once (`catalog/test_assets.py`), two changes that swap identifiers (`catalog/test_asset_concurrency.py`), two transfers in opposite directions between the same accounts, and two charges that book one disclosed component (`ledger/test_posting_concurrency.py`), two openings of one account and asset (`ledger/test_snapshot_concurrency.py`), two corrections of one revision, or a void and a debit that needs what it voids (`ledger/test_correction_concurrency.py`), and an import's commit against postings by hand at the same accounts, or against the commit of another import of the same file (`imports/test_commit_concurrency.py`). The same file places a corrected opening and a credit between the statements of `GET /positions`, `GET /lots` and `GET /balance-snapshots`, as `after_the_first_asset_query` below does, and checks that each read sees both or neither.
 - **On the role engines**, each racer is an asyncio task, run with `asyncio.gather`. An `asyncio.Barrier` releases them at the same moment.
 - **Over HTTP**, against `live_server`, each racer is a thread, and a `threading.Barrier` releases them.
 - Each test repeats the race 20 times, to make an ordering it would otherwise miss more likely.
@@ -255,9 +255,18 @@ A09 and A14 race real transactions, each on a connection of its own. They are no
 
 A change committed in the middle of a read is placed exactly, not raced. `after_the_first_asset_query` in `catalog/test_asset_concurrency.py` listens for `after_cursor_execute` on the role engine's `sync_engine`, and commits the change in a transaction of its own right after the read's first statement on `assets`. The handler is synchronous, so it runs the change with SQLAlchemy's `await_`, which holds the read where it is until the change is done. A read that takes a second statement would then see half the change. A change that waits for another's lock is placed the same way: in `catalog/test_account_concurrency.py`, the first change stops right after it writes its terms, starts the second one, and goes on to commit only once `pg_stat_activity` shows a transaction of the test's database waiting for a lock. It asks again at once, without sleeping, within a time limit. `imports/test_failures.py` and `imports/test_complete.py` place a failure report and a completion that way behind a marking of their original, which they must wait for rather than deadlock with.
 
+`imports/test_matching_consistency.py` places a correction, a void, a superseded balance and a commit of the same file right after the first statement that matching reads a record with, and checks that no two revisions are mixed.
+
+### Query plans
+
+`imports/test_matching_plans.py` checks that [matching right after a bulk commit](import-pipeline.md#matching-after-a-bulk-commit) reads a few rows for each item. It commits a statement over HTTP, imports it again, and runs each statement that matching sends once more under `EXPLAIN (ANALYZE)`.
+- It asserts on the rows the plan reads, which are the same on every run, never on time.
+- It holds records of every kind that matching looks for, and fails if a query finds none: one with nothing to find passes whatever its plan.
+- It runs with statistics from when each table held one record, and with none at all. Its tables are in `unmigrated_database`, with autovacuum off, so nothing analyzes them meanwhile.
+
 ### Failure injection
 
-- **Commit (A09).** A fixture monkeypatches `posting_handler.post_operation` so that it raises on the N-th call. The test checks that no movements, evidence links or idempotency rows exist afterwards, that the import is still in `review`, and that the next commit succeeds.
+- **Commit (A09).** The test monkeypatches `posting_handler.post_operation` so that it raises on the N-th call. It checks that no movements, evidence links or idempotency rows exist afterwards, that the import is still in `review`, and that the next commit succeeds.
 - **Extraction (A10, A16).** The controlled extractor stops after it saves chunk *k* and forgets its token. The test moves the `FixedClock` past the lease, lets a second controlled extractor claim, and checks:
   - the checkpoint the claim returns: `next_chunk_no = k + 1` and the last `carry_out`
   - `409 lease_lost` for any later request of the first extractor

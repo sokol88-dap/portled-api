@@ -1,0 +1,178 @@
+{
+  "attempt_id": "0193b0ab-0d10-7c22-8e11-2a3b4c5d6e7f",
+  "chunk_no": 1,
+  "locator": "rows:1-5",
+  "carry_out": {
+    "section_ref": "s1",
+    "account_ref": "acc-4321",
+    "currency": "GEL",
+    "column_meanings": [
+      {
+        "column": "A",
+        "meaning": "booked_on"
+      },
+      {
+        "column": "B",
+        "meaning": "other"
+      },
+      {
+        "column": "C",
+        "meaning": "description"
+      },
+      {
+        "column": "D",
+        "meaning": "amount"
+      },
+      {
+        "column": "E",
+        "meaning": "currency"
+      },
+      {
+        "column": "F",
+        "meaning": "external_id"
+      }
+    ],
+    "account_refs_seen": [
+      "acc-4321",
+      "acc-9876"
+    ],
+    "number_convention": {
+      "decimal_separator": ".",
+      "thousands_separator": null,
+      "negative_style": "minus_sign"
+    },
+    "date_convention": {
+      "order": "DMY",
+      "separator": "."
+    }
+  },
+  "fragments": [
+    {
+      "ref": "r1",
+      "kind": "rows",
+      "locator": "rows:1",
+      "row_start": 1,
+      "row_end": 1,
+      "text": "Bank A | Statement of accounts",
+      "ocr": false
+    },
+    {
+      "ref": "r2",
+      "kind": "rows",
+      "locator": "rows:2",
+      "row_start": 2,
+      "row_end": 2,
+      "text": "Account | Current account 4321",
+      "ocr": false
+    },
+    {
+      "ref": "r3",
+      "kind": "rows",
+      "locator": "rows:3",
+      "row_start": 3,
+      "row_end": 3,
+      "text": "Period | 01.11.2026 | 30.11.2026",
+      "ocr": false
+    },
+    {
+      "ref": "r4",
+      "kind": "rows",
+      "locator": "rows:4",
+      "row_start": 4,
+      "row_end": 4,
+      "text": "Date | Account | Description | Amount | Currency | Reference",
+      "ocr": false
+    },
+    {
+      "ref": "r5",
+      "kind": "rows",
+      "locator": "rows:5",
+      "row_start": 5,
+      "row_end": 5,
+      "text": "12.11.2026 | 4321 | Transfer to Bank B 9876 | -500.00 | GEL | OUT-55",
+      "ocr": false
+    }
+  ],
+  "sections": [
+    {
+      "ref": "s1",
+      "title": "Current account 4321",
+      "account_refs": [
+        "acc-4321"
+      ],
+      "currency": "GEL",
+      "period_start": "2026-11-01",
+      "period_end": "2026-11-30"
+    }
+  ],
+  "accounts": [
+    {
+      "ref": "acc-4321",
+      "label": "Current account 4321",
+      "number_tail": "4321",
+      "currency": "GEL",
+      "institution_hint": "Bank A",
+      "suggested_account_id": null
+    },
+    {
+      "ref": "acc-9876",
+      "label": "Bank B 9876",
+      "number_tail": "9876",
+      "currency": "GEL",
+      "institution_hint": "Bank B",
+      "suggested_account_id": null
+    }
+  ],
+  "items": [
+    {
+      "item_no": 1,
+      "section_ref": "s1",
+      "kind": "operation",
+      "type": "transfer",
+      "account_ref": "acc-4321",
+      "counter_account_ref": "acc-9876",
+      "booked_on": "2026-11-12",
+      "amount": "-500.00",
+      "currency": "GEL",
+      "direction": "out",
+      "description": "Transfer to Bank B 9876",
+      "external_id": "OUT-55",
+      "evidence": [
+        {
+          "fields": [
+            "kind",
+            "type",
+            "counter_account_ref",
+            "booked_on",
+            "amount",
+            "currency",
+            "direction",
+            "external_id"
+          ],
+          "fragment_refs": [
+            "r5"
+          ],
+          "excerpt": "12.11.2026 | 4321 | Transfer to Bank B 9876 | -500.00 | GEL | OUT-55"
+        },
+        {
+          "fields": [
+            "account_ref"
+          ],
+          "fragment_refs": [
+            "r2"
+          ],
+          "excerpt": "Account | Current account 4321"
+        }
+      ]
+    }
+  ],
+  "skipped_regions": [],
+  "usage": {
+    "input_tokens": 1800,
+    "output_tokens": 420,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0,
+    "model_requests": 1,
+    "duration_ms": 3100
+  }
+}

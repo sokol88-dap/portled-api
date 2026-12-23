@@ -137,13 +137,18 @@ def _in_the_operation(
             return error
 
 
-def ledger_router(current_user: CurrentUserDependency, uow: UnitOfWork) -> APIRouter:
+def ledger_router(
+    current_user: CurrentUserDependency, uow: UnitOfWork, public_path: str
+) -> APIRouter:
+    """``public_path`` is the prefix a proxy serves the API under, which the links to
+    a piece of evidence's file name."""
     router = APIRouter(prefix="/api/v1", tags=["ledger"])
     # Only a body that is or holds one operation has its paths renamed.
     operation_bodies = APIRouter(tags=["ledger"], route_class=OperationRoute)
     correction_bodies = APIRouter(tags=["ledger"], route_class=CorrectionRoute)
     caller = Depends(current_user)
     pagination = CursorPagination(TypeAdapter(tuple[date, UUID]))
+    imports_url = f"{public_path}{service.IMPORTS_URL}"
 
     @operation_bodies.post(
         "/operations",
@@ -194,7 +199,7 @@ def ledger_router(current_user: CurrentUserDependency, uow: UnitOfWork) -> APIRo
         ``Idempotency-Key`` and body gets the first response again, with
         ``Idempotent-Replayed: true``."""
         reply = await service.correct_operation(
-            uow, user.owner_id, operation_id, correction, idempotency_key
+            uow, user.owner_id, operation_id, correction, idempotency_key, imports_url
         )
         return JSONResponse(
             reply.body,
@@ -230,9 +235,11 @@ def ledger_router(current_user: CurrentUserDependency, uow: UnitOfWork) -> APIRo
         user: Annotated[CurrentUser, caller], operation_id: UUID
     ) -> schemas.OperationDetail:
         """The operation as its current revision states it, with every revision
-        it has had, the original first."""
-        operation = await service.get_operation(uow, user.owner_id, operation_id)
-        return schemas.OperationDetail.model_validate(operation)
+        it has had, the original first, and each piece of evidence of the imports
+        that posted it or were linked to it, with its place in the document."""
+        return await service.get_operation(
+            uow, user.owner_id, operation_id, imports_url
+        )
 
     @router.post(
         "/balance-snapshots",
@@ -260,8 +267,9 @@ def ledger_router(current_user: CurrentUserDependency, uow: UnitOfWork) -> APIRo
     ) -> list[schemas.BalanceSnapshot]:
         """The caller's balance snapshots that match every filter sent, superseded
         ones too, by account, asset, day and ID. Each active statement at a
-        ledger-mode account is reconciled with the ledger."""
-        found = await service.list_snapshots(uow, user.owner_id, filters)
+        ledger-mode account is reconciled with the ledger. Each snapshot has the
+        evidence of the imports that recorded it or were linked to it."""
+        found = await service.list_snapshots(uow, user.owner_id, filters, imports_url)
         return [schemas.BalanceSnapshot.model_validate(entry) for entry in found]
 
     router.include_router(operation_bodies)

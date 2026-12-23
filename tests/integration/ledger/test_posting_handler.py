@@ -20,15 +20,30 @@ from src.ledger import repository
 from src.ledger.core.commands import (
     Buy,
     CashIn,
+    CashOut,
     FiatAsset,
     ItemisedFee,
+    LotPortion,
+    RecordSnapshot,
     Restrict,
     Transfer,
 )
-from src.ledger.core.invariants import DailyNet
+from src.ledger.core.corrections import Correction
+from src.ledger.core.invariants import (
+    DailyNet,
+    InsufficientQuantity,
+    LotAllocationConflict,
+)
 from src.ledger.core.lots import HeldThrough
 from src.ledger.core.posting import plan_operation
-from src.ledger.posting_handler import post_operation
+from src.ledger.locking import lock_for_posting, lock_operations
+from src.ledger.posting_handler import (
+    DeferredChecks,
+    correct_operation,
+    post_operation,
+    record_snapshot,
+    refuse_deferred,
+)
 from src.ledger.tables import balance_snapshots, operation_revisions, operations
 
 if TYPE_CHECKING:
@@ -494,3 +509,169 @@ async def test_a_restriction_at_the_source_leaves_its_only_lot_the_candidate(
     assert [
         (lot.basis, leg.lot_status) for leg in posted.movements for lot in leg.lots
     ] == [("single_candidate", None), ("single_candidate", None)]
+
+
+# A batch, whose balances are checked once, after its last posting.
+
+
+async def test_a_batch_may_post_a_debit_before_the_credit_that_covers_it(
+    api_uow: UnitOfWork, alice: Wallets
+) -> None:
+    deferred = DeferredChecks()
+
+    async with api_uow.owner_transaction(alice.owner) as session:
+        await post_operation(session, alice.owner, alice.transfer(), deferred=deferred)
+        await post_operation(session, alice.owner, alice.funding(), deferred=deferred)
+        await refuse_deferred(session, deferred)
+
+    async with api_uow.owner_transaction(alice.owner) as session:
+        count = await session.scalar(select(func.count()).select_from(operations))
+    assert count == 2
+
+
+async def test_a_batch_that_ends_short_is_refused_with_its_first_short_day(
+    api_uow: UnitOfWork, alice: Wallets
+) -> None:
+    deferred = DeferredChecks()
+    out = CashOut(alice.wallet_a, alice.coin, Decimal(1), SENT_ON)
+
+    with pytest.raises(InsufficientQuantity) as refusal:
+        async with api_uow.owner_transaction(alice.owner) as session:
+            await post_operation(session, alice.owner, out, deferred=deferred)
+            await post_operation(
+                session, alice.owner, alice.transfer(), deferred=deferred
+            )
+            await post_operation(
+                session, alice.owner, alice.funding(), deferred=deferred
+            )
+            await refuse_deferred(session, deferred)
+
+    short = refusal.value.shortfall
+    assert (short.account_id, short.on, short.quantity) == (
+        alice.wallet_a,
+        SENT_ON,
+        Decimal("0.405"),
+    )
+
+
+async def test_a_batchs_correction_and_opening_are_checked_with_the_rest(
+    api_uow: UnitOfWork, alice: Wallets
+) -> None:
+    """The void takes away what the payment spent, and the opening gives it back."""
+    paid = CashOut(alice.wallet_a, alice.coin, Decimal(1), date(2026, 11, 5))
+    opening = RecordSnapshot(
+        alice.wallet_a,
+        alice.coin,
+        date(2026, 11, 2),
+        Decimal(1),
+        "opening",
+        "Statement",
+    )
+    async with api_uow.owner_transaction(alice.owner) as session:
+        funded = await post_operation(session, alice.owner, alice.funding())
+        await post_operation(session, alice.owner, paid)
+    void = Correction(1, "Never happened", None)
+
+    async def batch(*, opened: bool) -> None:
+        deferred = DeferredChecks()
+        async with api_uow.owner_transaction(alice.owner) as session:
+            await correct_operation(
+                session, alice.owner, funded, void, deferred=deferred
+            )
+            if opened:
+                await record_snapshot(session, alice.owner, opening, deferred=deferred)
+            await refuse_deferred(session, deferred)
+
+    with pytest.raises(InsufficientQuantity):
+        await batch(opened=False)
+    await batch(opened=True)
+
+
+async def test_an_opening_in_a_batch_that_leaves_a_later_day_short_is_refused(
+    api_uow: UnitOfWork, alice: Wallets
+) -> None:
+    opening = RecordSnapshot(
+        alice.wallet_a,
+        alice.coin,
+        date(2026, 11, 4),
+        Decimal("0.5"),
+        "opening",
+        "Statement",
+    )
+    paid = CashOut(alice.wallet_a, alice.coin, Decimal(1), date(2026, 11, 5))
+    async with api_uow.owner_transaction(alice.owner) as session:
+        await post_operation(session, alice.owner, alice.funding())
+        await post_operation(session, alice.owner, paid)
+    deferred = DeferredChecks()
+
+    with pytest.raises(InsufficientQuantity):
+        async with api_uow.owner_transaction(alice.owner) as session:
+            await record_snapshot(session, alice.owner, opening, deferred=deferred)
+            await refuse_deferred(session, deferred)
+
+
+async def test_a_batch_may_lock_more_rows_than_a_statement_takes_parameters(
+    api_uow: UnitOfWork, alice: Wallets
+) -> None:
+    """An import holds up to 500,000 items, and asyncpg sends 32,767 parameters at
+    most."""
+    many = [new_id() for _ in range(33_000)]
+    async with api_uow.owner_transaction(alice.owner) as session:
+        funded = await post_operation(session, alice.owner, alice.funding())
+
+    async with api_uow.owner_transaction(alice.owner) as session:
+        locked = await lock_operations(session, [*many, funded])
+        await lock_for_posting(session, [alice.wallet_a], many)
+
+    assert list(locked) == [funded]
+
+
+async def test_a_batch_checks_the_lots_named_at_a_snapshot_mode_account_too(
+    api_uow: UnitOfWork, alice: Wallets
+) -> None:
+    """Its legs never say what it holds, but its lots can't be drawn beyond their
+    allocations there."""
+    observed = new_id()
+    async with api_uow.owner_transaction(alice.owner) as session:
+        await session.execute(
+            insert(accounts).values(
+                owner_id=alice.owner,
+                id=observed,
+                kind="wallet",
+                label="Observed",
+                tracking_mode="snapshot",
+                allow_negative=True,
+            )
+        )
+        fiat = await ensure_fiat_assets(session, alice.owner, ["USD"])
+        bought = await post_operation(
+            session,
+            alice.owner,
+            Buy(
+                custody_account_id=observed,
+                asset_id=alice.coin,
+                units=Decimal(2),
+                cash_account_id=observed,
+                trade_currency=FiatAsset(fiat["USD"], "USD"),
+                trade_amount=Decimal(10),
+                trade_on=SENT_ON,
+            ),
+        )
+        found = await repository.find_operation(session, bought)
+    assert found is not None
+    lot = found.movements[0].lots[0].lot_id
+    too_many = Transfer(
+        observed,
+        alice.wallet_b,
+        alice.coin,
+        Decimal(3),
+        SENT_ON,
+        SENT_ON,
+        lots=(LotPortion(lot, Decimal(3)),),
+    )
+    deferred = DeferredChecks()
+
+    with pytest.raises(LotAllocationConflict):
+        async with api_uow.owner_transaction(alice.owner) as session:
+            await post_operation(session, alice.owner, too_many, deferred=deferred)
+            await refuse_deferred(session, deferred)

@@ -4,16 +4,16 @@ A command that names another owner's account or asset breaks a composite foreign
 key, as one that names a missing record does, so both are ``NotFound``.
 """
 
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import asdict, dataclass
 from datetime import date
 from decimal import Decimal
 from http import HTTPStatus
 from itertools import groupby
 from operator import attrgetter
+from typing import Final
 from uuid import UUID
 
-from pydantic import BaseModel
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -26,7 +26,6 @@ from src.common.errors import (
     InvalidField,
     NotFound,
 )
-from src.common.fingerprints import fingerprint
 from src.common.ids import OwnerId
 from src.db.errors import (
     FOREIGN_KEY_VIOLATION,
@@ -44,12 +43,16 @@ from src.ledger.core.balances import (
 )
 from src.ledger.core.commands import Command, FiatAsset
 from src.ledger.core.corrections import Correction
-from src.ledger.idempotency import KeyedRequest, Reply
+from src.ledger.idempotency import Reply, keyed_post
 from src.ledger.repository import AccountMovement, PostingAccount, StoredSnapshot
 
 # The status a posted operation or correction is answered with. Its idempotency
 # key keeps it.
 POSTED = HTTPStatus.CREATED
+
+# Where an import is, below the path prefix a proxy may serve the API under. A piece
+# of evidence links to its import's file.
+IMPORTS_URL: Final = "/api/v1/imports"
 
 # The references a command sends: each one is the caller's own record or none.
 _SENT_REFERENCES = frozenset(
@@ -71,7 +74,8 @@ _SENT_REFERENCES = frozenset(
 @dataclass(frozen=True, slots=True)
 class SnapshotEntry:
     """A recorded snapshot, whether it is active, and, for an active statement at a
-    ledger-mode account, how it reconciles with the ledger."""
+    ledger-mode account, how it reconciles with the ledger. ``evidence`` is what
+    imported documents say of it."""
 
     id: UUID
     account_id: UUID
@@ -89,6 +93,7 @@ class SnapshotEntry:
     reason: str | None
     active: bool
     reconciliation: Reconciliation | None
+    evidence: list[schemas.Evidence]
 
 
 async def create_operation(
@@ -101,7 +106,7 @@ async def create_operation(
 
     The key, the operation and the reply commit together (ADR-0013).
     """
-    keyed = _keyed("/operations", idempotency_key, request)
+    keyed = keyed_post("/operations", idempotency_key, request)
     async with refused_writes(_refusal), uow.owner_transaction(owner) as session:
         replayed = await idempotency.claim(session, owner, keyed)
         if replayed is not None:
@@ -124,12 +129,14 @@ async def correct_operation(
     operation_id: UUID,
     request: schemas.CorrectionRequest,
     idempotency_key: str | None = None,
+    imports_url: str = IMPORTS_URL,
 ) -> Reply:
     """Replace or void the operation as a new revision, or replay the reply its key
-    already has. The key, the revision and the reply commit together (ADR-0013)."""
+    already has. The key, the revision and the reply commit together (ADR-0013).
+    The evidence in the reply links to files under ``imports_url``."""
     replacement = _replacement(request)
     path = f"/operations/{operation_id}/corrections"
-    keyed = _keyed(path, idempotency_key, request)
+    keyed = keyed_post(path, idempotency_key, request)
     async with refused_writes(_refusal), uow.owner_transaction(owner) as session:
         replayed = await idempotency.claim(session, owner, keyed)
         if replayed is not None:
@@ -141,7 +148,7 @@ async def correct_operation(
         changes = await posting_handler.correct_operation(
             session, owner, operation_id, correction
         )
-        corrected = _found(await repository.find_operation(session, operation_id))
+        corrected = await _detail(session, operation_id, imports_url)
         body = schemas.Correction.model_validate(
             {"operation": corrected, "balances": changes}, from_attributes=True
         ).model_dump(mode="json", by_alias=True)
@@ -172,10 +179,35 @@ async def list_operations(
 
 
 async def get_operation(
-    uow: UnitOfWork, owner: OwnerId, operation_id: UUID
-) -> repository.OperationDetail:
+    uow: UnitOfWork,
+    owner: OwnerId,
+    operation_id: UUID,
+    imports_url: str = IMPORTS_URL,
+) -> schemas.OperationDetail:
     async with uow.owner_transaction(owner) as session:
-        return _found(await repository.find_operation(session, operation_id))
+        return await _detail(session, operation_id, imports_url)
+
+
+async def _detail(
+    session: AsyncSession, operation_id: UUID, imports_url: str
+) -> schemas.OperationDetail:
+    found = _found(await repository.find_operation(session, operation_id))
+    evidence = await repository.evidence_of(session, "operation", {operation_id})
+    detail = schemas.OperationDetail.model_validate(found)
+    detail.evidence = _linked(evidence[operation_id], imports_url)
+    return detail
+
+
+def _linked(
+    evidence: Iterable[repository.Evidence], imports_url: str
+) -> list[schemas.Evidence]:
+    """Each piece with the address of the file it is in."""
+    return [
+        schemas.Evidence(
+            **asdict(each), file_url=f"{imports_url}/{each.import_id}/file"
+        )
+        for each in evidence
+    ]
 
 
 async def record_snapshot(
@@ -190,13 +222,19 @@ async def record_snapshot(
             session, record.account_id, record.asset_id, {snapshot_id}
         )
         [entry] = await _snapshot_entries(
-            session, around, shown=lambda stored: stored.snapshot.id == snapshot_id
+            session,
+            around,
+            shown=lambda stored: stored.snapshot.id == snapshot_id,
+            imports_url=IMPORTS_URL,
         )
     return entry
 
 
 async def list_snapshots(
-    uow: UnitOfWork, owner: OwnerId, filters: schemas.SnapshotFilters
+    uow: UnitOfWork,
+    owner: OwnerId,
+    filters: schemas.SnapshotFilters,
+    imports_url: str = IMPORTS_URL,
 ) -> list[SnapshotEntry]:
     def shown(stored: StoredSnapshot) -> bool:
         snapshot = stored.snapshot
@@ -210,7 +248,9 @@ async def list_snapshots(
         stored = await repository.snapshots(
             session, account_id=filters.account_id, asset_id=filters.asset_id
         )
-        return await _snapshot_entries(session, stored, shown=shown)
+        return await _snapshot_entries(
+            session, stored, shown=shown, imports_url=imports_url
+        )
 
 
 async def _snapshot_entries(
@@ -218,9 +258,10 @@ async def _snapshot_entries(
     stored: Sequence[StoredSnapshot],
     *,
     shown: Callable[[StoredSnapshot], bool],
+    imports_url: str,
 ) -> list[SnapshotEntry]:
     """The snapshots of ``stored`` that ``shown`` picks, by account, asset, day and
-    ID.
+    ID, each with its evidence.
 
     Whether one is active, and the anchor a statement is reconciled against,
     depend on the other snapshots of its account and asset: ``stored`` holds
@@ -259,6 +300,15 @@ async def _snapshot_entries(
                 nets, attrgetter("account_id", "asset_id")
             )
         }
+    evidence = await repository.evidence_of(
+        session,
+        "balance_snapshot",
+        {entry.snapshot.id for entry in stored if shown(entry)},
+    )
+    links = {
+        snapshot_id: _linked(found, imports_url)
+        for snapshot_id, found in evidence.items()
+    }
     entries: list[SnapshotEntry] = []
     for holding in holdings:
         first = holding[0]
@@ -268,6 +318,7 @@ async def _snapshot_entries(
                 accounts[first.account_id],
                 held.get((first.account_id, first.asset_id), []),
                 shown,
+                links,
             )
         )
     return entries
@@ -297,9 +348,10 @@ def _described(
     account: PostingAccount,
     legs: Sequence[AccountMovement],
     shown: Callable[[StoredSnapshot], bool],
+    links: Mapping[UUID, list[schemas.Evidence]],
 ) -> list[SnapshotEntry]:
     """One holding's snapshots ``shown``, each active statement reconciled with its
-    legs, all of them in one pass."""
+    legs, all of them in one pass, and each with its evidence from ``links``."""
     snapshots = [entry.snapshot for entry in holding]
     active = {snapshot.id for snapshot in active_snapshots(snapshots)}
     checkpoints = [
@@ -327,6 +379,7 @@ def _described(
             entry.reason,
             entry.snapshot.id in active,
             reconciled.get(entry.snapshot.id),
+            links.get(entry.snapshot.id, []),
         )
         for entry in holding
         if shown(entry)
@@ -377,16 +430,6 @@ async def _fiat_asset(
     if currency not in fiat:
         raise InvalidField(path, UNKNOWN_CURRENCY)
     return fiat[currency]
-
-
-def _keyed(
-    path: str, idempotency_key: str | None, request: BaseModel
-) -> KeyedRequest | None:
-    """The request ``POST`` to ``path`` under its key, fingerprinted as validated."""
-    if idempotency_key is None:
-        return None
-    body = request.model_dump(mode="json")
-    return KeyedRequest("POST", path, idempotency_key, fingerprint(body))
 
 
 def _replacement(

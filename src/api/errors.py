@@ -24,6 +24,7 @@ from src.common.errors import (
     CLOUD_PROCESSING_DISABLED,
     EXTRA_FORBIDDEN,
     IDEMPOTENCY_KEY_REUSED,
+    IMPORT_ALREADY_COMMITTED,
     IMPORT_NOT_IN_REVIEW,
     INSUFFICIENT_QUANTITY,
     INTERNAL_SERVER_ERROR,
@@ -35,6 +36,7 @@ from src.common.errors import (
     ORIGINAL_UNAVAILABLE,
     OWNER_OVERRIDE_FORBIDDEN,
     STALE_REVISION,
+    UNRESOLVED_ITEMS,
     VALIDATION_ERROR,
     AssetIdentifierExists,
     AttemptMismatch,
@@ -44,12 +46,14 @@ from src.common.errors import (
     ChunksMissing,
     CloudProcessingDisabled,
     IdempotencyKeyReused,
+    ImportAlreadyCommitted,
     ImportNotInReview,
     InvalidFields,
     LeaseLost,
     NotFound,
     ObjectStoreUnavailable,
     OriginalUnavailable,
+    UnresolvedItems,
 )
 from src.ledger.core.balances import OpeningExists
 from src.ledger.core.corrections import StaleRevision
@@ -94,6 +98,7 @@ class ErrorDetail(BaseModel):
     current_revision: int | None = None
     lease_status: str | None = None
     next_chunk_no: int | None = None
+    item_ids: list[UUID] | None = None
 
 
 class ErrorEnvelope(BaseModel):
@@ -112,6 +117,7 @@ def envelope(
     current_revision: int | None = None,
     lease_status: str | None = None,
     next_chunk_no: int | None = None,
+    item_ids: Sequence[UUID] | None = None,
 ) -> dict[str, object]:
     detail = ErrorDetail(
         reason=reason,
@@ -123,6 +129,7 @@ def envelope(
         current_revision=current_revision,
         lease_status=lease_status,
         next_chunk_no=next_chunk_no,
+        item_ids=None if item_ids is None else list(item_ids),
     )
     return ErrorEnvelope(error=detail).model_dump(mode="json", exclude_none=True)
 
@@ -217,6 +224,7 @@ async def lot_allocation_conflict(
             LOT_ALLOCATION_CONFLICT,
             "The change would break the lot allocations of later operations.",
             operation_ids=error.operation_ids,
+            item_ids=error.item_ids or None,
         ),
         status_code=HTTPStatus.CONFLICT,
     )
@@ -274,6 +282,30 @@ async def import_not_in_review(
 ) -> JSONResponse:
     return JSONResponse(
         envelope(IMPORT_NOT_IN_REVIEW, "The import isn't waiting for its review."),
+        status_code=HTTPStatus.CONFLICT,
+    )
+
+
+async def import_already_committed(
+    _request: Request, _error: ImportAlreadyCommitted
+) -> JSONResponse:
+    return JSONResponse(
+        envelope(
+            IMPORT_ALREADY_COMMITTED,
+            "The import was already committed. Nothing was posted again.",
+        ),
+        status_code=HTTPStatus.CONFLICT,
+    )
+
+
+async def unresolved_items(_request: Request, error: UnresolvedItems) -> JSONResponse:
+    return JSONResponse(
+        envelope(
+            UNRESOLVED_ITEMS,
+            "These items need your decision, or have a new proposal. Read the import"
+            " again.",
+            item_ids=error.item_ids,
+        ),
         status_code=HTTPStatus.CONFLICT,
     )
 

@@ -43,12 +43,14 @@ from src.common.errors import (
     ChunksMissing,
     CloudProcessingDisabled,
     IdempotencyKeyReused,
+    ImportAlreadyCommitted,
     ImportNotInReview,
     InvalidFields,
     LeaseLost,
     NotFound,
     ObjectStoreUnavailable,
     OriginalUnavailable,
+    UnresolvedItems,
 )
 from src.config import ApiSettings, OidcSettings
 from src.db.engine import create_database_engine
@@ -137,6 +139,8 @@ def create_app(
             ChunksMissing: errors.chunks_missing,
             CloudProcessingDisabled: errors.cloud_processing_disabled,
             ImportNotInReview: errors.import_not_in_review,
+            ImportAlreadyCommitted: errors.import_already_committed,
+            UnresolvedItems: errors.unresolved_items,
             CandidateAlreadyLinked: errors.candidate_already_linked,
         },
     )
@@ -156,7 +160,7 @@ def create_app(
             [
                 auth_router(current_user),
                 catalog_router(current_user, uow, clock),
-                ledger_router(current_user, uow),
+                ledger_router(current_user, uow, settings.public_path),
                 portfolio_router(current_user, uow),
                 imports_router(
                     current_user,

@@ -468,3 +468,55 @@ def test_the_order_of_movements_never_changes_the_result(data: st.DataObject) ->
     assert first_negative_end_of_day(anchor, shuffled, checked_from) == (
         first_negative_end_of_day(anchor, movements, checked_from)
     )
+
+
+# A batch is compared with the holding as it was before all of it.
+
+HOLDING = (ACCOUNT, GEL)
+
+
+def test_a_batch_that_moves_the_anchor_is_compared_with_the_anchor_before_it() -> None:
+    """An earlier opening of nothing, and the credit that makes up the later one's
+    balance: neither alone would cover the debit."""
+    credit = cash(Decimal(10), june(3))
+    debit = cash(Decimal(-8), june(7))
+    before = {HOLDING: Anchor(june(5), Decimal(10))}
+
+    refuse_shortfall(
+        [holding(credit, debit, anchor=Anchor(june(1), Decimal(0)))],
+        [credit],
+        moved_from=before,
+    )
+    with pytest.raises(InsufficientQuantity) as refusal:
+        refuse_shortfall(
+            [holding(debit, anchor=Anchor(june(1), Decimal(0)))], [], moved_from=before
+        )
+
+    assert refusal.value.shortfall == HoldingShortfall(
+        ACCOUNT, GEL, "available", june(7), Decimal(8)
+    )
+
+
+def test_a_moved_anchor_is_checked_in_every_bucket_whatever_the_batch_posted() -> None:
+    released = release(5, june(3))
+    credit = cash(Decimal(1), june(4))
+
+    with pytest.raises(InsufficientQuantity) as refusal:
+        refuse_shortfall(
+            [holding(*released, credit, anchor=Anchor(june(1), Decimal(10)))],
+            [credit],
+            moved_from={HOLDING: Anchor(june(5), Decimal(10))},
+        )
+
+    assert refusal.value.shortfall.bucket == "blocked"
+
+
+def test_a_batch_that_leaves_an_old_shortfall_as_it_was_is_admitted() -> None:
+    credit, debit = cash(Decimal(5), june(3)), cash(Decimal(-5), june(4))
+    legs = [cash(Decimal(-20), june(6)), credit, debit]
+
+    refuse_shortfall(
+        [holding(*legs, anchor=Anchor(june(2), Decimal(10)))],
+        [credit, debit],
+        moved_from={HOLDING: Anchor(june(1), Decimal(10))},
+    )

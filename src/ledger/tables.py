@@ -38,7 +38,10 @@ operation_revisions = Table(
     Column("type", Text, nullable=False),
     Column("payload", JSONB, nullable=False),
     Column("reason", Text),
+    Column("document_date", Date),
     Column("recorded_at", TIMESTAMP(timezone=True), nullable=False),
+    Column("source_kind", Text, nullable=False),
+    Column("import_job_id", Uuid),
 )
 
 movements = Table(
@@ -142,6 +145,8 @@ balance_snapshots = Table(
     Column("supersedes_id", Uuid),
     Column("reason", Text),
     Column("recorded_at", TIMESTAMP(timezone=True), nullable=False),
+    Column("source_kind", Text, nullable=False),
+    Column("import_job_id", Uuid),
 )
 
 idempotency_keys = Table(

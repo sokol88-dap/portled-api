@@ -10,6 +10,7 @@ from operator import attrgetter
 from typing import Any, Literal
 from uuid import UUID
 
+from pydantic import TypeAdapter
 from sqlalchemy import (
     ARRAY,
     BindParameter,
@@ -34,13 +35,21 @@ from sqlalchemy import (
     union_all,
     update,
 )
+from sqlalchemy.dialects.postgresql import insert as upsert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.catalog.tables import accounts, assets
 from src.common.ids import OwnerId, new_id
 from src.db.base import Quantity
+from src.imports.tables import document_fragments, evidence_links, evidence_refs
 from src.ledger.core.balances import Snapshot, StatedParts
-from src.ledger.core.commands import LotPortion, OperationType, RecordSnapshot
+from src.ledger.core.commands import (
+    ImportSource,
+    LotPortion,
+    OperationType,
+    RecordSnapshot,
+    Transfer,
+)
 from src.ledger.core.corrections import RevisionKind
 from src.ledger.core.invariants import DailyNet
 from src.ledger.core.links import RelatedComponent
@@ -76,6 +85,7 @@ from src.ledger.tables import (
 
 # How a charge booked on its own relates to its operation: so far the only way.
 BOOKED_SEPARATELY = "booked_separately"
+_TRANSFER: TypeAdapter[Transfer] = TypeAdapter(Transfer)
 
 
 @dataclass(frozen=True, slots=True)
@@ -195,6 +205,7 @@ class NewRevision:
     type: OperationType
     payload: dict[str, Any]
     reason: str | None = None
+    source: ImportSource | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -233,6 +244,8 @@ class StoredSnapshot:
     document_date: date | None
     source: str
     reason: str | None
+    # The import that recorded it, if one did.
+    import_job_id: UUID | None
 
     @property
     def stated(self) -> StatedParts:
@@ -240,6 +253,23 @@ class StoredSnapshot:
         return StatedParts(
             self.available, self.blocked, self.restricted, self.in_transit
         )
+
+
+@dataclass(frozen=True, slots=True)
+class Evidence:
+    """A piece of an imported document that supports a record: the fields it states,
+    its excerpt, and its place in the document."""
+
+    import_id: UUID
+    fields: list[str]
+    excerpt: str
+    locator: str
+    page: int | None
+    bbox: dict[str, str] | None
+    sheet: str | None
+    cell_range: str | None
+    row_start: int | None
+    row_end: int | None
 
 
 _OPERATIONS = select(
@@ -298,8 +328,22 @@ async def insert_revision(
             type=revision.type,
             payload=revision.payload,
             reason=revision.reason,
+            document_date=(
+                None if revision.source is None else revision.source.document_date
+            ),
+            **_recorded_from(
+                None if revision.source is None else revision.source.import_job_id
+            ),
         )
     )
+
+
+def _recorded_from(import_job_id: UUID | None) -> dict[str, object]:
+    """Where a record says it comes from: an import, or its owner."""
+    return {
+        "source_kind": "manual" if import_job_id is None else "import",
+        "import_job_id": import_job_id,
+    }
 
 
 async def advance_operation(
@@ -540,6 +584,7 @@ async def insert_snapshot(
     snapshot_id: UUID,
     record: RecordSnapshot,
     *,
+    import_job_id: UUID | None = None,
     recorded_at: datetime | None = None,
 ) -> None:
     """Write the snapshot, recorded at ``recorded_at`` or else as it is written.
@@ -566,8 +611,32 @@ async def insert_snapshot(
             supersedes_id=record.supersedes_id,
             reason=record.reason,
             recorded_at=func.clock_timestamp() if recorded_at is None else recorded_at,
+            **_recorded_from(import_job_id),
         )
     )
+
+
+async def copy_evidence(
+    session: AsyncSession, owner: OwnerId, snapshot_id: UUID, copy_id: UUID
+) -> None:
+    """Link the evidence of a snapshot to the one that repeats it too."""
+    supporting = await session.scalars(
+        select(evidence_links.c.evidence_ref_id)
+        .where(evidence_links.c.balance_snapshot_id == snapshot_id)
+        .order_by(evidence_links.c.evidence_ref_id)
+    )
+    links = [
+        {
+            "owner_id": owner,
+            "id": new_id(),
+            "evidence_ref_id": evidence_ref_id,
+            "target_kind": "balance_snapshot",
+            "balance_snapshot_id": copy_id,
+        }
+        for evidence_ref_id in supporting
+    ]
+    if links:
+        await session.execute(insert(evidence_links), links)
 
 
 async def is_snapshot_active(session: AsyncSession, snapshot_id: UUID) -> bool | None:
@@ -672,6 +741,7 @@ async def _stored(session: AsyncSession, query: Select[Any]) -> list[StoredSnaps
             row.document_date,
             row.source,
             row.reason,
+            row.import_job_id,
         )
         for row in rows
     ]
@@ -931,6 +1001,45 @@ async def find_operation(
         movements=operation.movements,
         revisions=tuple(Revision(*row) for row in rows),
     )
+
+
+async def evidence_of(
+    session: AsyncSession,
+    kind: Literal["operation", "balance_snapshot"],
+    record_ids: Collection[UUID],
+) -> defaultdict[UUID, list[Evidence]]:
+    """What documents say of each record, by import, in the document's order: the
+    IDs are in the order an import wrote them."""
+    record_id = evidence_links.c[f"{kind}_id"]
+    rows = await session.execute(
+        select(
+            record_id,
+            evidence_refs.c.job_id,
+            evidence_refs.c.fields,
+            evidence_refs.c.excerpt,
+            document_fragments.c.locator,
+            document_fragments.c.page,
+            document_fragments.c.bbox,
+            document_fragments.c.sheet,
+            document_fragments.c.cell_range,
+            document_fragments.c.row_start,
+            document_fragments.c.row_end,
+        )
+        .join_from(
+            evidence_links,
+            evidence_refs,
+            evidence_refs.c.id == evidence_links.c.evidence_ref_id,
+        )
+        .join(
+            document_fragments, document_fragments.c.id == evidence_refs.c.fragment_id
+        )
+        .where(record_id == any_(_ids(record_ids)))
+        .order_by(evidence_refs.c.id)
+    )
+    found: defaultdict[UUID, list[Evidence]] = defaultdict(list)
+    for record, *evidence in rows:
+        found[record].append(Evidence(*evidence))
+    return found
 
 
 async def list_operations(
@@ -1348,7 +1457,7 @@ def _leg(
     )
 
 
-# The columns of a RecordedLeg, in its fields' order.
+# What a RecordedLeg is read from. Its operation's type is its revision's.
 _RECORDED_LEG = (
     movements.c.operation_id,
     movements.c.account_id,
@@ -1357,7 +1466,7 @@ _RECORDED_LEG = (
     movements.c.effective_on,
     movements.c.role,
     movements.c.leg_no,
-    operations.c.type,
+    movements.c.revision_id,
 )
 
 
@@ -1393,12 +1502,50 @@ async def legs_of_operations(
 async def _recorded_legs(
     session: AsyncSession, query: Select[*tuple[Any, ...]]
 ) -> list[RecordedLeg]:
-    rows = await session.execute(
-        query.join(operations, operations.c.id == movements.c.operation_id).where(
-            movements.c.is_current, operations.c.status == "active"
+    """The current legs ``query`` selects, of active operations.
+
+    Each table is looked up on its own, by an array of IDs. Joined, a table that just
+    grew is read once for each leg while the planner has no statistics of it
+    (docs/import-pipeline.md#matching-after-a-bulk-commit). A leg's type is its
+    revision's, which never changes, so an operation corrected between the lookups is
+    still read as it was. One voided between them is left out.
+    """
+    legs = (await session.execute(query.where(movements.c.is_current))).all()
+    active = await _active_operations(session, {leg.operation_id for leg in legs})
+    revisions = await session.execute(
+        select(operation_revisions.c.id, operation_revisions.c.type).where(
+            operation_revisions.c.id == any_(_ids({leg.revision_id for leg in legs}))
         )
     )
-    return [RecordedLeg(*row) for row in rows]
+    types = {row.id: row.type for row in revisions}
+    return [
+        RecordedLeg(
+            leg.operation_id,
+            leg.account_id,
+            leg.asset_id,
+            leg.quantity,
+            leg.effective_on,
+            leg.role,
+            leg.leg_no,
+            types[leg.revision_id],
+        )
+        for leg in legs
+        if leg.operation_id in active
+    ]
+
+
+async def _active_operations(
+    session: AsyncSession, operation_ids: Collection[UUID]
+) -> set[UUID]:
+    """Those of ``operation_ids`` that aren't voided."""
+    return set(
+        await session.scalars(
+            select(operations.c.id).where(
+                operations.c.id == any_(_ids(operation_ids)),
+                operations.c.status == "active",
+            )
+        )
+    )
 
 
 async def operations_with_external_ids(
@@ -1448,12 +1595,61 @@ async def external_ids_of(
     return [SourceRef(*row) for row in rows]
 
 
+async def record_external_ids(
+    session: AsyncSession,
+    owner: OwnerId,
+    source_system: str,
+    sources: Sequence[SourceRef],
+) -> None:
+    """The external IDs of operations at their accounts. The first operation to have
+    an ID keeps it: banks give a payment and its fee one, and an ID names one
+    operation of its account."""
+    if not sources:
+        return
+    await session.execute(
+        upsert(operation_sources).on_conflict_do_nothing(
+            index_elements=["owner_id", "account_id", "source_system", "external_id"]
+        ),
+        [
+            {
+                "owner_id": owner,
+                "id": new_id(),
+                "operation_id": source.operation_id,
+                "account_id": source.account_id,
+                "source_system": source_system,
+                "external_id": source.external_id,
+            }
+            for source in sources
+        ],
+    )
+
+
+async def recorded_transfer(session: AsyncSession, operation_id: UUID) -> Transfer:
+    """The facts of a transfer's current revision, for a correction to restate."""
+    payload = await session.scalar(
+        select(operation_revisions.c.payload)
+        .join(
+            operations,
+            and_(
+                operations.c.id == operation_revisions.c.operation_id,
+                operations.c.current_revision == operation_revisions.c.revision,
+            ),
+        )
+        .where(operations.c.id == operation_id)
+    )
+    return _TRANSFER.validate_python(payload)
+
+
 async def pending_transfers(
     session: AsyncSession, searched: Sequence[SearchedQuantity]
 ) -> list[PendingTransfer]:
     """The active transfers to a searched account, sent on one of its days and not
-    received: their units are in transit, and the current revision names the
-    receiver."""
+    received: their units are in transit, and the revision that sent them names the
+    receiver.
+
+    Looked up table by table, as ``_recorded_legs`` is. ``revision`` is the one whose
+    facts were read, so a receipt is never taken against a later correction.
+    """
     wanted = _wanted(searched)
     transfer = operation_revisions.c.payload
     # A receipt searches a quantity above zero, which only the sending's leg into
@@ -1464,27 +1660,48 @@ async def pending_transfers(
         movements.c.quantity == wanted.c.quantity,
         movements.c.effective_on.between(wanted.c.first_day, wanted.c.last_day),
     )
-    rows = await session.execute(
-        select(
-            operations.c.id,
-            operations.c.current_revision,
-            transfer["from_account_id"].astext.cast(Uuid),
-            wanted.c.account_id,
-            movements.c.asset_id,
-            movements.c.quantity,
-            movements.c.effective_on,
+    legs = (
+        await session.execute(
+            select(
+                movements.c.operation_id,
+                movements.c.revision_id,
+                wanted.c.account_id,
+                movements.c.asset_id,
+                movements.c.quantity,
+                movements.c.effective_on,
+            )
+            .join_from(wanted, movements, in_transit)
+            .where(movements.c.is_current)
         )
-        .join_from(wanted, movements, in_transit)
-        .join(operations, operations.c.id == movements.c.operation_id)
-        .join(operation_revisions, operation_revisions.c.id == movements.c.revision_id)
-        .where(
-            movements.c.is_current,
-            operations.c.status == "active",
-            transfer["to_account_id"].astext.cast(Uuid) == wanted.c.account_id,
+    ).all()
+    active = await _active_operations(session, {leg.operation_id for leg in legs})
+    unreceived = await session.execute(
+        select(
+            operation_revisions.c.id,
+            operation_revisions.c.revision,
+            transfer["from_account_id"].astext.cast(Uuid).label("sender"),
+            transfer["to_account_id"].astext.cast(Uuid).label("receiver"),
+        ).where(
+            operation_revisions.c.id == any_(_ids({leg.revision_id for leg in legs})),
             transfer["received_on"].astext.is_(None),
         )
     )
-    return [PendingTransfer(*row) for row in rows]
+    sendings = {row.id: row for row in unreceived}
+    return [
+        PendingTransfer(
+            leg.operation_id,
+            sending.revision,
+            sending.sender,
+            leg.account_id,
+            leg.asset_id,
+            leg.quantity,
+            leg.effective_on,
+        )
+        for leg in legs
+        if leg.operation_id in active
+        and (sending := sendings.get(leg.revision_id)) is not None
+        and sending.receiver == leg.account_id
+    ]
 
 
 async def active_snapshots(
@@ -1493,7 +1710,11 @@ async def active_snapshots(
     snapshot_ids: Collection[UUID],
 ) -> list[RecordedSnapshot]:
     """The snapshots no other supersedes that state a searched quantity on one of
-    its days, or are one of ``snapshot_ids``."""
+    its days, or are one of ``snapshot_ids``.
+
+    Which of them are superseded is looked up afterwards, for the reason
+    ``_recorded_legs`` gives, so one superseded meanwhile is left out.
+    """
     wanted = _wanted(searched)
     stating = and_(
         balance_snapshots.c.account_id == wanted.c.account_id,
@@ -1510,15 +1731,20 @@ async def active_snapshots(
     )
     rows = await session.execute(
         union(
-            select(*columns)
-            .join_from(wanted, balance_snapshots, stating)
-            .where(_not_superseded()),
-            select(*columns).where(
-                balance_snapshots.c.id == any_(_ids(snapshot_ids)), _not_superseded()
-            ),
+            select(*columns).join_from(wanted, balance_snapshots, stating),
+            select(*columns).where(balance_snapshots.c.id == any_(_ids(snapshot_ids))),
         )
     )
-    return [RecordedSnapshot(*row) for row in rows]
+    found = [RecordedSnapshot(*row) for row in rows]
+    superseded = set(
+        await session.scalars(
+            select(balance_snapshots.c.supersedes_id).where(
+                balance_snapshots.c.supersedes_id
+                == any_(_ids([snapshot.id for snapshot in found]))
+            )
+        )
+    )
+    return [snapshot for snapshot in found if snapshot.id not in superseded]
 
 
 def _wanted(searched: Sequence[SearchedQuantity]) -> TableValuedAlias:

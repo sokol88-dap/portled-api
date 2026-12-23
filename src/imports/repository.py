@@ -1,5 +1,6 @@
 """Queries on stored files and import jobs, in the caller's owner transaction."""
 
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -167,6 +168,9 @@ class Import:
     duplicate_of_id: UUID | None
     failure_reason: str | None
     failure_detail: str | None
+    committed_at: datetime | None
+    # How many items the commit created, linked and skipped.
+    commit_result: dict[str, int] | None
     queued_at: datetime
     lease_expires_at: datetime | None
     # Its current attempt has completed: it waits for the API, not an extractor.
@@ -200,6 +204,8 @@ _IMPORTS = (
         import_jobs.c.duplicate_of_id,
         import_jobs.c.failure_reason,
         import_jobs.c.failure_detail,
+        import_jobs.c.committed_at,
+        import_jobs.c.commit_result,
         import_jobs.c.queued_at,
         job_leases.c.expires_at.label("lease_expires_at"),
         (import_attempts.c.status == AttemptStatus.COMPLETED).label("extracted"),
@@ -700,6 +706,24 @@ async def record_revision(
     )
 
 
+async def record_commit(
+    session: AsyncSession,
+    import_id: UUID,
+    committed_at: datetime,
+    commit_result: Mapping[str, int],
+) -> None:
+    """No review and no other commit changes the import from here on."""
+    await session.execute(
+        update(import_jobs)
+        .where(import_jobs.c.id == import_id)
+        .values(
+            stage=ImportStage.COMMITTED,
+            committed_at=committed_at,
+            commit_result=dict(commit_result),
+        )
+    )
+
+
 async def record_technical_failure(
     session: AsyncSession, job_id: UUID, failures: int, code: str
 ) -> None:
@@ -819,7 +843,8 @@ def _import(row: Row[*tuple[Any, ...]]) -> Import:
         duplicate_of_id=row.duplicate_of_id,
         failure_reason=row.failure_reason,
         failure_detail=row.failure_detail,
-        # psycopg reads it in the session's time zone. The API writes UTC.
+        committed_at=_utc(row.committed_at),
+        commit_result=row.commit_result,
         queued_at=row.queued_at.astimezone(UTC),
         lease_expires_at=row.lease_expires_at,
         extracted=bool(row.extracted),
@@ -827,6 +852,11 @@ def _import(row: Row[*tuple[Any, ...]]) -> Import:
         detected_format=row.detected_format,
         file=_labelled_file(row),
     )
+
+
+def _utc(moment: datetime | None) -> datetime | None:
+    """psycopg reads a time in the session's time zone. The API writes UTC."""
+    return None if moment is None else moment.astimezone(UTC)
 
 
 def _labelled_file(row: Row[*tuple[Any, ...]]) -> StoredFile:

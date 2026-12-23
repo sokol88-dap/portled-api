@@ -11,6 +11,7 @@ from datetime import date
 from decimal import Decimal, localcontext
 from itertools import groupby
 from operator import attrgetter
+from typing import Final
 from uuid import UUID
 
 from src.common.decimals import LEDGER_CONTEXT
@@ -64,11 +65,15 @@ class LotNotAvailable(Exception):
 
 
 class LotAllocationConflict(Exception):
-    """A change would break lot allocations later operations made."""
+    """A change would break lot allocations later operations made. An import's commit
+    names those of its own operations by their draft items, ``item_ids``."""
 
-    def __init__(self, operation_ids: tuple[UUID, ...]) -> None:
+    def __init__(
+        self, operation_ids: tuple[UUID, ...], item_ids: tuple[UUID, ...] = ()
+    ) -> None:
         super().__init__(LOT_ALLOCATION_CONFLICT)
         self.operation_ids = operation_ids
+        self.item_ids = item_ids
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,10 +138,18 @@ def checked_buckets(
     return frozenset(BUCKETS)
 
 
+# An (account, asset).
+type HoldingKey = tuple[UUID, UUID]
+
+# A posting or a correction moves no anchor.
+_NO_ANCHOR_MOVED: Final[Mapping[HoldingKey, Anchor | None]] = {}
+
+
 def refuse_shortfall(
     holdings: Iterable[Holding],
     posted: Iterable[Movement],
     removed: Iterable[Movement] = (),
+    moved_from: Mapping[HoldingKey, Anchor | None] = _NO_ANCHOR_MOVED,
 ) -> None:
     """Refuse a posting that leaves a holding's bucket below zero at the end of a day,
     and lower than it would be without the posting.
@@ -149,6 +162,10 @@ def refuse_shortfall(
     before the anchor changes how the anchor splits among the buckets, so the days
     after the anchor are compared with that split undone too. Of several short
     buckets, the first by account, asset and bucket is named.
+
+    ``moved_from`` holds the earlier anchor of each holding whose anchor the change
+    moved too, as a batch may that adopts an opening. Every balance after a moved
+    anchor differs, so each checked bucket there is compared.
     """
     added = _by_bucket(posted)
     taken = _by_bucket(removed)
@@ -162,25 +179,39 @@ def refuse_shortfall(
         ]
         restored = [leg for legs in old.values() for leg in legs]
         without = [*holding.legs, *undone, *restored]
-        for bucket in sorted(new.keys() | old.keys()):
-            if bucket not in holding.checked:
-                continue
-            shortfall = _first_deepened(
-                bucket_anchor(holding.anchor, bucket, holding.legs),
-                _in_bucket(holding.legs, bucket),
-                bucket_anchor(holding.anchor, bucket, without),
-                _in_bucket(without, bucket),
-            )
-            if shortfall is not None:
-                raise InsufficientQuantity(
-                    HoldingShortfall(
-                        holding.account_id,
-                        holding.asset_id,
-                        bucket,
-                        shortfall.on,
-                        shortfall.quantity,
-                    )
+        if key in moved_from:
+            _refuse_deepened(holding, holding.checked, moved_from[key], without)
+        else:
+            changed = holding.checked & (new.keys() | old.keys())
+            _refuse_deepened(holding, changed, holding.anchor, without)
+
+
+def _refuse_deepened(
+    holding: Holding,
+    buckets: Iterable[Bucket],
+    before_anchor: Anchor | None,
+    before_legs: Sequence[BucketedQuantity],
+) -> None:
+    """Refuse the first of ``buckets`` by name that ends a day below zero, and lower
+    than under ``before_anchor`` with ``before_legs``, with the whole of what its
+    day lacks."""
+    for bucket in sorted(buckets):
+        short = _first_deepened(
+            bucket_anchor(holding.anchor, bucket, holding.legs),
+            _in_bucket(holding.legs, bucket),
+            bucket_anchor(before_anchor, bucket, before_legs),
+            _in_bucket(before_legs, bucket),
+        )
+        if short is not None:
+            raise InsufficientQuantity(
+                HoldingShortfall(
+                    holding.account_id,
+                    holding.asset_id,
+                    bucket,
+                    short.on,
+                    short.quantity,
                 )
+            )
 
 
 def _first_deepened(
@@ -230,24 +261,7 @@ def refuse_anchor_shortfall(holding: Holding, previous: Anchor | None) -> None:
     any shortfall there is new. Of several short buckets, the first by name is
     named, with the whole of what its day lacks.
     """
-    for bucket in sorted(holding.checked):
-        legs = _in_bucket(holding.legs, bucket)
-        short = _first_deepened(
-            bucket_anchor(holding.anchor, bucket, holding.legs),
-            legs,
-            bucket_anchor(previous, bucket, holding.legs),
-            legs,
-        )
-        if short is not None:
-            raise InsufficientQuantity(
-                HoldingShortfall(
-                    holding.account_id,
-                    holding.asset_id,
-                    bucket,
-                    short.on,
-                    short.quantity,
-                )
-            )
+    _refuse_deepened(holding, holding.checked, previous, holding.legs)
 
 
 def _short_days(
@@ -453,6 +467,18 @@ def anchor_lot_conflicts[H: Hashable](
     checked_from = min(
         leg.effective_on for leg in (opened, replaced) if leg is not None
     )
+    return lot_conflicts(holder, legs, anchor, checked_from)
+
+
+def lot_conflicts[H: Hashable](
+    holder: H,
+    legs: Sequence[HeldLeg[H]],
+    anchor: Anchor | None,
+    checked_from: date,
+) -> tuple[UUID, ...]:
+    """The operations whose lot draws from ``checked_from`` on the holder's ``legs``
+    don't bear out, with what its ``anchor`` holds that they don't say."""
+    opened = anchor_leg(holder, legs, anchor, through=date.max)
     held = list(legs) if opened is None else [opened, *legs]
     dependent: dict[UUID, None] = {}
     for overdraft in lot_overdrafts(held, checked_from):

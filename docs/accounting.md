@@ -209,13 +209,13 @@ A statement says "opening balance at the start of period S". The import maps thi
 
 When older history is added, the owner can adopt an earlier opening. They do this with `POST /balance-snapshots`, passing `purpose: "opening"` and `adopt_as_opening: true` with a date earlier than the current opening. In one transaction, the service:
 1. inserts the new opening, and
-2. inserts a `statement` snapshot that repeats the old opening in full (its quantity, date, bucket breakdown, document date, source and `recorded_at`), with `supersedes_id` pointing at the old opening and `reason: "demoted_by_backfill"`. It is no new observation, so it keeps the opening's place among the observations of its day.
+2. inserts a `statement` snapshot that repeats the old opening in full (its quantity, date, bucket breakdown, document date, source and `recorded_at`), with `supersedes_id` pointing at the old opening and `reason: "demoted_by_backfill"`. It is no new observation, so it keeps the opening's place among the observations of its day, the import it came from, and its evidence, whose links are copied to it (`repository.copy_evidence`). So a re-upload of the opening's file still finds the balance.
 
 After this the old opening is a checkpoint and the new one is the anchor. If `adopt_as_opening` is not set, a second opening is rejected with `409 opening_exists`. An opening dated on or after the current one is not adopted: `observed_on` gets `not_before_opening`. A corrected opening supersedes the old one instead, whatever its date. `adopt_as_opening` on a statement changes nothing: a statement is never an anchor.
 
 ### Recording snapshots
 
-`posting_handler.record_snapshot` records every snapshot, for manual entry and, from step 3.9, import commit:
+`posting_handler.record_snapshot` records every snapshot, for manual entry and import commit alike:
 1. Lock the account `FOR NO KEY UPDATE`, as a posting does (`lock_for_posting`). The writers of an account's snapshots and of its legs then take turns, and each one reads what the one before committed. That keeps at most one opening active per account and asset. A partial unique index can't, because a row is active only while no other row supersedes it.
 2. Read the account's snapshots of the asset, and check the new one against its account's opening and closing days and them (`admit_snapshot`):
    - A correction names one of them in `supersedes_id`, with a `reason`. Either one without the other gets `missing` at the absent field. A snapshot of another account or asset gets `404`, and one already superseded gets `already_superseded`.
@@ -251,7 +251,7 @@ Pension savings use snapshot mode (`snapshot_mode_balance`):
    - Lots: from each account and asset's earliest old or new leg on, as for a posting (`lot_overdrafts`, `unsettled_inferences`). A draw of the replacement beyond what its lot could still hold gets `409 lot_not_available`. A later operation's draw that the correction leaves short, or whose single candidate it unsettles, gets `409 lot_allocation_conflict`, naming those operations.
 6. Respond with the operation as `GET /operations/{id}` reads it, which holds the new revision and the revision history, and the affected balances, before and after. An affected balance is each account and asset in ledger mode that the old or new revision has a leg at: its whole holding once every leg is counted. A snapshot-mode balance never comes from its legs, so no correction changes it.
 
-Since balances are derived, **restating** a balance just means checking it again. The original revision and its reason stay attached and visible, as does any `evidence` in its payload. A revision's source and evidence links are recorded from step 3.9 on ([data-model.md](data-model.md#ledger)).
+Since balances are derived, **restating** a balance just means checking it again. The original revision and its reason stay attached and visible, as does any `evidence` in its payload. Each revision records its source, its owner or an import, and an import's evidence links to the operation ([data-model.md](data-model.md#ledger)).
 
 ## Invariants
 
@@ -288,6 +288,16 @@ A transit holder's portion comes only from its own transfer, so it isn't checked
 
 An overdraft names the operations that draw on the lot (a negative allocation) on a day its bound or a cap it is in ends below zero, each once (`LotOverdraft`). A day that stays below zero with no draw adds none: the overdraft began on an earlier day, one that had a draw. `lot_allocation_conflict` lists them as the dependent operations.
 
+### Deferred checks
+
+An import commit posts a statement one item at a time, and only the end of the batch has to hold. A statement may list a payment above the credit that covers it, and an adopted opening may need credits that come later in the same statement. An older statement's purchase may leave a recorded sale two lots it could be of, until the same statement's sale takes its own lot away again. So `post_operation`, `correct_operation` and `record_snapshot` take an optional `DeferredChecks`, and `posting_handler.refuse_deferred` runs all they put off, once, after the last item. It checks the balances first and then the lots, as a posting by hand does.
+- **Balances.** Each posting adds its legs, and the anchor its holdings had before the batch. The check compares each touched holding with what it was before the whole batch: its earlier anchor and its earlier legs. A day that ends below zero, and lower than it did, gets `409 insufficient_quantity`. If the batch moved the anchor, every checked bucket is compared, on every day.
+- **Lots.** `lot_conflicts` checks every draw of each touched holding, the recorded ones and the batch's own, from the first day the batch changed there: that of its earliest leg, or of either anchor if it moved the anchor. A draw beyond what its lot could still hold, or a single candidate that isn't the only lot any more, gets `409 lot_allocation_conflict`.
+- **The lots of a draw** are still named as it is posted, so the batch is posted in an order where a draw follows what its lots may come from ([posting order](import-pipeline.md#posting-order)).
+- **An adopted opening is judged by the whole batch.** Whether the legs explain what it holds decides which draws up to its day have a single candidate. The commit works that out before it posts anything, and `DeferredChecks.unexplained` carries it to each posting.
+
+Without it, as in manual entry, each posting is checked as it is written.
+
 ## Concurrency and locking
 
 - A read that takes several statements runs in a **REPEATABLE READ** transaction, `owner_transaction(owner, isolation="REPEATABLE READ")`, so every statement sees the state its first one saw: `GET /positions` and `GET /lots`, which read legs and snapshots, `GET /balance-snapshots`, which reads snapshots and legs, and `GET /imports/{id}/items`, which reads the items, their evidence and the accounts they name. Such a transaction only reads. A posting or a snapshot reads under its accounts' locks instead, so the rows it reads stay as they are.
@@ -300,7 +310,7 @@ An overdraft names the operations that draw on the lot (a negative allocation) o
 - Two corrections of one operation take turns on its lock. The second then reads the revision the first committed, so it gets `409 stale_revision`.
 - An `Idempotency-Key` is claimed before any lock is taken ([idempotency](#idempotency)). A duplicate request waits on the key and holds no lock meanwhile.
 - Two writers that touch the same account are serialised on that account's lock. The second writer re-reads the committed state before it checks invariants. Of two debits that together exceed the available units, one succeeds and the other gets `409` (A09).
-- An import commit computes up front the union of everything it will touch, and locks it all in the same order. That rules out deadlocks between an import commit and manual posting.
+- An import commit computes up front the union of everything it will touch, and locks it all in the same order. That rules out deadlocks between an import commit and manual posting. It creates its missing fiat assets before it locks an account, as manual posting does.
 
 ## Idempotency
 
@@ -489,6 +499,7 @@ The ledger holds exactly one FX conversion, one internal transfer and 20 GEL of 
 | `ledger/core/lots.py` | `attribute_lots`, `attributable_cost`, `lot_portions_as_of`, `anchor_leg`, `measures_holdings` | posting, `GET /lots` |
 | `ledger/core/invariants.py` | `refuse_shortfall`, `checked_buckets`, `lot_overdrafts`, `unsettled_inferences` | posting, corrections |
 | `ledger/core/invariants.py` | `refuse_anchor_shortfall`, `anchor_lot_conflicts`, `first_negative_end_of_day`, `anchor_shortfall`, `lot_overdrafts`, `unsettled_inferences` | snapshots |
+| `ledger/core/invariants.py` | `refuse_shortfall`, `lot_conflicts` | [deferred checks](#deferred-checks) |
 | `ledger/core/corrections.py` | `refuse_stale_revision`, `earliest_changed_date` | corrections |
 | `ledger/core/links.py` | `booked_component` | posting, corrections |
 | `portfolio/core/availability.py` | `derived_restriction`, `availability_breakdown` | `GET /positions`, summary |

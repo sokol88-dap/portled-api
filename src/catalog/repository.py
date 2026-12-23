@@ -482,10 +482,17 @@ async def update_account(session: AsyncSession, account: Account) -> None:
 
 
 async def put_deposit_terms(
-    session: AsyncSession, owner: OwnerId, account_id: UUID, terms: DepositTerms
-) -> None:
-    """Replace the version of that date and its payments. Resending is a no-op."""
+    session: AsyncSession,
+    owner: OwnerId,
+    account_id: UUID,
+    terms: DepositTerms,
+    import_job_id: UUID | None = None,
+) -> UUID:
+    """Replace the version of that date and its payments, and return the version's
+    ID, which stays. It then comes from the import, or from its owner without one,
+    whatever it came from before."""
     stated = {
+        "source_kind": "manual" if import_job_id is None else "import",
         "maturity_on": terms.maturity_on,
         "rate": terms.rate,
         "rate_unit": terms.rate_unit,
@@ -502,7 +509,7 @@ async def put_deposit_terms(
         effective_on=terms.effective_on,
         **stated,
     )
-    terms_id = (
+    terms_id: UUID = (
         await session.scalars(
             statement.on_conflict_do_update(
                 index_elements=[
@@ -531,10 +538,14 @@ async def put_deposit_terms(
                     "amount": payment.amount,
                     "currency_code": payment.currency,
                     "kind": payment.kind,
+                    "source": (
+                        "manual" if import_job_id is None else str(import_job_id)
+                    ),
                 }
                 for payment in terms.expected_payments
             ],
         )
+    return terms_id
 
 
 async def fiat_asset_ids(

@@ -57,6 +57,14 @@ ERROR_STATUSES = {
         "422",
         "503",
     ],
+    "POST /api/v1/imports/{import_id}/commit": [
+        "401",
+        "403",
+        "404",
+        "409",
+        "422",
+        "503",
+    ],
     "GET /api/v1/imports/{import_id}/file": ["401", "403", "404", "409", "422", "503"],
 }
 OPERATION_TYPES = {

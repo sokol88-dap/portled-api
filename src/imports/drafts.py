@@ -4,17 +4,22 @@ caller's owner transaction (docs/import-pipeline.md#review)."""
 from collections import defaultdict
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from itertools import batched
+from typing import Any, Final
 from uuid import UUID
 
 from sqlalchemy import (
     BindParameter,
     ColumnElement,
+    Integer,
     Row,
     Select,
+    Text,
     Uuid,
     any_,
     case,
+    column,
+    func,
     literal,
     or_,
     select,
@@ -25,14 +30,25 @@ from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.common.ids import OwnerId, new_id
-from src.imports.core.matching import TARGET_KINDS, Decision, Target
+from src.imports.core.checks import Severity
+from src.imports.core.commit import Standing
+from src.imports.core.matching import (
+    TARGET_KINDS,
+    Decision,
+    ProposedDecision,
+    Target,
+)
 from src.imports.core.review import ItemStatus
 from src.imports.tables import (
     document_fragments,
     draft_items,
+    evidence_links,
     evidence_refs,
     import_account_refs,
 )
+
+# The decided items written by one statement.
+_WRITE_BATCH: Final = 1000
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,6 +149,13 @@ async def account_refs(
     }
 
 
+def mapped_accounts(refs: Mapping[str, AccountRef]) -> dict[str, UUID]:
+    """The owner's account of each ref that is mapped to one."""
+    return {
+        ref.ref: ref.account_id for ref in refs.values() if ref.account_id is not None
+    }
+
+
 async def map_account_ref(
     session: AsyncSession, attempt_id: UUID, ref: str, account_id: UUID
 ) -> None:
@@ -216,6 +239,117 @@ async def read_draft(session: AsyncSession, attempt_id: UUID) -> Draft:
             adopt_as_opening=row.adopt_as_opening,
         )
     return draft
+
+
+async def standing_items(
+    session: AsyncSession, attempt_id: UUID
+) -> dict[int, Standing]:
+    """What the last checks and matching left of every item, by ``seq``."""
+    blocking = draft_items.c.issues.contains([{"severity": Severity.BLOCKING}])
+    rows = await session.stream(
+        select(
+            draft_items.c.seq,
+            draft_items.c.id,
+            _KIND.label("kind"),
+            blocking.label("is_blocked"),
+            draft_items.c.proposed_decision,
+        ).where(draft_items.c.attempt_id == attempt_id)
+    )
+    return {
+        row.seq: Standing(
+            row.id,
+            row.kind,
+            row.is_blocked,
+            None
+            if row.proposed_decision is None
+            else ProposedDecision.model_validate(row.proposed_decision),
+        )
+        async for row in rows
+    }
+
+
+async def accept_proposals(
+    session: AsyncSession,
+    accepted: Mapping[int, Decision],
+    item_ids: Mapping[int, UUID],
+) -> None:
+    """Store the decisions, by ``seq``, that a commit made for its owner."""
+    # The last batch is the rest, so it may be shorter.
+    for batch in batched(accepted.items(), _WRITE_BATCH, strict=False):
+        columns = {
+            item_ids[seq]: _decision_columns(decision, item_ids)
+            for seq, decision in batch
+        }
+        sent = (
+            func.unnest(
+                literal(list(columns), ARRAY(Uuid)),
+                literal([each["decision"] for each in columns.values()], ARRAY(Text)),
+                literal(
+                    [each["decision_target_id"] for each in columns.values()],
+                    ARRAY(Uuid),
+                ),
+                literal(
+                    [each["decision_with_item_id"] for each in columns.values()],
+                    ARRAY(Uuid),
+                ),
+                literal(
+                    [each["decided_revision"] for each in columns.values()],
+                    ARRAY(Integer),
+                ),
+            )
+            .table_valued(
+                column("id", Uuid),
+                column("decision", Text),
+                column("target_id", Uuid),
+                column("with_item_id", Uuid),
+                column("revision", Integer),
+            )
+            .render_derived(name="sent")
+        )
+        await session.execute(
+            update(draft_items)
+            .where(draft_items.c.id == sent.c.id)
+            .values(
+                status=ItemStatus.DECIDED,
+                decision=sent.c.decision,
+                decision_target_id=sent.c.target_id,
+                decision_with_item_id=sent.c.with_item_id,
+                decided_revision=sent.c.revision,
+            )
+        )
+
+
+async def link_evidence(
+    session: AsyncSession, owner: OwnerId, targets: Mapping[UUID, Target]
+) -> None:
+    """Link every piece of evidence of each item to the record it supports."""
+    if not targets:
+        return
+    evidence = await session.execute(
+        select(evidence_refs.c.id, evidence_refs.c.draft_item_id)
+        .where(evidence_refs.c.draft_item_id == any_(_ids(targets)))
+        .order_by(evidence_refs.c.id)
+    )
+    # Each row names one column of the three, so every row has the other two too.
+    columns = {kind: f"{kind}_id" for kind in TARGET_KINDS.values()}
+    await session.execute(
+        evidence_links.insert(),
+        [
+            {
+                "owner_id": owner,
+                "id": new_id(),
+                "evidence_ref_id": evidence_ref_id,
+                "target_kind": targets[item_id].kind,
+                **{
+                    column: targets[item_id].id
+                    if kind == targets[item_id].kind
+                    else None
+                    for kind, column in columns.items()
+                },
+            }
+            for evidence_ref_id, item_id in evidence
+        ],
+    )
 
 
 async def store_edits(
