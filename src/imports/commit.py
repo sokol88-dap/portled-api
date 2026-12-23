@@ -37,6 +37,7 @@ from src.imports.core.commit import (
     Stated,
     Unit,
     accepted,
+    cash_currencies,
     colliding_terms,
     completion,
     item_path,
@@ -46,7 +47,6 @@ from src.imports.core.commit import (
     units,
 )
 from src.imports.core.commit_order import in_order
-from src.imports.core.currencies import CURRENCIES
 from src.imports.core.matching import SOURCE_SYSTEM, Decision, Target, TargetKind
 from src.imports.core.stages import ImportStage
 from src.ledger import idempotency, posting_handler
@@ -181,8 +181,8 @@ async def _read_batch(
     session: AsyncSession, owner: OwnerId, import_id: UUID, job: _Reviewed
 ) -> _Batch:
     """The import's items with the decision that stands for each, and the records
-    that those to be created become. A currency the owner hasn't used yet gets its
-    asset now, before any other lock."""
+    that those to be created become. A currency of cash the owner hasn't used yet
+    gets its asset now, before any other lock."""
     draft = await drafts.read_draft(session, job.attempt_id)
     standing = await drafts.standing_items(session, job.attempt_id)
     found = units(standing, draft.decisions)
@@ -194,11 +194,7 @@ async def _read_batch(
     created = [
         items[seq] for unit in found if unit.decision == "create" for seq in unit.seqs
     ]
-    await catalog.ensure_fiat_assets(
-        session,
-        owner,
-        {item.currency for item in created if item.currency} & CURRENCIES,
-    )
+    await catalog.ensure_fiat_assets(session, owner, cash_currencies(created))
     assets = await results.assets_named(session, created)
     facts = await results.facts_of(session, reading, draft.item_ids)
     stated = {seq: Stated(item, facts[seq]) for seq, item in items.items()}

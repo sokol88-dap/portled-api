@@ -5,6 +5,7 @@ It writes in its caller's transaction and never commits, so an import commit can
 post many operations at once (docs/architecture.md#the-shared-posting-path).
 """
 
+from collections import defaultdict
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import date
@@ -105,10 +106,11 @@ class DeferredChecks:
     ``refuse_deferred``.
 
     ``anchors`` holds the anchor each holding had before the batch first touched it.
-    ``moved`` are the holdings whose anchor the batch has moved. ``unexplained`` are the openings the batch
-    adopts that hold units nobody's legs say, by the day of each
-    (``unexplained_openings``): the draws of the batch up to then take only the lots
-    they name, whichever legs are in when they are posted.
+    ``moved`` are the holdings whose anchor the batch has moved. ``unexplained`` is
+    what the opening of a holding holds that the legs of the whole batch don't say
+    (``unexplained_openings``): the draws of the batch up to its day take only the
+    lots they name, whichever legs are in when they are posted. Of a holding that
+    isn't there, the legs say it all.
     """
 
     anchors: dict[HoldingKey, Anchor | None] = field(
@@ -117,8 +119,8 @@ class DeferredChecks:
     posted: list[Movement] = field(default_factory=list[Movement])
     removed: list[Movement] = field(default_factory=list[Movement])
     moved: set[HoldingKey] = field(default_factory=set[HoldingKey])
-    unexplained: Mapping[HoldingKey, date] = field(
-        default_factory=dict[HoldingKey, date]
+    unexplained: Mapping[HoldingKey, HeldLeg[UUID]] = field(
+        default_factory=dict[HoldingKey, HeldLeg[UUID]]
     )
 
     def add_legs(
@@ -331,44 +333,50 @@ async def unexplained_openings(
     openings: Iterable[RecordSnapshot],
     posted: Iterable[Movement],
     removed: Iterable[Movement],
-) -> dict[HoldingKey, date]:
-    """The openings a batch is about to adopt that hold units the legs up to their
-    day don't say, or fewer, with that day: the legs recorded, less those the batch
-    replaces, ``removed``, and those it posts.
+) -> dict[HoldingKey, HeldLeg[UUID]]:
+    """What the opening of each holding a batch touches holds that the legs up to its
+    day don't say, or holds fewer of, as a leg on that day (``anchor_leg``). An
+    opening they explain is left out.
 
-    Those units may have been there any day before, so no draw up to then has a
-    single candidate (docs/accounting.md#lots-and-cost-lineage). Told once from the
-    whole batch: posting by posting, the legs so far may add up by chance.
+    The opening is the one that anchors the holding after the batch: that of
+    ``openings``, which the batch is about to adopt, or else the one recorded. The
+    legs are those recorded, less those the batch replaces, ``removed``, and those it
+    posts, ``posted``. Told once from the whole batch, before any of it is posted:
+    posting by posting, the legs so far may add up by chance, or not yet.
     """
-    adopted = list(openings)
-    accounts = await repository.posting_accounts(
-        session, {opening.account_id for opening in adopted}
-    )
-    fiat = await repository.fiat_assets(
-        session, {opening.asset_id for opening in adopted}
-    )
-    batch = [
+    # Of two openings of one holding, only the earliest could stand.
+    adopted = {
+        (opening.account_id, opening.asset_id): Anchor(
+            opening.observed_on, opening.quantity
+        )
+        for opening in sorted(openings, key=attrgetter("observed_on"), reverse=True)
+    }
+    batch: defaultdict[HoldingKey, list[Movement]] = defaultdict(list)
+    for leg in (
         *posted,
         *(replace(leg, quantity=leg.quantity.copy_negate()) for leg in removed),
-    ]
-    unexplained: dict[HoldingKey, date] = {}
-    for opening in adopted:
-        account_id, asset_id, day = (
-            opening.account_id,
-            opening.asset_id,
-            opening.observed_on,
-        )
-        if asset_id in fiat or not measures_holdings(
-            accounts[account_id].tracking_mode
-        ):
+    ):
+        if leg.holder != "transit":
+            batch[leg.holder, leg.asset_id].append(leg)
+    touched = adopted.keys() | batch.keys()
+    accounts = await repository.posting_accounts(
+        session, {account_id for account_id, _ in touched}
+    )
+    fiat = await repository.fiat_assets(session, {asset_id for _, asset_id in touched})
+    unexplained: dict[HoldingKey, HeldLeg[UUID]] = {}
+    for account_id, asset_id in sorted(touched):
+        account = accounts[account_id]
+        if asset_id in fiat or not measures_holdings(account.tracking_mode):
             continue
-        held = await repository.held_through(session, asset_id, {account_id: day})
-        legs = [
-            leg for leg in batch if (leg.holder, leg.asset_id) == (account_id, asset_id)
-        ]
-        anchor = Anchor(day, opening.quantity)
-        if anchor_leg(account_id, [held[account_id], *legs], anchor, through=day):
-            unexplained[account_id, asset_id] = day
+        holding = account_id, asset_id
+        anchor = adopted.get(holding) or await _anchor(
+            session, account_id, asset_id, account
+        )
+        beyond = await _beyond_its_legs(
+            session, account_id, asset_id, anchor, planned=batch[holding]
+        )
+        if beyond is not None:
+            unexplained[holding] = beyond
     return unexplained
 
 
@@ -706,20 +714,18 @@ async def _attribute(
     Each source is read once, up to its latest draw. A draw that names its lots,
     or one from a snapshot-mode account, whose legs never say what it holds, reads
     none. Nor does one from another owner's account, which holds nothing the owner
-    can see: its foreign key refuses the posting later. Nor does a draw up to an
-    opening that the batch of ``deferred`` adopts and its legs don't explain.
+    can see: its foreign key refuses the posting later. What a source's opening
+    holds that its legs don't say is told by the legs recorded so far and the
+    plan's, or with ``deferred``, by its whole batch.
     """
     accounts = state.accounts
-    unexplained: Mapping[HoldingKey, date] = (
-        {} if deferred is None else deferred.unexplained
-    )
     unmeasured = {
         account_id
         for account_id, account in accounts.items()
         if not measures_holdings(account.tracking_mode)
     }
     draws = [draw for draw in plan.draws if draw.asset_id not in state.fiat]
-    read_through: dict[tuple[UUID, UUID], date] = {}
+    read_through: dict[HoldingKey, date] = {}
     for draw in draws:
         if (
             not draw.lots
@@ -728,29 +734,35 @@ async def _attribute(
         ):
             source = draw.account_id, draw.asset_id
             read_through[source] = max(draw.on, read_through.get(source, draw.on))
-    history: dict[tuple[UUID, UUID], list[HeldLeg[UUID]]] = {}
-    unknown: dict[tuple[UUID, UUID], date | None] = {}
-    for (account_id, asset_id), through in sorted(read_through.items()):
-        anchor = state.anchors.get((account_id, asset_id))
-        planned = [
-            leg
-            for leg in plan.movements
-            if leg.holder == account_id and leg.asset_id == asset_id
-        ]
-        history[account_id, asset_id] = await _lot_history(
-            session, account_id, asset_id, anchor, through=through, planned=planned
+    history: dict[HoldingKey, list[HeldLeg[UUID]]] = {}
+    unexplained: dict[HoldingKey, date] = {}
+    for source, through in sorted(read_through.items()):
+        account_id, asset_id = source
+        if deferred is None:
+            beyond = await _beyond_its_legs(
+                session,
+                account_id,
+                asset_id,
+                state.anchors.get(source),
+                planned=[
+                    leg
+                    for leg in plan.movements
+                    if (leg.holder, leg.asset_id) == source
+                ],
+            )
+        else:
+            beyond = deferred.unexplained.get(source)
+        history[source] = await _lot_history(
+            session, account_id, asset_id, beyond, through=through
         )
-        unknown[account_id, asset_id] = await _unknown_through(
-            session, account_id, asset_id, anchor, planned=planned
-        )
+        if beyond is not None:
+            unexplained[source] = beyond.effective_on
+    # Those units may have been there any day before the opening.
     uncertain = {
         draw
         for draw in draws
-        for until in (
-            unknown.get((draw.account_id, draw.asset_id)),
-            unexplained.get((draw.account_id, draw.asset_id)),
-        )
-        if until is not None and draw.on <= until
+        if (until := unexplained.get((draw.account_id, draw.asset_id))) is not None
+        and draw.on <= until
     }
     return attribute_draws(
         plan,
@@ -764,38 +776,34 @@ async def _lot_history(
     session: AsyncSession,
     account_id: UUID,
     asset_id: UUID,
-    anchor: Anchor | None,
+    beyond: HeldLeg[UUID] | None,
     *,
     through: date,
-    planned: Sequence[DatedQuantity],
 ) -> list[HeldLeg[UUID]]:
     """The asset's legs at the account up to the end of ``through``, led by what its
-    ``anchor`` holds that they don't say, with the ``planned`` legs not yet written
-    counted too. A snapshot-mode account's legs never say what it holds, so it is
-    given no anchor here."""
+    opening holds ``beyond`` its legs, on the opening's own day."""
     legs = await repository.lot_legs(session, asset_id, account_id, through=through)
-    opened = anchor_leg(account_id, [*legs, *planned], anchor, through=through)
-    return legs if opened is None else [opened, *legs]
+    return legs if beyond is None else [beyond, *legs]
 
 
-async def _unknown_through(
+async def _beyond_its_legs(
     session: AsyncSession,
     account_id: UUID,
     asset_id: UUID,
     anchor: Anchor | None,
     *,
-    planned: Sequence[DatedQuantity],
-) -> date | None:
-    """The day through which the holding's history is incomplete: its opening's,
-    when the opening holds units its legs up to then, the ``planned`` ones
-    included, don't say. Those units may have been there any day before it."""
+    planned: Sequence[DatedQuantity] = (),
+) -> HeldLeg[UUID] | None:
+    """What the holding's ``anchor`` holds that its legs up to then, the ``planned``
+    ones not yet written included, don't say, as a leg on the anchor's day. Until
+    that day the holding's history is incomplete: those units may have been there
+    any day before it."""
     if anchor is None or anchor.on is None:
         return None
     held = await repository.held_through(session, asset_id, {account_id: anchor.on})
-    opened = anchor_leg(
-        account_id, [held[account_id], *planned], anchor, through=date.max
+    return anchor_leg(
+        account_id, [held[account_id], *planned], anchor, through=anchor.on
     )
-    return None if opened is None else opened.effective_on
 
 
 async def _refuse_lot_conflicts(
@@ -827,16 +835,15 @@ async def _refuse_lot_conflicts(
     for (account_id, asset_id), checked_from in sorted(since.items()):
         anchor = state.anchors.get((account_id, asset_id))
         # The operation's legs are written, so they are among those read.
+        beyond = await _beyond_its_legs(session, account_id, asset_id, anchor)
         held = await _lot_history(
-            session, account_id, asset_id, anchor, through=date.max, planned=()
+            session, account_id, asset_id, beyond, through=date.max
         )
         for overdraft in lot_overdrafts(held, checked_from):
             if operation_id in overdraft.operation_ids:
                 raise LotNotAvailable
             dependent.update(dict.fromkeys(overdraft.operation_ids))
-        unknown = await _unknown_through(
-            session, account_id, asset_id, anchor, planned=()
-        )
+        unknown = None if beyond is None else beyond.effective_on
         dependent.update(
             dict.fromkeys(
                 unsettled_inferences(held, checked_from, operation_id, unknown)

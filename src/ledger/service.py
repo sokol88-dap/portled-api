@@ -93,7 +93,7 @@ class SnapshotEntry:
     reason: str | None
     active: bool
     reconciliation: Reconciliation | None
-    evidence: list[schemas.Evidence]
+    evidence: list[schemas.RecordEvidence]
 
 
 async def create_operation(
@@ -200,10 +200,10 @@ async def _detail(
 
 def _linked(
     evidence: Iterable[repository.Evidence], imports_url: str
-) -> list[schemas.Evidence]:
+) -> list[schemas.RecordEvidence]:
     """Each piece with the address of the file it is in."""
     return [
-        schemas.Evidence(
+        schemas.RecordEvidence(
             **asdict(each), file_url=f"{imports_url}/{each.import_id}/file"
         )
         for each in evidence
@@ -348,7 +348,7 @@ def _described(
     account: PostingAccount,
     legs: Sequence[AccountMovement],
     shown: Callable[[StoredSnapshot], bool],
-    links: Mapping[UUID, list[schemas.Evidence]],
+    links: Mapping[UUID, list[schemas.RecordEvidence]],
 ) -> list[SnapshotEntry]:
     """One holding's snapshots ``shown``, each active statement reconciled with its
     legs, all of them in one pass, and each with its evidence from ``links``."""

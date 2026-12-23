@@ -553,7 +553,7 @@ A decided link's `proposed_decision` is that link. When rule 3 finds the pending
    - any other stage than `review`: `409 import_not_in_review`
    - another `expected_revision` than the current one: `409 stale_revision`
 2. Work out each item's effective decision: the owner's, or the proposal of a [clear](#review) item. If any item has none, the commit posts nothing, matches the import again ([Outdated proposals](#outdated-proposals)) and returns `409 unresolved_items` with the IDs in `item_ids`.
-3. Turn each item to create into the record it posts ([Items that can't be posted](#items-that-cant-be-posted)). A currency the owner hasn't used yet gets its fiat asset, all of them in one call.
+3. Turn each item to create into the record it posts ([Items that can't be posted](#items-that-cant-be-posted)). A currency the owner hasn't used yet gets its fiat asset, all of them in one call, if an item to create posts cash in it or states a balance of it. A currency that only values moved units gets none (`imports/core/commit.py::cash_currencies`).
 4. Collect every operation, account and lot the batch touches, and lock them in the [global order](accounting.md#concurrency-and-locking).
 5. Under those locks, check that the records the owner linked are still active (`422 not_active` at `target_id`), and match again ([Outdated proposals](#outdated-proposals)).
 6. Post the records in date order, whichever way the statement lists its rows ([Posting order](#posting-order)).
@@ -574,7 +574,11 @@ The ledger names the lots of a draw as it is posted, from the legs that are in b
 
 1. **By day**, an operation on the day of its earliest leg. Within a day, balances and terms go first, then credits, purchases, transfers and exchanges, sales, and debits last. Only then does the document's order count.
 2. **A draw waits for what its lots may come from.** An operation that takes units of a security or a coin out of an account goes after every record of the batch that brings some there by the end of that day, or takes some earlier, and after an adopted opening of an earlier day. So of two transfers in a chain on one day, the one that brings the units goes first. An exchange whose cash came first waits until the day its units left. Cash is in no lot, so it makes nothing wait.
-3. **An adopted opening that the legs don't explain goes before everything.** The recorded legs and the batch's own, up to its day, don't add up to what it holds. The other units may have been there before any draw, so no draw dated on or before the opening has a [single candidate](accounting.md#lots-and-cost-lineage): it is posted `unresolved`, unless it names its lots. The commit tells this once, from the whole batch (`posting_handler.unexplained_openings`), because the legs of a half-posted batch may add up by chance. An opening that the legs do explain, such as a closing balance its statement leads up to, holds no other units. It goes after its day's records, as a balance is of the day's end, and the draws keep their lots.
+3. **An adopted opening that the legs don't explain goes before everything.** One that they do explain, such as a closing balance its statement leads up to, goes after its day's records, as a balance is of the day's end.
+
+**The whole batch judges an opening**, whether the import adopts it or it was recorded before. Before anything is posted, the commit takes the opening that will anchor each holding the batch touches: the one it adopts, or else the one recorded. The legs explain it if they add up to what it holds: the recorded ones up to its day, less those the batch replaces, and the batch's own (`posting_handler.unexplained_openings`). A half-posted batch can't tell, because its legs may add up by chance, or not add up yet.
+- **When the legs explain the opening**, it holds no other units, so the draws up to its day keep their lots.
+- **When they don't**, its other units may have been there before any draw. So no draw dated on or before the opening has a [single candidate](accounting.md#lots-and-cost-lineage): it is posted `unresolved`, unless it names its lots.
 
 Records can wait for each other: units sent there and back between two accounts on one day, or an exchange of units credited before it is debited. No order suits them all, so the first of them by rule 1 goes first. The ledger may then refuse the batch with `409 lot_allocation_conflict`, as it refuses those records entered by hand one after the other. The owner enters them by hand, naming their lots, and links the items to them.
 
@@ -600,7 +604,7 @@ An item that lacks what its record takes gets `422 validation_error`, and every 
 | `booked_on`, `value_on`, `document_date` | `missing`, or `invalid_date` for no calendar date |
 | `amount`, `quantity` | `missing`, `scale_exceeded` or `not_positive` |
 | `currency` | `missing` or `unknown_currency` |
-| `asset_hint` | `missing`, or `unknown_asset` when it is no identifier of exactly one of the owner's assets |
+| `asset_hint` | `missing`, or `unknown_asset` when it is no identifier of exactly one of the owner's assets. That goes for the asset income is paid on too. |
 | `direction` | `missing`, or `not_applicable` when the ledger never books the type that way |
 | `components` | `not_applicable`: the components aren't those of [net income](#validation-checks). The owner clears them, or corrects them. |
 | `terms.…` | The same reasons, at the term |
@@ -610,7 +614,7 @@ What the ledger refuses of an item, such as a day after its account closed, is n
 
 - **Dates.** An operation is booked on the item's `booked_on`, or `value_on` without it, as matching reads it. A trade is booked whole on that day.
 - **Trades.** The units and the cash are both at the item's account.
-- **Income** may name in `asset_hint` the asset it is paid on.
+- **Income** may name in `asset_hint` the asset it is paid on. The owner must have that asset, or the revision would lose it without a word. The owner registers the asset, or clears the field.
 - **Terms.** `top_ups` is the document's text, which the API never interprets ([ADR-0024](decisions/0024-extractor-owned-source-checks.md)): it is kept word for word in the version's `notes`, and the version's own `top_ups` is `NULL`. A version already recorded for that account and day is replaced whole, so a `top_ups` it had is cleared too ([deposit terms](api.md#deposit-terms)).
 
 ### Evidence after the commit

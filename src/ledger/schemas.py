@@ -470,7 +470,7 @@ class Revision(BaseModel):
     payload: dict[str, JsonValue]
 
 
-class Evidence(BaseModel):
+class RecordEvidence(BaseModel):
     """What one fragment of an imported document says of the record: the fields it
     supports, its text, and where it stands. ``file_url`` is the import's original
     file, to open the fragment in."""
@@ -495,7 +495,7 @@ class OperationDetail(Operation):
     committed has no ``evidence``."""
 
     revisions: list[Revision]
-    evidence: list[Evidence] = Field(default_factory=list[Evidence])
+    evidence: list[RecordEvidence] = Field(default_factory=list[RecordEvidence])
 
 
 class CorrectionRequest(RequestModel):
@@ -631,4 +631,4 @@ class BalanceSnapshot(BaseModel):
     reason: str | None
     active: bool
     reconciliation: Reconciliation | None
-    evidence: list[Evidence]
+    evidence: list[RecordEvidence]
