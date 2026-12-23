@@ -10,6 +10,7 @@ x-app: &app
     args:
       DATABASE_DRIVER: ${PORTLED_DATABASE__DRIVER:-asyncpg}
   image: portfolio-ledger:local
+  read_only: true
 
 # The API's view of the bucket of originals (docs/operations.md#object-storage).
 x-object-store: &object-store
@@ -160,6 +161,25 @@ services:
       PORTLED_EXTRACTOR__REQUIRED_ROLE: ${PORTLED_EXTRACTOR__REQUIRED_ROLE:-}
       # The extractor reaches the API by this name on portled-link, over local HTTP.
       PORTLED_LOCAL_HOST_ALIASES: '["portled-api"]'
+    # Where uploads and downloads are spooled, the only path the API may write to.
+    # Ten of the default PORTLED_MAX_UPLOAD_BYTES fit: raise the two together.
+    tmpfs:
+      - /tmp:size=256m,mode=0700,uid=10001,gid=10001
+    # The image has no curl, and http.client, unlike urllib, uses no proxy.
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - |
+          import http.client, sys
+          api = http.client.HTTPConnection("127.0.0.1", 8000, timeout=4)
+          api.request("GET", "/health/ready")
+          sys.exit(api.getresponse().status != 200)
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
     ports:
       - "127.0.0.1:8000:8000"
     networks:

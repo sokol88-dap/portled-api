@@ -31,7 +31,7 @@ This document covers configuration, local runtime, the Docker image, upgrades an
 | `PORTLED_OIDC__USER_CLIENTS` | `api`, CLI | `["portled-swagger", "portled-cli"]`, a JSON list. The clients whose tokens act for a person, by the token's `client_id` or `azp`. Only their tokens reach or provision a user ([security.md](security.md#local-users)). It must include `PORTLED_OIDC__SWAGGER_CLIENT_ID`, or the process stops at start. A future web client's BFF joins the list. | no |
 | `PORTLED_OIDC__JWKS_CACHE_SECONDS` / `__HTTP_TIMEOUT_SECONDS` | `api`, CLI | `300` / `5`. How long the signing keys are used before they are fetched again, and the longest one request to the provider may take, from connecting to its last byte. Zero or less stops the process at start. | no |
 | `PORTLED_OIDC__SWAGGER_CLIENT_ID` | `api`, CLI | `portled-swagger`. The public client that `/docs` signs in as. | no |
-| `PORTLED_MAX_UPLOAD_BYTES` | `api` | `26214400` (25 MB). The largest file `POST /imports` takes. Compose passes it as optional, so an empty value keeps the default. | no |
+| `PORTLED_MAX_UPLOAD_BYTES` | `api` | `26214400` (25 MB). The largest file `POST /imports` takes. Compose passes it as optional, so an empty value keeps the default. If you raise it, raise the size of the `api` service's `/tmp` with it ([Read-only containers](#compose)). | no |
 | `PORTLED_LOCAL_HOST_ALIASES` | `api` | Empty, a JSON list. Extra host names that local HTTP mode accepts, each one DNS label with no dot. Any other name stops the API at start. Compose sets `["portled-api"]`, the API's name on the shared network ([security.md](security.md#local-http-mode)). From step 3.3. | no |
 | `PORTLED_OBJECT_STORE__ENDPOINT_URL` | `api`, `migrate` (storage commands) | No default. Where the API reaches the object store, an `http://` or `https://` URL. Compose: `http://portled-objectstore:3900`. From step 3.2. | no |
 | `PORTLED_OBJECT_STORE__PRESIGN_ENDPOINT_URL` | `api` | The endpoint URL. Where the extractor reaches the store: presigned URLs are signed for this host. On separate PCs, the store's `https://` address as the extractor's PC sees it. From step 3.3. | no |
@@ -95,12 +95,12 @@ The roles and their grants are described in [data-model.md](data-model.md#roles-
 
 Every process reaches PostgreSQL through async SQLAlchemy, with one of two drivers ([ADR-0018](decisions/0018-async-sqlalchemy-with-asyncpg.md)). Each driver is an extra of the package, and an image holds exactly one:
 
-| Driver | Extra and build argument `DATABASE_DRIVER` | Image size on 2026-12-07 |
+| Driver | Extra and build argument `DATABASE_DRIVER` | Image size on 2026-12-23 |
 |---|---|---|
-| asyncpg, the default | `asyncpg` | 344 MB |
-| psycopg 3, in its async mode | `psycopg` | 346 MB |
+| asyncpg, the default | `asyncpg` | 366 MB |
+| psycopg 3, in its async mode | `psycopg` | 368 MB |
 
-The sizes are before step 3.4 adds torch and the OCR models. An image that held both drivers was 365 MB.
+[Docker image](#docker-image) says how they are measured. On 2026-12-07 the two were 344 MB and 346 MB, and an image that held both drivers was 365 MB.
 
 - **Choosing the driver.** Set `PORTLED_DATABASE__DRIVER=psycopg` in `.env`, then run `docker compose up --build -d`. Compose builds the image with that driver alone. Without Compose, run `docker build --build-arg DATABASE_DRIVER=psycopg --file deploy/docker/Dockerfile .`.
 - **Using it.** The image sets `PORTLED_DATABASE__DRIVER` to the driver it holds, so `migrate`, `api` and the CLI use it with nothing more to set.
@@ -135,7 +135,7 @@ flowchart LR
 | `migrate` | project image | `alembic upgrade head` | — | — |
 | `objectstore` | Garage (pinned by digest, from step 3.2) | `/garage server --single-node` | `objectstore:/var/lib/garage`, `deploy/objectstore/garage.toml:/etc/garage.toml:ro` | `127.0.0.1:3900:3900` |
 | `objectstore-init` | the Python image the project image is built on (pinned by digest). Garage's image has no shell. | `python -I /opt/portled/objectstore-init.py`, as user 65534 | `deploy/objectstore/init.py:/opt/portled/objectstore-init.py:ro` | — |
-| `api` | project image | the image's default: `uvicorn src.api.app:create_app --factory --host 0.0.0.0 --port 8000 --no-proxy-headers` | — | `127.0.0.1:8000:8000` |
+| `api` | project image | the image's default: `uvicorn src.api.app:create_app --factory --host 0.0.0.0 --port 8000 --no-proxy-headers` | none. A `tmpfs` at `/tmp`. | `127.0.0.1:8000:8000` |
 
 Until step 3.1 the stack also had a `worker` service, running `sleep infinity`, and an `originals` volume mounted in `api` and `worker`. Step 3.1 removes both ([Upgrading past the bundled worker](#upgrading-past-the-bundled-worker)).
 
@@ -155,7 +155,11 @@ Until step 3.1 the stack also had a `worker` service, running `sleep infinity`, 
   - `db` runs `pg_isready` over TCP (`--host=127.0.0.1`). While the initdb script runs, the server listens only on its socket, so `db` turns healthy only after the roles exist.
   - `keycloak` checks `/health/ready` on its management port, 9000, with bash, because the image has no curl. The port is never published.
   - `objectstore` runs `/garage health --quiet`, Garage's own check, because the image has no shell.
-  - `api` has a container healthcheck that calls `/health/ready`.
+  - `api` calls its own `/health/ready` with Python, because the image has no curl. So it is unhealthy while the database is down or its schema isn't at the image's migration head. Nothing restarts it for that: it turns healthy again when the database is back.
+- **Read-only containers.** From step 4.1 `api` and `migrate`, and so every CLI command, run with a read-only root filesystem (`read_only: true`).
+  - The one path the API may write to is `/tmp`, a `tmpfs` that only its user can open. The API spools uploads and downloads there. `migrate` spools nothing, so it has none.
+  - Docker also gives every container `/dev/shm` and `/dev/mqueue`, small in-memory mounts that nothing here uses.
+  - The `tmpfs` is in memory and holds 256 MB, ten files of the default `PORTLED_MAX_UPLOAD_BYTES`. An upload that finds it full gets `500`, and its space is free again when the request ends. If you raise `PORTLED_MAX_UPLOAD_BYTES`, raise `size` in `deploy/docker/compose.yaml` with it.
 - **Extractor override.** From step 4.2, `deploy/docker/compose.extractor.yaml` adds one service: the extractor's published image, pinned by digest, with its controlled model and the synthetic fixtures mounted read-only, in drain mode. CI uses it. Locally it is optional, and the extractor's own Compose project is the normal way to run it.
 
   The override doesn't change this project's image. The CI `image` job starts the stack with `docker compose up --no-build`, so Compose runs the image the job built ([CI workflow](#ci-workflow)).
@@ -585,10 +589,22 @@ docker compose exec db psql -U postgres portled
 | Stage | Base | Does |
 |---|---|---|
 | `builder` | `python:3.14.10-slim-trixie` (pinned by digest) + uv from `ghcr.io/astral-sh/uv:<pinned>` | Runs `uv sync --locked --no-dev --no-install-project`, then copies the source and runs `uv sync --locked --no-dev --no-editable`. Both add `--extra <driver>`, from the build argument `DATABASE_DRIVER`, by default `asyncpg` ([Database driver](#database-driver)). The project is installed as a package, so `.venv` holds the application and its migrations. |
-| `runtime` | `python:3.14.10-slim-trixie` (pinned by digest) | Copies `.venv` from `builder` and `alembic.ini` from the build context. Creates the user `portled` (uid 10001). Runs as `USER 10001:10001`. The default command serves the API. |
+| `runtime` | `python:3.14.10-slim-trixie` (pinned by digest) | Copies `.venv` from `builder`, without botocore's data for the AWS services the API doesn't call, and `alembic.ini` from the build context. Creates the user `portled` (uid 10001). Runs as `USER 10001:10001`. The default command serves the API. |
 
 - **One image.** The same image runs `migrate`, `api` and the CLI. Only the command differs. It holds no OCR, no torch and no model SDK: those are in the extractor's image ([ADR-0019](decisions/0019-document-extraction-service.md)). Until step 3.1 the runtime stage also created `/var/lib/portled/files` for the `originals` volume.
-- **Size budget.** About its size at step 2.11, 344 MB with asyncpg ([Database driver](#database-driver)), plus the S3 library from step 3.2. Step 4.1 records the measured size here.
+- **Size budget: 400 MB**, as `docker image inspect --format '{{.Size}}'` prints it. Step 4.1 measured 366 MB with asyncpg. A change that passes the budget needs a reason, and a new budget here.
+  - Measured on 2026-12-23 for linux/arm64 with Docker 29.8.2 and its containerd image store. There the size is the compressed layers plus the unpacked ones. Docker's older image store counts only the unpacked ones, so it prints less.
+
+    | Step 4.1's change | `docker image inspect` | Compressed | Unpacked |
+    |---|---|---|---|
+    | Before | 409,179,346 bytes | 94 MB | 315 MB |
+    | `alembic.ini` readable by every user | 409,179,361 bytes | 94 MB | 315 MB |
+    | Of botocore's data, only S3's | 366,210,948 bytes | 78 MB | 288 MB |
+
+  - The read-only root filesystem, the `tmpfs` and the healthcheck are Compose settings, so they add nothing to the image.
+  - The Python base image is 160 MB of the unpacked size, and `.venv` 128 MB. Its bytecode stays: the runtime user can't write any, so without it every start would compile the packages again.
+- **botocore's data.** botocore ships a description of every AWS service, 29 MB in all. The runtime stage copies only S3's and the files all services share. A call to another AWS service needs its folder copied in the Dockerfile too.
+- **File modes.** `COPY` keeps the modes of the checkout, and git creates files under the user's umask. The Dockerfile sets the mode of `alembic.ini`, so an image built from a checkout with a strict umask still lets the runtime user read it.
 - **Build context.** `deploy/docker/Dockerfile.dockerignore` excludes everything (`*`), then lets in only what the Dockerfile copies: `pyproject.toml`, `uv.lock`, `README.md`, `LICENSE`, `alembic.ini` and `src/`, without `__pycache__/`. `uv_build` needs the README and the license to build the package.
   - So `.env`, `.venv/`, `.git/`, the caches, the agent settings, `tests/fixtures/private/`, dumps and any statement saved anywhere in the checkout stay out.
   - BuildKit reads an ignore file that sits beside the Dockerfile and carries its name, so the repository root needs no `.dockerignore`. Its paths start from the build context.

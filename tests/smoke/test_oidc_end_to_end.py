@@ -496,6 +496,26 @@ def test_the_documentation_can_sign_in_from_its_own_origin(stack: Stack) -> None
     assert discovery.headers["access-control-allow-origin"] == stack.api_url
 
 
+def test_an_upload_and_its_download_work_on_the_read_only_root_filesystem(
+    stack: Stack, alice: Person
+) -> None:
+    """Each spools the file. The A15 smoke test checks that the root is read-only."""
+    original = b"date,amount\n2026-11-29,10.00\n"
+    bearer = {"Authorization": f"Bearer {sign_in(stack, alice).access_token}"}
+
+    upload = httpx2.post(
+        f"{stack.api_url}{IMPORTS}",
+        files={"file": ("spooled.csv", original)},
+        headers=bearer,
+    )
+    assert upload.status_code == 202, upload.text
+    download = httpx2.get(
+        f"{stack.api_url}{IMPORTS}/{upload.json()['import_id']}/file", headers=bearer
+    )
+
+    assert (download.status_code, download.content) == (200, original)
+
+
 def test_the_realm_gives_the_extractor_a_confidential_client_and_only_its_role(
     admin: KeycloakAdmin,
 ) -> None:
