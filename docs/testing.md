@@ -18,7 +18,7 @@ Fast tests cover the accounting rules. Routes, RLS and concurrency always use re
 
 | Marker | Meaning | Default |
 |---|---|---|
-| `smoke` | Needs `PORTLED_SMOKE_BASE_URL` pointing at a running stack, and for the Keycloak tests `PORTLED_SMOKE_KEYCLOAK_URL` and `PORTLED_SMOKE_KEYCLOAK_ADMIN_PASSWORD`. The extractor's test runs a container on the stack's shared network, `PORTLED_SMOKE_LINK_NETWORK` (default `portled-link`), so it needs `docker` | Excluded by `addopts = "-m 'not smoke'"`. The CI `image` job runs these. |
+| `smoke` | Needs `PORTLED_SMOKE_BASE_URL` pointing at a running stack, and for the Keycloak tests `PORTLED_SMOKE_KEYCLOAK_URL` and `PORTLED_SMOKE_KEYCLOAK_ADMIN_PASSWORD`. The extractor's test runs a container on the stack's shared network, `PORTLED_SMOKE_LINK_NETWORK` (default `portled-link`), and the image's checks look inside the container that publishes the port of `PORTLED_SMOKE_BASE_URL`, so both need `docker` | Excluded by `addopts = "-m 'not smoke'"`. The CI `image` job runs these. |
 
 Until step 3.1 `pyproject.toml` also declared `ocr`, which no test used. The OCR tests belong to the extractor's repository.
 
@@ -95,6 +95,7 @@ The RSA keys are made once per test process, because making one takes a while.
 
 - People sign in at Keycloak's own login page with the authorization code flow and PKCE, as `/docs` does: the test opens the authorization endpoint, posts the login form, takes the code from the redirect and exchanges it with the verifier. Keycloak's cookies are `Secure`; a browser sends them to `http://localhost`, a secure context, so the test sends them itself.
 - It covers: one user per person across sign-ins; two people, two users; a wrong password; no token, a tampered token, an ID token and a token of another realm (`401`); a person without the role, and a service account with client credentials, with or without `portled-user` (`403`, no user); refresh-token rotation and reuse; disabling a person in Keycloak; and the CORS that lets `/docs` sign in.
+- From step 4.1 it also uploads a file and downloads it again, each spooled on the container's `tmpfs`. `test_a15_compose_smoke.py` checks that the API runs as uid 10001, that `/tmp` is the only path it can write to, and that its healthcheck passes.
 - From step 3.3 it also covers the extractor: the realm's `portled-doc-extractor` client and its service account with only `portled-extractor`; no token for a wrong secret; and, from a container on the shared network as the extractor runs, a client-credentials token from `portled-keycloak`, a claim at `http://portled-api:8000` after an upload, the original from `portled-objectstore`, and `403` at `/api/v1/auth/me`. The container gets the secret on its standard input and prints only statuses and claims.
 - It makes its own people and clients through Keycloak's admin REST API as the bootstrap administrator, and deletes them at the end.
 - CI keeps its log, and a failing `assert` prints the arguments of every call inside it. So a call that takes a token or a code runs before the `assert`, which compares only the plain result.

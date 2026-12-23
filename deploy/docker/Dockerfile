@@ -31,8 +31,12 @@ RUN groupadd --gid 10001 portled \
     && useradd --uid 10001 --gid portled --no-create-home --shell /usr/sbin/nologin portled
 
 WORKDIR /app
-COPY --from=builder /app/.venv ./.venv
-COPY alembic.ini ./
+# botocore ships the API definition of every AWS service. The app calls only S3.
+COPY --from=builder --exclude=**/botocore/data/*/* /app/.venv ./.venv
+COPY --from=builder /app/.venv/lib/python3.14/site-packages/botocore/data/s3 \
+    ./.venv/lib/python3.14/site-packages/botocore/data/s3
+# Readable by the runtime user, whatever the umask of the checkout.
+COPY --chmod=0444 alembic.ini ./
 ARG DATABASE_DRIVER
 ENV PATH="/app/.venv/bin:$PATH" \
     PORTLED_DATABASE__DRIVER=$DATABASE_DRIVER

@@ -239,7 +239,7 @@ Error bodies contain only details about objects the current owner can see.
   - `X-Content-Type-Options: nosniff`
   - `Cache-Control: private, no-store`
 - The extractor reads an original only through a [presigned URL](#presigned-urls), only for a job it holds a lease on.
-- The API spools an upload to a temporary file in the container, readable only by its user, and deletes it when the request ends.
+- The API spools an upload to a temporary file in the container, readable only by its user, and deletes it when the request ends. In Compose the file is in memory, on a `tmpfs`, and the rest of the container's filesystem is read-only ([operations.md](operations.md#compose)).
 
 ## LLM data handling and prompt injection
 
