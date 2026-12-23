@@ -26,13 +26,17 @@ from src.common.errors import (
     CANDIDATE_ALREADY_LINKED,
     EMPTY_FILE,
     IDEMPOTENCY_KEY_REUSED,
+    IMPORT_ALREADY_COMMITTED,
     IMPORT_NOT_IN_REVIEW,
+    INSUFFICIENT_QUANTITY,
+    LOT_ALLOCATION_CONFLICT,
     MISSING,
     ORIGINAL_UNAVAILABLE,
     STALE_REVISION,
+    UNRESOLVED_ITEMS,
 )
 from src.db.uow import UnitOfWork
-from src.imports import review, schemas, service
+from src.imports import commit, review, schemas, service
 from src.imports.core.checks import ItemIssue
 from src.imports.core.matching import Candidate, ProposedDecision
 from src.imports.core.results import Position
@@ -58,6 +62,12 @@ _ABOUT_A_RECORD = error_responses(
     HTTPStatus.SERVICE_UNAVAILABLE,
 )
 _REPLAYED_HEADER = "Idempotent-Replayed"
+_REPLAY_HEADERS = {
+    _REPLAYED_HEADER: {
+        "description": "Sent only when an Idempotency-Key replays the first response.",
+        "schema": {"type": "string", "enum": ["true"]},
+    }
+}
 _UPLOADED: dict[int | str, dict[str, object]] = {
     **error_responses(
         HTTPStatus.BAD_REQUEST,
@@ -76,11 +86,7 @@ _UPLOADED: dict[int | str, dict[str, object]] = {
                 "description": "The import's address.",
                 "schema": {"type": "string"},
             },
-            _REPLAYED_HEADER: {
-                "description": "Sent only when an Idempotency-Key replays the first"
-                " response.",
-                "schema": {"type": "string", "enum": ["true"]},
-            },
+            **_REPLAY_HEADERS,
         },
     },
 }
@@ -98,6 +104,23 @@ _REVIEWED = {
     **conflict_responses(
         IMPORT_NOT_IN_REVIEW, STALE_REVISION, CANDIDATE_ALREADY_LINKED
     ),
+}
+_COMMITTED: dict[int | str, dict[str, object]] = {
+    **_ABOUT_A_RECORD,
+    **conflict_responses(
+        IDEMPOTENCY_KEY_REUSED,
+        IMPORT_ALREADY_COMMITTED,
+        IMPORT_NOT_IN_REVIEW,
+        STALE_REVISION,
+        UNRESOLVED_ITEMS,
+        INSUFFICIENT_QUANTITY,
+        LOT_ALLOCATION_CONFLICT,
+    ),
+    commit.COMMITTED.value: {
+        "description": "What the commit did, or what it first did for this"
+        " Idempotency-Key.",
+        "headers": _REPLAY_HEADERS,
+    },
 }
 _UPLOAD_BODY = {
     "required": True,
@@ -160,6 +183,10 @@ def imports_router(
             duplicate_of_id=found.duplicate_of_id,
             failure_reason=found.failure_reason,
             failure_detail=found.failure_detail,
+            committed_at=found.committed_at,
+            commit_result=None
+            if found.commit_result is None
+            else schemas.CommitResult.model_validate(found.commit_result),
             queued_at=found.queued_at,
             file_url=f"{imports_url}/{found.id}/file",
             progress=schemas.ImportProgress(chunks_saved=found.chunks_saved),
@@ -277,6 +304,38 @@ def imports_router(
             revision=changed.revision,
             item=_item(changed.item, changed.refs),
             affected=[_item(item, changed.refs) for item in changed.affected],
+        )
+
+    @router.post(
+        "/imports/{import_id}/commit",
+        status_code=commit.COMMITTED,
+        response_model=schemas.Committed,
+        openapi_extra=ACCESS_TOKEN,
+        responses=_COMMITTED,
+    )
+    async def commit_import(
+        user: Annotated[CurrentUser, caller],
+        import_id: UUID,
+        request: schemas.CommitRequest,
+        idempotency_key: Annotated[
+            IdempotencyKey | None, Header(alias="Idempotency-Key")
+        ] = None,
+    ) -> JSONResponse:
+        """Post the reviewed import: all of it or nothing, and once. An item without
+        a decision takes its proposal if it is clear: it has one, and no blocking
+        issue. ``409 unresolved_items`` lists the items that need a decision, or
+        whose proposal the owner's records no longer bear out: the import then has
+        new proposals and a new revision. A field an item lacks, or the ledger
+        refuses, is named as ``items.<item_id>.<field>``. A retry with the same
+        ``Idempotency-Key`` and body gets the first response again, with
+        ``Idempotent-Replayed: true``."""
+        reply = await commit.commit(
+            uow, clock, user.owner_id, import_id, request, idempotency_key
+        )
+        return JSONResponse(
+            reply.body,
+            status_code=reply.status_code,
+            headers={_REPLAYED_HEADER: "true"} if reply.replayed else None,
         )
 
     @router.get(

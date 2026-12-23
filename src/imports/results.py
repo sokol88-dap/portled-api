@@ -6,7 +6,7 @@ docs/import-pipeline.md#ledger-matching)."""
 
 import json
 from collections import defaultdict
-from collections.abc import AsyncIterator, Collection, Mapping, Sequence
+from collections.abc import AsyncIterator, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from itertools import batched
@@ -39,7 +39,6 @@ from src.imports.core.facts import (
     Assets,
     ItemContext,
     ItemFacts,
-    ReuploadKey,
     item_facts,
     reupload_key,
 )
@@ -48,6 +47,7 @@ from src.imports.core.results import (
     ChunkDraft,
     ChunkResult,
     DraftAccount,
+    DraftItem,
     DraftMerge,
     DraftSection,
     Fragment,
@@ -186,6 +186,15 @@ async def recheck(session: AsyncSession, reading: Reading) -> set[UUID]:
     return changed
 
 
+async def stated_items(session: AsyncSession, reading: Reading) -> dict[int, DraftItem]:
+    """Every item as its owner has edited it, by ``seq``."""
+    return {
+        entry.seq: entry.item
+        async for items in _items(session, reading)
+        for entry in items
+    }
+
+
 async def facts_of(
     session: AsyncSession, reading: Reading, item_ids: Mapping[int, UUID]
 ) -> dict[int, ItemFacts]:
@@ -272,7 +281,9 @@ async def _facts(
 ) -> list[ItemFacts]:
     """What matching reads of the items, whose IDs are ``item_ids``, in order."""
     context = ItemContext(
-        reading.context, reading.mapped, await _assets(session, items)
+        reading.context,
+        reading.mapped,
+        await assets_named(session, (entry.item for entry in items)),
     )
     return [
         item_facts(item_id, entry, fragments, context)
@@ -280,10 +291,15 @@ async def _facts(
     ]
 
 
-async def _assets(session: AsyncSession, items: Sequence[MergedItem]) -> Assets:
+async def assets_named(session: AsyncSession, items: Iterable[DraftItem]) -> Assets:
     """The owner's assets that the items name."""
-    currencies = {e.item.currency for e in items if e.item.currency is not None}
-    hints = {e.item.asset_hint for e in items if e.item.asset_hint is not None}
+    currencies: set[str] = set()
+    hints: set[str] = set()
+    for item in items:
+        if item.currency is not None:
+            currencies.add(item.currency)
+        if item.asset_hint is not None:
+            hints.add(item.asset_hint)
     return Assets(
         fiat=await catalog.fiat_asset_ids(session, currencies),
         identified=await catalog.identified_assets(session, hints),
@@ -343,45 +359,65 @@ async def _records(
 
 async def _committed(session: AsyncSession, file_id: UUID) -> list[matching.Committed]:
     """What earlier imports of the stored file committed, one for each item and
-    record its evidence is linked to."""
+    record its evidence is linked to.
+
+    Each table is looked up on its own, by an array of IDs
+    (docs/import-pipeline.md#matching-after-a-bulk-commit). One statement reads every
+    link, so a commit made meanwhile is seen whole or not at all. The other rows
+    never change once an import has extracted them.
+    """
+    of_the_file = await session.scalars(
+        select(evidence_refs.c.id).where(evidence_refs.c.file_id == file_id)
+    )
     target_id = func.coalesce(
         evidence_links.c.operation_id,
         evidence_links.c.balance_snapshot_id,
         evidence_links.c.deposit_terms_id,
     )
-    query = (
+    links = (
+        await session.execute(
+            select(
+                evidence_links.c.evidence_ref_id,
+                evidence_links.c.target_kind,
+                target_id.label("target_id"),
+            ).where(evidence_links.c.evidence_ref_id == any_(_uuids(of_the_file.all())))
+        )
+    ).all()
+    found = await session.execute(
+        select(
+            evidence_refs.c.id,
+            evidence_refs.c.draft_item_id,
+            evidence_refs.c.fragment_id,
+        ).where(
+            evidence_refs.c.id == any_(_uuids({link.evidence_ref_id for link in links}))
+        )
+    )
+    cited = {row.id: (row.draft_item_id, row.fragment_id) for row in found}
+    # Read as a stream: a file may have committed as many records as it has items.
+    items = await session.stream(
         select(
             draft_items.c.id,
             draft_items.c.kind,
             draft_items.c.type,
             draft_items.c.fields,
-            evidence_links.c.target_kind,
-            target_id.label("target_id"),
-            document_fragments.c.locator,
-        )
-        .join_from(
-            evidence_links,
-            evidence_refs,
-            evidence_refs.c.id == evidence_links.c.evidence_ref_id,
-        )
-        .join(draft_items, draft_items.c.id == evidence_refs.c.draft_item_id)
-        .join(
-            document_fragments, document_fragments.c.id == evidence_refs.c.fragment_id
-        )
-        .where(evidence_refs.c.file_id == file_id)
+        ).where(draft_items.c.id == any_(_uuids({item for item, _ in cited.values()})))
     )
-    keys: dict[tuple[UUID, matching.Target], ReuploadKey] = {}
+    keys = {row.id: reupload_key(row.kind, row.type, row.fields) async for row in items}
+    fragments = await session.execute(
+        select(document_fragments.c.id, document_fragments.c.locator).where(
+            document_fragments.c.id
+            == any_(_uuids({fragment for _, fragment in cited.values()}))
+        )
+    )
+    places = {row.id: row.locator for row in fragments}
     locators: defaultdict[tuple[UUID, matching.Target], set[str]] = defaultdict(set)
-    # Read as a stream: a file may have committed as many records as it has items.
-    async for row in await session.stream(query):
-        target = matching.Target(matching.TargetKind(row.target_kind), row.target_id)
-        linked = (row.id, target)
-        if linked not in keys:
-            keys[linked] = reupload_key(row.kind, row.type, row.fields)
-        locators[linked].add(row.locator)
+    for link in links:
+        item_id, fragment_id = cited[link.evidence_ref_id]
+        target = matching.Target(matching.TargetKind(link.target_kind), link.target_id)
+        locators[item_id, target].add(places[fragment_id])
     return [
-        matching.Committed(key, target, frozenset(locators[item_id, target]))
-        for (item_id, target), key in keys.items()
+        matching.Committed(keys[item_id], target, frozenset(found_at))
+        for (item_id, target), found_at in locators.items()
     ]
 
 
@@ -727,3 +763,7 @@ async def _fragments(
 def _texts(values: Collection[str]) -> BindParameter[Sequence[str]]:
     """One array parameter: an IN list takes one per value, of at most 65,535."""
     return literal(list(values), ARRAY(Text))
+
+
+def _uuids(values: Collection[UUID]) -> BindParameter[Sequence[UUID]]:
+    return literal(list(values), ARRAY(Uuid))

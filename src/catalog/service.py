@@ -50,6 +50,7 @@ from src.db.errors import (
 )
 from src.db.uow import UnitOfWork
 from src.ledger import repository as ledger
+from src.ledger.core.commands import ImportSource
 
 
 async def list_institutions(
@@ -165,8 +166,8 @@ async def change_account(
         account = _found(
             await repository.find_account(session, account_id, for_update=True)
         )
-        if changes.terms is not MISSING and not has_deposit_terms(account.kind):
-            raise InvalidField("terms", NOT_A_TERM_DEPOSIT)
+        if changes.terms is not MISSING:
+            _refuse_terms_of_another_kind(account)
         changed = replace(account, **changes.model_dump(exclude={"terms"}))
         if changed.institution_id is not None and not may_record_institution(
             account.kind, account.institution_id, changed.institution_id
@@ -193,7 +194,9 @@ async def change_account(
             if refusal is not None:
                 raise InvalidField("closed_on", refusal)
         if changes.terms is not MISSING:
-            await _put_deposit_terms(session, owner, account_id, changes.terms)
+            await add_terms_version(
+                session, owner, account, _deposit_terms(changes.terms)
+            )
             changed = _found(await repository.find_account(session, account_id))
     return _on(changed, today)
 
@@ -306,17 +309,34 @@ def _on(account: repository.Account, day: date) -> repository.Account:
     )
 
 
-async def _put_deposit_terms(
-    session: AsyncSession, owner: OwnerId, account_id: UUID, sent: schemas.DepositTerms
-) -> None:
-    """Expected payments are contract terms: stored with the version, never posted."""
-    terms = DepositTerms(
+def _deposit_terms(sent: schemas.DepositTerms) -> DepositTerms:
+    return DepositTerms(
         **sent.model_dump(exclude={"expected_payments"}),
         expected_payments=tuple(
             ExpectedPayment(**payment.model_dump())
             for payment in sent.expected_payments
         ),
     )
+
+
+def _refuse_terms_of_another_kind(account: repository.Account) -> None:
+    if not has_deposit_terms(account.kind):
+        raise InvalidField("terms", NOT_A_TERM_DEPOSIT)
+
+
+async def add_terms_version(
+    session: AsyncSession,
+    owner: OwnerId,
+    account: repository.Account,
+    terms: DepositTerms,
+    source: ImportSource | None = None,
+) -> UUID:
+    """Store the version of the terms' date at the account, which the caller has
+    locked, for manual entry and import commit alike, and return its ID.
+
+    Expected payments are contract terms: stored with the version, never posted.
+    """
+    _refuse_terms_of_another_kind(account)
     refused = await _unknown_currencies(
         session,
         [
@@ -326,7 +346,13 @@ async def _put_deposit_terms(
     )
     if refused:
         raise InvalidFields(*refused)
-    await repository.put_deposit_terms(session, owner, account_id, terms)
+    return await repository.put_deposit_terms(
+        session,
+        owner,
+        account.id,
+        terms,
+        None if source is None else source.import_job_id,
+    )
 
 
 async def _unknown_currencies(

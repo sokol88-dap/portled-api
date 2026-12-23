@@ -62,6 +62,32 @@ class ImportProgress(BaseModel):
     )
 
 
+class CommitResult(BaseModel):
+    """How many items a commit created, linked and skipped. Both legs of a joined
+    pair count."""
+
+    created: int
+    linked: int
+    skipped: int
+
+
+class Committed(CommitResult):
+    """What a commit did, with the IDs of the records it created, in the order they
+    were posted. A linked record isn't among them."""
+
+    operation_ids: list[UUID]
+    snapshot_ids: list[UUID]
+    terms_ids: list[UUID]
+
+
+class CommitRequest(RequestModel):
+    """The commit of the import as it was reviewed at ``expected_revision``."""
+
+    expected_revision: int = Field(
+        ge=1, description="The import's current revision, from GET /imports/{id}."
+    )
+
+
 class Import(BaseModel):
     id: UUID
     stage: ImportStage
@@ -79,6 +105,10 @@ class Import(BaseModel):
     failure_reason: str | None
     failure_detail: str | None = Field(
         description="What the owner can do about the failure."
+    )
+    committed_at: UtcTimestamp | None
+    commit_result: CommitResult | None = Field(
+        description="Null until it is committed."
     )
     queued_at: UtcTimestamp
     file_url: str
@@ -155,8 +185,9 @@ class Evidence(BaseModel):
 
 
 class ItemDecision(BaseModel):
-    """The owner's decision. ``with_item_id`` is the other leg of a joined pair,
-    which has the same one."""
+    """The owner's decision, or the proposal that the commit accepted for them at
+    ``decided_revision``. ``with_item_id`` is the other leg of a joined pair, which
+    has the same one."""
 
     decision: Literal["create", "link", "skip"]
     target_id: UUID | None

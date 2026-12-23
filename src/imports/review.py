@@ -171,11 +171,7 @@ class _Review:
         reading = await results.reading_of(
             self.session,
             self.attempt_id,
-            {
-                ref.ref: ref.account_id
-                for ref in self.refs.values()
-                if ref.account_id is not None
-            },
+            drafts.mapped_accounts(self.refs),
             self.draft.edits,
         )
         decisions: Mapping[int, Decision] = self.draft.decisions

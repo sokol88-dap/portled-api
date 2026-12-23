@@ -345,11 +345,20 @@ def _sign(checked: _Checked) -> list[ItemIssue]:
     item = checked.item
     if item.kind != "operation" or item.direction is None:
         return []
-    if _DIRECTIONS.get(item.type or "", item.direction) != item.direction:
+    if books_against_its_type(item):
         return [api_issue(IssueCode.SIGN_MISMATCH, ("type", "direction"))]
     if item.direction == "in" and item.amount is not None and Decimal(item.amount) < 0:
         return [api_issue(IssueCode.SIGN_MISMATCH, ("direction",))]
     return []
+
+
+def books_against_its_type(item: DraftItem) -> bool:
+    """Whether the item states a direction that the ledger never books its type
+    in."""
+    return item.direction not in (
+        None,
+        _DIRECTIONS.get(item.type or "", item.direction),
+    )
 
 
 def _account_mapped(checked: _Checked) -> list[ItemIssue]:

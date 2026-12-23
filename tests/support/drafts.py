@@ -1,12 +1,12 @@
-"""Importing a recorded statement, reading its draft items, and writing by hand
-what the import commit of step 3.9 will write for them."""
+"""Importing a recorded statement, reading its draft items, and committing it: over
+HTTP, or by hand, for a test that needs only the links a commit writes."""
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
 
-from fastapi.testclient import TestClient
+import httpx2
 from sqlalchemy import insert, select
 
 from src.common.ids import OwnerId, new_id
@@ -21,11 +21,23 @@ from src.ledger.tables import operation_sources
 from support.controlled_extractor import ControlledExtractor, recorded, statement
 
 IMPORTS = "/api/v1/imports"
+# The fields the one citation of an item that ``import_items`` extracts supports.
+CITED = [
+    "kind",
+    "type",
+    "booked_on",
+    "document_date",
+    "amount",
+    "currency",
+    "direction",
+    "components",
+    "terms",
+]
 
 type Json = dict[str, Any]
 
 
-def upload_statement(client: TestClient, headers: dict[str, str], name: str) -> str:
+def upload_statement(client: httpx2.Client, headers: dict[str, str], name: str) -> str:
     response = client.post(
         IMPORTS,
         files={"file": ("statement.csv", statement(name))},
@@ -37,7 +49,7 @@ def upload_statement(client: TestClient, headers: dict[str, str], name: str) -> 
 
 
 def extract(
-    client: TestClient,
+    client: httpx2.Client,
     extractor: ControlledExtractor,
     headers: dict[str, str],
     fixture: str,
@@ -59,6 +71,84 @@ def extract(
     completed = extractor.complete()
     assert completed.status_code == 200, completed.text
     return import_id
+
+
+def import_items(
+    client: httpx2.Client,
+    extractor: ControlledExtractor,
+    headers: dict[str, str],
+    accounts: Mapping[str, str],
+    items: Sequence[Json],
+    content: bytes | None = None,
+) -> str:
+    """Upload a statement and extract ``items`` from it, each cited by a row of its
+    own, with ``accounts``, an account ID by its ref, as the suggestions."""
+    uploaded = client.post(
+        IMPORTS,
+        files={"file": ("statement.csv", content or str(new_id()).encode())},
+        headers=headers,
+    )
+    assert uploaded.status_code == 202, uploaded.text
+    assert extractor.claim().status_code == 200
+    body = recorded("a08_statement", "chunk-1")
+    refs = [f"r{number}" for number in range(1, len(items) + 1)]
+    body["fragments"] = [
+        {
+            "ref": ref,
+            "kind": "rows",
+            "locator": f"rows:{number}",
+            "row_start": number,
+            "row_end": number,
+            "text": f"row {number}",
+            "ocr": False,
+        }
+        for number, ref in enumerate(refs, start=1)
+    ]
+    body["sections"] = []
+    body["accounts"] = [
+        {"ref": ref, "suggested_account_id": account}
+        for ref, account in accounts.items()
+    ]
+    body["items"] = [
+        {
+            "evidence": [
+                {"fields": CITED, "fragment_refs": [ref], "excerpt": f"row {number}"}
+            ],
+            **stated,
+            "item_no": number,
+        }
+        for number, (stated, ref) in enumerate(zip(items, refs, strict=True), start=1)
+    ]
+    saved = extractor.put_chunk(1, body)
+    assert saved.status_code == 201, saved.text
+    completed = extractor.complete(recorded("a08_statement", "complete"))
+    assert completed.status_code == 200, completed.text
+    return extractor.job_id()
+
+
+def send_commit(
+    client: httpx2.Client,
+    headers: dict[str, str],
+    import_id: str,
+    key: str | None = None,
+) -> httpx2.Response:
+    """Commit the import at its current revision."""
+    found = client.get(f"{IMPORTS}/{import_id}", headers=headers)
+    assert found.status_code == 200, found.text
+    keyed = {} if key is None else {"Idempotency-Key": key}
+    return client.post(
+        f"{IMPORTS}/{import_id}/commit",
+        json={"expected_revision": found.json()["revision"]},
+        headers={**headers, **keyed},
+    )
+
+
+def committed(client: httpx2.Client, headers: dict[str, str], import_id: str) -> Json:
+    """The result of a commit that must succeed."""
+    response = send_commit(client, headers, import_id)
+    assert response.status_code == 200, response.text
+    result: Json = response.json()
+    return result
 
 
 @dataclass(frozen=True, slots=True)

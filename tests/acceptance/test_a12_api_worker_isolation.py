@@ -1,7 +1,7 @@
 """A12 (spec §8): isolation through the API and the extraction service.
 
-Covers the catalog, the ledger, uploaded files and the matching of an import's
-draft. Extraction (3.3–3.5) and import commit (3.9) are not covered yet.
+Covers the catalog, the ledger, uploaded files, and the matching, the review and the
+commit of an import's draft.
 """
 
 from collections.abc import Callable
@@ -17,7 +17,15 @@ from fastapi.testclient import TestClient
 from src.common.ids import OwnerId, new_id
 from src.db.uow import UnitOfWork
 from support.controlled_extractor import ControlledExtractor
-from support.drafts import Draft, commit_by_hand, drafts, extract, record_source
+from support.drafts import (
+    Draft,
+    commit_by_hand,
+    committed,
+    drafts,
+    extract,
+    record_source,
+    send_commit,
+)
 
 if TYPE_CHECKING:
     from conftest import IdentityProvider, OwnerStorage
@@ -836,3 +844,101 @@ async def test_boriss_import_is_never_offered_alices_records(
     }
     # A lone incoming transfer: nothing of Boris's is waiting for it.
     assert await drafts(api_uow, boris_id, foreign[1]) == {1: Draft([], None)}
+
+
+@pytest.fixture
+def extractor(
+    client: TestClient, identity_provider: IdentityProvider
+) -> ControlledExtractor:
+    return ControlledExtractor(client, identity_provider.service_token())
+
+
+@pytest.mark.usefixtures("empty_queue")
+def test_identical_bytes_and_command_keys_commit_independently(
+    client: TestClient,
+    alice: dict[str, str],
+    boris: dict[str, str],
+    extractor: ControlledExtractor,
+) -> None:
+    jobs = {
+        name: extract(
+            client,
+            extractor,
+            headers,
+            "a08_statement",
+            statement_accounts(client, headers),
+        )
+        for name, headers in (("alice", alice), ("boris", boris))
+    }
+
+    results = {
+        name: send_commit(client, headers, jobs[name], key="commit-1")
+        for name, headers in (("alice", alice), ("boris", boris))
+    }
+
+    posted: dict[str, list[str]] = {}
+    for name, headers in (("alice", alice), ("boris", boris)):
+        assert results[name].status_code == 200, results[name].text
+        assert "Idempotent-Replayed" not in results[name].headers
+        posted[name] = results[name].json()["operation_ids"]
+        listed = client.get(OPERATIONS, headers=headers).json()["items"]
+        assert sorted(found["id"] for found in listed) == sorted(posted[name])
+        for operation_id in posted[name]:
+            found = client.get(f"{OPERATIONS}/{operation_id}", headers=headers).json()
+            assert {each["import_id"] for each in found["evidence"]} == {jobs[name]}
+    assert len(posted["alice"]) == len(posted["boris"]) == 3
+    assert set(posted["alice"]).isdisjoint(posted["boris"])
+
+
+@pytest.mark.usefixtures("empty_queue")
+def test_boris_gets_for_alices_commit_the_404_of_a_missing_import(
+    client: TestClient,
+    alice: dict[str, str],
+    boris: dict[str, str],
+    extractor: ControlledExtractor,
+) -> None:
+    accounts = statement_accounts(client, alice)
+    alices = extract(client, extractor, alice, "a08_statement", accounts)
+    body = {"expected_revision": 1}
+
+    foreign = client.post(f"{IMPORTS}/{alices}/commit", json=body, headers=boris)
+    missing = client.post(f"{IMPORTS}/{new_id()}/commit", json=body, headers=boris)
+    naming_her = client.post(
+        f"{IMPORTS}/{alices}/commit",
+        json={**body, "owner_id": str(owner_of(client, alice))},
+        headers=boris,
+    )
+
+    assert (foreign.status_code, foreign.json()) == (404, missing.json())
+    assert refused_owner_override(naming_her)
+    assert client.get(f"{IMPORTS}/{alices}", headers=alice).json()["stage"] == "review"
+    assert client.get(OPERATIONS, headers=alice).json()["items"] == []
+
+
+@pytest.mark.usefixtures("empty_queue")
+def test_boris_cannot_link_his_item_to_alices_operation(
+    client: TestClient,
+    alice: dict[str, str],
+    boris: dict[str, str],
+    extractor: ControlledExtractor,
+) -> None:
+    alices = extract(
+        client, extractor, alice, "a08_statement", statement_accounts(client, alice)
+    )
+    [coffee, *_] = committed(client, alice, alices)["operation_ids"]
+    boriss = extract(
+        client, extractor, boris, "a08_statement", statement_accounts(client, boris)
+    )
+    [first, *_] = client.get(f"{IMPORTS}/{boriss}/items", headers=boris).json()["items"]
+
+    refused = client.patch(
+        f"{IMPORTS}/{boriss}/items/{first['id']}",
+        json={"decision": "link", "target_id": coffee},
+        headers=boris,
+    )
+    result = committed(client, boris, boriss)
+
+    assert refused.status_code == 404
+    assert (result["created"], result["linked"]) == (4, 0)
+    evidence = client.get(f"{OPERATIONS}/{coffee}", headers=alice).json()["evidence"]
+    assert {each["import_id"] for each in evidence} == {alices}

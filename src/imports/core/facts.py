@@ -34,7 +34,7 @@ _LEG_TYPES: Final = frozenset({"transfer", "fx"})
 _UNIT_TYPES: Final = _LEG_TYPES | BETWEEN_BUCKETS
 
 # A trade moves money one way and units the other.
-_TRADE_TYPES: Final = frozenset({"buy", "sell"})
+TRADE_TYPES: Final = frozenset({"buy", "sell"})
 
 # A statement may call the receipt of a transfer either of these.
 _RECEIPT_TYPES: Final = frozenset({"transfer", "cash_in"})
@@ -106,7 +106,7 @@ class ItemFacts:
             return None
         if self.kind == "balance_snapshot" or self.role is not None:
             return self.quantity
-        if self.units and self.type in _TRADE_TYPES:
+        if self.units and self.type in TRADE_TYPES:
             # The direction is the money's: a buy brings the units, a sell takes
             # them.
             return self.quantity if self.type == "buy" else self.quantity.copy_negate()
@@ -299,7 +299,7 @@ def _is_postable(
         return False
     if item.type in BETWEEN_BUCKETS:
         return True
-    if item.type in _TRADE_TYPES:
+    if item.type in TRADE_TYPES:
         # The money, and units above zero of a security the owner has.
         return (
             item.direction is not None

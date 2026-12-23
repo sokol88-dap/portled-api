@@ -1,0 +1,5 @@
+Bank A,Statement of accounts
+Account,Current account 4321
+Period,01.11.2026,30.11.2026
+Date,Account,Description,Amount,Currency,Reference
+12.11.2026,4321,Transfer to Bank B 9876,-500.00,GEL,OUT-55

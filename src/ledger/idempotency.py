@@ -7,11 +7,13 @@ leaves its key free for a retry.
 
 from dataclasses import dataclass
 
+from pydantic import BaseModel
 from sqlalchemy import ColumnElement, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.common.errors import IdempotencyKeyReused
+from src.common.fingerprints import fingerprint
 from src.common.ids import OwnerId, new_id
 from src.ledger.tables import idempotency_keys
 
@@ -37,6 +39,16 @@ class Reply:
     status_code: int
     body: dict[str, object]
     replayed: bool = False
+
+
+def keyed_post(
+    path: str, idempotency_key: str | None, request: BaseModel
+) -> KeyedRequest | None:
+    """The request ``POST`` to ``path`` under its key, fingerprinted as validated."""
+    if idempotency_key is None:
+        return None
+    body = request.model_dump(mode="json")
+    return KeyedRequest("POST", path, idempotency_key, fingerprint(body))
 
 
 async def claim(

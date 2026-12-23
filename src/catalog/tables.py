@@ -109,6 +109,7 @@ deposit_terms = Table(
     Column("renewal", Text),
     Column("early_withdrawal", Text),
     Column("notes", Text),
+    Column("source_kind", Text, nullable=False),
 )
 
 deposit_expected_payments = Table(
@@ -121,4 +122,5 @@ deposit_expected_payments = Table(
     Column("amount", Quantity, nullable=False),
     Column("currency_code", String(3), nullable=False),
     Column("kind", Text, nullable=False),
+    Column("source", Text, nullable=False),
 )

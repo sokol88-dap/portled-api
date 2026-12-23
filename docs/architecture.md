@@ -141,8 +141,8 @@ src/
     posting_handler.py   the single posting path (manual entry and import commit)
   portfolio/       positions, quotes, valuation, summary
     core/          PURE: valuation, availability, grouping
-  imports/         intake, object store, downloads, the job queue and leases, the internal API, results, checks, matching, review, commit
-    core/          PURE (pydantic allowed): result wire models, stages, checkpoint keys, checks, currencies, reconciliation, draft item facts, joining, matching, review, rediff
+  imports/         intake, object store, downloads, the job queue and leases, the internal API, results, checks, matching, review, commit (`commit.py`)
+    core/          PURE (pydantic allowed): result wire models, stages, checkpoint keys, checks, currencies, reconciliation, draft item facts, joining, matching, review, commit and its posting order, rediff
     object_store.py      OriginalStore and its S3 implementation, the only module that imports the S3 library
     jobs.py              claim, leases, heartbeats, retries: the only caller of the job definer functions
     internal_routes.py   /internal/v1, behind the service caller dependency
@@ -241,13 +241,17 @@ Spec §7 (DRY) requires manual entries and confirmed imports to share one postin
 | `POST /operations` | `ledger.service.create_operation` | `posting_handler.post_operation(session, owner, command)` |
 | `POST /operations/{id}/corrections` | `ledger.service.correct_operation` | `posting_handler.correct_operation(...)` |
 | `POST /balance-snapshots` | `ledger.service.record_snapshot` | `posting_handler.record_snapshot(...)` |
-| `POST /imports/{id}/commit` | `imports.service.commit` | the same three functions, plus `catalog.service.add_terms_version`, once per item, with `source=ImportSource(job, evidence)` |
+| `POST /imports/{id}/commit` | `imports.commit.commit` | the same three functions, plus `catalog.service.add_terms_version`, once per item or joined pair, with `source=ImportSource(job, document_date)` |
 
-`post_operation` plans the command, locks its accounts ([accounting.md](accounting.md#concurrency-and-locking)) and checks its legs against their [opening](accounting.md#opening-day) and [closing](accounting.md#closing-day) days first, so a command they refuse writes nothing. It then writes the operation, its original revision with the command as the payload, and the legs with their components. Last, it checks the [invariants](accounting.md#invariants) against what the transaction now holds. It returns the operation's ID. It takes no `source` yet: every revision is the owner's own until step 3.9 adds the columns that record one ([data-model.md](data-model.md#ledger)).
+`post_operation` plans the command, locks its accounts ([accounting.md](accounting.md#concurrency-and-locking)) and checks its legs against their [opening](accounting.md#opening-day) and [closing](accounting.md#closing-day) days first, so a command they refuse writes nothing. It then writes the operation, its original revision with the command as the payload, and the legs with their components. Last, it checks the [invariants](accounting.md#invariants) against what the transaction now holds. It returns the operation's ID.
 
 `correct_operation` locks the operation and checks `expected_revision` first. It then plans the replacement, if there is one, locks the accounts and lots both revisions touch, and runs the same checks on the replacement as a posting does. It retires the old legs, writes the new revision with its reason, and checks the invariants again from the earliest day either revision changes. It returns the balances it changed ([accounting.md](accounting.md#corrections)).
 
-`record_snapshot` locks the snapshot's account in the same way, checks the snapshot against the others of its account and asset, and writes it, together with the checkpoint an adopted opening leaves behind. If the anchor moved, it checks the holding's balances again from the new anchor on. It returns the snapshot's ID ([accounting.md](accounting.md#recording-snapshots)). A snapshot's `source` text is one of its own facts. The import that recorded a snapshot is recorded from step 3.9 on.
+`record_snapshot` locks the snapshot's account in the same way, checks the snapshot against the others of its account and asset, and writes it, together with the checkpoint an adopted opening leaves behind. If the anchor moved, it checks the holding's balances again from the new anchor on. It returns the snapshot's ID ([accounting.md](accounting.md#recording-snapshots)). A snapshot's `source` text is one of its own facts.
+
+All three take two options that only an import commit uses. `source` is the import the record comes from, which the revision or the snapshot records ([data-model.md](data-model.md#ledger)); without it, the record is the owner's own. `deferred` puts the balance and lot checks off to the end of the batch ([accounting.md](accounting.md#deferred-checks)). The commit itself writes the evidence links and the external IDs, once every record exists.
+
+`catalog.service.add_terms_version` stores a version of a deposit's terms, for `PATCH /accounts/{id}` and the commit alike. Its caller has locked the account.
 
 ## Tracing one transfer
 

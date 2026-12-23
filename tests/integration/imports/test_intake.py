@@ -85,6 +85,8 @@ def test_an_upload_gets_202_with_its_location_and_a_queued_import(
         "duplicate_of_id": None,
         "failure_reason": None,
         "failure_detail": None,
+        "committed_at": None,
+        "commit_result": None,
         "queued_at": "2026-12-01T09:00:00Z",
         "file_url": f"{IMPORTS}/{import_id}/file",
         "progress": {"chunks_saved": 0},

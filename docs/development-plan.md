@@ -548,7 +548,9 @@ flowchart LR
     S37 --> S38["3.8 Review"]
     S38 --> S39["3.9 Commit"]
     S39 --> S310["3.10 Re-extraction"]
+    S39 --> S391["3.9.1 Whole-batch lots"]
     S310 --> S311["3.11 Multi-format"]
+    S391 --> S311
     C["Contract v1.0"] -.-> E1["Extractor: protocol client"]
     E1 -.-> E4["Extractor: agent, chunks"]
     E4 -.-> E7["Extractor: recorded results, image"]
@@ -997,7 +999,7 @@ uv run --locked pytest -n auto
 **Prerequisites.** Step 3.8.
 
 **Scope.**
-- In: `POST /imports/{id}/commit` with `expected_revision` and an `Idempotency-Key`. Items without a decision return `409 unresolved_items`. Everything happens in one transaction: operations through `posting_handler`; snapshots and terms; evidence links and `operation_sources`; `source_kind` and `import_job_id` on `operation_revisions` and `balance_snapshots`, and `source_kind` and `source` on deposit terms, so each records the import it came from; the import set to `committed` with its `commit_result`. A second commit gets `409 import_already_committed`, even with a new key. `GET /operations/{id}` returns each piece of evidence with its locator and excerpt.
+- In: `POST /imports/{id}/commit` with `expected_revision` and an `Idempotency-Key`. Items without a decision return `409 unresolved_items`. Everything happens in one transaction: operations through `posting_handler`; snapshots and terms; evidence links and `operation_sources`; `source_kind` and `import_job_id` on `operation_revisions` and `balance_snapshots`, `source_kind` on `deposit_terms`, and `source`, the import's ID or `manual`, on `deposit_expected_payments`, so each records where it came from; the import set to `committed` with its `commit_result`. A second commit gets `409 import_already_committed`, even with a new key. `GET /operations/{id}` returns each piece of evidence with its locator and excerpt.
 - Out: re-extraction (3.10).
 
 **Files.** Changed: `src/imports/service.py::commit`, `src/ledger/posting_handler.py`, `src/ledger/tables.py`, `src/ledger/routes.py`, `src/catalog/service.py`, a new migration. Tests: `tests/acceptance/test_a08_duplicates.py`, `test_a09_concurrency_rollback.py`, `test_a12_api_worker_isolation.py`.
@@ -1015,6 +1017,49 @@ uv run --locked pytest -n auto
 
 **Verification.**
 ```bash
+uv run --locked pytest tests/acceptance/test_a08_duplicates.py tests/acceptance/test_a09_concurrency_rollback.py tests/acceptance/test_a12_api_worker_isolation.py
+uv run --locked pytest -n auto
+```
+
+**Dependencies on portled-doc-extractor.** None.
+
+### 3.9.1 Whole-batch lots and commit follow-ups
+
+**Goal.** The lots of an import's draws depend on what its whole batch says, whether an opening is adopted by the import or was recorded before it. This closes the five findings the reviews of step 3.9 left open.
+
+**Prerequisites.** Step 3.9. The prompt is [3.9.1 in build-prompts.md](build-prompts.md#391-whole-batch-lots-and-commit-follow-ups), with each reproduction. Do it before step 3.11, whose import variant of A05 builds on it.
+
+**Scope.**
+- In: one verdict for each opening that will anchor a holding the batch touches, adopted or recorded, worked out from all the legs before anything is posted; `422 unknown_asset` for income that names an asset the owner doesn't have; no fiat asset for a currency that only values moved units; a name of its own for the ledger's evidence schema in OpenAPI; the documentation and style points of the review.
+- Out: manual entry, which checks each posting as it is written; the lots of units sent there and back in one day ([Posting order](import-pipeline.md#posting-order)); a migration, a new dependency, and any contract change; re-extraction (3.10).
+
+**Files.** Changed: `src/ledger/posting_handler.py`, `src/ledger/schemas.py`, `src/imports/commit.py`, `src/imports/core/commit.py`, `src/imports/core/commit_order.py` if the order needs the verdict of a recorded opening, `tests/integration/imports/test_commit.py`, `tests/unit/imports/test_commit_rules.py`, `tests/integration/api/test_openapi.py`, `docs/import-pipeline.md`, `docs/accounting.md`, `docs/testing.md`, and the **Files** list of step 3.9 in this plan.
+
+**Implementation requirements.**
+- **The verdict.** Before it posts anything, the commit works out which opening will anchor each touched holding after the batch: the one it adopts, or else the one recorded. The recorded legs, less those the batch replaces, and the batch's own legs, up to that opening's day, either add up to it or don't.
+- **Its use.** With `deferred`, `_attribute` takes that verdict instead of `_unknown_through`. Adding it to the current check is not enough: an opening that the whole batch explains must not make a draw uncertain because half of the batch isn't in yet.
+- **When the legs explain the opening**, a draw up to its day keeps its single candidate. When they don't, the draw takes only the lots it names, as [attribution](accounting.md#lots-and-cost-lineage) says.
+- **Manual entry stays as it is.** Without `deferred`, each posting is judged from the legs recorded so far.
+- **Income.** An `asset_hint` that is no identifier of exactly one of the owner's assets gets `422 unknown_asset` at `items.<item_id>.asset_hint`. The owner registers the asset, or clears the field.
+- **Fiat assets.** The commit creates one only for a currency that an item posts cash in.
+- **OpenAPI.** Each published schema has the short name of its model, so `imports` keeps `Evidence` and the ledger's gets another, such as `RecordEvidence`.
+
+**Tests to write first.** For each finding with a reproduction in the prompt, a regression test that fails before the fix:
+- Integration, `test_commit.py`: reproductions A, B and C of the recorded opening, the dividend with an unregistered ISIN, and the joined transfer of units with a yen amount.
+- Integration, `test_openapi.py`: the names of the two evidence schemas.
+
+The tests of step 3.9 keep passing, unchanged in what they assert.
+
+**Acceptance criteria.** A08, and the commit parts of A09 and A12, still pass.
+
+**Done when.**
+- Each regression test passes, and so do the tests of step 3.9.
+- [Posting order](import-pipeline.md#posting-order) and [Deferred checks](accounting.md#deferred-checks) say that a recorded opening is judged by the whole batch too, and [Items that can't be posted](import-pipeline.md#items-that-cant-be-posted) covers the asset that income is paid on.
+- The **Files** list of step 3.9 names the files that step really added and changed.
+
+**Verification.**
+```bash
+uv run --locked pytest tests/unit/imports tests/integration/imports tests/integration/ledger tests/integration/api/test_openapi.py
 uv run --locked pytest tests/acceptance/test_a08_duplicates.py tests/acceptance/test_a09_concurrency_rollback.py tests/acceptance/test_a12_api_worker_isolation.py
 uv run --locked pytest -n auto
 ```
