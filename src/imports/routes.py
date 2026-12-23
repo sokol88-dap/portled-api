@@ -1,5 +1,6 @@
 """The caller's uploads, imports and originals (docs/api.md#documents-and-review)."""
 
+from collections.abc import Mapping
 from datetime import datetime
 from http import HTTPStatus
 from typing import Annotated, Any
@@ -22,14 +23,21 @@ from src.auth.dependencies import CurrentUserDependency
 from src.auth.identity import CurrentUser
 from src.common.clock import Clock
 from src.common.errors import (
+    CANDIDATE_ALREADY_LINKED,
     EMPTY_FILE,
     IDEMPOTENCY_KEY_REUSED,
+    IMPORT_NOT_IN_REVIEW,
     MISSING,
     ORIGINAL_UNAVAILABLE,
+    STALE_REVISION,
 )
 from src.db.uow import UnitOfWork
-from src.imports import schemas, service
+from src.imports import review, schemas, service
+from src.imports.core.checks import ItemIssue
+from src.imports.core.matching import Candidate, ProposedDecision
+from src.imports.core.results import Position
 from src.imports.core.stages import public_stage
+from src.imports.drafts import AccountRef, StoredItem
 from src.imports.object_store import OriginalStore
 from src.imports.repository import Import
 from src.imports.uploads import (
@@ -85,6 +93,12 @@ _DOWNLOADED: dict[int | str, dict[str, object]] = {
         "content": {OCTET_STREAM: {"schema": {"type": "string", "format": "binary"}}},
     },
 }
+_REVIEWED = {
+    **_ABOUT_A_RECORD,
+    **conflict_responses(
+        IMPORT_NOT_IN_REVIEW, STALE_REVISION, CANDIDATE_ALREADY_LINKED
+    ),
+}
 _UPLOAD_BODY = {
     "required": True,
     "content": {
@@ -129,6 +143,7 @@ def imports_router(
     caller = Depends(current_user)
     # A cursor holds a time as the API writes one: in UTC.
     pagination = CursorPagination(TypeAdapter(tuple[UtcTimestamp, UUID]))
+    item_pagination = CursorPagination(TypeAdapter(tuple[Position, UUID]))
     imports_url = f"{public_path}/api/v1/imports"
 
     def shown(found: Import, now: datetime) -> schemas.Import:
@@ -137,6 +152,7 @@ def imports_router(
             stage=public_stage(
                 found.stage, found.lease_expires_at, now, extracted=found.extracted
             ),
+            revision=found.revision,
             account_id=found.account_id,
             language=found.language,
             original_filename=found.original_filename,
@@ -204,10 +220,63 @@ def imports_router(
     async def get_import(
         user: Annotated[CurrentUser, caller], import_id: UUID
     ) -> schemas.Import:
-        """The import's stage, its hints, and its failure if it failed. A job that no
-        extraction service holds now is shown as queued."""
+        """The import's stage and revision, its hints, and its failure if it failed.
+        A job that no extraction service holds now is shown as queued."""
         return shown(
             await service.get_import(uow, user.owner_id, import_id), clock.now()
+        )
+
+    @router.get(
+        "/imports/{import_id}/items",
+        openapi_extra=ACCESS_TOKEN,
+        responses=_ABOUT_A_RECORD,
+    )
+    async def list_items(
+        user: Annotated[CurrentUser, caller],
+        import_id: UUID,
+        filters: Annotated[schemas.ItemFilters, Query()],
+    ) -> Page[schemas.Item]:
+        """The draft items of the import's current extraction that match every filter
+        sent, in the document's order: what was extracted and what the owner edited,
+        with the evidence, the issues, the matching candidates, and the proposed and
+        the owner's decision."""
+        after = (
+            None if filters.cursor is None else item_pagination.decode(filters.cursor)
+        )
+        found, refs = await review.list_items(
+            uow, user.owner_id, import_id, filters, after
+        )
+        page = item_pagination.page(
+            found, filters.limit, lambda item: (item.seq, item.id)
+        )
+        return Page(
+            items=[_item(item, refs) for item in page.items],
+            next_cursor=page.next_cursor,
+        )
+
+    @router.patch(
+        "/imports/{import_id}/items/{item_id}",
+        openapi_extra=ACCESS_TOKEN,
+        responses=_REVIEWED,
+    )
+    async def change_item(
+        user: Annotated[CurrentUser, caller],
+        import_id: UUID,
+        item_id: UUID,
+        change: schemas.ItemChange,
+    ) -> schemas.ReviewedItem:
+        """Edit the item's fields, map its account in the whole import, or decide on
+        it: ``create`` a record, ``link`` it to an existing one, or ``skip`` it with
+        a reason. A decision on a leg of a joined pair is the pair's. Raises the
+        import's revision by one, and checks and matches again what the change
+        reaches."""
+        changed = await review.change_item(
+            uow, user.owner_id, import_id, item_id, change
+        )
+        return schemas.ReviewedItem(
+            revision=changed.revision,
+            item=_item(changed.item, changed.refs),
+            affected=[_item(item, changed.refs) for item in changed.affected],
         )
 
     @router.get(
@@ -237,6 +306,40 @@ def imports_router(
         )
 
     return router
+
+
+def _item(item: StoredItem, refs: Mapping[str, AccountRef]) -> schemas.Item:
+    decision = None
+    if item.decision is not None:
+        decision = schemas.ItemDecision.model_validate(item, from_attributes=True)
+
+    def account(name: str) -> schemas.AccountMapping | None:
+        ref = item.stated(name)
+        if ref is None:
+            return None
+        # An item may name an account that the document's list of them lacks.
+        named = refs.get(ref, AccountRef(ref, None, None, None))
+        return schemas.AccountMapping.model_validate(named, from_attributes=True)
+
+    return schemas.Item(
+        id=item.id,
+        seq=item.seq,
+        status=item.status,
+        fields=schemas.ItemFields.model_validate(item.fields),
+        edits=item.edits,
+        account=account("account_ref"),
+        counter_account=account("counter_account_ref"),
+        evidence=[
+            schemas.Evidence.model_validate(each, from_attributes=True)
+            for each in item.evidence
+        ],
+        issues=[ItemIssue.model_validate(issue) for issue in item.issues],
+        candidates=[Candidate.model_validate(each) for each in item.candidates],
+        proposal=None
+        if item.proposal is None
+        else ProposedDecision.model_validate(item.proposal),
+        decision=decision,
+    )
 
 
 def _upload_form(form: SpooledForm) -> tuple[schemas.UploadForm, SpooledFile]:

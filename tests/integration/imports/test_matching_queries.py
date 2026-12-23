@@ -3,7 +3,7 @@ runtime role (docs/import-pipeline.md#ledger-matching). The rules themselves are
 unit tests'."""
 
 import asyncio
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
@@ -873,7 +873,9 @@ def test_matching_runs_off_the_event_loop(
     match = matching.match
 
     def watched(
-        items: Sequence[ItemFacts], records: matching.Records
+        items: Sequence[ItemFacts],
+        records: matching.Records,
+        decisions: Mapping[int, matching.Decision],
     ) -> list[matching.Outcome]:
         try:
             asyncio.get_running_loop()
@@ -881,7 +883,7 @@ def test_matching_runs_off_the_event_loop(
             on_a_loop.append(False)
         else:
             on_a_loop.append(True)
-        return match(items, records)
+        return match(items, records, decisions)
 
     monkeypatch.setattr(matching, "match", watched)
 

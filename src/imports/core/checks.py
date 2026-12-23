@@ -79,6 +79,8 @@ _MATERIAL_FIELDS: Final = (
     "components",
     "terms",
 )
+# An item as the document states it: the owner has edited no field of it.
+_UNEDITED: Final[frozenset[str]] = frozenset()
 # The types whose amount the ledger books one way only. A transfer and an exchange
 # have a leg each way, and an item states either.
 _DIRECTIONS: Final[Mapping[str, str]] = {
@@ -165,24 +167,42 @@ class _Checked:
     item: DraftItem
     fragments: Mapping[str, Fragment]
     draft: DraftContext
+    edited: frozenset[str]
 
 
 def check_item(
-    item: DraftItem, fragments: Mapping[str, Fragment], draft: DraftContext
+    item: DraftItem,
+    fragments: Mapping[str, Fragment],
+    draft: DraftContext,
+    edited: frozenset[str] = _UNEDITED,
 ) -> list[ItemIssue]:
     """The extractor's issues on the item, then the API's. ``fragments`` holds every
-    fragment the item cites, by its ref."""
-    checked = _Checked(item, fragments, draft)
+    fragment the item cites, by its ref. The ``edited`` fields are the owner's own
+    statement, not the document's: they need no citation and no context, and they
+    settle an issue the extractor raised about them alone."""
+    checked = _Checked(item, fragments, draft, edited)
     return [
-        *(_reported(issue) for issue in item.extractor_issues),
+        *(
+            _reported(issue)
+            for issue in item.extractor_issues
+            if not _is_settled(issue, edited)
+        ),
         *(issue for check in _CHECKS for issue in check(checked)),
     ]
 
 
-def counted(item: DraftItem, draft: DraftContext) -> Counted:
+def _is_settled(issue: ExtractorIssue, edited: frozenset[str]) -> bool:
+    """Whether the owner has stated every field the issue names. One field left as
+    extracted, or none named, leaves the whole issue open."""
+    return bool(issue.fields) and edited.issuperset(issue.fields)
+
+
+def counted(
+    item: DraftItem, draft: DraftContext, edited: frozenset[str] = _UNEDITED
+) -> Counted:
     """What reconciliation may count of the item. The extractor's issues on it
     change nothing here."""
-    currency = None if _is_currency_ambiguous(item, draft) else item.currency
+    currency = None if _is_currency_ambiguous(item, draft, edited) else item.currency
     return Counted(_signed(item), currency, _balance_on(item))
 
 
@@ -223,7 +243,9 @@ def _evidence_missing(checked: _Checked) -> list[ItemIssue]:
     missing = tuple(
         name
         for name in _MATERIAL_FIELDS
-        if getattr(checked.item, name) and not _has_evidence(checked, name)
+        if name not in checked.edited
+        and getattr(checked.item, name)
+        and not _has_evidence(checked, name)
     )
     return [api_issue(IssueCode.EVIDENCE_MISSING, missing)] if missing else []
 
@@ -297,7 +319,7 @@ def _currency(checked: _Checked) -> list[ItemIssue]:
     item = checked.item
     payments = [] if item.terms is None else item.terms.expected_payments
     ambiguous = (
-        ("currency", _is_currency_ambiguous(item, checked.draft)),
+        ("currency", _is_currency_ambiguous(item, checked.draft, checked.edited)),
         ("components", any(c.currency not in CURRENCIES for c in item.components)),
         ("terms", any(p.currency not in CURRENCIES for p in payments)),
     )
@@ -305,13 +327,17 @@ def _currency(checked: _Checked) -> list[ItemIssue]:
     return [api_issue(IssueCode.CURRENCY_AMBIGUOUS, fields)] if fields else []
 
 
-def _is_currency_ambiguous(item: DraftItem, draft: DraftContext) -> bool:
+def _is_currency_ambiguous(
+    item: DraftItem, draft: DraftContext, edited: frozenset[str]
+) -> bool:
     """An amount without a currency, a code that is no currency's, or one that
-    conflicts with the item's context."""
+    conflicts with the item's context, unless the owner stated it."""
     if item.currency is None:
         return item.amount is not None
+    if item.currency not in CURRENCIES:
+        return True
     context = draft.currency_of(item)
-    return item.currency not in CURRENCIES or context not in (None, item.currency)
+    return "currency" not in edited and context not in (None, item.currency)
 
 
 def _sign(checked: _Checked) -> list[ItemIssue]:

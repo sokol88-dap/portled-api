@@ -74,6 +74,25 @@ type ItemField = Literal[
 ]
 
 
+ItemKind = Literal["operation", "balance_snapshot", "contract_terms", "unclassified"]
+ItemType = Literal[
+    "cash_in",
+    "cash_out",
+    "transfer",
+    "fx",
+    "buy",
+    "sell",
+    "interest",
+    "dividend",
+    "fee",
+    "tax_withheld",
+    "restrict",
+    "release",
+]
+Direction = Literal["in", "out"]
+BalanceRole = Literal["opening", "closing"]
+
+
 def _each_once(fields: list[ItemField]) -> list[ItemField]:
     if len(set(fields)) != len(fields):
         raise ValueError("Name each field once.")
@@ -259,24 +278,8 @@ class DraftItem(ContractModel):
 
     item_no: Annotated[StrictInt, Field(ge=1, le=ITEMS_PER_CHUNK)]
     section_ref: Ref | None = None
-    kind: Literal["operation", "balance_snapshot", "contract_terms", "unclassified"]
-    type: (
-        Literal[
-            "cash_in",
-            "cash_out",
-            "transfer",
-            "fx",
-            "buy",
-            "sell",
-            "interest",
-            "dividend",
-            "fee",
-            "tax_withheld",
-            "restrict",
-            "release",
-        ]
-        | None
-    ) = None
+    kind: ItemKind
+    type: ItemType | None = None
     account_ref: Ref | None = None
     counter_account_ref: Ref | None = None
     booked_on: Date | None = None
@@ -287,8 +290,8 @@ class DraftItem(ContractModel):
     asset_hint: Annotated[str, StringConstraints(max_length=200)] | None = None
     quantity: DecimalString | None = None
     price: DecimalString | None = None
-    direction: Literal["in", "out"] | None = None
-    balance_role: Literal["opening", "closing"] | None = None
+    direction: Direction | None = None
+    balance_role: BalanceRole | None = None
     external_id: Annotated[str, StringConstraints(max_length=200)] | None = None
     description: Annotated[str, StringConstraints(max_length=500)] | None = None
     components: Annotated[list[DraftComponent], Field(max_length=10)] = []
@@ -430,12 +433,16 @@ class Evidence:
 
 @dataclass(frozen=True, slots=True)
 class MergedItem:
-    """An item numbered across the attempt, by chunk and then by its place."""
+    """An item numbered across the attempt, by chunk and then by its place. One the
+    owner has edited holds the edited values, with the names of its ``edited``
+    fields, and is still what was ``extracted`` as well."""
 
     seq: int
     chunk_no: int
     item: DraftItem
     evidence: tuple[Evidence, ...]
+    edited: frozenset[str] = frozenset()
+    extracted: DraftItem | None = None
 
 
 class DraftMerge:

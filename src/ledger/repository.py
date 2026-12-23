@@ -570,6 +570,21 @@ async def insert_snapshot(
     )
 
 
+async def is_snapshot_active(session: AsyncSession, snapshot_id: UUID) -> bool | None:
+    """Whether no other snapshot supersedes it, or ``None`` if the owner has none
+    with this ID."""
+    return await session.scalar(
+        select(_not_superseded()).where(balance_snapshots.c.id == snapshot_id)
+    )
+
+
+async def is_operation_active(session: AsyncSession, operation_id: UUID) -> bool | None:
+    """Whether it isn't voided, or ``None`` if the owner has none with this ID."""
+    return await session.scalar(
+        select(operations.c.status == "active").where(operations.c.id == operation_id)
+    )
+
+
 async def snapshots(
     session: AsyncSession, *, account_id: UUID | None, asset_id: UUID | None
 ) -> list[StoredSnapshot]:

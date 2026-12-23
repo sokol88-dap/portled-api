@@ -49,6 +49,7 @@ import_jobs = Table(
     Column("current_attempt_id", Uuid),
     Column("technical_failures", Integer, nullable=False),
     Column("last_failure_code", Text),
+    Column("revision", Integer, nullable=False),
 )
 
 job_leases = Table(
@@ -160,6 +161,14 @@ draft_items = Table(
     Column("issues", JSONB, nullable=False),
     Column("candidates", JSONB, nullable=False),
     Column("proposed_decision", JSONB),
+    Column("edits", JSONB, nullable=False),
+    Column("status", Text, nullable=False),
+    Column("decision", Text),
+    Column("decision_target_id", Uuid),
+    Column("decision_with_item_id", Uuid),
+    Column("decision_reason", Text),
+    Column("decided_revision", Integer),
+    Column("adopt_as_opening", Boolean, nullable=False),
 )
 
 evidence_refs = Table(

@@ -969,7 +969,7 @@ uv run --locked pytest -n auto
 - In: `GET /imports/{id}/items` filters by `kind` and status and uses a cursor. `PATCH /imports/{id}/items/{item_id}` accepts field edits, an account mapping, which applies to every item with the same `account_ref`, and `create`, `link` with a target, or `skip` with a reason. `create` takes an optional `with_item_id` that joins two legs, so the owner can choose between possible joins ([Joining two legs](import-pipeline.md#joining-two-legs)). Editing a `cash_in` that may be a transfer's receipt to `transfer` lets matching join or offer the two ([A receipt called `cash_in`](import-pipeline.md#a-receipt-the-document-calls-cash_in)). Each change bumps the revision and re-runs the affected checks and matching.
 - Out: commit (3.9).
 
-**Files.** Changed: `src/imports/service.py`, `imports/routes.py`, `imports/schemas.py`, `imports/repository.py`. New: `tests/integration/imports/test_review.py`.
+**Files.** New: `src/imports/review.py`, `imports/drafts.py`, `imports/core/review.py`, `src/migrations/versions/0023_review.py`, `tests/integration/imports/test_review.py`, `tests/unit/imports/test_review_rules.py`. Changed: `src/imports/results.py`, `imports/routes.py`, `imports/schemas.py`, `imports/repository.py`, `imports/tables.py`, `imports/core/checks.py`, `imports/core/facts.py`, `imports/core/joining.py`, `imports/core/matching.py`.
 
 **Implementation requirements.** [Review](import-pipeline.md#review). Every `PATCH` takes `expected_revision`, and a stale one gets `409 stale_revision`. A review action outside `review` gets `409 import_not_in_review`.
 

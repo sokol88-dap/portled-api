@@ -6,7 +6,7 @@ docs/import-pipeline.md#ledger-matching)."""
 
 import json
 from collections import defaultdict
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import AsyncIterator, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from itertools import batched
@@ -16,6 +16,7 @@ from uuid import UUID
 import anyio.to_thread
 from sqlalchemy import (
     BindParameter,
+    Integer,
     Text,
     Uuid,
     any_,
@@ -23,6 +24,7 @@ from sqlalchemy import (
     column,
     func,
     literal,
+    or_,
     select,
     update,
 )
@@ -52,6 +54,7 @@ from src.imports.core.results import (
     MergedItem,
     numbered,
 )
+from src.imports.core.review import with_edits
 from src.imports.tables import (
     document_fragments,
     draft_items,
@@ -109,6 +112,19 @@ class SavedDraft:
     sections: tuple[DraftSection, ...]
 
 
+@dataclass(frozen=True, slots=True)
+class Reading:
+    """An attempt's saved chunks, to be read again one at a time as its draft: with
+    what an item is checked and matched against, ``mapped``, the owner's account of
+    each mapped ref, and the owner's ``edits`` by ``seq``, laid over the items."""
+
+    attempt_id: UUID
+    chunk_count: int
+    context: DraftContext
+    mapped: Mapping[str, UUID]
+    edits: Mapping[int, Mapping[str, object]]
+
+
 async def save_draft(
     session: AsyncSession, draft_of: DraftOf, chunk_count: int
 ) -> SavedDraft:
@@ -122,60 +138,144 @@ async def save_draft(
     then holds the facts of every item at once, as any two may be one transfer or
     exchange.
     """
+    merging = await _merged(session, draft_of.attempt_id, chunk_count)
+    mapped = await _insert_account_refs(session, draft_of, merging.accounts)
+    reading = _reading(draft_of.attempt_id, chunk_count, merging, mapped, edits={})
+    reconciled = await _reconciled(session, reading)
+    item_count = 0
+    facts: list[ItemFacts] = []
+    async for items in _items(session, reading):
+        stored = await _fragments(session, reading.attempt_id, _cited(items))
+        fragments = _as_sent(stored)
+        issues = _issues(reading, reconciled, items, fragments)
+        item_ids = [new_id() for _ in items]
+        await _insert_items(session, draft_of, items, item_ids, stored, issues)
+        facts += await _facts(session, reading, items, item_ids, fragments)
+        item_count += len(items)
+    outcomes = await matched(session, draft_of.file_id, facts, decisions={})
+    # A new item has no candidate and no proposal to replace.
+    await store_matches(
+        session, [found for found in outcomes if found.candidates or found.proposal]
+    )
+    return SavedDraft(item_count, merging.sections)
+
+
+async def reading_of(
+    session: AsyncSession,
+    attempt_id: UUID,
+    mapped: Mapping[str, UUID],
+    edits: Mapping[int, Mapping[str, object]],
+) -> Reading:
+    """The draft of a completed attempt, as its owner has mapped and edited it."""
+    chunk_count = await saved_count(session, attempt_id)
+    merging = await _merged(session, attempt_id, chunk_count)
+    return _reading(attempt_id, chunk_count, merging, mapped, edits)
+
+
+async def recheck(session: AsyncSession, reading: Reading) -> set[UUID]:
+    """Check every item and reconcile every section again, from the citations the
+    extractor sent, which the stored evidence no longer tells apart. Writes the
+    issues that changed, and returns the items they changed on."""
+    reconciled = await _reconciled(session, reading)
+    changed: set[UUID] = set()
+    async for items in _items(session, reading):
+        stored = await _fragments(session, reading.attempt_id, _cited(items))
+        issues = _issues(reading, reconciled, items, _as_sent(stored))
+        seqs = [entry.seq for entry in items]
+        changed |= await _store_issues(session, reading.attempt_id, seqs, issues)
+    return changed
+
+
+async def facts_of(
+    session: AsyncSession, reading: Reading, item_ids: Mapping[int, UUID]
+) -> dict[int, ItemFacts]:
+    """What matching reads of every item, by ``seq``. ``item_ids`` names them."""
+    facts: list[ItemFacts] = []
+    async for items in _items(session, reading):
+        stored = await _fragments(session, reading.attempt_id, _cited(items))
+        ids = [item_ids[entry.seq] for entry in items]
+        facts += await _facts(session, reading, items, ids, _as_sent(stored))
+    return {item.seq: item for item in facts}
+
+
+async def _merged(
+    session: AsyncSession, attempt_id: UUID, chunk_count: int
+) -> DraftMerge:
     merging = DraftMerge()
     for chunk_no in range(1, chunk_count + 1):
-        merging.add(await _chunk_draft(session, draft_of.attempt_id, chunk_no))
-    mapped = await _insert_account_refs(session, draft_of, merging.accounts)
+        merging.add(await _chunk_draft(session, attempt_id, chunk_no))
+    return merging
+
+
+def _reading(
+    attempt_id: UUID,
+    chunk_count: int,
+    merging: DraftMerge,
+    mapped: Mapping[str, UUID],
+    edits: Mapping[int, Mapping[str, object]],
+) -> Reading:
     context = DraftContext(
         sections={section.ref: section for section in merging.sections},
         accounts={account.ref: account for account in merging.accounts},
         mapped_refs=frozenset(mapped),
     )
-    reconciliation = Reconciliation(context.sections)
-    item_count = 0
-    for chunk_no in range(1, chunk_count + 1):
-        chunk = await _chunk_draft(session, draft_of.attempt_id, chunk_no)
-        items = numbered(chunk, item_count)
+    return Reading(attempt_id, chunk_count, context, mapped, edits)
+
+
+async def _items(
+    session: AsyncSession, reading: Reading
+) -> AsyncIterator[list[MergedItem]]:
+    """The items of each chunk in turn, as the owner has edited them."""
+    earlier = 0
+    for chunk_no in range(1, reading.chunk_count + 1):
+        chunk = await _chunk_draft(session, reading.attempt_id, chunk_no)
+        items = numbered(chunk, earlier)
+        earlier += len(items)
+        yield [with_edits(entry, reading.edits.get(entry.seq, {})) for entry in items]
+
+
+async def _reconciled(
+    session: AsyncSession, reading: Reading
+) -> dict[int, list[ItemIssue]]:
+    """The issues of the sections' reconciliation, by item ``seq``."""
+    reconciliation = Reconciliation(reading.context.sections)
+    async for items in _items(session, reading):
         for entry in items:
-            reconciliation.add(entry, counted(entry.item, context))
-        item_count += len(items)
-    reconciled = reconciliation.issues()
-    item_count = 0
-    facts: list[ItemFacts] = []
-    for chunk_no in range(1, chunk_count + 1):
-        chunk = await _chunk_draft(session, draft_of.attempt_id, chunk_no)
-        items = numbered(chunk, item_count)
-        facts += await _insert_checked_items(
-            session, draft_of, context, mapped, reconciled, items
-        )
-        item_count += len(items)
-    await _match(session, draft_of.file_id, facts)
-    return SavedDraft(item_count, merging.sections)
+            reconciliation.add(
+                entry, counted(entry.item, reading.context, entry.edited)
+            )
+    return reconciliation.issues()
 
 
-async def _insert_checked_items(
-    session: AsyncSession,
-    draft_of: DraftOf,
-    context: DraftContext,
-    mapped: Mapping[str, UUID],
+def _issues(
+    reading: Reading,
     reconciled: Mapping[int, list[ItemIssue]],
     items: Sequence[MergedItem],
-) -> list[ItemFacts]:
-    """The items with the issues of their checks, and those of their
-    reconciliation, by ``seq``. Returns what matching reads of them."""
-    stored = await _fragments(session, draft_of.attempt_id, _cited(items))
-    fragments = {ref: found.fragment for ref, found in stored.items()}
-    issues = [
+    fragments: Mapping[str, Fragment],
+) -> list[list[ItemIssue]]:
+    """Each item's issues: those of its checks, then of its reconciliation."""
+    return [
         [
-            *check_item(entry.item, fragments, context),
+            *check_item(entry.item, fragments, reading.context, entry.edited),
             *reconciled.get(entry.seq, []),
         ]
         for entry in items
     ]
-    item_ids = await _insert_items(session, draft_of, items, stored, issues)
-    reading = ItemContext(context, mapped, await _assets(session, items))
+
+
+async def _facts(
+    session: AsyncSession,
+    reading: Reading,
+    items: Sequence[MergedItem],
+    item_ids: Sequence[UUID],
+    fragments: Mapping[str, Fragment],
+) -> list[ItemFacts]:
+    """What matching reads of the items, whose IDs are ``item_ids``, in order."""
+    context = ItemContext(
+        reading.context, reading.mapped, await _assets(session, items)
+    )
     return [
-        item_facts(item_id, entry, fragments, reading)
+        item_facts(item_id, entry, fragments, context)
         for item_id, entry in zip(item_ids, items, strict=True)
     ]
 
@@ -190,26 +290,33 @@ async def _assets(session: AsyncSession, items: Sequence[MergedItem]) -> Assets:
     )
 
 
-async def _match(
-    session: AsyncSession, file_id: UUID, items: Sequence[ItemFacts]
-) -> None:
-    """Each item's candidates and proposal, from the owner's records."""
-    records = await _records(session, file_id, matching.searches(items))
+async def matched(
+    session: AsyncSession,
+    file_id: UUID,
+    items: Sequence[ItemFacts],
+    decisions: Mapping[int, matching.Decision],
+) -> list[matching.Outcome]:
+    """Each item's candidates and proposal, from the owner's records, given what the
+    owner has decided: any two items may be one transfer, or claim one record."""
+    linked = [each.target for each in decisions.values() if each.target is not None]
+    records = await _records(session, file_id, matching.searches(items), linked)
     # Seconds of work for a large attempt, so in a worker thread, which gets plain
     # values and never the session.
-    outcomes = await anyio.to_thread.run_sync(matching.match, items, records)
-    await _store_matches(session, outcomes)
+    return await anyio.to_thread.run_sync(matching.match, items, records, decisions)
 
 
 async def _records(
-    session: AsyncSession, file_id: UUID, wanted: matching.Searches
+    session: AsyncSession,
+    file_id: UUID,
+    wanted: matching.Searches,
+    linked: Sequence[matching.Target],
 ) -> matching.Records:
-    """The owner's records that could concern the items, read in the owner's
-    context, so never another owner's."""
+    """The owner's records that could concern the items, and those the owner has
+    ``linked`` items to, read in the owner's context, so never another owner's."""
     committed = await _committed(session, file_id)
     targets: defaultdict[matching.TargetKind, set[UUID]] = defaultdict(set)
-    for record in committed:
-        targets[record.target.kind].add(record.target.id)
+    for target in [*(record.target for record in committed), *linked]:
+        targets[target.kind].add(target.id)
     named = targets[matching.TargetKind.OPERATION]
     named |= await ledger.operations_with_external_ids(
         session, matching.SOURCE_SYSTEM, wanted.external_ids
@@ -278,13 +385,47 @@ async def _committed(session: AsyncSession, file_id: UUID) -> list[matching.Comm
     ]
 
 
-async def _store_matches(
+async def _store_issues(
+    session: AsyncSession,
+    attempt_id: UUID,
+    seqs: Sequence[int],
+    issues: Sequence[Sequence[ItemIssue]],
+) -> set[UUID]:
+    """Write the issues of the items that have others now. Returns those items."""
+    sent = (
+        func.unnest(
+            literal(list(seqs), ARRAY(Integer)),
+            literal([json.dumps(_stored(found)) for found in issues], ARRAY(Text)),
+        )
+        .table_valued(column("seq", Integer), column("issues", Text))
+        .render_derived(name="sent")
+    )
+    found_now = cast(sent.c.issues, JSONB)
+    changed = await session.scalars(
+        update(draft_items)
+        .where(
+            draft_items.c.attempt_id == attempt_id,
+            draft_items.c.seq == sent.c.seq,
+            draft_items.c.issues != found_now,
+        )
+        .values(issues=found_now)
+        .returning(draft_items.c.id)
+    )
+    return set(changed)
+
+
+def _stored(issues: Sequence[ItemIssue]) -> list[dict[str, object]]:
+    return [issue.model_dump(mode="json", exclude_none=True) for issue in issues]
+
+
+async def store_matches(
     session: AsyncSession, outcomes: Sequence[matching.Outcome]
-) -> None:
-    """The candidates and proposals of the items that have any."""
-    matched = [found for found in outcomes if found.candidates or found.proposal]
+) -> set[UUID]:
+    """Write the candidates and the proposal of each item that has others now.
+    Returns those items."""
+    changed: set[UUID] = set()
     # The last batch is the rest, so it may be shorter.
-    for batch in batched(matched, _WRITE_BATCH, strict=False):
+    for batch in batched(outcomes, _WRITE_BATCH, strict=False):
         sent = (
             func.unnest(
                 literal([found.item_id for found in batch], ARRAY(Uuid)),
@@ -298,14 +439,23 @@ async def _store_matches(
             )
             .render_derived(name="sent")
         )
-        await session.execute(
-            update(draft_items)
-            .where(draft_items.c.id == sent.c.id)
-            .values(
-                candidates=cast(sent.c.candidates, JSONB),
-                proposed_decision=cast(sent.c.proposal, JSONB),
+        candidates = cast(sent.c.candidates, JSONB)
+        proposal = cast(sent.c.proposal, JSONB)
+        changed.update(
+            await session.scalars(
+                update(draft_items)
+                .where(
+                    draft_items.c.id == sent.c.id,
+                    or_(
+                        draft_items.c.candidates != candidates,
+                        draft_items.c.proposed_decision.is_distinct_from(proposal),
+                    ),
+                )
+                .values(candidates=candidates, proposed_decision=proposal)
+                .returning(draft_items.c.id)
             )
         )
+    return changed
 
 
 def _candidates(found: matching.Outcome) -> str:
@@ -483,15 +633,15 @@ async def _insert_items(
     session: AsyncSession,
     draft_of: DraftOf,
     items: Sequence[MergedItem],
+    item_ids: Sequence[UUID],
     fragments: Mapping[str, _StoredFragment],
     issues: Sequence[Sequence[ItemIssue]],
-) -> list[UUID]:
-    """The draft items of one chunk, each with its ``issues``, and their evidence,
-    from ``fragments``. A fragment the item cited with other excerpts is supported
-    by its whole text. Returns the items' IDs, in order."""
+) -> None:
+    """The draft items of one chunk, each with its ID and its ``issues``, and their
+    evidence, from ``fragments``. A fragment the item cited with other excerpts is
+    supported by its whole text."""
     if not items:
-        return []
-    item_ids = [new_id() for _ in items]
+        return
     await session.execute(
         draft_items.insert(),
         [
@@ -505,10 +655,7 @@ async def _insert_items(
                 "type": entry.item.type,
                 "account_ref": entry.item.account_ref,
                 "fields": entry.item.model_dump(mode="json", exclude=_KEPT_APART),
-                "issues": [
-                    issue.model_dump(mode="json", exclude_none=True)
-                    for issue in item_issues
-                ],
+                "issues": _stored(item_issues),
                 # Matching writes them once every item is in.
                 "candidates": [],
             }
@@ -535,7 +682,6 @@ async def _insert_items(
             for evidence in entry.evidence
         ],
     )
-    return item_ids
 
 
 def _belonging(draft_of: DraftOf) -> dict[str, object]:
@@ -552,6 +698,10 @@ class _StoredFragment:
 
     id: UUID
     fragment: Fragment
+
+
+def _as_sent(stored: Mapping[str, _StoredFragment]) -> dict[str, Fragment]:
+    return {ref: found.fragment for ref, found in stored.items()}
 
 
 async def _fragments(

@@ -145,9 +145,22 @@ class Lease:
 
 
 @dataclass(frozen=True, slots=True)
+class ReviewedImport:
+    """An import locked for a change of its owner's review."""
+
+    file_id: UUID
+    stage: ImportStage
+    revision: int
+    attempt_id: UUID | None
+
+
+@dataclass(frozen=True, slots=True)
 class Import:
     id: UUID
     stage: ImportStage
+    revision: int
+    # The attempt whose items the owner sees: none before the first claim.
+    attempt_id: UUID | None
     account_id: UUID | None
     language: str | None
     original_filename: str
@@ -179,6 +192,8 @@ _IMPORTS = (
     select(
         import_jobs.c.id,
         import_jobs.c.stage,
+        import_jobs.c.revision,
+        import_jobs.c.current_attempt_id,
         import_jobs.c.account_hint_id,
         import_jobs.c.language,
         stored_files.c.original_filename,
@@ -651,6 +666,40 @@ async def move_to_review(session: AsyncSession, job_id: UUID) -> None:
     )
 
 
+async def lock_import(session: AsyncSession, import_id: UUID) -> ReviewedImport | None:
+    """Lock the owner's import first, so the changes of its review take turns."""
+    found = (
+        await session.execute(
+            select(
+                import_jobs.c.file_id,
+                import_jobs.c.stage,
+                import_jobs.c.revision,
+                import_jobs.c.current_attempt_id,
+            )
+            .where(import_jobs.c.id == import_id)
+            .with_for_update(key_share=True)
+        )
+    ).one_or_none()
+    if found is None:
+        return None
+    return ReviewedImport(
+        file_id=found.file_id,
+        stage=ImportStage(found.stage),
+        revision=found.revision,
+        attempt_id=found.current_attempt_id,
+    )
+
+
+async def record_revision(
+    session: AsyncSession, import_id: UUID, revision: int
+) -> None:
+    await session.execute(
+        update(import_jobs)
+        .where(import_jobs.c.id == import_id)
+        .values(revision=revision)
+    )
+
+
 async def record_technical_failure(
     session: AsyncSession, job_id: UUID, failures: int, code: str
 ) -> None:
@@ -762,6 +811,8 @@ def _import(row: Row[*tuple[Any, ...]]) -> Import:
     return Import(
         id=row.id,
         stage=ImportStage(row.stage),
+        revision=row.revision,
+        attempt_id=row.current_attempt_id,
         account_id=row.account_hint_id,
         language=row.language,
         original_filename=row.original_filename,

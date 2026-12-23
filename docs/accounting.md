@@ -290,7 +290,7 @@ An overdraft names the operations that draw on the lot (a negative allocation) o
 
 ## Concurrency and locking
 
-- A read that takes several statements runs in a **REPEATABLE READ** transaction, `owner_transaction(owner, isolation="REPEATABLE READ")`, so every statement sees the state its first one saw: `GET /positions` and `GET /lots`, which read legs and snapshots, and `GET /balance-snapshots`, which reads snapshots and legs. Such a transaction only reads. A posting or a snapshot reads under its accounts' locks instead, so the rows it reads stay as they are.
+- A read that takes several statements runs in a **REPEATABLE READ** transaction, `owner_transaction(owner, isolation="REPEATABLE READ")`, so every statement sees the state its first one saw: `GET /positions` and `GET /lots`, which read legs and snapshots, `GET /balance-snapshots`, which reads snapshots and legs, and `GET /imports/{id}/items`, which reads the items, their evidence and the accounts they name. Such a transaction only reads. A posting or a snapshot reads under its accounts' locks instead, so the rows it reads stay as they are.
 - Isolation level is otherwise **READ COMMITTED**, set on the engine (`db/engine.py`) whatever the server's default, with explicit row locks taken in one **global order**:
 
   `import_jobs → operations (by id) → accounts (by id) → lots (by id)`
