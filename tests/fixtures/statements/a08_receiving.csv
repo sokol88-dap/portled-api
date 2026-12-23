@@ -1,0 +1,5 @@
+Bank B,Statement of accounts
+Account,Current account 9876
+Period,01.11.2026,30.11.2026
+Date,Account,Description,Amount,Currency,Reference
+14.11.2026,9876,Incoming transfer,500.00,GEL,B-55

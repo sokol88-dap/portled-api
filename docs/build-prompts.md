@@ -776,11 +776,12 @@ Implement step 3.7 (Ledger matching) from docs/development-plan.md.
 Read: docs/import-pipeline.md#ledger-matching, docs/accounting.md#transfers-and-transit, the A08 row in docs/testing.md#acceptance-matrix, and spec §6 and A08 in §8.
 
 Focus:
-- Apply the matching rules in the order import-pipeline.md gives them. Scoring is pure (imports/core/matching.py). The queries run under the owner's RLS context, inside the complete transaction.
+- Apply the matching rules in the order import-pipeline.md gives them. Scoring and joining are pure (imports/core/facts.py, joining.py and matching.py). The queries run under the owner's RLS context, inside the complete transaction, in batches.
+- Join two legs only where import-pipeline.md#joining-two-legs says the document proves it. A wrong exchange still reconciles, so every other pairing is a candidate only.
 - The same amount and date only makes a candidate. It is never linked automatically, and two genuine same-day entries stay separate.
 - Write the A08 recordings for the controlled extractor, and start test_a08_duplicates.py with the candidate assertions before commit. Add the matching case to test_a12: Boris never sees Alice's records as candidates.
 
-Plan first: before writing code, show me how the two legs of a transfer or an exchange in one document are joined, for every case under "Open design" in the step, and wait for my OK.
+Plan first: before writing code, show me your plan (files, functions, queries, tests) and wait for my OK.
 ```
 
 #### 3.8 Review API
@@ -793,6 +794,7 @@ Read: docs/import-pipeline.md#review, docs/api.md#documents-and-review, docs/api
 Focus:
 - Every PATCH takes expected_revision. A stale one gets 409 stale_revision. Each accepted change bumps the import revision by exactly one.
 - An account mapping applies to every item with the same account_ref, in the same transaction, and the response lists them.
+- create takes an optional with_item_id, which joins two legs (import-pipeline.md#joining-two-legs). A decision on a joined item is the pair's.
 - After each change, re-run only the checks and the matching that the change affects.
 - A review action on an import that isn't in review gets 409 import_not_in_review. Linking two items to the same target gets 409 candidate_already_linked.
 - Boris gets 404 on Alice's import and items.

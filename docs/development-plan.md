@@ -931,24 +931,17 @@ uv run --locked pytest -n auto
 **Prerequisites.** Step 3.6.2.
 
 **Scope.**
-- In: `imports/core/matching.py` scores the matches. Its repository queries run under the owner's RLS context. It matches on, in order: an exact re-upload, an external ID, the receipt of a pending transfer, the same amount and date (as candidates only, never linked automatically), and the two sides of a transfer in one document, merged into one item. Matching runs inside `complete`.
-- Out: re-running matching after review changes (3.8).
+- In: `imports/core/joining.py` joins the two legs of a transfer or an exchange, and `matching.py` scores the matches and gives each draft item its candidates and at most one proposal. `facts.py` holds what both read of an item. Its repository queries run under the owner's RLS context. The ledger rules, in order: an exact re-upload, an external ID, the receipt of a pending transfer, and the same amount and date (as candidates only, never linked automatically). Matching runs inside `complete`. Revision 0022 adds `draft_items.candidates` and `proposed_decision`, and `evidence_links` with the targets matching reads.
+- Out: re-running matching after review changes and the owner's choice of a join (3.8). Writing `evidence_links` and `operation_sources` (3.9).
 
-**Files.** New: `src/imports/core/matching.py`, `tests/unit/imports/test_matching.py`, `tests/acceptance/test_a08_duplicates.py`, recordings for the A08 fixtures. Changed: `src/imports/repository.py`, `imports/results.py`, `tests/acceptance/test_a12_api_worker_isolation.py`.
+**Files.** New: `src/imports/core/facts.py`, `imports/core/joining.py`, `imports/core/matching.py`, `src/ledger/core/records.py`, `src/migrations/versions/0022_matching.py`, `tests/unit/imports/test_matching.py`, `tests/acceptance/test_a08_duplicates.py`, `tests/integration/imports/test_matching_queries.py`, `tests/support/drafts.py`, recordings for the A08 fixtures. Changed: `src/imports/results.py`, `imports/tables.py`, `imports/core/checks.py`, `imports/core/reconciliation.py`, `src/ledger/repository.py`, `src/catalog/repository.py`, `tests/acceptance/test_a12_api_worker_isolation.py`.
 
-**Implementation requirements.** The rules of [Ledger matching](import-pipeline.md#ledger-matching), in their order. Scoring is pure. The candidate queries run under the owner's context only.
+**Implementation requirements.** The rules of [Ledger matching](import-pipeline.md#ledger-matching), in their order. Scoring is pure, and runs in a worker thread. The candidate queries run under the owner's context only, in batches: an attempt holds up to 500,000 items.
 
-**Open design: joining the two legs.** Since contract 1.1 an exchange arrives as two `fx` items, and a transfer between two accounts of the document as two `transfer` items, one for each leg ([Items and legs](extractor-requirements.md#items-and-legs)). The ledger posts each as one operation. Settle how the legs are joined before writing code, with rule 5 of [Ledger matching](import-pipeline.md#ledger-matching) and what review, commit and re-extraction do with joined legs. The design must handle:
-- **An exchange has two amounts and two currencies,** and a draft item holds one of each.
-- **Reconciliation runs again at review.** It needs both legs, or the other account's or currency's balances no longer add up.
-- **An exchange listed under each currency.** Its legs cite different rows, often with no shared reference.
-- **Several exchanges in one text fragment.** A wrong join would still reconcile.
-- **Equal transfers on different dates,** such as a standing order. A receipt is never dated before its sending.
-- **A fee taken from the amount on the way.** The two sides then differ, and must not post as two transfers.
-- **A re-uploaded document.** Both legs belong to one recorded operation, and a second link to one target gets `409 candidate_already_linked`.
-- **Two legs in one account with one external ID.** `operation_sources` holds that ID once.
-- **A re-extraction that changes one leg.** No earlier decision may cover the changed leg.
-- **A leg that stays alone.** One `fx` leg can't be posted, so it is never clear. When several joins are possible, the owner needs a way to choose, which step 3.8's `create`, `link` and `skip` don't give.
+**Joining the two legs.** The two legs stay two draft items, joined through their proposals and only where the document proves it ([Joining two legs](import-pipeline.md#joining-two-legs)). Later steps treat a pair as one unit:
+- **3.8:** the owner decides both at once, and chooses between possible joins with `create` and `with_item_id`.
+- **3.9:** one operation, with both legs' evidence. A fee taken on the way, once confirmed, is posted as the received quantity and a fee at the sender.
+- **3.10:** a pair's decision is kept only if both legs are unchanged, otherwise both are cleared.
 
 **Tests to write first.** Unit: each rule, and two genuine same-day entries kept apart. Acceptance: the candidate lists of A08 before commit; in A12, Boris's import never offers Alice's records.
 
@@ -973,7 +966,7 @@ uv run --locked pytest -n auto
 **Prerequisites.** Step 3.7.
 
 **Scope.**
-- In: `GET /imports/{id}/items` filters by `kind` and status and uses a cursor. `PATCH /imports/{id}/items/{item_id}` accepts field edits, an account mapping, which applies to every item with the same `account_ref`, and `create`, `link` with a target, or `skip` with a reason. Each change bumps the revision and re-runs the affected checks and matching.
+- In: `GET /imports/{id}/items` filters by `kind` and status and uses a cursor. `PATCH /imports/{id}/items/{item_id}` accepts field edits, an account mapping, which applies to every item with the same `account_ref`, and `create`, `link` with a target, or `skip` with a reason. `create` takes an optional `with_item_id` that joins two legs, so the owner can choose between possible joins ([Joining two legs](import-pipeline.md#joining-two-legs)). Editing a `cash_in` that may be a transfer's receipt to `transfer` lets matching join or offer the two ([A receipt called `cash_in`](import-pipeline.md#a-receipt-the-document-calls-cash_in)). Each change bumps the revision and re-runs the affected checks and matching.
 - Out: commit (3.9).
 
 **Files.** Changed: `src/imports/service.py`, `imports/routes.py`, `imports/schemas.py`, `imports/repository.py`. New: `tests/integration/imports/test_review.py`.
@@ -1009,7 +1002,7 @@ uv run --locked pytest -n auto
 
 **Files.** Changed: `src/imports/service.py::commit`, `src/ledger/posting_handler.py`, `src/ledger/tables.py`, `src/ledger/routes.py`, `src/catalog/service.py`, a new migration. Tests: `tests/acceptance/test_a08_duplicates.py`, `test_a09_concurrency_rollback.py`, `test_a12_api_worker_isolation.py`.
 
-**Implementation requirements.** [Commit](import-pipeline.md#commit) and [the shared posting path](architecture.md#the-shared-posting-path). Lock the union of everything the commit touches up front, in the global lock order. There is no second posting path.
+**Implementation requirements.** [Commit](import-pipeline.md#commit) and [the shared posting path](architecture.md#the-shared-posting-path). Lock the union of everything the commit touches up front, in the global lock order. There is no second posting path. The [matching](import-pipeline.md#ledger-matching) queries can be very slow right after a bulk commit, until PostgreSQL has fresh statistics, so this step must consider it.
 
 **Tests to write first.** Acceptance: A08 in full; A09's commit part, where a failure injected at the N-th posting leaves no movements, evidence links or idempotency rows, and the import stays in `review`; A12's import parts.
 

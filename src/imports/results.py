@@ -1,21 +1,46 @@
 """Queries on an attempt's extraction results, in the caller's owner transaction,
-and the draft they make, with the issues of its checks
+and the draft they make, with the issues of its checks and its matching
 (docs/import-pipeline.md#extraction-results-and-checkpoints,
-docs/import-pipeline.md#validation-checks)."""
+docs/import-pipeline.md#validation-checks,
+docs/import-pipeline.md#ledger-matching)."""
 
+import json
+from collections import defaultdict
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from itertools import batched
 from typing import Any, Final
 from uuid import UUID
 
-from sqlalchemy import BindParameter, Text, any_, func, literal, select
-from sqlalchemy.dialects.postgresql import ARRAY
+import anyio.to_thread
+from sqlalchemy import (
+    BindParameter,
+    Text,
+    Uuid,
+    any_,
+    cast,
+    column,
+    func,
+    literal,
+    select,
+    update,
+)
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.catalog import repository as catalog
 from src.common.ids import OwnerId, new_id
+from src.imports.core import matching
 from src.imports.core.checks import DraftContext, ItemIssue, check_item, counted
+from src.imports.core.facts import (
+    Assets,
+    ItemContext,
+    ItemFacts,
+    ReuploadKey,
+    item_facts,
+    reupload_key,
+)
 from src.imports.core.reconciliation import Reconciliation
 from src.imports.core.results import (
     ChunkDraft,
@@ -30,10 +55,12 @@ from src.imports.core.results import (
 from src.imports.tables import (
     document_fragments,
     draft_items,
+    evidence_links,
     evidence_refs,
     import_account_refs,
     import_chunks,
 )
+from src.ledger import repository as ledger
 
 # The item fields draft_items keeps apart from ``fields``: in columns of their own,
 # as evidence rows, or, for the extractor's issues, in ``issues``.
@@ -50,6 +77,8 @@ _KEPT_APART: Final[set[str]] = {
 _FRAGMENT_COLUMNS: Final = tuple(Fragment.model_fields)
 # An account ref's columns, and the suggestion checked into mapped_account_id.
 _ACCOUNT_COLUMNS: Final[set[str]] = {"ref", "label", "suggested_account_id"}
+# The matched items written by one statement.
+_WRITE_BATCH: Final = 1000
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,12 +113,14 @@ async def save_draft(
     session: AsyncSession, draft_of: DraftOf, chunk_count: int
 ) -> SavedDraft:
     """Merge the attempt's chunks into draft items, with their evidence and the
-    issues of their checks, and its account refs.
+    issues of their checks, and its account refs, and match the items.
 
-    The chunks are read one at a time, three times, so a large attempt is never all
-    in memory: for the merged sections and accounts, which every item's checks
-    need; then for each section's reconciliation; and last, with the fragments
-    their items cite, for the items, written with their issues.
+    The chunks are read one at a time, three times, so a large attempt's chunks are
+    never all in memory: for the merged sections and accounts, which every item's
+    checks need; then for each section's reconciliation; and last, with the
+    fragments their items cite, for the items, written with their issues. Matching
+    then holds the facts of every item at once, as any two may be one transfer or
+    exchange.
     """
     merging = DraftMerge()
     for chunk_no in range(1, chunk_count + 1):
@@ -98,7 +129,7 @@ async def save_draft(
     context = DraftContext(
         sections={section.ref: section for section in merging.sections},
         accounts={account.ref: account for account in merging.accounts},
-        mapped_refs=mapped,
+        mapped_refs=frozenset(mapped),
     )
     reconciliation = Reconciliation(context.sections)
     item_count = 0
@@ -110,11 +141,15 @@ async def save_draft(
         item_count += len(items)
     reconciled = reconciliation.issues()
     item_count = 0
+    facts: list[ItemFacts] = []
     for chunk_no in range(1, chunk_count + 1):
         chunk = await _chunk_draft(session, draft_of.attempt_id, chunk_no)
         items = numbered(chunk, item_count)
-        await _insert_checked_items(session, draft_of, context, reconciled, items)
+        facts += await _insert_checked_items(
+            session, draft_of, context, mapped, reconciled, items
+        )
         item_count += len(items)
+    await _match(session, draft_of.file_id, facts)
     return SavedDraft(item_count, merging.sections)
 
 
@@ -122,11 +157,12 @@ async def _insert_checked_items(
     session: AsyncSession,
     draft_of: DraftOf,
     context: DraftContext,
+    mapped: Mapping[str, UUID],
     reconciled: Mapping[int, list[ItemIssue]],
     items: Sequence[MergedItem],
-) -> None:
+) -> list[ItemFacts]:
     """The items with the issues of their checks, and those of their
-    reconciliation, by ``seq``."""
+    reconciliation, by ``seq``. Returns what matching reads of them."""
     stored = await _fragments(session, draft_of.attempt_id, _cited(items))
     fragments = {ref: found.fragment for ref, found in stored.items()}
     issues = [
@@ -136,7 +172,152 @@ async def _insert_checked_items(
         ]
         for entry in items
     ]
-    await _insert_items(session, draft_of, items, stored, issues)
+    item_ids = await _insert_items(session, draft_of, items, stored, issues)
+    reading = ItemContext(context, mapped, await _assets(session, items))
+    return [
+        item_facts(item_id, entry, fragments, reading)
+        for item_id, entry in zip(item_ids, items, strict=True)
+    ]
+
+
+async def _assets(session: AsyncSession, items: Sequence[MergedItem]) -> Assets:
+    """The owner's assets that the items name."""
+    currencies = {e.item.currency for e in items if e.item.currency is not None}
+    hints = {e.item.asset_hint for e in items if e.item.asset_hint is not None}
+    return Assets(
+        fiat=await catalog.fiat_asset_ids(session, currencies),
+        identified=await catalog.identified_assets(session, hints),
+    )
+
+
+async def _match(
+    session: AsyncSession, file_id: UUID, items: Sequence[ItemFacts]
+) -> None:
+    """Each item's candidates and proposal, from the owner's records."""
+    records = await _records(session, file_id, matching.searches(items))
+    # Seconds of work for a large attempt, so in a worker thread, which gets plain
+    # values and never the session.
+    outcomes = await anyio.to_thread.run_sync(matching.match, items, records)
+    await _store_matches(session, outcomes)
+
+
+async def _records(
+    session: AsyncSession, file_id: UUID, wanted: matching.Searches
+) -> matching.Records:
+    """The owner's records that could concern the items, read in the owner's
+    context, so never another owner's."""
+    committed = await _committed(session, file_id)
+    targets: defaultdict[matching.TargetKind, set[UUID]] = defaultdict(set)
+    for record in committed:
+        targets[record.target.kind].add(record.target.id)
+    named = targets[matching.TargetKind.OPERATION]
+    named |= await ledger.operations_with_external_ids(
+        session, matching.SOURCE_SYSTEM, wanted.external_ids
+    )
+    legs = [
+        *await ledger.legs_of_quantities(session, wanted.moved),
+        *await ledger.legs_of_operations(session, named),
+    ]
+    return matching.Records(
+        legs=legs,
+        sources=await ledger.external_ids_of(
+            session, matching.SOURCE_SYSTEM, {leg.operation_id for leg in legs}
+        ),
+        pending=await ledger.pending_transfers(session, wanted.receipts),
+        snapshots=await ledger.active_snapshots(
+            session, wanted.stood, targets[matching.TargetKind.BALANCE_SNAPSHOT]
+        ),
+        terms_accounts=await catalog.terms_accounts(
+            session, targets[matching.TargetKind.DEPOSIT_TERMS]
+        ),
+        committed=committed,
+    )
+
+
+async def _committed(session: AsyncSession, file_id: UUID) -> list[matching.Committed]:
+    """What earlier imports of the stored file committed, one for each item and
+    record its evidence is linked to."""
+    target_id = func.coalesce(
+        evidence_links.c.operation_id,
+        evidence_links.c.balance_snapshot_id,
+        evidence_links.c.deposit_terms_id,
+    )
+    query = (
+        select(
+            draft_items.c.id,
+            draft_items.c.kind,
+            draft_items.c.type,
+            draft_items.c.fields,
+            evidence_links.c.target_kind,
+            target_id.label("target_id"),
+            document_fragments.c.locator,
+        )
+        .join_from(
+            evidence_links,
+            evidence_refs,
+            evidence_refs.c.id == evidence_links.c.evidence_ref_id,
+        )
+        .join(draft_items, draft_items.c.id == evidence_refs.c.draft_item_id)
+        .join(
+            document_fragments, document_fragments.c.id == evidence_refs.c.fragment_id
+        )
+        .where(evidence_refs.c.file_id == file_id)
+    )
+    keys: dict[tuple[UUID, matching.Target], ReuploadKey] = {}
+    locators: defaultdict[tuple[UUID, matching.Target], set[str]] = defaultdict(set)
+    # Read as a stream: a file may have committed as many records as it has items.
+    async for row in await session.stream(query):
+        target = matching.Target(matching.TargetKind(row.target_kind), row.target_id)
+        linked = (row.id, target)
+        if linked not in keys:
+            keys[linked] = reupload_key(row.kind, row.type, row.fields)
+        locators[linked].add(row.locator)
+    return [
+        matching.Committed(key, target, frozenset(locators[item_id, target]))
+        for (item_id, target), key in keys.items()
+    ]
+
+
+async def _store_matches(
+    session: AsyncSession, outcomes: Sequence[matching.Outcome]
+) -> None:
+    """The candidates and proposals of the items that have any."""
+    matched = [found for found in outcomes if found.candidates or found.proposal]
+    # The last batch is the rest, so it may be shorter.
+    for batch in batched(matched, _WRITE_BATCH, strict=False):
+        sent = (
+            func.unnest(
+                literal([found.item_id for found in batch], ARRAY(Uuid)),
+                literal([_candidates(found) for found in batch], ARRAY(Text)),
+                literal([_proposal(found) for found in batch], ARRAY(Text)),
+            )
+            .table_valued(
+                column("id", Uuid),
+                column("candidates", Text),
+                column("proposal", Text),
+            )
+            .render_derived(name="sent")
+        )
+        await session.execute(
+            update(draft_items)
+            .where(draft_items.c.id == sent.c.id)
+            .values(
+                candidates=cast(sent.c.candidates, JSONB),
+                proposed_decision=cast(sent.c.proposal, JSONB),
+            )
+        )
+
+
+def _candidates(found: matching.Outcome) -> str:
+    return json.dumps(
+        [each.model_dump(mode="json", exclude_none=True) for each in found.candidates]
+    )
+
+
+def _proposal(found: matching.Outcome) -> str | None:
+    if found.proposal is None:
+        return None
+    return found.proposal.model_dump_json(exclude_none=True)
 
 
 def _cited(items: Sequence[MergedItem]) -> set[str]:
@@ -264,20 +445,23 @@ async def _chunk_draft(
 
 async def _insert_account_refs(
     session: AsyncSession, draft_of: DraftOf, accounts: Sequence[DraftAccount]
-) -> frozenset[str]:
-    """The refs mapped to one of the owner's accounts. A suggested account the
-    owner's row policies don't show is dropped."""
+) -> dict[str, UUID]:
+    """The account of each ref mapped to one of the owner's accounts. A suggested
+    account the owner's row policies don't show is dropped."""
     if not accounts:
-        return frozenset()
+        return {}
     suggested = {
         account.suggested_account_id
         for account in accounts
         if account.suggested_account_id is not None
     }
     owned = await catalog.find_accounts(session, suggested) if suggested else {}
-    mapped = frozenset(
-        account.ref for account in accounts if account.suggested_account_id in owned
-    )
+    mapped = {
+        account.ref: account.suggested_account_id
+        for account in accounts
+        if account.suggested_account_id is not None
+        and account.suggested_account_id in owned
+    }
     await session.execute(
         import_account_refs.insert(),
         [
@@ -287,9 +471,7 @@ async def _insert_account_refs(
                 "ref": account.ref,
                 "label": account.label,
                 "inferred": account.model_dump(mode="json", exclude=_ACCOUNT_COLUMNS),
-                "mapped_account_id": (
-                    account.suggested_account_id if account.ref in mapped else None
-                ),
+                "mapped_account_id": mapped.get(account.ref),
             }
             for account in accounts
         ],
@@ -303,12 +485,12 @@ async def _insert_items(
     items: Sequence[MergedItem],
     fragments: Mapping[str, _StoredFragment],
     issues: Sequence[Sequence[ItemIssue]],
-) -> None:
+) -> list[UUID]:
     """The draft items of one chunk, each with its ``issues``, and their evidence,
     from ``fragments``. A fragment the item cited with other excerpts is supported
-    by its whole text."""
+    by its whole text. Returns the items' IDs, in order."""
     if not items:
-        return
+        return []
     item_ids = [new_id() for _ in items]
     await session.execute(
         draft_items.insert(),
@@ -327,6 +509,8 @@ async def _insert_items(
                     issue.model_dump(mode="json", exclude_none=True)
                     for issue in item_issues
                 ],
+                # Matching writes them once every item is in.
+                "candidates": [],
             }
             for item_id, entry, item_issues in zip(item_ids, items, issues, strict=True)
         ],
@@ -351,6 +535,7 @@ async def _insert_items(
             for evidence in entry.evidence
         ],
     )
+    return item_ids
 
 
 def _belonging(draft_of: DraftOf) -> dict[str, object]:

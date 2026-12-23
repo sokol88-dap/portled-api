@@ -1,7 +1,7 @@
 """A12 (spec §8): isolation through the API and the extraction service.
 
-Covers the catalog, the ledger and uploaded files. Extraction (3.3–3.5) and import
-review (3.7, 3.9) are not covered yet.
+Covers the catalog, the ledger, uploaded files and the matching of an import's
+draft. Extraction (3.3–3.5) and import commit (3.9) are not covered yet.
 """
 
 from collections.abc import Callable
@@ -15,6 +15,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 from src.common.ids import OwnerId, new_id
+from src.db.uow import UnitOfWork
+from support.controlled_extractor import ControlledExtractor
+from support.drafts import Draft, commit_by_hand, drafts, extract, record_source
 
 if TYPE_CHECKING:
     from conftest import IdentityProvider, OwnerStorage
@@ -715,3 +718,121 @@ def test_boris_cannot_upload_into_alices_files_by_naming_her(
     assert refused_owner_override(response)
     assert client.get(IMPORTS, headers=alice).json()["items"] == []
     assert client.get(IMPORTS, headers=boris).json()["items"] == []
+
+
+def statement_accounts(client: TestClient, headers: dict[str, str]) -> dict[str, str]:
+    """The accounts the A08 statements name, by their refs."""
+    bank = created(client.post(INSTITUTIONS, json=BANK_A, headers=headers))
+    body = {
+        "kind": "bank",
+        "tracking_mode": "ledger",
+        "institution_id": bank["id"],
+        "currencies": ["GEL"],
+        "allow_negative": True,
+    }
+    return {
+        ref: str(
+            created(
+                client.post(ACCOUNTS, json={**body, "label": ref}, headers=headers)
+            )["id"]
+        )
+        for ref in ("acc-4321", "acc-8765", "acc-9876")
+    }
+
+
+def posted(client: TestClient, headers: dict[str, str], operation: Json) -> str:
+    return str(created(client.post(OPERATIONS, json=operation, headers=headers))["id"])
+
+
+@pytest.mark.usefixtures("empty_queue")
+async def test_boriss_import_is_never_offered_alices_records(
+    client: TestClient,
+    alice: dict[str, str],
+    boris: dict[str, str],
+    identity_provider: IdentityProvider,
+    api_uow: UnitOfWork,
+) -> None:
+    """Alice's ledger holds what every rule would find for the statement: records
+    committed from the same bytes, external IDs, a pending transfer and the same
+    amounts. Boris imports those bytes, also with her accounts suggested."""
+    extractor = ControlledExtractor(client, identity_provider.service_token())
+    alices, boriss = (
+        statement_accounts(client, alice),
+        statement_accounts(client, boris),
+    )
+    alice_id = owner_of(client, alice)
+    first = extract(client, extractor, alice, "a08_statement", alices)
+    gel = client.get(ASSETS, params={"identifier": "GEL"}, headers=alice).json()[0]
+    spend = {"type": "cash_out", "asset_id": gel["id"], "booked_on": "2026-11-03"}
+    coffees = [
+        posted(
+            client,
+            alice,
+            {**spend, "account_id": alices["acc-4321"], "quantity": "12"},
+        )
+        for _ in range(2)
+    ]
+    transfer = {
+        "type": "transfer",
+        "from_account_id": alices["acc-4321"],
+        "asset_id": gel["id"],
+    }
+    done = posted(
+        client,
+        alice,
+        {
+            **transfer,
+            "to_account_id": alices["acc-8765"],
+            "quantity": "300",
+            "sent_on": "2026-11-10",
+            "received_on": "2026-11-10",
+        },
+    )
+    pending = posted(
+        client,
+        alice,
+        {
+            **transfer,
+            "to_account_id": alices["acc-9876"],
+            "quantity": "500",
+            "sent_on": "2026-11-12",
+        },
+    )
+    await commit_by_hand(
+        api_uow, alice_id, first, {1: coffees[0], 2: coffees[1], 3: done, 4: done}
+    )
+    await record_source(api_uow, alice_id, pending, alices["acc-4321"], "OUT-55")
+    alices_records = {*coffees, done, pending}
+
+    again = extract(client, extractor, alice, "a08_statement", alices)
+    receipt = extract(client, extractor, alice, "a08_receiving", alices)
+    boris_id = owner_of(client, boris)
+    foreign = [
+        extract(client, extractor, boris, fixture, suggested)
+        for fixture, suggested in (
+            ("a08_statement", boriss),
+            ("a08_receiving", boriss),
+            ("a08_overlap", boriss),
+            ("a08_statement", alices),
+        )
+    ]
+
+    # The same statements offer Alice her records, so Boris's have them to miss.
+    offered = [
+        draft.targets()
+        for job in (again, receipt)
+        for draft in (await drafts(api_uow, alice_id, job)).values()
+    ]
+    assert set[str]().union(*offered) == alices_records
+    for job in foreign:
+        found = await drafts(api_uow, boris_id, job)
+        assert set[str]().union(*(draft.targets() for draft in found.values())) == set()
+    create = Draft([], {"decision": "create"})
+    assert await drafts(api_uow, boris_id, foreign[0]) == {
+        1: create,
+        2: create,
+        3: Draft([], {"decision": "create", "with_item_id": 4}),
+        4: Draft([], {"decision": "create", "with_item_id": 3}),
+    }
+    # A lone incoming transfer: nothing of Boris's is waiting for it.
+    assert await drafts(api_uow, boris_id, foreign[1]) == {1: Draft([], None)}

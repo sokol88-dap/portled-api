@@ -179,6 +179,7 @@ The extractor alone verifies the values it sends against the source. The API sto
 
 - An item moves **one account in one currency**, so an exchange and a transfer inside the document have two legs, and two items.
 - **Send each leg once, however many rows show it.** Many statements list a transfer under both accounts, and each row names the other one. That is still two items, not four. Each cites the row in its own account. When only one row shows both legs, both items cite that row.
+- **Cite the row for each leg's `amount`, or `quantity`, and send its `external_id`.** The API joins two legs only where one reference or one single row proves it, or two transfer legs name each other ([Joining two legs](import-pipeline.md#joining-two-legs)). Otherwise the owner chooses the pair.
 - **Each leg names its own section**, the one of its account and currency, not the section of the row it was read from. Send `section_ref: null` if the document has no such section. A section that holds several currencies has `currency: null`, or its items in the others are `currency_ambiguous`.
 - An exchange is two `fx` items: one `out` in the currency given, and one `in` in the currency received. With only one of them, the other currency's balances don't add up, and a correct statement gets a blocking discrepancy.
 - A transfer between two accounts of the document is two `transfer` items, one for each account, each naming the other in `counter_account_ref`. A transfer to an account outside the document is one.

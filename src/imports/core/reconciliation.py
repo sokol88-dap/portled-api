@@ -271,7 +271,7 @@ class Reconciliation:
 
     def _add_movement(self, seq: int, item: DraftItem, counted: Counted) -> None:
         reason = _uncountable(item, counted)
-        if reason is None and item.components and not _is_net_income(item, counted):
+        if reason is None and item.components and not is_net_income(item, counted):
             reason = "components"
         if reason is not None:
             self._uncount(seq, item, counted.currency, reason)
@@ -321,7 +321,7 @@ def _uncountable(item: DraftItem, counted: Counted) -> str | None:
     return None
 
 
-def _is_net_income(item: DraftItem, counted: Counted) -> bool:
+def is_net_income(item: DraftItem, counted: Counted) -> bool:
     """Whether the item is income whose amount is its one gross less its
     withholdings and fees, all in its currency: the net, counted once. Otherwise
     nothing says whether a component is in the amount, added to it, or booked on

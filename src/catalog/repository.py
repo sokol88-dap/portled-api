@@ -1,5 +1,6 @@
 """Queries on the catalog tables, in the session owner's context."""
 
+from collections import defaultdict
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from datetime import date
@@ -536,6 +537,46 @@ async def put_deposit_terms(
         )
 
 
+async def fiat_asset_ids(
+    session: AsyncSession, currencies: Collection[str]
+) -> dict[str, UUID]:
+    """The owner's fiat assets of ``currencies``, by code."""
+    found = await session.execute(
+        select(assets.c.fiat_code, assets.c.id).where(
+            assets.c.fiat_code == any_(_codes(currencies))
+        )
+    )
+    return {code: asset_id for code, asset_id in found}
+
+
+async def identified_assets(
+    session: AsyncSession, values: Collection[str]
+) -> dict[str, UUID]:
+    """For each of ``values`` that an identifier of exactly one of the owner's
+    assets has, character for character, that asset."""
+    found = await session.execute(
+        select(asset_identifiers.c.value_normalized, asset_identifiers.c.asset_id)
+        .where(asset_identifiers.c.value_normalized == any_(_codes(values)))
+        .distinct()
+    )
+    named: defaultdict[str, list[UUID]] = defaultdict(list)
+    for value, asset_id in found:
+        named[value].append(asset_id)
+    return {value: ids[0] for value, ids in named.items() if len(ids) == 1}
+
+
+async def terms_accounts(
+    session: AsyncSession, terms_ids: Collection[UUID]
+) -> dict[UUID, UUID]:
+    """The account of each of ``terms_ids`` the owner has."""
+    found = await session.execute(
+        select(deposit_terms.c.id, deposit_terms.c.account_id).where(
+            deposit_terms.c.id == any_(literal(list(terms_ids), ARRAY(Uuid)))
+        )
+    )
+    return {terms_id: account_id for terms_id, account_id in found}
+
+
 async def ensure_fiat_assets(
     session: AsyncSession, owner: OwnerId, currencies: Collection[str]
 ) -> dict[str, UUID]:
@@ -571,12 +612,7 @@ async def ensure_fiat_assets(
             index_where=assets.c.fiat_code.is_not(None),
         )
     )
-    found = await session.execute(
-        select(assets.c.fiat_code, assets.c.id).where(
-            assets.c.fiat_code == any_(_codes(codes))
-        )
-    )
-    return {code: asset_id for code, asset_id in found}
+    return await fiat_asset_ids(session, codes)
 
 
 async def insert_asset(session: AsyncSession, owner: OwnerId, asset: Asset) -> None:

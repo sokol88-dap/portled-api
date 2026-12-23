@@ -452,9 +452,9 @@ async def complete(
     request: CompleteRequest,
     sent: Mapping[str, object],
 ) -> Reply:
-    """Merge the attempt's saved chunks into draft items and evidence, check them,
-    record what the extractor found, move the job to review and end the lease, all
-    at once. The same body again, as ``sent``, gets the stored answer.
+    """Merge the attempt's saved chunks into draft items and evidence, check and
+    match them, record what the extractor found, move the job to review and end the
+    lease, all at once. The same body again, as ``sent``, gets the stored answer.
 
     Its original is locked before its job, in the order marking the original
     unavailable locks them.

@@ -1,0 +1,343 @@
+{
+  "attempt_id": "0193b0ab-0d10-7c22-8e11-2a3b4c5d6e7f",
+  "chunk_no": 1,
+  "locator": "rows:1-9",
+  "carry_out": {
+    "section_ref": "s2",
+    "account_ref": "acc-8765",
+    "currency": "GEL",
+    "column_meanings": [
+      {
+        "column": "A",
+        "meaning": "booked_on"
+      },
+      {
+        "column": "B",
+        "meaning": "other"
+      },
+      {
+        "column": "C",
+        "meaning": "description"
+      },
+      {
+        "column": "D",
+        "meaning": "amount"
+      },
+      {
+        "column": "E",
+        "meaning": "currency"
+      },
+      {
+        "column": "F",
+        "meaning": "external_id"
+      }
+    ],
+    "account_refs_seen": [
+      "acc-4321",
+      "acc-8765"
+    ],
+    "number_convention": {
+      "decimal_separator": ".",
+      "thousands_separator": null,
+      "negative_style": "minus_sign"
+    },
+    "date_convention": {
+      "order": "DMY",
+      "separator": "."
+    }
+  },
+  "fragments": [
+    {
+      "ref": "r1",
+      "kind": "rows",
+      "locator": "rows:1",
+      "row_start": 1,
+      "row_end": 1,
+      "text": "Bank A | Statement of accounts",
+      "ocr": false
+    },
+    {
+      "ref": "r2",
+      "kind": "rows",
+      "locator": "rows:2",
+      "row_start": 2,
+      "row_end": 2,
+      "text": "Account | Current account 4321",
+      "ocr": false
+    },
+    {
+      "ref": "r3",
+      "kind": "rows",
+      "locator": "rows:3",
+      "row_start": 3,
+      "row_end": 3,
+      "text": "Account | Savings account 8765",
+      "ocr": false
+    },
+    {
+      "ref": "r4",
+      "kind": "rows",
+      "locator": "rows:4",
+      "row_start": 4,
+      "row_end": 4,
+      "text": "Period | 01.11.2026 | 15.11.2026",
+      "ocr": false
+    },
+    {
+      "ref": "r5",
+      "kind": "rows",
+      "locator": "rows:5",
+      "row_start": 5,
+      "row_end": 5,
+      "text": "Date | Account | Description | Amount | Currency | Reference",
+      "ocr": false
+    },
+    {
+      "ref": "r6",
+      "kind": "rows",
+      "locator": "rows:6",
+      "row_start": 6,
+      "row_end": 6,
+      "text": "03.11.2026 | 4321 | Coffee shop | -12.00 | GEL | T-101",
+      "ocr": false
+    },
+    {
+      "ref": "r7",
+      "kind": "rows",
+      "locator": "rows:7",
+      "row_start": 7,
+      "row_end": 7,
+      "text": "03.11.2026 | 4321 | Coffee shop | -12.00 | GEL | T-102",
+      "ocr": false
+    },
+    {
+      "ref": "r8",
+      "kind": "rows",
+      "locator": "rows:8",
+      "row_start": 8,
+      "row_end": 8,
+      "text": "10.11.2026 | 4321 | Transfer to savings 8765 | -300.00 | GEL | TR-7",
+      "ocr": false
+    },
+    {
+      "ref": "r9",
+      "kind": "rows",
+      "locator": "rows:9",
+      "row_start": 9,
+      "row_end": 9,
+      "text": "10.11.2026 | 8765 | Transfer from current 4321 | 300.00 | GEL | TR-7",
+      "ocr": false
+    }
+  ],
+  "sections": [
+    {
+      "ref": "s1",
+      "title": "Current account 4321",
+      "account_refs": [
+        "acc-4321"
+      ],
+      "currency": "GEL",
+      "period_start": "2026-11-01",
+      "period_end": "2026-11-15"
+    },
+    {
+      "ref": "s2",
+      "title": "Savings account 8765",
+      "account_refs": [
+        "acc-8765"
+      ],
+      "currency": "GEL",
+      "period_start": "2026-11-01",
+      "period_end": "2026-11-15"
+    }
+  ],
+  "accounts": [
+    {
+      "ref": "acc-4321",
+      "label": "Current account 4321",
+      "number_tail": "4321",
+      "currency": "GEL",
+      "institution_hint": "Bank A",
+      "suggested_account_id": null
+    },
+    {
+      "ref": "acc-8765",
+      "label": "Savings account 8765",
+      "number_tail": "8765",
+      "currency": "GEL",
+      "institution_hint": "Bank A",
+      "suggested_account_id": null
+    }
+  ],
+  "items": [
+    {
+      "item_no": 1,
+      "section_ref": "s1",
+      "kind": "operation",
+      "type": "cash_out",
+      "account_ref": "acc-4321",
+      "booked_on": "2026-11-03",
+      "amount": "-12.00",
+      "currency": "GEL",
+      "direction": "out",
+      "description": "Coffee shop",
+      "external_id": "T-101",
+      "evidence": [
+        {
+          "fields": [
+            "kind",
+            "type",
+            "booked_on",
+            "amount",
+            "currency",
+            "direction",
+            "external_id"
+          ],
+          "fragment_refs": [
+            "r6"
+          ],
+          "excerpt": "03.11.2026 | 4321 | Coffee shop | -12.00 | GEL | T-101"
+        },
+        {
+          "fields": [
+            "account_ref"
+          ],
+          "fragment_refs": [
+            "r2"
+          ],
+          "excerpt": "Account | Current account 4321"
+        }
+      ]
+    },
+    {
+      "item_no": 2,
+      "section_ref": "s1",
+      "kind": "operation",
+      "type": "cash_out",
+      "account_ref": "acc-4321",
+      "booked_on": "2026-11-03",
+      "amount": "-12.00",
+      "currency": "GEL",
+      "direction": "out",
+      "description": "Coffee shop",
+      "external_id": "T-102",
+      "evidence": [
+        {
+          "fields": [
+            "kind",
+            "type",
+            "booked_on",
+            "amount",
+            "currency",
+            "direction",
+            "external_id"
+          ],
+          "fragment_refs": [
+            "r7"
+          ],
+          "excerpt": "03.11.2026 | 4321 | Coffee shop | -12.00 | GEL | T-102"
+        },
+        {
+          "fields": [
+            "account_ref"
+          ],
+          "fragment_refs": [
+            "r2"
+          ],
+          "excerpt": "Account | Current account 4321"
+        }
+      ]
+    },
+    {
+      "item_no": 3,
+      "section_ref": "s1",
+      "kind": "operation",
+      "type": "transfer",
+      "account_ref": "acc-4321",
+      "counter_account_ref": "acc-8765",
+      "booked_on": "2026-11-10",
+      "amount": "-300.00",
+      "currency": "GEL",
+      "direction": "out",
+      "description": "Transfer to savings 8765",
+      "external_id": "TR-7",
+      "evidence": [
+        {
+          "fields": [
+            "kind",
+            "type",
+            "booked_on",
+            "amount",
+            "currency",
+            "direction",
+            "counter_account_ref",
+            "external_id"
+          ],
+          "fragment_refs": [
+            "r8"
+          ],
+          "excerpt": "10.11.2026 | 4321 | Transfer to savings 8765 | -300.00 | GEL | TR-7"
+        },
+        {
+          "fields": [
+            "account_ref"
+          ],
+          "fragment_refs": [
+            "r2"
+          ],
+          "excerpt": "Account | Current account 4321"
+        }
+      ]
+    },
+    {
+      "item_no": 4,
+      "section_ref": "s2",
+      "kind": "operation",
+      "type": "transfer",
+      "account_ref": "acc-8765",
+      "counter_account_ref": "acc-4321",
+      "booked_on": "2026-11-10",
+      "amount": "300.00",
+      "currency": "GEL",
+      "direction": "in",
+      "description": "Transfer from current 4321",
+      "external_id": "TR-7",
+      "evidence": [
+        {
+          "fields": [
+            "kind",
+            "type",
+            "booked_on",
+            "amount",
+            "currency",
+            "direction",
+            "counter_account_ref",
+            "external_id"
+          ],
+          "fragment_refs": [
+            "r9"
+          ],
+          "excerpt": "10.11.2026 | 8765 | Transfer from current 4321 | 300.00 | GEL | TR-7"
+        },
+        {
+          "fields": [
+            "account_ref"
+          ],
+          "fragment_refs": [
+            "r3"
+          ],
+          "excerpt": "Account | Savings account 8765"
+        }
+      ]
+    }
+  ],
+  "skipped_regions": [],
+  "usage": {
+    "input_tokens": 1800,
+    "output_tokens": 420,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0,
+    "model_requests": 1,
+    "duration_ms": 3100
+  }
+}
