@@ -12,12 +12,16 @@ from uuid import UUID
 
 from sqlalchemy import (
     ARRAY,
+    BindParameter,
     ColumnElement,
     Date,
     Row,
     Select,
+    TableValuedAlias,
+    Text,
     Uuid,
     and_,
+    any_,
     case,
     column,
     func,
@@ -26,6 +30,7 @@ from sqlalchemy import (
     or_,
     select,
     tuple_,
+    union,
     union_all,
     update,
 )
@@ -33,6 +38,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.catalog.tables import accounts, assets
 from src.common.ids import OwnerId, new_id
+from src.db.base import Quantity
 from src.ledger.core.balances import Snapshot, StatedParts
 from src.ledger.core.commands import LotPortion, OperationType, RecordSnapshot
 from src.ledger.core.corrections import RevisionKind
@@ -49,6 +55,13 @@ from src.ledger.core.movements import (
     Movement,
 )
 from src.ledger.core.posting import OpenedLot, named_lot
+from src.ledger.core.records import (
+    PendingTransfer,
+    RecordedLeg,
+    RecordedSnapshot,
+    SearchedQuantity,
+    SourceRef,
+)
 from src.ledger.tables import (
     balance_snapshots,
     lot_allocations,
@@ -57,6 +70,7 @@ from src.ledger.tables import (
     operation_components,
     operation_links,
     operation_revisions,
+    operation_sources,
     operations,
 )
 
@@ -610,12 +624,15 @@ async def active_openings(
 
 def _active_opening() -> ColumnElement[bool]:
     """An opening no other snapshot supersedes."""
+    return and_(balance_snapshots.c.purpose == "opening", _not_superseded())
+
+
+def _not_superseded() -> ColumnElement[bool]:
     superseding = balance_snapshots.alias("superseding")
-    return and_(
-        balance_snapshots.c.purpose == "opening",
-        ~select(superseding.c.id)
+    return ~(
+        select(superseding.c.id)
         .where(superseding.c.supersedes_id == balance_snapshots.c.id)
-        .exists(),
+        .exists()
     )
 
 
@@ -1314,3 +1331,202 @@ def _leg(
         lots=carried,
         lot_status=row.lot_status,
     )
+
+
+# The columns of a RecordedLeg, in its fields' order.
+_RECORDED_LEG = (
+    movements.c.operation_id,
+    movements.c.account_id,
+    movements.c.asset_id,
+    movements.c.quantity,
+    movements.c.effective_on,
+    movements.c.role,
+    movements.c.leg_no,
+    operations.c.type,
+)
+
+
+async def legs_of_quantities(
+    session: AsyncSession, searched: Sequence[SearchedQuantity]
+) -> list[RecordedLeg]:
+    """The current legs of active operations that move a searched quantity on one
+    of its days."""
+    wanted = _wanted(searched)
+    moving = and_(
+        movements.c.account_id == wanted.c.account_id,
+        movements.c.asset_id == wanted.c.asset_id,
+        movements.c.quantity == wanted.c.quantity,
+        movements.c.effective_on.between(wanted.c.first_day, wanted.c.last_day),
+    )
+    return await _recorded_legs(
+        session, select(*_RECORDED_LEG).join_from(wanted, movements, moving)
+    )
+
+
+async def legs_of_operations(
+    session: AsyncSession, operation_ids: Collection[UUID]
+) -> list[RecordedLeg]:
+    """Every current leg of those of ``operation_ids`` that are active."""
+    return await _recorded_legs(
+        session,
+        select(*_RECORDED_LEG).where(
+            movements.c.operation_id == any_(_ids(operation_ids))
+        ),
+    )
+
+
+async def _recorded_legs(
+    session: AsyncSession, query: Select[*tuple[Any, ...]]
+) -> list[RecordedLeg]:
+    rows = await session.execute(
+        query.join(operations, operations.c.id == movements.c.operation_id).where(
+            movements.c.is_current, operations.c.status == "active"
+        )
+    )
+    return [RecordedLeg(*row) for row in rows]
+
+
+async def operations_with_external_ids(
+    session: AsyncSession,
+    source_system: str,
+    external_ids: Sequence[tuple[UUID, str]],
+) -> set[UUID]:
+    """The operations that ``source_system`` gives one of ``external_ids``, each
+    an account and its ID there."""
+    wanted = (
+        func.unnest(
+            literal([account for account, _ in external_ids], ARRAY(Uuid)),
+            literal([external for _, external in external_ids], ARRAY(Text)),
+        )
+        .table_valued(column("account_id", Uuid), column("external_id", Text))
+        .render_derived(name="wanted")
+    )
+    return set(
+        await session.scalars(
+            select(operation_sources.c.operation_id).join_from(
+                wanted,
+                operation_sources,
+                and_(
+                    operation_sources.c.account_id == wanted.c.account_id,
+                    operation_sources.c.source_system == source_system,
+                    operation_sources.c.external_id == wanted.c.external_id,
+                ),
+            )
+        )
+    )
+
+
+async def external_ids_of(
+    session: AsyncSession, source_system: str, operation_ids: Collection[UUID]
+) -> list[SourceRef]:
+    """Every external ID ``source_system`` gives those operations."""
+    rows = await session.execute(
+        select(
+            operation_sources.c.operation_id,
+            operation_sources.c.account_id,
+            operation_sources.c.external_id,
+        ).where(
+            operation_sources.c.operation_id == any_(_ids(operation_ids)),
+            operation_sources.c.source_system == source_system,
+        )
+    )
+    return [SourceRef(*row) for row in rows]
+
+
+async def pending_transfers(
+    session: AsyncSession, searched: Sequence[SearchedQuantity]
+) -> list[PendingTransfer]:
+    """The active transfers to a searched account, sent on one of its days and not
+    received: their units are in transit, and the current revision names the
+    receiver."""
+    wanted = _wanted(searched)
+    transfer = operation_revisions.c.payload
+    # A receipt searches a quantity above zero, which only the sending's leg into
+    # transit has while a transfer is pending.
+    in_transit = and_(
+        movements.c.account_id.is_(None),
+        movements.c.asset_id == wanted.c.asset_id,
+        movements.c.quantity == wanted.c.quantity,
+        movements.c.effective_on.between(wanted.c.first_day, wanted.c.last_day),
+    )
+    rows = await session.execute(
+        select(
+            operations.c.id,
+            operations.c.current_revision,
+            transfer["from_account_id"].astext.cast(Uuid),
+            wanted.c.account_id,
+            movements.c.asset_id,
+            movements.c.quantity,
+            movements.c.effective_on,
+        )
+        .join_from(wanted, movements, in_transit)
+        .join(operations, operations.c.id == movements.c.operation_id)
+        .join(operation_revisions, operation_revisions.c.id == movements.c.revision_id)
+        .where(
+            movements.c.is_current,
+            operations.c.status == "active",
+            transfer["to_account_id"].astext.cast(Uuid) == wanted.c.account_id,
+            transfer["received_on"].astext.is_(None),
+        )
+    )
+    return [PendingTransfer(*row) for row in rows]
+
+
+async def active_snapshots(
+    session: AsyncSession,
+    searched: Sequence[SearchedQuantity],
+    snapshot_ids: Collection[UUID],
+) -> list[RecordedSnapshot]:
+    """The snapshots no other supersedes that state a searched quantity on one of
+    its days, or are one of ``snapshot_ids``."""
+    wanted = _wanted(searched)
+    stating = and_(
+        balance_snapshots.c.account_id == wanted.c.account_id,
+        balance_snapshots.c.asset_id == wanted.c.asset_id,
+        balance_snapshots.c.quantity == wanted.c.quantity,
+        balance_snapshots.c.observed_on.between(wanted.c.first_day, wanted.c.last_day),
+    )
+    columns = (
+        balance_snapshots.c.id,
+        balance_snapshots.c.account_id,
+        balance_snapshots.c.asset_id,
+        balance_snapshots.c.quantity,
+        balance_snapshots.c.observed_on,
+    )
+    rows = await session.execute(
+        union(
+            select(*columns)
+            .join_from(wanted, balance_snapshots, stating)
+            .where(_not_superseded()),
+            select(*columns).where(
+                balance_snapshots.c.id == any_(_ids(snapshot_ids)), _not_superseded()
+            ),
+        )
+    )
+    return [RecordedSnapshot(*row) for row in rows]
+
+
+def _wanted(searched: Sequence[SearchedQuantity]) -> TableValuedAlias:
+    """The searched quantities as a table, from one array parameter a column."""
+    return (
+        func.unnest(
+            literal([each.account_id for each in searched], ARRAY(Uuid)),
+            literal([each.asset_id for each in searched], ARRAY(Uuid)),
+            literal([each.quantity for each in searched], ARRAY(Quantity)),
+            literal([each.first_day for each in searched], ARRAY(Date)),
+            literal([each.last_day for each in searched], ARRAY(Date)),
+        )
+        .table_valued(
+            column("account_id", Uuid),
+            column("asset_id", Uuid),
+            column("quantity", Quantity),
+            column("first_day", Date),
+            column("last_day", Date),
+        )
+        .render_derived(name="wanted")
+    )
+
+
+def _ids(ids: Collection[UUID]) -> BindParameter[Sequence[UUID]]:
+    """One array parameter: an IN list takes one per ID, of at most 65,535."""
+    return literal(list(ids), ARRAY(Uuid))

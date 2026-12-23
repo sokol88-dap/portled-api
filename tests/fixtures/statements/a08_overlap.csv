@@ -1,0 +1,10 @@
+Bank A,Statement of accounts
+Account,Current account 4321
+Account,Savings account 8765
+Period,03.11.2026,30.11.2026
+Date,Account,Description,Amount,Currency,Reference
+03.11.2026,4321,Coffee shop,-12.00,GEL,T-102
+03.11.2026,4321,Coffee shop,-12.00,GEL,T-103
+10.11.2026,4321,Transfer to savings 8765,-300.00,GEL,TR-7
+10.11.2026,8765,Transfer from current 4321,300.00,GEL,TR-7
+12.11.2026,4321,Card payment,-45.50,GEL,

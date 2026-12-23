@@ -158,6 +158,8 @@ draft_items = Table(
     Column("account_ref", Text),
     Column("fields", JSONB, nullable=False),
     Column("issues", JSONB, nullable=False),
+    Column("candidates", JSONB, nullable=False),
+    Column("proposed_decision", JSONB),
 )
 
 evidence_refs = Table(
@@ -172,4 +174,16 @@ evidence_refs = Table(
     Column("fragment_id", Uuid, nullable=False),
     Column("fields", ARRAY(Text), nullable=False),
     Column("excerpt", Text, nullable=False),
+)
+
+evidence_links = Table(
+    "evidence_links",
+    Base.metadata,
+    Column("owner_id", Uuid, nullable=False),
+    Column("id", Uuid, primary_key=True),
+    Column("evidence_ref_id", Uuid, nullable=False),
+    Column("target_kind", Text, nullable=False),
+    Column("operation_id", Uuid),
+    Column("balance_snapshot_id", Uuid),
+    Column("deposit_terms_id", Uuid),
 )

@@ -203,18 +203,20 @@ def _signed(item: DraftItem) -> Decimal | None:
 
 def _balance_on(item: DraftItem) -> str | None:
     day = item.booked_on
-    if item.kind != "balance_snapshot" or day is None or not _is_calendar_date(day):
+    if item.kind != "balance_snapshot" or calendar_date(day) is None:
         return None
     return day
 
 
-def _is_calendar_date(stated: str) -> bool:
-    """The contract's pattern also lets 2026-02-30 through."""
+def calendar_date(stated: str | None) -> date | None:
+    """The day ``stated`` names, if it is one: the contract's pattern also lets
+    2026-02-30 through."""
+    if stated is None:
+        return None
     try:
-        date.fromisoformat(stated)
+        return date.fromisoformat(stated)
     except ValueError:
-        return False
-    return True
+        return None
 
 
 def _evidence_missing(checked: _Checked) -> list[ItemIssue]:
@@ -283,7 +285,7 @@ def _fields_of_no_calendar_date(item: DraftItem) -> tuple[str, ...]:
     return _each_once(
         field
         for field, stated in dates
-        if stated is not None and not _is_calendar_date(stated)
+        if stated is not None and calendar_date(stated) is None
     )
 
 

@@ -165,6 +165,8 @@ The API's tests never run the real extractor ([ADR-0023](decisions/0023-controll
 - It sends recorded results from `tests/fixtures/extraction_results/<fixture>/` (by default `csv_bank_a`), or results a test builds, each with its own claimed `attempt_id` in place of the recording's placeholder. `recorded(fixture, name)` and `recorded_chunks(fixture)` load them, and `statement(name)` the synthetic statement they were written from.
 - It can stop after any request, forget its token, repeat a request, drop a response, or wait for its lease to expire on the `FixedClock`. That is how every recovery case is injected.
 
+Until the import commit of step 3.9, `tests/support/drafts.py` writes by hand what a commit records, the evidence links and external IDs of an import's items, so matching can be tested against committed records.
+
 `run()` is the extractor's whole loop: it claims unless it holds a job, reads the original, saves each chunk the claim's checkpoint lacks, and completes. It is the acceptance tests' replacement for the worker loop of the earlier plan. Until step 3.6 a run ends at `checking`.
 
 ## Contract tests

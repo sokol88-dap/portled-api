@@ -142,7 +142,7 @@ The bytes are checked before any of them is sent. The API reads the whole object
 
 ### Reuploads and duplicates
 
-- An exact reupload by the same owner reuses the stored file, matched on `(owner_id, sha256)`, and gets a job of its own. Matching offers all its items as links to the records already committed from that file.
+- An exact reupload by the same owner reuses the stored file, matched on `(owner_id, sha256)`, and gets a job of its own. [Matching](#ledger-matching) offers each item the records already committed from that file.
 - Two different owners who upload identical bytes get completely independent files, objects, jobs and drafts (A12).
 - **Retrying an upload.** `POST /imports` accepts an optional `Idempotency-Key`, scoped as for commands ([api.md](api.md#idempotency)). The fingerprint is the file's SHA-256 with `account_id` and `language`. A retry with the same key returns the first `202`. Without a key, a retry makes a second import of the same file, marked with `duplicate_of_id`.
 
@@ -293,12 +293,12 @@ Each kind of failure ends the same way:
    - items, into `draft_items`, numbered by `seq` in chunk and item order. `fields` holds the item without its number, its evidence, its extractor issues and the fields with columns of their own. `issues` holds the extractor's issues and those of the [validation checks](#validation-checks).
    - their evidence, into `evidence_refs`, one per cited fragment. A fragment one item cites more than once supports the fields of every citation. Its excerpt is theirs while they agree. When they differ, each supported only its own fields, so the fragment's whole text becomes the excerpt, which supports them all.
 
-   The chunks are read one at a time, without their fragments, which are stored apart, so a large attempt is never all in memory. They are read three times (`imports/results.py::save_draft`): first for the merged sections and account refs, which every item's checks need; then for each section's reconciliation; and last, with the fragments their items cite, for the items, which are checked and written once, with their issues. `UNIQUE (owner_id, attempt_id, seq)` and `UNIQUE (owner_id, draft_item_id, fragment_id)` guard the merge, so it happens once. The job row's lock serializes two completions of one lease: the second gets the stored answer. The completion locks the job's original before the job, the order in which marking an original missing or corrupt locks them, so the two never deadlock.
+   The chunks are read one at a time, without their fragments, which are stored apart, so a large attempt's chunks are never all in memory. Matching (step 4) does hold a few facts of every item at once. The chunks are read three times (`imports/results.py::save_draft`): first for the merged sections and account refs, which every item's checks need; then for each section's reconciliation; and last, with the fragments their items cite, for the items, which are checked and written once, with their issues. `UNIQUE (owner_id, attempt_id, seq)` and `UNIQUE (owner_id, draft_item_id, fragment_id)` guard the merge, so it happens once. The job row's lock serializes two completions of one lease: the second gets the stored answer. The completion locks the job's original before the job, the order in which marking an original missing or corrupt locks them, so the two never deadlock.
 3. Record `detected_format` on the stored file, and the coverage, usage and finishing time on the attempt.
-4. Run the [validation checks](#validation-checks) as the items are written in step 2, then [matching](#ledger-matching). On a re-extraction, run the [rediff](#re-extraction).
+4. Run the [validation checks](#validation-checks) as the items are written in step 2, then [matching](#ledger-matching), once every item is in, because any two of them may be one transfer or exchange. On a re-extraction, run the [rediff](#re-extraction).
 5. Set the attempt `completed`, the job to `review`, and end the lease as `completed` with its digest and response.
 
-A job in `review` has no lease, and no claim takes it: the claim looks only at jobs in `queued`, `reading`, `extracting` or `checking`. Until step 3.7, step 4 runs no matching.
+A job in `review` has no lease, and no claim takes it: the claim looks only at jobs in `queued`, `reading`, `extracting` or `checking`.
 
 **What each attempt records** (`import_attempts`), as [spec §6](../portfolio-ledger-spec-en.md#failure-recovery-revisions-and-privacy) requires: the file ID, the schema, instruction, reader and chunking versions, the extractor version, the model identifier, where inference ran, the coverage, the token usage, and the outcome: its `status` and `finished_at`, with the job's `failure_reason` for a failed one.
 
@@ -363,30 +363,122 @@ Each issue is stored in `draft_items.issues` as `{code, severity, source, fields
 
 ## Ledger matching
 
-Matching runs under the owner's RLS context, so candidates can only ever be the owner's own records (`imports/core/matching.py`). Rules are applied in order:
+Matching runs inside `complete`, under the owner's RLS context, so candidates can only ever be the owner's own records. The rules are pure: `imports/core/facts.py` reads each item, `joining.py` [joins the legs](#joining-two-legs), and `matching.py` names what to look for. The completion reads it in batches through the ledger, catalog and import repositories, and `matching.py` scores what they return. Only structured fields are compared, exactly ([ADR-0024](decisions/0024-extractor-owned-source-checks.md)).
 
-1. **Exact reupload** on `(owner_id, sha256)`: link to the records already committed from that file.
-2. **Stable external ID** on `(account, source_system, external_id)` in `operation_sources`: link.
+Each draft item ends with its **candidates** and at most one **proposal**. Blocking issues are separate: an item is [clear](#review) when it has none and has a proposal.
+
+### What is compared
+
+| Fact | Rule |
+|---|---|
+| Account | The owner's account the item's `account_ref` is mapped to. An unmapped ref finds no record, though legs may still be joined by their refs. |
+| Asset | Money is the fiat asset of the item's `currency`. An item states units of a security or a coin when it has an `asset_hint` and a `quantity` and either no `currency`, or it is a `transfer`, `fx`, `restrict`, `release` or balance. Its asset is the one asset of the owner's with an identifier value equal to the hint, character for character. Values are kept in canonical form, so an ISIN in lower case matches none. With no such asset, or two, no record is found. |
+| Quantity | The magnitude of the amount, or of the units, signed by `direction`. The units of a `buy` or `sell` are signed by its type, in for a buy and out for a sell, because `direction` is the money's. A balance keeps the sign it states. Without a `direction`, an operation's quantity is compared with no record's, apart from a `restrict` or `release`, which has none. |
+| Date | `booked_on`, or `value_on` without it. |
+
+### Rules
+
+The rules are applied in order. The first of rules 1 to 3 that finds a record decides what may be linked.
+
+1. **Exact reupload.** The records that earlier imports of the same stored file committed, found through `evidence_refs.file_id` and `evidence_links`, whose item stated the same facts, at this item's account. Several rows with the same facts, or several such records, are told apart by the locators of their evidence: only the row whose locators a record was committed from claims it, such as the one committed of two identical rows. If the locators don't tell, the records are candidates only.
+2. **Stable external ID** on `(account, source_system, external_id)` in `operation_sources`. `source_system` is `statement` for every import: the contract sends none, and an account belongs to one institution. The link is proposed only if the operation has a leg at that account with the item's asset, quantity and direction. Otherwise it is a candidate only: banks reuse one ID for a payment and its fee. An `unclassified` item is never proposed one.
 3. **Receiving side of a pending transfer.**
-   - Conditions: an incoming item matches a pending transfer to this account, with the same asset and quantity, and a `sent_on` up to 10 days before.
-   - Proposal: link the item and supply `received_on` through a transfer correction.
-   - The transfer's current revision is recorded and checked again at commit.
-4. **Same account, asset and amount, date within ±3 days.** Offered as candidates only. Never linked automatically.
-5. **Both sides of an internal transfer in one document** (two opposite items between two of the owner's accounts): merged into one `transfer` item with **two** pieces of evidence. How the two legs of a transfer or an exchange are joined is an open design point of [step 3.7](development-plan.md#37-ledger-matching).
+   - Conditions: an incoming `transfer` or `cash_in`, and a pending transfer to this account with the same asset and quantity, sent on the item's date or up to 10 days before it.
+   - Proposal: link it, with `received_on`, the item's date, and the transfer's current revision, which commit checks again. Only when it is the single match: the single such transfer, and no recorded entry that states the row too. In a [joined pair](#joining-two-legs), the other leg may say which of several transfers it is, such as by an external ID that names one.
+   - Sender: a receipt whose `counter_account_ref` is mapped to another of the owner's accounts than the transfer's sender is only offered the transfer. That transfer is none of those that could be the single one, so a single transfer from the named sender is still proposed. An unmapped or unstated sender rules none out.
+   - A recorded entry is one that rule 4 finds the item: the same account, asset and quantity within ±3 days, under rule 4's exclusions. The row may be that entry, already recorded, and not the receipt. Then the pending transfer and the entry are both candidates, and nothing is proposed, neither `link` nor `create`: the owner confirms. In a [joined pair](#joining-two-legs), the receiving leg is checked, and both legs are left without a proposal. A link that rule 1 or 2 supports is not withdrawn.
+   - What a unit that links by rule 1 or 2 states is no longer such an entry. A link by rule 3 states only a sending and a receipt that nobody recorded, so it never changes what another receipt finds, and the order of the items doesn't matter.
+4. **Same account, asset and quantity, date within ±3 days.** Operations, and for a balance item active balance snapshots. Candidates only, never proposed, and their presence prevents a `create` proposal. A `restrict` or `release` is compared only with restrictions and releases. Left out are:
+   - a record with another external ID at that account, so two genuine entries of one day stay **separate** (A08). This never hides an itemised fee, the fee of a `transfer`, `fx`, `buy` or `sell`: a statement may give the fee's row an ID of its own, so such a row is offered it. A fee or tax booked as an operation of its own is an entry, and another ID keeps it apart.
+   - of a record that another unit links by rules 1 to 3, only what that unit's items state: a leg, or the balance, of their account, asset and quantity, one for each item, a fee for a `fee` item. The record's other legs, such as a fee, a commission or the sending side, stay candidates for the rows that state them, subject to the bullet above.
 
-- Two genuine entries on the same day with the same amount but different external IDs stay **separate** (A08).
-- One target can be linked by only one item. A second link returns `409 candidate_already_linked` at commit.
-- Matching runs at completion and again after each review change that affects it.
+   Contract terms have no such rule.
+5. **Both sides of a transfer or an exchange in one document** stay two items, [joined](#joining-two-legs) through their proposal.
+
+Voided operations, replaced legs and superseded snapshots never match.
+
+### Joining two legs
+
+A transfer between two accounts of the document, and an exchange, arrive as two items, one for each leg ([Items and legs](extractor-requirements.md#items-and-legs)). They stay two draft items, each with its own evidence, and reconciliation counts each in its own ledger. A join lives in the proposal: each leg's `proposed_decision` names the other as `with_item_id`, and the pair is decided, linked and posted as one **unit**. Only an `out` and an `in` leg of one type are joined.
+
+A join is proposed only where the document proves it, in this order:
+1. **One reference.** Exactly one `out` and one `in` leg of the type have the same `external_id`.
+2. **One row.** Exactly one `out` and one `in` leg cite the same single row for their amount, or for their quantity. A single row is a `table_row`, or a fragment whose `row_start` equals its `row_end`. A `text` fragment never counts, and nor does a row cited only for other fields, such as a heading that names the account.
+3. **Transfers only.** The legs name each other's accounts, the receipt is 0 to 10 days after the sending, and each is the other's only possible leg.
+
+In every case two transfer legs have one asset and quantity, two accounts, and no receipt before its sending, and two exchange legs have different assets. They may share an account. A leg whose reference an opposite leg has is never joined by a row.
+
+Any other leg that could be the partner is a candidate only, so the item has no proposal:
+- an opposite leg that shares the reference or the row, whatever else it says
+- for a transfer, the same asset in another account, received 0 to 10 days after it was sent, with neither leg naming a third account, and either the same quantity, or a smaller receipt between legs that name each other or share a reference or a row. That is a fee taken on the way. The candidate shows the difference, and the two never post as two transfers. If the owner confirms them, step 3.9 posts the received quantity, and the difference as a fee at the sender.
+- for an exchange, another asset within ±3 days, with neither leg naming a third account
+
+So an exchange listed under each currency, with no shared reference or row, is never joined, even when only one pairing is possible: a wrong exchange still reconciles, so nothing later would catch it. Several exchanges in one text fragment, and equal transfers on several dates, such as a standing order, are candidates too.
+
+#### A receipt the document calls `cash_in`
+
+A statement may list a transfer's receipt as a payment in, which the extractor types `cash_in`. Creating the transfer and the payment would count the money twice, and a join takes one type. So an `out` transfer that is joined to no `transfer` leg, and an incoming `cash_in`, are each other's `other_leg` candidate when they may be one transfer:
+- one asset, two accounts, received 0 to 10 days after it was sent, and neither naming a third account
+- a shared reference or row, or at least one of the two naming the other's account
+- the same quantity, or a smaller receipt, with the difference shown, between rows that name each other or share a reference or a row
+
+A `cash_in` that nothing ties to the transfer, and one beside a transfer already joined to a `transfer` leg, stay as they are. This holds back only `create`: a link by rules 1 to 3 stands. A row whose other side links a record is explained by that record, so it is listed only where nothing else keeps a row from `create`.
+
+At review the owner resolves it by changing the `cash_in`'s type to `transfer` (step 3.8). Matching then runs again, and joins the two or offers them.
+
+### Proposals
+
+A unit is one item, or two joined legs.
+
+| Proposal | When |
+|---|---|
+| `link` | Rules 1 to 3 find one record for the unit. In a pair, each leg must allow it, as [below](#what-fits-a-leg). **One record, one unit:** two units that claim one record get no proposal, only the candidate. |
+| `create` | No item of the unit has a candidate, the other side of a transfer [called `cash_in`](#a-receipt-the-document-calls-cash_in) included, and each states what posting it takes: an operation its type, a quantity above zero, a date, a currency or an asset, and, except for a `restrict` or `release`, a direction; a `buy` or `sell` its amount and currency, and also its security and units above zero; an operation with components only if [reconciliation](#validation-checks) counts it, as `interest` or `dividend` whose amount is its net, because a component in the amount may be recorded already; a balance its quantity, asset and date; contract terms their `effective_on`, rate and rate unit. An `unclassified` item never does. An unmapped account doesn't hold it back, except for a lone sending, below: that is the `account_unmapped` issue. |
+| none | Otherwise |
+
+A leg that stays alone:
+- An `fx` leg never has a proposal: one leg can't be posted.
+- An `out` transfer may be `create`, a pending transfer, only when its own account is mapped and its counter account is mapped to another of the owner's accounts, unless a [`cash_in` of the document](#a-receipt-the-document-calls-cash_in) may be its receipt.
+- An `in` transfer is never `create`: its sending date is unknown.
+
+Two legs in one account with one external ID both resolve to one operation, and step 3.9 stores the ID once. A pair that only the owner joined, at review, is not proven by the document, so a reupload offers each leg its record and proposes neither.
+
+#### What fits a leg
+
+A pair links a record only if both its legs allow it:
+- If any of rules 1 to 3 found something for a leg, the first that did found this record too. A leg whose external ID, evidence or receipt points at another record leaves the pair without a proposal.
+- And that rule would link it for this leg, or the record **fits** the leg: it has a current leg at the leg's account with the leg's asset and quantity, direction included, within ±3 days of the leg's date. If the leg states an external ID, the record has none at that account, or that one.
+
+A leg that only fits the record, with no rule that would link it for this leg, may not be the row that states it. If an item outside the pair fits the same leg of the record, the pair links nothing and neither is proposed: a pending transfer's sending row, listed apart, would otherwise be posted a second time.
+
+### What is stored
+
+`draft_items.candidates` holds up to **10** entries for an item: in the order of the rules, then other legs, and within each the nearest date first. A record appears once, by its earliest rule, and a proposed record comes first among those of its rule.
+
+```json
+[
+  {"rule": "same_amount", "target_kind": "operation", "target_id": "0193…"},
+  {"rule": "other_leg", "item_id": "0193…", "difference": "2.00"}
+]
+```
+
+`rule` is `reupload`, `external_id`, `pending_transfer`, `same_amount` or `other_leg`, and `target_kind` is `operation`, `balance_snapshot` or `deposit_terms`. `draft_items.proposed_decision` is `NULL`, or:
+
+```json
+{"decision": "link", "target_id": "0193…", "received_on": "2026-11-14", "expected_revision": 1, "with_item_id": "0193…"}
+```
+
+`decision` is `create` or `link`. `received_on` and `expected_revision` come only with the receipt of a pending transfer. Step 3.8 runs matching again after each review change that affects it.
 
 ## Review
 
-- An item is **clear** when it has no blocking issues and exactly one proposal (create, or link to a single target). The client can confirm all clear items together. At commit, a clear item without an explicit decision takes its proposal.
+- An item is **clear** when it has no blocking issues and exactly one proposal (create, or link to a single target). A [joined pair](#joining-two-legs) is clear when both its items are. The client can confirm all clear items together. At commit, a clear item without an explicit decision takes its proposal.
 - `PATCH /imports/{id}/items/{item_id}`:
   1. Lock the import job. Check `expected_revision` if one was sent.
   2. Apply the change:
      - **Field edits.** Edits are stored separately from the extracted values, so both stay visible.
      - **Account mapping.** It applies to the item's `account_ref` across the whole import, and the response lists every other item it affected.
-     - **Decision.** One of `create`, `link` with `target_id`, or `skip` with `reason`.
+     - **Decision.** One of `create`, `link` with `target_id`, or `skip` with `reason`. `create` takes an optional `with_item_id`, which [joins two legs](#joining-two-legs), so the owner can choose between possible joins. A decision on a joined item is the pair's.
   3. Increment `import_jobs.revision`. Store `decided_revision` on the item.
   4. Re-run the checks for that item and its section's reconciliation, then re-run matching for the items affected.
 
@@ -402,11 +494,11 @@ Matching runs under the owner's RLS context, so candidates can only ever be the 
 2. Work out each item's effective decision. If any item has none, return `409 unresolved_items` with the IDs.
 3. Collect every account, lot and operation the batch touches, and lock them in the [global order](accounting.md#concurrency-and-locking).
 4. Process the items in date order:
-   - **Operations** go to `posting_handler.post_operation`, with `source = ImportSource(job, evidence)`.
+   - **Operations** go to `posting_handler.post_operation`, with `source = ImportSource(job, evidence)`. A [joined pair](#joining-two-legs) is one operation: its legs are the debit and credit of an `fx`, or the sending and receiving of a transfer, and both legs' evidence supports it.
    - **Snapshots** go to `record_snapshot`, honouring `adopt_as_opening`.
    - **Contract terms** go to `catalog.service.add_terms_version`.
    - **Links** go to `evidence_links`. A link to a pending transfer that supplies a receipt date becomes a transfer correction, checked against the revision captured at matching time.
-5. Write the `evidence_links` and `operation_sources` rows. Set the stage to `committed`, with `commit_result` holding the counts of created, linked and skipped items. Store the idempotency response.
+5. Write the `evidence_links` and `operation_sources` rows, an external ID once for each account. Set the stage to `committed`, with `commit_result` holding the counts of created, linked and skipped items. Store the idempotency response.
 
 If anything fails, the whole transaction rolls back. The import stays in `review` with its decisions intact and can be committed again safely (A09). In tests, a failure is injected partway through by a monkeypatched handler that raises on the N-th item.
 
@@ -423,6 +515,8 @@ That makes it possible to open the supporting fragment from the operation, as th
 ## Re-extraction
 
 `POST /imports/{id}/reextract` takes `{expected_revision}`. It moves the job from `review` back to `queued`, with `next_claim_at = now()` and `technical_failures = 0`. The job's attempt is `completed`, so the next claim starts a new attempt, under the owner's consent at that time. When the new attempt completes, `imports/core/rediff.py` compares its items with the previous attempt's, using a **fingerprint**: kind, type, resolved account, dates, amount, currency and the locator of the primary evidence.
+
+A [joined pair](#joining-two-legs)'s decision is kept only if both legs are unchanged. Otherwise both are cleared.
 
 | Situation | Result |
 |---|---|

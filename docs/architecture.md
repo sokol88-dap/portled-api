@@ -137,12 +137,12 @@ src/
   catalog/         institutions, accounts, assets, deposit terms, owner settings
     core/          PURE: owner settings, account rules, canonical asset identifiers, terms in effect, maturity
   ledger/          operations, movements, lots, balance snapshots, corrections, idempotency
-    core/          PURE: commands, posting plans, balances, lots, invariants, corrections
+    core/          PURE: commands, posting plans, balances, lots, invariants, corrections, the records matching reads
     posting_handler.py   the single posting path (manual entry and import commit)
   portfolio/       positions, quotes, valuation, summary
     core/          PURE: valuation, availability, grouping
   imports/         intake, object store, downloads, the job queue and leases, the internal API, results, checks, matching, review, commit
-    core/          PURE (pydantic allowed): result wire models, stages, checkpoint keys, checks, currencies, reconciliation, matching, rediff
+    core/          PURE (pydantic allowed): result wire models, stages, checkpoint keys, checks, currencies, reconciliation, draft item facts, joining, matching, rediff
     object_store.py      OriginalStore and its S3 implementation, the only module that imports the S3 library
     jobs.py              claim, leases, heartbeats, retries: the only caller of the job definer functions
     internal_routes.py   /internal/v1, behind the service caller dependency
