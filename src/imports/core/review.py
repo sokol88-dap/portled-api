@@ -15,6 +15,8 @@ from src.imports.core.results import DraftItem, MergedItem
 class ItemStatus(StrEnum):
     PENDING = "pending"
     DECIDED = "decided"
+    # The import's latest extraction no longer has it.
+    WITHDRAWN = "withdrawn"
 
 
 def with_edits(entry: MergedItem, edits: Mapping[str, object]) -> MergedItem:

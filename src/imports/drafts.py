@@ -10,6 +10,7 @@ from uuid import UUID
 
 from sqlalchemy import (
     BindParameter,
+    Boolean,
     ColumnElement,
     Integer,
     Row,
@@ -71,6 +72,7 @@ class Draft:
         default_factory=dict[int, dict[str, object]]
     )
     decisions: dict[int, Decision] = field(default_factory=dict[int, Decision])
+    changed_since: dict[int, int] = field(default_factory=dict[int, int])
 
 
 @dataclass(frozen=True, slots=True)
@@ -108,6 +110,7 @@ class StoredItem:
     reason: str | None
     adopt_as_opening: bool
     decided_revision: int | None
+    changed_since_revision: int | None
     evidence: Sequence[StoredEvidence]
 
     def stated(self, name: str) -> Any:
@@ -217,6 +220,7 @@ async def read_draft(session: AsyncSession, attempt_id: UUID) -> Draft:
             draft_items.c.decision_reason,
             draft_items.c.decided_revision,
             draft_items.c.adopt_as_opening,
+            draft_items.c.changed_since_revision,
         ).where(draft_items.c.attempt_id == attempt_id)
     )
     draft = Draft()
@@ -226,6 +230,8 @@ async def read_draft(session: AsyncSession, attempt_id: UUID) -> Draft:
         draft.seqs[row.id] = row.seq
         if row.edits:
             draft.edits[row.seq] = row.edits
+        if row.changed_since_revision is not None:
+            draft.changed_since[row.seq] = row.changed_since_revision
         if row.decision is not None:
             decided.append(row)
     for row in decided:
@@ -244,8 +250,13 @@ async def read_draft(session: AsyncSession, attempt_id: UUID) -> Draft:
 async def standing_items(
     session: AsyncSession, attempt_id: UUID
 ) -> dict[int, Standing]:
-    """What the last checks and matching left of every item, by ``seq``."""
-    blocking = draft_items.c.issues.contains([{"severity": Severity.BLOCKING}])
+    """What the last checks and matching left of every item, by ``seq``. An item that
+    a re-extraction changed is blocked like one with a blocking issue: its owner has
+    to decide on it."""
+    blocking = or_(
+        draft_items.c.issues.contains([{"severity": Severity.BLOCKING}]),
+        draft_items.c.changed_since_revision.is_not(None),
+    )
     rows = await session.stream(
         select(
             draft_items.c.seq,
@@ -268,14 +279,15 @@ async def standing_items(
     }
 
 
-async def accept_proposals(
+async def store_new_decisions(
     session: AsyncSession,
-    accepted: Mapping[int, Decision],
+    decisions: Mapping[int, Decision],
     item_ids: Mapping[int, UUID],
 ) -> None:
-    """Store the decisions, by ``seq``, that a commit made for its owner."""
+    """Store the decisions, by ``seq``, of undecided items: those a commit makes for
+    its owner, and those a re-extraction keeps."""
     # The last batch is the rest, so it may be shorter.
-    for batch in batched(accepted.items(), _WRITE_BATCH, strict=False):
+    for batch in batched(decisions.items(), _WRITE_BATCH, strict=False):
         columns = {
             item_ids[seq]: _decision_columns(decision, item_ids)
             for seq, decision in batch
@@ -293,8 +305,16 @@ async def accept_proposals(
                     ARRAY(Uuid),
                 ),
                 literal(
+                    [each["decision_reason"] for each in columns.values()],
+                    ARRAY(Text),
+                ),
+                literal(
                     [each["decided_revision"] for each in columns.values()],
                     ARRAY(Integer),
+                ),
+                literal(
+                    [each["adopt_as_opening"] for each in columns.values()],
+                    ARRAY(Boolean),
                 ),
             )
             .table_valued(
@@ -302,7 +322,9 @@ async def accept_proposals(
                 column("decision", Text),
                 column("target_id", Uuid),
                 column("with_item_id", Uuid),
+                column("reason", Text),
                 column("revision", Integer),
+                column("adopt_as_opening", Boolean),
             )
             .render_derived(name="sent")
         )
@@ -314,9 +336,34 @@ async def accept_proposals(
                 decision=sent.c.decision,
                 decision_target_id=sent.c.target_id,
                 decision_with_item_id=sent.c.with_item_id,
+                decision_reason=sent.c.reason,
                 decided_revision=sent.c.revision,
+                adopt_as_opening=sent.c.adopt_as_opening,
             )
         )
+
+
+async def has_withdrawn(session: AsyncSession, job_id: UUID) -> bool:
+    """Whether an extraction of the job has withdrawn an item of the one before."""
+    found = await session.scalar(
+        select(draft_items.c.id)
+        .where(
+            draft_items.c.job_id == job_id,
+            draft_items.c.status == ItemStatus.WITHDRAWN,
+        )
+        .limit(1)
+    )
+    return found is not None
+
+
+async def withdraw(session: AsyncSession, item_ids: Collection[UUID]) -> None:
+    """Mark the items of an earlier attempt that the latest one no longer has. Each
+    keeps its decision, for its owner to read."""
+    await session.execute(
+        update(draft_items)
+        .where(draft_items.c.id == any_(_ids(item_ids)))
+        .values(status=ItemStatus.WITHDRAWN)
+    )
 
 
 async def link_evidence(
@@ -466,6 +513,7 @@ async def _stored_items(
             reason=row.decision_reason,
             adopt_as_opening=row.adopt_as_opening,
             decided_revision=row.decided_revision,
+            changed_since_revision=row.changed_since_revision,
             evidence=evidence[row.id],
         )
         for row in rows

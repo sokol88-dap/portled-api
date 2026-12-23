@@ -105,6 +105,10 @@ _REVIEWED = {
         IMPORT_NOT_IN_REVIEW, STALE_REVISION, CANDIDATE_ALREADY_LINKED
     ),
 }
+_QUEUED_AGAIN = {
+    **_ABOUT_A_RECORD,
+    **conflict_responses(IMPORT_NOT_IN_REVIEW, STALE_REVISION, ORIGINAL_UNAVAILABLE),
+}
 _COMMITTED: dict[int | str, dict[str, object]] = {
     **_ABOUT_A_RECORD,
     **conflict_responses(
@@ -266,7 +270,8 @@ def imports_router(
         """The draft items of the import's current extraction that match every filter
         sent, in the document's order: what was extracted and what the owner edited,
         with the evidence, the issues, the matching candidates, and the proposed and
-        the owner's decision."""
+        the owner's decision. With ``status=withdrawn``, the items that extracting
+        the import again no longer found."""
         after = (
             None if filters.cursor is None else item_pagination.decode(filters.cursor)
         )
@@ -338,6 +343,23 @@ def imports_router(
             headers={_REPLAYED_HEADER: "true"} if reply.replayed else None,
         )
 
+    @router.post(
+        "/imports/{import_id}/reextract",
+        status_code=service.ACCEPTED,
+        openapi_extra=ACCESS_TOKEN,
+        responses=_QUEUED_AGAIN,
+    )
+    async def reextract_import(
+        user: Annotated[CurrentUser, caller],
+        import_id: UUID,
+        request: schemas.ReextractRequest,
+    ) -> schemas.ImportAccepted:
+        """Extract an import in review again. It waits in the queue, without items,
+        until the extraction service has done so. Then each item that is unchanged
+        has its decision and edits again, and one that changed needs a new decision.
+        The import has a new revision."""
+        return await service.reextract(uow, clock, user.owner_id, import_id, request)
+
     @router.get(
         "/imports/{import_id}/file",
         response_class=StreamingResponse,
@@ -398,6 +420,7 @@ def _item(item: StoredItem, refs: Mapping[str, AccountRef]) -> schemas.Item:
         if item.proposal is None
         else ProposedDecision.model_validate(item.proposal),
         decision=decision,
+        changed_since_revision=item.changed_since_revision,
     )
 
 

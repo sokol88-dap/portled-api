@@ -50,7 +50,8 @@ class UploadForm(RequestModel):
 
 
 class ImportAccepted(BaseModel):
-    """The import made for an upload, which waits in the queue."""
+    """The import made for an upload, or to be extracted again, which waits in the
+    queue."""
 
     import_id: UUID
     stage: ImportStage
@@ -88,12 +89,21 @@ class CommitRequest(RequestModel):
     )
 
 
+class ReextractRequest(RequestModel):
+    """Another extraction of the import as it was reviewed at
+    ``expected_revision``."""
+
+    expected_revision: int = Field(
+        ge=1, description="The import's current revision, from GET /imports/{id}."
+    )
+
+
 class Import(BaseModel):
     id: UUID
     stage: ImportStage
     revision: int = Field(
-        description="Goes up by one with each change of the review. Send it as"
-        " expected_revision."
+        description="Goes up by one with each change of the review, and when the"
+        " import has been extracted again. Send it as expected_revision."
     )
     account_id: UUID | None
     language: str | None
@@ -130,7 +140,11 @@ class ItemFilters(RequestModel):
     kind: ItemKind | None = Field(
         default=None, description="The kind as the owner has edited it."
     )
-    status: ItemStatus | None = None
+    status: ItemStatus | None = Field(
+        default=None,
+        description="With withdrawn: the items of the extraction before that the"
+        " current one no longer has. No other filter shows them.",
+    )
     limit: int = Field(default=DEFAULT_LIMIT, ge=1, le=MAX_LIMIT)
     cursor: str | None = None
 
@@ -198,7 +212,8 @@ class ItemDecision(BaseModel):
 
 
 class Item(BaseModel):
-    """A draft item of the import's current extraction."""
+    """A draft item of the import's current extraction, or one of the extraction
+    before that is ``withdrawn``."""
 
     id: UUID
     seq: int = Field(description="Its place in the document, from 1.")
@@ -215,6 +230,12 @@ class Item(BaseModel):
     candidates: list[Candidate]
     proposal: ProposedDecision | None
     decision: ItemDecision | None
+    changed_since_revision: int | None = Field(
+        description="Set when extracting the import again changed the item, or the"
+        " leg it was joined to, since this revision, and cleared its decision, or"
+        " may have brought back an item withdrawn before. The commit takes no"
+        " proposal for it: it needs the owner's decision."
+    )
 
 
 class ReviewedItem(BaseModel):

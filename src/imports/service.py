@@ -19,7 +19,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.catalog import repository as catalog
 from src.common.clock import Clock
-from src.common.errors import ORIGINAL_UNAVAILABLE, NotFound, OriginalUnavailable
+from src.common.errors import (
+    ORIGINAL_UNAVAILABLE,
+    ImportNotInReview,
+    NotFound,
+    OriginalUnavailable,
+)
 from src.common.fingerprints import fingerprint
 from src.common.ids import OwnerId, new_id
 from src.db.uow import UnitOfWork
@@ -40,6 +45,7 @@ from src.imports.repository import (
 )
 from src.imports.uploads import SpooledFile
 from src.ledger import idempotency
+from src.ledger.core.corrections import refuse_stale_revision
 from src.ledger.idempotency import KeyedRequest, Reply
 
 # An upload is answered once its original and its job are durable.
@@ -200,6 +206,37 @@ async def list_imports(
             limit=filters.limit,
             now=now,
         )
+
+
+async def reextract(
+    uow: UnitOfWork,
+    clock: Clock,
+    owner: OwnerId,
+    import_id: UUID,
+    request: schemas.ReextractRequest,
+) -> schemas.ImportAccepted:
+    """Queue an import in review to be extracted again. The next claim starts the new
+    attempt, under the owner's consent at that time.
+
+    The original is locked before its import, in the order marking it unavailable
+    locks them. One that is known to be gone is refused: the job could only fail, and
+    the owner's review would be lost with it.
+    """
+    async with uow.owner_transaction(owner) as session:
+        found = await repository.find_import(session, import_id)
+        if found is None:
+            raise NotFound()
+        storage_state = await repository.lock_file(session, found.file.id)
+        job = await repository.lock_import(session, import_id)
+        if job is None:
+            raise NotFound()
+        if job.stage != ImportStage.REVIEW:
+            raise ImportNotInReview()
+        refuse_stale_revision(expected=request.expected_revision, current=job.revision)
+        if storage_state != StorageState.STORED:
+            raise OriginalUnavailable()
+        await repository.extract_again(session, import_id, clock.now())
+    return schemas.ImportAccepted(import_id=import_id, stage=ImportStage.QUEUED)
 
 
 async def original(

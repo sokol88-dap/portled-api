@@ -283,7 +283,7 @@ class _Batch:
         except LotAllocationConflict as conflict:
             raise self._named(conflict, created) from None
         await self._link(created)
-        await drafts.accept_proposals(
+        await drafts.store_new_decisions(
             self.session,
             accepted(self.units, self.revision),
             {seq: stated.facts.item_id for seq, stated in self.stated.items()},

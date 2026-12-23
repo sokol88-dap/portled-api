@@ -171,6 +171,7 @@ draft_items = Table(
     Column("decision_reason", Text),
     Column("decided_revision", Integer),
     Column("adopt_as_opening", Boolean, nullable=False),
+    Column("changed_since_revision", Integer),
 )
 
 evidence_refs = Table(
