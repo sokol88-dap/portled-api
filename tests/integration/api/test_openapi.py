@@ -159,6 +159,17 @@ def test_fastapis_own_validation_error_schema_is_not_published(
     assert "ValidationError" not in schemas
 
 
+def test_each_evidence_schema_has_a_name_of_its_own(client: TestClient) -> None:
+    """Two models of one name are both published under their modules' paths."""
+    schemas = client.get("/openapi.json").json()["components"]["schemas"]
+
+    of_an_item = schemas["Item"]["properties"]["evidence"]["items"]
+    of_a_record = schemas["OperationDetail"]["properties"]["evidence"]["items"]
+    assert of_an_item == {"$ref": "#/components/schemas/Evidence"}
+    assert of_a_record == {"$ref": "#/components/schemas/RecordEvidence"}
+    assert [name for name in schemas if name.endswith("__Evidence")] == []
+
+
 def test_at_the_root_the_document_names_no_server(client: TestClient) -> None:
     assert "servers" not in client.get("/openapi.json").json()
 

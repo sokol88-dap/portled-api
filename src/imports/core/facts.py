@@ -145,7 +145,7 @@ def item_facts(
 ) -> ItemFacts:
     """``fragments`` holds every fragment the item cites."""
     item, accounts, assets = entry.item, context.accounts, context.assets
-    units = _states_units(item)
+    units = states_units(item)
     asset, asset_id = _asset(item, units, assets)
     stated = item.quantity if units else item.amount
     quantity = None
@@ -221,7 +221,7 @@ def reupload_key(
     )
 
 
-def _states_units(item: DraftItem) -> bool:
+def states_units(item: DraftItem) -> bool:
     """Whether the item moves units of a security or a coin, not money."""
     if item.asset_hint is None or item.quantity is None:
         return False
@@ -282,7 +282,7 @@ def _is_postable(
             and terms.rate is not None
             and terms.rate_unit is not None
         )
-    units = _states_units(item)
+    units = states_units(item)
     # A fiat asset is made when it is first posted. A security must exist.
     known = asset_id is not None if units else item.currency in CURRENCIES
     if quantity is None or day is None or not known:

@@ -412,6 +412,24 @@ async def test_a_currency_nobody_used_yet_gets_its_asset(alice: Owner) -> None:
     assert alice.balance(current, alice.asset("GEL")) == 7
 
 
+async def test_a_currency_that_only_values_moved_units_gets_no_asset(
+    alice: Owner, share: str
+) -> None:
+    refs = {name: alice.account(allow_negative=True) for name in ("a", "b")}
+    bought(alice, refs["a"], share, "10", "2026-11-02")
+    valued = {"amount": "50", "currency": "JPY"}
+    job = alice.imports(
+        refs, *({**leg, **valued} for leg in transferring("a", "b", "4"))
+    )
+
+    result = alice.commit(job)
+
+    assert (result["created"], len(result["operation_ids"])) == (2, 1)
+    assert alice.balance(refs["b"], share) == 4
+    listed = alice.client.get(ASSETS, headers=alice.headers).json()
+    assert {asset["fiat_code"] for asset in listed} == {"GEL", None}
+
+
 async def test_a_statement_with_its_newest_trade_first_keeps_every_lot(
     alice: Owner,
 ) -> None:
@@ -693,6 +711,42 @@ async def test_an_item_commits_once_the_owner_clears_its_components(
     alice.commit(job)
 
     assert alice.balance(current, alice.asset("GEL")) == 100
+
+
+async def test_income_on_an_asset_the_owner_does_not_have_waits_until_it_is_cleared(
+    api_uow: UnitOfWork, alice: Owner
+) -> None:
+    current = alice.account()
+    job = alice.imports(
+        {"current": current},
+        credit("7"),
+        credit("85", type="dividend", asset_hint=ISIN),
+    )
+    before = await rows(api_uow, alice)
+
+    assert alice.refused_fields(job) == [(2, "asset_hint", "unknown_asset")]
+    assert await rows(api_uow, alice) == before
+
+    alice.decide(job, 2, decision="create", edits={"asset_hint": None})
+    alice.commit(job)
+
+    assert alice.balance(current, alice.asset("GEL")) == 92
+
+
+async def test_income_commits_once_the_asset_it_names_is_registered(
+    alice: Owner, request: pytest.FixtureRequest
+) -> None:
+    job = alice.imports(
+        {"current": alice.account()},
+        credit("85", type="dividend", asset_hint=ISIN),
+    )
+    assert alice.refused_fields(job) == [(1, "asset_hint", "unknown_asset")]
+
+    share: str = request.getfixturevalue("share")
+    [dividend] = alice.commit(job)["operation_ids"]
+
+    [revision] = alice.operation(dividend)["revisions"]
+    assert revision["payload"]["related_asset_id"] == share
 
 
 async def test_a_ledger_refusal_names_the_item_it_met(alice: Owner) -> None:
@@ -1061,15 +1115,18 @@ async def test_a_lot_conflict_inside_the_batch_names_its_items(
 # An adopted opening under draws already recorded.
 
 
-def with_an_opening(alice: Owner, share: str, units: str) -> str:
-    """An account whose history by hand starts at the end of 4 November."""
+def with_an_opening(
+    alice: Owner, share: str, units: str, on: str = "2026-11-04"
+) -> str:
+    """An account whose history by hand starts at the end of 4 November, unless
+    ``on`` says otherwise."""
     account = alice.account(allow_negative=True, opened_on=None)
     alice.created(
         SNAPSHOTS,
         {
             "account_id": account,
             "asset_id": share,
-            "observed_on": "2026-11-04",
+            "observed_on": on,
             "quantity": units,
             "purpose": "opening",
             "source": "Entered by hand",
@@ -1334,6 +1391,174 @@ async def test_rows_that_reach_the_closing_balance_only_halfway_do_not_explain_i
     [lot] = lots_opened(alice, result)
     assert alice.balance(account, share) == 7
     assert lots_of(alice, account, share) == {lot: 9, None: -2}
+
+
+# An opening recorded before the import, over the rows of its earlier days.
+
+
+@pytest.mark.parametrize(
+    "days", [("2026-10-05", "2026-10-06"), ("2026-10-31", "2026-10-31")]
+)
+async def test_rows_that_reach_a_recorded_opening_only_halfway_do_not_explain_it(
+    alice: Owner, share: str, days: tuple[str, str]
+) -> None:
+    """20 less 10 is the 10 it states, but 10 more were sold before it."""
+    account = with_an_opening(alice, share, "10", on="2026-10-31")
+    job = alice.imports(
+        {"current": account},
+        trade("buy", "20", "2026-10-01"),
+        *(trade("sell", "10", day) for day in days),
+    )
+
+    result = alice.commit(job)
+
+    [lot] = lots_opened(alice, result)
+    assert alice.balance(account, share) == 10
+    assert lots_of(alice, account, share) == {lot: 20, None: -10}
+
+
+@IN_BOTH_ORDERS
+async def test_a_recorded_opening_the_rows_explain_keeps_their_lots(
+    alice: Owner, share: str, newest_first: bool
+) -> None:
+    """After the sale alone the rows are 4 short of it."""
+    account = with_an_opening(alice, share, "7", on="2026-10-31")
+    listed = [
+        trade("buy", "5", "2026-10-01"),
+        trade("sell", "2", "2026-10-05"),
+        trade("buy", "4", "2026-10-20"),
+    ]
+    if newest_first:
+        listed.reverse()
+
+    result = alice.commit(alice.imports({"current": account}, *listed))
+
+    first, second = lots_opened(alice, result)
+    assert lots_of(alice, account, share) == {first: 3, second: 4}
+
+
+async def test_rows_of_a_recorded_openings_day_keep_their_lots_too(
+    alice: Owner, share: str
+) -> None:
+    """It is of the day's end, after both sales, and is there before either."""
+    account = with_an_opening(alice, share, "2", on="2026-10-31")
+    job = alice.imports(
+        {"current": account},
+        trade("sell", "1", "2026-11-05"),
+        trade("sell", "1", "2026-10-31"),
+        trade("sell", "2", "2026-10-31"),
+        trade("buy", "5", "2026-10-01"),
+    )
+
+    result = alice.commit(job)
+
+    [lot] = lots_opened(alice, result)
+    assert lots_of(alice, account, share) == {lot: 1}
+
+
+async def test_a_closing_balance_adopted_under_a_recorded_opening_keeps_the_lots(
+    alice: Owner, share: str
+) -> None:
+    account = with_an_opening(alice, share, "7")
+    job = alice.imports(
+        {"current": account},
+        trade("buy", "5", "2026-10-01"),
+        trade("sell", "2", "2026-10-05"),
+        trade("buy", "4", "2026-10-20"),
+        closing("7"),
+    )
+
+    result = adopting(alice, job)
+
+    first, second = lots_opened(alice, result)
+    assert lots_of(alice, account, share) == {first: 3, second: 4}
+
+
+@pytest.mark.parametrize(
+    ("recorded", "adopted", "of_the_lot", "of_none"),
+    [("10", "3", Decimal(3), None), ("3", "10", Decimal(5), Decimal(5))],
+    ids=["the-rows-explain-the-adopted", "the-rows-explain-the-recorded"],
+)
+async def test_an_adopted_opening_is_judged_in_place_of_the_recorded_one(
+    alice: Owner,
+    share: str,
+    recorded: str,
+    adopted: str,
+    of_the_lot: Decimal,
+    of_none: Decimal | None,
+) -> None:
+    """It takes the recorded one's place, so only what it holds counts."""
+    account = with_an_opening(alice, share, recorded)
+    job = alice.imports(
+        {"current": account},
+        trade("buy", "5", "2026-10-01"),
+        trade("sell", "2", "2026-10-05"),
+        closing(adopted),
+    )
+
+    result = adopting(alice, job)
+
+    [lot] = lots_opened(alice, result)
+    held = lots_of(alice, account, share)
+    assert (held[lot], held.get(None)) == (of_the_lot, of_none)
+
+
+async def test_a_transfer_the_batch_completes_explains_a_recorded_opening_once(
+    alice: Owner, share: str
+) -> None:
+    """By hand, the transfer took no lot: the sale that explains the opening wasn't
+    in yet. The import brings it, and states the transfer again."""
+    sender = with_an_opening(alice, share, "5", on="2026-10-31")
+    refs = {"a": sender, "b": alice.account(allow_negative=True, opened_on=None)}
+    lot = bought(alice, sender, share, "10", "2026-10-01")
+    alice.post(
+        type="transfer",
+        from_account_id=sender,
+        to_account_id=refs["b"],
+        asset_id=share,
+        quantity="4",
+        sent_on="2026-10-05",
+    )
+    received = moving("transfer", "in", "b", quantity="4", booked_on="2026-10-07")
+
+    result = alice.commit(
+        alice.imports(
+            refs, received, {**trade("sell", "1", "2026-10-10"), "account_ref": "a"}
+        )
+    )
+
+    assert (result["created"], result["linked"]) == (1, 1)
+    assert lots_of(alice, sender, share) == {lot: 5}
+    assert lots_of(alice, refs["b"], share) == {lot: 4}
+
+
+async def test_under_a_recorded_opening_nothing_explains_a_draw_keeps_the_lots_it_names(
+    alice: Owner, share: str
+) -> None:
+    """The recorded transfer names its lot, and its receipt doesn't change that. The
+    sale names none."""
+    sender = with_an_opening(alice, share, "10", on="2026-10-31")
+    refs = {"a": sender, "b": alice.account(allow_negative=True, opened_on=None)}
+    lot = bought(alice, sender, share, "8", "2026-10-01")
+    alice.post(
+        type="transfer",
+        from_account_id=sender,
+        to_account_id=refs["b"],
+        asset_id=share,
+        quantity="4",
+        sent_on="2026-10-05",
+        lots=[{"lot_id": lot, "quantity": "4"}],
+    )
+    received = moving("transfer", "in", "b", quantity="4", booked_on="2026-10-07")
+
+    alice.commit(
+        alice.imports(
+            refs, received, {**trade("sell", "1", "2026-10-10"), "account_ref": "a"}
+        )
+    )
+
+    assert lots_of(alice, sender, share) == {lot: 4, None: 6}
+    assert lots_of(alice, refs["b"], share) == {lot: 4}
 
 
 async def test_a_transfer_the_batch_completes_explains_a_closing_balance_once(

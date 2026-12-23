@@ -22,6 +22,7 @@ from src.imports.core.commit import (
     Stated,
     Unit,
     accepted,
+    cash_currencies,
     colliding_terms,
     completion,
     outdated,
@@ -598,6 +599,14 @@ GROSS: Json = {"component": "gross", "amount": "100", "currency": "GEL"}
             [("asset_hint", "unknown_asset")],
         ),
         (
+            stated(type="dividend", direction="in", asset_hint="Share S"),
+            [("asset_hint", "unknown_asset")],
+        ),
+        (
+            stated(type="interest", direction="in", asset_hint="Bond B", amount=None),
+            [("amount", "missing"), ("asset_hint", "unknown_asset")],
+        ),
+        (
             stated(type="buy"),
             [("asset_hint", "missing"), ("quantity", "missing")],
         ),
@@ -674,6 +683,8 @@ GROSS: Json = {"component": "gross", "amount": "100", "currency": "GEL"}
         "no-direction",
         "direction-against-type",
         "unknown-asset",
+        "dividend-on-an-unknown-asset",
+        "interest-on-an-unknown-asset",
         "trade-without-units",
         "trade-of-nothing",
         "trade-without-currency",
@@ -696,6 +707,48 @@ def test_what_cannot_be_posted_names_the_item_and_the_field(
     assert refused(item) == [
         (f"items.{item_id(1)}.{field}", reason) for field, reason in expected
     ]
+
+
+UNITS: Json = {"asset_hint": "XS0000000017", "quantity": "4"}
+
+
+@pytest.mark.parametrize(
+    ("item", "expected"),
+    [
+        (stated(currency="USD"), {"USD"}),
+        (stated(type="buy", currency="USD", **UNITS), {"USD"}),
+        (
+            stated(type="dividend", direction="in", currency="USD", **UNITS),
+            {"USD"},
+        ),
+        (balance(currency="USD"), {"USD"}),
+        (stated(type="transfer", currency="USD", **UNITS), set[str]()),
+        (stated(type="restrict", currency="USD", **UNITS), set[str]()),
+        (balance(currency="USD", **UNITS), set[str]()),
+        (
+            stated(kind="contract_terms", type=None, direction=None, currency="USD"),
+            set[str](),
+        ),
+        (stated(currency="ZZZ"), set[str]()),
+        (stated(currency=None), set[str]()),
+    ],
+    ids=[
+        "payment",
+        "trade",
+        "cash-income",
+        "cash-balance",
+        "transfer-of-units",
+        "restriction-of-units",
+        "balance-of-units",
+        "terms",
+        "unknown-currency",
+        "no-currency",
+    ],
+)
+def test_only_the_currency_of_cash_needs_an_asset(
+    item: Stated, expected: set[str]
+) -> None:
+    assert cash_currencies([item.item]) == expected
 
 
 def test_a_refused_pair_names_the_leg_at_fault() -> None:

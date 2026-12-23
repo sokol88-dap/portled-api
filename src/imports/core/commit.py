@@ -33,7 +33,7 @@ from src.common.errors import (
 )
 from src.imports.core.checks import Counted, books_against_its_type, calendar_date
 from src.imports.core.currencies import CURRENCIES
-from src.imports.core.facts import TRADE_TYPES, Assets, ItemFacts
+from src.imports.core.facts import TRADE_TYPES, Assets, ItemFacts, states_units
 from src.imports.core.matching import (
     TARGET_KINDS,
     Decision,
@@ -86,6 +86,9 @@ _RANKS: Final[Mapping[str, int]] = {
     "restrict": 5,
     "release": 5,
 }
+
+# Income may name the asset it is paid on.
+_INCOME_TYPES: Final = frozenset({"interest", "dividend"})
 
 # A field at fault, as ``(name, reason)``.
 type Refusal = tuple[str, str]
@@ -259,6 +262,19 @@ def reproposed(
 
 
 # What a unit becomes.
+
+
+def cash_currencies(items: Iterable[DraftItem]) -> set[str]:
+    """The known currencies of the cash that creating the items posts, or records the
+    balance of. The currency of moved units only values them, and terms post
+    nothing."""
+    return {
+        item.currency
+        for item in items
+        if item.currency in CURRENCIES
+        and item.kind != "contract_terms"
+        and not states_units(item)
+    }
 
 
 @dataclass(frozen=True, slots=True)
@@ -446,6 +462,8 @@ def _refusals(leg: Stated, assets: Assets, *, alone: bool) -> Iterator[Refusal]:
             yield "asset_hint", UNKNOWN_ASSET
         elif not facts.units:
             yield from _currency_refusals("currency", item.currency)
+            if item.type in _INCOME_TYPES and item.asset_hint is not None:
+                yield from _hint_refusals(item.asset_hint, assets)
     if item.kind == "operation":
         yield from _operation_refusals(leg, alone=alone)
 
@@ -486,9 +504,14 @@ def _trade_refusals(item: DraftItem, assets: Assets) -> Iterator[Refusal]:
     yield from _currency_refusals("currency", item.currency)
     if item.asset_hint is None:
         yield "asset_hint", MISSING
-    elif item.asset_hint not in assets.identified:
-        yield "asset_hint", UNKNOWN_ASSET
+    else:
+        yield from _hint_refusals(item.asset_hint, assets)
     yield from _number_refusals("quantity", item.quantity)
+
+
+def _hint_refusals(stated: str, assets: Assets) -> Iterator[Refusal]:
+    if stated not in assets.identified:
+        yield "asset_hint", UNKNOWN_ASSET
 
 
 def _terms_refusals(terms: DraftTerms | None) -> Iterator[Refusal]:
@@ -648,7 +671,7 @@ def _alone(leg: Stated, assets: Assets) -> _Built:
         return _pending(leg)
     if type_ == "buy" or type_ == "sell":
         return _trade(leg, assets)
-    if type_ == "interest" or type_ == "dividend":
+    if type_ in _INCOME_TYPES:
         return _income(leg, assets)
     if type_ == "restrict" or type_ == "release":
         return _restriction(leg)
@@ -730,8 +753,9 @@ def _trade(leg: Stated, assets: Assets) -> _Built:
 
 def _income(leg: Stated, assets: Assets) -> _Built:
     """The net amount, with the parts it nets. A security the item names, such as a
-    dividend's share, is what it is paid on."""
+    dividend's share, is what it is paid on, unless it is paid in it."""
     item = leg.item
+    paid_on = None if leg.facts.units else item.asset_hint
 
     def disclosed(kind: ComponentKind) -> tuple[DisclosedAmount, ...]:
         return tuple(
@@ -752,7 +776,7 @@ def _income(leg: Stated, assets: Assets) -> _Built:
             disclosed("withholding"),
             disclosed("fee"),
         ),
-        None if leg.facts.units else assets.identified.get(item.asset_hint or ""),
+        None if paid_on is None else assets.identified[paid_on],
     )
     return command, _names(
         {
