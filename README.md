@@ -33,7 +33,7 @@ uv sync --locked --group dev
 uv run --locked pytest      # integration tests need Docker, or PORTLED_TEST_DATABASE__*
 ```
 
-The full list is in [AGENTS.md](AGENTS.md#checks). The end-to-end tests against Keycloak run with `pytest -m smoke` against a running stack ([testing.md](docs/testing.md#end-to-end-tests-with-keycloak)).
+The full list is in [AGENTS.md](AGENTS.md#checks). The smoke tests, with sign-in through Keycloak, run with `pytest -m smoke` against a throwaway stack, which they take down and up again ([testing.md](docs/testing.md#smoke-tests-of-the-compose-stack)).
 
 ## Documentation
 

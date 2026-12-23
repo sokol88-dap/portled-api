@@ -81,7 +81,7 @@ uv run --locked pytest            # integration tests need Docker, or PORTLED_TE
 
 Don't finish with a Pyright error, even in a test file. `pyproject.toml` (`[tool.pyright]`) configures both the command and Pylance, so a clean run means the editor shows no type problems either.
 
-From step 0.6 on, also run `hadolint deploy/docker/Dockerfile`. From step 0.7 on, also run `actionlint`. A change to sign-in, Keycloak or Compose also runs the smoke tests against a stack of its own ([testing.md](docs/testing.md#end-to-end-tests-with-keycloak)). From step 4.2, so does a change to the internal API ([testing.md](docs/testing.md#end-to-end-tests-with-the-extractor)).
+From step 0.6 on, also run `hadolint deploy/docker/Dockerfile`. From step 0.7 on, also run `actionlint`. A change to sign-in, Keycloak or Compose also runs the smoke tests against a stack of its own ([testing.md](docs/testing.md#end-to-end-tests-with-keycloak)). Once step 4.2 is done, so does a change to the internal API ([testing.md](docs/testing.md#end-to-end-tests-with-the-extractor)).
 
 The pre-commit hook `.githooks/pre-commit` runs these checks before every commit, with `pytest tests/unit` in place of the full suite, so it needs no Docker.
 - Turn it on once per clone: `git config core.hooksPath .githooks`.

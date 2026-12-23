@@ -160,9 +160,8 @@ Until step 3.1 the stack also had a `worker` service, running `sleep infinity`, 
   - The one path the API may write to is `/tmp`, a `tmpfs` that only its user can open. The API spools uploads and downloads there. `migrate` spools nothing, so it has none.
   - Docker also gives every container `/dev/shm` and `/dev/mqueue`, small in-memory mounts that nothing here uses.
   - The `tmpfs` is in memory and holds 256 MB, ten files of the default `PORTLED_MAX_UPLOAD_BYTES`. An upload that finds it full gets `500`, and its space is free again when the request ends. If you raise `PORTLED_MAX_UPLOAD_BYTES`, raise `size` in `deploy/docker/compose.yaml` with it.
-- **Extractor override.** From step 4.2, `deploy/docker/compose.extractor.yaml` adds one service: the extractor's published image, pinned by digest, with its controlled model and the synthetic fixtures mounted read-only, in drain mode. CI uses it. Locally it is optional, and the extractor's own Compose project is the normal way to run it.
-
-  The override doesn't change this project's image. The CI `image` job starts the stack with `docker compose up --no-build`, so Compose runs the image the job built ([CI workflow](#ci-workflow)).
+- **Extractor override.** Not built yet: it waits for the extractor's published image ([development-plan.md](development-plan.md#42-integration-smoke-tests-and-restart-persistence)). `deploy/docker/compose.extractor.yaml` will add one service: that image, pinned by digest, with its controlled model and the synthetic fixtures mounted read-only, in drain mode. CI will use it. Locally it will be optional, and the extractor's own Compose project is the normal way to run it.
+- **The image CI runs.** The CI `image` job starts the stack with `docker compose up --no-build`, so Compose runs the image the job built ([CI workflow](#ci-workflow)).
 
 ### First run
 
@@ -654,9 +653,9 @@ flowchart LR
         D --> E["actionlint<br/>hadolint deploy/docker/Dockerfile"]
     end
     subgraph image["job: image"]
-        F["docker build"] --> G["compose up (built image, Keycloak,<br/>object store, compose.extractor.yaml)"]
-        G --> H["smoke: readiness, Keycloak sign-in<br/>(code flow + PKCE), access-token requests,<br/>upload while the extractor is stopped,<br/>extractor --drain: statement → review"]
-        H --> I["compose down (no -v) + up,<br/>account and original persist"]
+        F["docker build"] --> G["compose up (built image,<br/>Keycloak, object store)"]
+        G --> H["smoke: readiness, Keycloak sign-in<br/>(code flow + PKCE), access-token requests,<br/>uploads stay queued and download<br/>while no extractor runs"]
+        H --> I["compose down (no -v) + up,<br/>account, originals and imports persist"]
         I --> V["Trivy: images"]
         V --> J["job summary:<br/>commit SHA + image ID"]
     end
@@ -672,7 +671,7 @@ flowchart LR
 | Behaviour | `uv run --locked pytest` (PostgreSQL service, `-n auto`, `--cov`) |
 | Test coverage | `uv run --locked coverage report`, written to the job summary: the total, then the modules not fully covered ([testing.md](testing.md#coverage)) |
 | Build files | `actionlint` and `hadolint deploy/docker/Dockerfile` at pinned versions |
-| Image | `docker build`, a check that each image holds only the driver it was built with and starts on it, a Compose smoke test with Keycloak, the object store and the extractor's pinned image, a restart, and a persistence check |
+| Image | `docker build`, a check that each image holds only the driver it was built with and starts on it, and a Compose smoke test with Keycloak and the object store, which takes the stack down and up and checks what persists. The extractor's pinned image isn't part of it yet. |
 | Image vulnerabilities | Trivy on the images the stack runs, and on the psycopg image ([Vulnerability scanning](#vulnerability-scanning)) |
 
 - **Runner.** Both jobs run on the [pinned](#pinned-tool-versions) `ubuntu-26.04` image, never on `ubuntu-latest`, so GitHub can't move the build to a new Ubuntu release unannounced.
@@ -681,12 +680,12 @@ flowchart LR
 - **Test database.** The `checks` job starts the pinned `postgres:18` image as a service and points `PORTLED_TEST_DATABASE__HOST` and `__PASSWORD` at it. The service's superuser password exists only in the workflow, and nothing outlives the job.
 - **Linters.** actionlint and hadolint run from their Docker images, pinned by tag and digest. The actionlint image includes shellcheck, so it checks the `run:` scripts too.
 - **One image.** The `image` job runs `docker build` once, then `docker compose up --no-build`, so Compose runs that image. Before that, it checks that the image holds asyncpg alone, and that the CLI loads and the app is built on asyncpg with the image's own settings. It also builds `portfolio-ledger:psycopg` with `DATABASE_DRIVER=psycopg`, and checks the same of it with psycopg ([Database driver](#database-driver)). Then `curl --retry` waits for `/health/ready` and for the realm's discovery document.
-- **End to end.** The `image` job runs `pytest -m smoke tests/smoke` against the stack: people sign in at Keycloak's own login page and call the API ([testing.md](testing.md#end-to-end-tests-with-keycloak)). It reads the Keycloak administrator's password from `.env` and masks it in the log.
+- **End to end.** The `image` job runs `pytest -m smoke tests/smoke` against the stack: people sign in at Keycloak's own login page and call the API ([testing.md](testing.md#end-to-end-tests-with-keycloak)), and an account, two originals and their imports survive `docker compose down` and `up` ([testing.md](testing.md#smoke-tests-of-the-compose-stack)). The job's Compose project is `portled-smoke`, set by `COMPOSE_PROJECT_NAME`, because the restart test refuses `portled`. It reads the Keycloak administrator's password from `.env` and masks it in the log.
 - **Secrets in CI.** The `image` job copies `.env.example` to `.env` and replaces every `change-me` with a random value. A secret that `.env.example` gains later needs no change to the workflow.
 - **Object store in CI.** From step 3.2 the integration tests start the pinned object store through testcontainers, as they do PostgreSQL when no server is named ([testing.md](testing.md#object-store)). The `checks` job needs no OCR and no model: those are tested in the extractor's repository.
 - **On failure.** The `image` job prints `docker compose logs` when it fails.
 - **Every check is required.** Any failing step fails the workflow.
-- **Job summary.** The workflow writes the commit SHA (`$GITHUB_SHA`) and the tested image ID (`docker image inspect --format '{{.Id}}'`) to `$GITHUB_STEP_SUMMARY`, with the fixable vulnerabilities of each image.
+- **Job summary.** The workflow writes the commit SHA (`$GITHUB_SHA`) and the tested image ID (`docker image inspect --format '{{.Id}}'`) to `$GITHUB_STEP_SUMMARY`, with the fixable vulnerabilities of each image. The extractor's digest and contract version join them with its image.
 
 ### Vulnerability scanning
 
@@ -736,7 +735,7 @@ Pin these at step 0.1, 0.6 or 0.7, using the release that is current at that tim
 | boto3-stubs-lite | `boto3-stubs-lite[s3]` in the `dev` group, locked in `uv.lock` | 1.45.1 (released 2026-12-16, looked up 2026-12-16), with mypy-boto3-s3 1.45.0. boto3 ships no types. The full `boto3-stubs` types `boto3.client` with an overload per AWS service, and Pyright reports the overloads of services whose stubs aren't installed as unknown. The lite stubs leave those out, so `s3_client` annotates its client as `S3Client`. |
 | PyYAML, jsonschema | `dev` group of `pyproject.toml`, locked in `uv.lock`. The contract tests read the YAML contract and validate against its schemas. | PyYAML 6.0.5 (released 2026-12-15), with CPython 3.14 wheels for Linux and macOS, and jsonschema 4.26.0 (released 2026-01-07), pure Python, both looked up 2026-12-17. jsonschema brings `rpds-py` 2026.9.1, which ships CPython 3.14 wheels, `referencing` 0.37.0, `jsonschema-specifications` 2025.9.1 and `attrs` 26.1.0. |
 | types-PyYAML, types-jsonschema | `dev` group of `pyproject.toml`, locked in `uv.lock` | types-PyYAML 6.0.12.20261217 (released 2026-12-17) and types-jsonschema 4.26.0.20261006 (released 2026-10-06), both looked up 2026-12-17. Neither library ships types, and mypy and Pyright run in strict mode on the tests. |
-| portled-doc-extractor | `deploy/docker/compose.extractor.yaml`, by digest | Not pinned yet. Step 4.2 pins the first published image, with the contract version it was built with. |
+| portled-doc-extractor | `deploy/docker/compose.extractor.yaml`, by digest | Not pinned yet: no image is published on 2026-12-23. Step 4.2 pins the first one, with the contract version it was built with. |
 | GitHub Actions | `ci.yml`, pinned by commit SHA | `actions/checkout` v7.0.1 at `3d3c42e5aac5ba805825da76410c181273ba90b1`. `astral-sh/setup-uv` v10.4.1 at `2a39bcff78b189a5800d31cfcf0205c7a3e8381e`. Both looked up 2026-12-02. |
 
 `required-version` makes every other uv refuse to run in this project. Install the pinned release with `brew upgrade uv`, `uv self update 0.13.10` or the [installer](https://docs.astral.sh/uv/getting-started/installation/). To move to a new uv, change every place in the uv row in one commit.

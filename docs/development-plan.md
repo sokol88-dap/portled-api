@@ -3,7 +3,7 @@
 This is the ordered build plan for the Portfolio Ledger service. The behaviour it implements is defined in the [specification](../portfolio-ledger-spec-en.md). The design decisions behind each step are in the other documents in this folder.
 
 - **Spec version:** 1.5, 22 December 2026
-- **Plan status:** in progress. Stages 0 and 1 are done, with authentication rebuilt on Keycloak ([ADR-0017](decisions/0017-keycloak-oidc-local-authorization.md)). Steps 2.1–2.11 are done. Stages 3 and 4 were replanned on 2026-12-15 for the separate extraction service, portled-doc-extractor ([ADR-0019](decisions/0019-document-extraction-service.md)). Steps 3.1 to 3.3 are done. The next step is 3.4.
+- **Plan status:** in progress. Stages 0 and 1 are done, with authentication rebuilt on Keycloak ([ADR-0017](decisions/0017-keycloak-oidc-local-authorization.md)). Steps 2.1–2.11 are done. Stages 3 and 4 were replanned on 2026-12-15 for the separate extraction service, portled-doc-extractor ([ADR-0019](decisions/0019-document-extraction-service.md)). Steps 3.1 to 3.11 and 4.1 are merged. Step 4.2 is not done: its API-only smoke tests are built, and the rest [waits for the extractor's published image](#42-integration-smoke-tests-and-restart-persistence).
 
 ## How to use this plan
 
@@ -1181,6 +1181,21 @@ docker compose up --build -d && docker compose ps
 
 ### 4.2 Integration smoke tests and restart persistence
 
+**Status: not done.** On 2026-12-23 portled-doc-extractor has no published image, so only the part that needs none is built.
+
+| Part of the step | State |
+|---|---|
+| Readiness; sign-in through Keycloak; a request with an access token | Built: `tests/smoke/test_a15_compose_smoke.py`, `tests/smoke/test_oidc_end_to_end.py` |
+| Uploads while no extractor runs, which stay `queued` and download | Built: `tests/smoke/test_a15_compose_smoke.py` |
+| `docker compose down` without `-v`, then `up`: the same account, originals and imports, still `queued` | Built: `tests/smoke/test_a15_compose_smoke.py` |
+| The commit SHA and the tested image ID in the job summary | Built: `ci.yml`, `image` job |
+| `deploy/docker/compose.extractor.yaml`, with the image pinned by digest | Waits for the image |
+| `tests/smoke/test_extractor_end_to_end.py`: drain mode until each job reaches `review` and the extractor exits with status 0; an API restart during an extraction; the extractor stopped and started on its own while the API serves | Waits for the image |
+| The restart check on an import that the extractor brought to `review` | Waits for the image |
+| The extractor's digest and contract version in the job summary and in [Pinned tool versions](operations.md#pinned-tool-versions) | Waits for the image |
+
+To finish it, portled-doc-extractor publishes an image (E7) that CI can pull, and its owner gives the image's name and the contract version it was built with. The image needs drain mode, the controlled model, and answers for the synthetic fixtures. Then resolve the digest, build the four waiting parts, and run the whole order below in CI.
+
 **Goal.** CI checks the built image the way an operator would use it, together with the extractor's published image.
 
 **Prerequisites.** Step 4.1. A published extractor image (E7), pinned by digest.
@@ -1207,6 +1222,7 @@ docker compose up --build -d && docker compose ps
 docker compose stop
 docker compose -p portled-smoke -f deploy/docker/compose.yaml -f deploy/docker/compose.extractor.yaml --env-file .env up --build -d --wait
 PORTLED_SMOKE_BASE_URL=http://127.0.0.1:8000 PORTLED_SMOKE_KEYCLOAK_URL=http://localhost:8080 \
+  PORTLED_SMOKE_COMPOSE_PROJECT=portled-smoke \
   PORTLED_SMOKE_KEYCLOAK_ADMIN_PASSWORD="$(sed -n 's/^KEYCLOAK_ADMIN_PASSWORD=//p' .env)" \
   uv run --locked pytest -m smoke tests/smoke
 docker compose -p portled-smoke down -v
@@ -1425,6 +1441,8 @@ Every criterion in [spec §8](../portfolio-ledger-spec-en.md#8-acceptance-criter
 | A14 | Isolation in PostgreSQL | 1.1, 2.1, 3.1, 3.3 | `tests/acceptance/test_a14_postgres_isolation.py` | PostgreSQL under runtime roles |
 | A15 | Build and startup | 0.6, 0.7, 4.1, 4.2 | `tests/smoke/test_a15_compose_smoke.py` + `ci.yml` | Compose + built image + the extractor's image |
 | A16 | The extraction service offline, and recovery | 3.2, 3.4, 3.5, 3.6, 4.2 | `tests/acceptance/test_a16_extractor_offline.py`, `tests/smoke/test_extractor_end_to_end.py` | HTTP + object store + controlled extractor (+ the extractor's image) |
+
+`tests/smoke/test_extractor_end_to_end.py` doesn't exist yet: it waits for the extractor's published image ([step 4.2](#42-integration-smoke-tests-and-restart-persistence)).
 
 The test file of A12 keeps its name, `test_a12_api_worker_isolation.py`, so its history stays in one place.
 

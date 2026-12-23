@@ -17,7 +17,7 @@ If a document here disagrees with the spec, the spec wins. Fix the document.
 | 1. Identity and catalog | RLS, Keycloak and local users, access tokens, institutions, accounts, assets, deposit terms, settings | Done: steps 1.1–1.8 merged, authentication rebuilt on Keycloak ([ADR-0017](decisions/0017-keycloak-oidc-local-authorization.md)) |
 | 2. Manual accounting | Ledger, transfers, lots, restrictions, snapshots, corrections, valuation | In progress: steps 2.1–2.11 |
 | 3. Documents | Retiring the bundled worker, object storage and intake, service authentication, the job queue and leases, results and checkpoints, checks, matching, review, commit, re-extraction | Not started. Replanned on 2026-12-15 for the separate extraction service ([ADR-0019](decisions/0019-document-extraction-service.md)). |
-| 4. Build and acceptance | API image hardening, Compose smoke test with the extractor's image, A01–A16, evaluation evidence, handoff | Not started |
+| 4. Build and acceptance | API image hardening, Compose smoke test with the extractor's image, A01–A16, evaluation evidence, handoff | In progress: step 4.1 merged. Step 4.2 is not done: it [waits for the extractor's published image](development-plan.md#42-integration-smoke-tests-and-restart-persistence). |
 
 Update this table when a stage's *Done when* checks pass in CI.
 

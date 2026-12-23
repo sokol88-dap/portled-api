@@ -74,6 +74,9 @@ jobs:
   image:
     needs: checks
     runs-on: ubuntu-26.04
+    env:
+      # Never "portled": the smoke tests take their project down, and refuse that name.
+      COMPOSE_PROJECT_NAME: portled-smoke
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -134,6 +137,7 @@ jobs:
         env:
           PORTLED_SMOKE_BASE_URL: http://127.0.0.1:8000
           PORTLED_SMOKE_KEYCLOAK_URL: http://localhost:8080
+          PORTLED_SMOKE_COMPOSE_PROJECT: ${{ env.COMPOSE_PROJECT_NAME }}
         run: |
           admin_password="$(sed -n 's/^KEYCLOAK_ADMIN_PASSWORD=//p' .env)"
           echo "::add-mask::$admin_password"

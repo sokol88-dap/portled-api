@@ -24,7 +24,7 @@ A test that passes on its first run proves nothing. Make it fail first. If the c
 | Routes, RLS, grants, definer functions, the signing keys over HTTP, provisioning, uploads and downloads, the internal job API, leases, idempotency and concurrency | Integration, on real PostgreSQL under the runtime roles and a real S3-compatible store | `tests/integration/` |
 | That the internal API and its YAML contract agree | Contract | `tests/contract/` |
 | A spec scenario A01–A16, over HTTP | Acceptance | `tests/acceptance/test_aNN_*.py` |
-| The built image with Keycloak, sign-in end to end, and extraction with the extractor's pinned image | Smoke (`-m smoke`) | `tests/smoke/` |
+| The built image with Keycloak, sign-in end to end, what survives a restart, and once step 4.2 is done, extraction with the extractor's pinned image | Smoke (`-m smoke`) | `tests/smoke/` |
 
 - Never use SQLite or mocks for routes, RLS or concurrency.
 - Replace only what can't run in a test: the extraction service (use the controlled extractor, which drives the real internal API, [testing.md](../../../docs/testing.md#controlled-extractor)), the clock (use `FixedClock`), and Keycloak, outside the smoke tests (use the stand-in `identity_provider`, which signs real tokens and serves real HTTP, [testing.md](../../../docs/testing.md#identity-provider)). Never mock the object store: use the fixture's real one.
