@@ -73,7 +73,7 @@ For each one, write or extend a test that fails because of it, then fix the code
 ```text
 CI failed on the pull request for step <N.M>. Use gh to find the failing job and read its log. Reproduce the failure locally if you can, fix the cause, run the checks from AGENTS.md, then commit and push.
 Don't skip, weaken or delete a test to make it pass. If a test itself is wrong, explain why before you change it. Tell me what failed and why.
-From step 3.2 the tests also start an object store container: if it fails to start, look at its container log before the tests' output. From step 4.2 the image job also runs the extractor's pinned image: if only that part fails, check whether its digest or contract version moved, and tell me rather than changing the pin.
+From step 3.2 the tests also start an object store container: if it fails to start, look at its container log before the tests' output. Once step 4.2 is done the image job also runs the extractor's pinned image: if only that part fails, check whether its digest or contract version moved, and tell me rather than changing the pin.
 ```
 
 ### Resume an unfinished step

@@ -10,7 +10,7 @@ This document explains how the checks in [spec §7](../portfolio-ledger-spec-en.
 | Integration | `tests/integration/` | Real PostgreSQL under the runtime roles, and from step 3.2 a real S3-compatible store | Routes, RLS, grants, definer functions, uploads and downloads, the internal job API, leases, idempotency, concurrent transactions |
 | Contract | `tests/contract/` | The YAML contract and the API's models, no network | That the internal API and [its contract](contracts/document-extraction-v1.yaml) agree ([Contract tests](#contract-tests)) |
 | Acceptance | `tests/acceptance/` | The HTTP API (TestClient or `live_server`) plus the [controlled extractor](#controlled-extractor) | One file per scenario A01–A14 and A16, plus the stage demos |
-| Smoke | `tests/smoke/` | A running Compose stack built from the real image, with Keycloak, the object store, and from step 4.2 the extractor's pinned image | A15, sign-in through Keycloak end to end, and extraction end to end |
+| Smoke | `tests/smoke/` | A running Compose stack built from the real image, with Keycloak and the object store. The extractor's image isn't published yet ([End-to-end tests with the extractor](#end-to-end-tests-with-the-extractor)). | A15 without the extractor, sign-in through Keycloak end to end, and what survives a restart |
 
 Fast tests cover the accounting rules. Routes, RLS and concurrency always use real PostgreSQL, and originals a real S3-compatible store. **They never use SQLite or mocks.** Tokens come from a stand-in OpenID Connect provider that serves real HTTP ([Identity provider](#identity-provider)), and the smoke tests sign in at the real Keycloak. Extraction results come from the controlled extractor, which drives the real internal API. Nothing in this repository calls a model.
 
@@ -18,7 +18,7 @@ Fast tests cover the accounting rules. Routes, RLS and concurrency always use re
 
 | Marker | Meaning | Default |
 |---|---|---|
-| `smoke` | Needs `PORTLED_SMOKE_BASE_URL` pointing at a running stack, and for the Keycloak tests `PORTLED_SMOKE_KEYCLOAK_URL` and `PORTLED_SMOKE_KEYCLOAK_ADMIN_PASSWORD`. The extractor's test runs a container on the stack's shared network, `PORTLED_SMOKE_LINK_NETWORK` (default `portled-link`), and the image's checks look inside the container that publishes the port of `PORTLED_SMOKE_BASE_URL`, so both need `docker` | Excluded by `addopts = "-m 'not smoke'"`. The CI `image` job runs these. |
+| `smoke` | Needs `PORTLED_SMOKE_BASE_URL` pointing at a running throwaway stack, `PORTLED_SMOKE_KEYCLOAK_URL` and `PORTLED_SMOKE_KEYCLOAK_ADMIN_PASSWORD` for the tests that sign in, and `PORTLED_SMOKE_COMPOSE_PROJECT`, the name of the Compose project that the restart test may take down. The test of the extractor's client runs a container on the stack's shared network, `PORTLED_SMOKE_LINK_NETWORK` (default `portled-link`), and the image's checks look inside the container that publishes the port of `PORTLED_SMOKE_BASE_URL`, so these and the restart test need `docker` | Excluded by `addopts = "-m 'not smoke'"`. The CI `image` job runs these. |
 
 Until step 3.1 `pyproject.toml` also declared `ocr`, which no test used. The OCR tests belong to the extractor's repository.
 
@@ -89,13 +89,31 @@ A stand-in OpenID Connect provider replaces Keycloak in the unit, integration an
 
 The RSA keys are made once per test process, because making one takes a while.
 
+## Smoke tests of the Compose stack
+
+`tests/smoke/test_a15_compose_smoke.py` uses the stack as its operator would, through HTTP and `docker compose`, in this order:
+
+1. The API is ready. Its container runs as uid 10001, can write only to `/tmp`, and passes its healthcheck.
+2. Alice signs in at Keycloak, reaches her own user with the access token, makes an account and uploads two synthetic statements for it, a CSV and a PDF. No extractor runs, so both imports stay `queued`, and both originals download unchanged.
+3. `docker compose down`, without `-v`, removes every container of the project. `docker compose up --detach --wait --no-build` starts it again on the same image. Alice signs in with the same password, and gets the same user, account, imports and originals. They come from the volumes of PostgreSQL, which holds Keycloak's data too, and of the object store.
+
+The steps with the extractor's image are missing ([End-to-end tests with the extractor](#end-to-end-tests-with-the-extractor)).
+
+**The restart test can't take down another project.**
+- `PORTLED_SMOKE_COMPOSE_PROJECT` must name the project. Without it the test fails, and nothing stops.
+- The API's container, the one that publishes the port of `PORTLED_SMOKE_BASE_URL`, must carry that project's label.
+- It refuses `portled`, the name `compose.yaml` gives the usual stack. So CI names its project `portled-smoke`.
+- Every command names the project, and the Compose files and env file that the container's labels record. Compose records no env file when it found `.env` by itself, so the test then passes the repository's `.env`.
+
+`tests/support/keycloak.py` holds what both smoke files use: the stack's addresses, the people made through Keycloak's admin API, and the sign-in. Run both files with the commands in the next section.
+
 ## End-to-end tests with Keycloak
 
 `tests/smoke/test_oidc_end_to_end.py` runs against the Compose stack, Keycloak included. Nothing in it is mocked.
 
 - People sign in at Keycloak's own login page with the authorization code flow and PKCE, as `/docs` does: the test opens the authorization endpoint, posts the login form, takes the code from the redirect and exchanges it with the verifier. Keycloak's cookies are `Secure`; a browser sends them to `http://localhost`, a secure context, so the test sends them itself.
 - It covers: one user per person across sign-ins; two people, two users; a wrong password; no token, a tampered token, an ID token and a token of another realm (`401`); a person without the role, and a service account with client credentials, with or without `portled-user` (`403`, no user); refresh-token rotation and reuse; disabling a person in Keycloak; and the CORS that lets `/docs` sign in.
-- From step 4.1 it also uploads a file and downloads it again, each spooled on the container's `tmpfs`. `test_a15_compose_smoke.py` checks that the API runs as uid 10001, that `/tmp` is the only path it can write to, and that its healthcheck passes.
+- From step 4.1 it also uploads a file and downloads it again, each spooled on the container's `tmpfs`.
 - From step 3.3 it also covers the extractor: the realm's `portled-doc-extractor` client and its service account with only `portled-extractor`; no token for a wrong secret; and, from a container on the shared network as the extractor runs, a client-credentials token from `portled-keycloak`, a claim at `http://portled-api:8000` after an upload, the original from `portled-objectstore`, and `403` at `/api/v1/auth/me`. The container gets the secret on its standard input and prints only statuses and claims.
 - It makes its own people and clients through Keycloak's admin REST API as the bootstrap administrator, and deletes them at the end.
 - CI keeps its log, and a failing `assert` prints the arguments of every call inside it. So a call that takes a token or a code runs before the `assert`, which compares only the plain result.
@@ -113,6 +131,7 @@ docker compose -p portled-smoke up --build -d --wait \
     http://localhost:8080/realms/portled/.well-known/openid-configuration \
   && PORTLED_SMOKE_BASE_URL=http://127.0.0.1:8000 \
     PORTLED_SMOKE_KEYCLOAK_URL=http://localhost:8080 \
+    PORTLED_SMOKE_COMPOSE_PROJECT=portled-smoke \
     PORTLED_SMOKE_KEYCLOAK_ADMIN_PASSWORD="$(sed -n 's/^KEYCLOAK_ADMIN_PASSWORD=//p' .env)" \
     uv run --locked pytest -m smoke tests/smoke
 docker compose -p portled-smoke down -v   # removes this project's volumes only
@@ -134,7 +153,7 @@ networks:
   portled-link: {name: portled-smoke-link}
 ```
 
-The env file is a copy of `.env.example` with fresh secrets, `KEYCLOAK_PUBLIC_URL=http://localhost:18080` and `PORTLED_PUBLIC_URL=http://127.0.0.1:18000`. Then pass `-p portled-smoke --env-file smoke.env -f deploy/docker/compose.yaml -f smoke.override.yaml` to every `docker compose` call, the ports above to the two `curl` calls and the two URLs, and `PORTLED_SMOKE_LINK_NETWORK=portled-smoke-link` to pytest. Without the override, the project would join the usual stack's `portled-link` and retag its `portfolio-ledger:local` image.
+The env file is a copy of `.env.example` with fresh secrets, `KEYCLOAK_PUBLIC_URL=http://localhost:18080` and `PORTLED_PUBLIC_URL=http://127.0.0.1:18000`. Then pass `-p portled-smoke --env-file smoke.env -f deploy/docker/compose.yaml -f smoke.override.yaml` to every `docker compose` call, the ports above to the two `curl` calls and the two URLs, and `PORTLED_SMOKE_COMPOSE_PROJECT=portled-smoke` and `PORTLED_SMOKE_LINK_NETWORK=portled-smoke-link` to pytest. Without the override, the project would join the usual stack's `portled-link` and retag its `portfolio-ledger:local` image.
 
 ## Object store
 
@@ -184,13 +203,16 @@ A contract change is additive within v1 ([ADR-0021](decisions/0021-internal-job-
 
 ## End-to-end tests with the extractor
 
-From step 4.2, `tests/smoke/test_extractor_end_to_end.py` runs against the Compose stack with `deploy/docker/compose.extractor.yaml`, which adds the extractor's published image, pinned by digest, with its own controlled model.
+**Not built yet.** On 2026-12-23 portled-doc-extractor has no published image, so step 4.2 isn't done ([development-plan.md](development-plan.md#42-integration-smoke-tests-and-restart-persistence)). Neither file named here exists. Until they do, the [controlled extractor](#controlled-extractor) is the only client that takes a job to `review` in this repository's tests.
+
+Once there is an image, `tests/smoke/test_extractor_end_to_end.py` runs against the Compose stack with `deploy/docker/compose.extractor.yaml`, which adds that image, pinned by digest, with its own controlled model.
 
 - It uploads synthetic statements while the extractor is stopped, checks readiness, the stage `queued` and the downloads, then runs the extractor in drain mode and waits for `review`.
 - It restarts the API during an extraction, and checks that the job still reaches `review`.
 - It checks that the extractor exits with status 0 once the queue is empty.
+- It stops the extractor and starts it again on its own, while the API serves.
 
-It is this repository's proof that the two services work together. Run it on a throwaway Compose project, as the Keycloak tests are run.
+It will be this repository's proof that the two services work together. Run it on a throwaway Compose project, as the Keycloak tests are run.
 
 ## Running the tests
 
@@ -206,7 +228,7 @@ uv run --locked pytest tests/acceptance/test_a01_fx_deposit_interest.py -v
 
 ```
 
-The smoke tests run against a throwaway Compose project, with the commands in [End-to-end tests with Keycloak](#end-to-end-tests-with-keycloak).
+The smoke tests run against a throwaway Compose project, which they take down and up again, with the commands in [End-to-end tests with Keycloak](#end-to-end-tests-with-keycloak).
 
 CI runs the same commands ([operations.md](operations.md#ci-workflow)).
 
@@ -235,7 +257,7 @@ The steps that deliver each scenario are listed in [development-plan.md](develop
 | A04 | `tests/acceptance/test_a04_crypto_transfer_fee.py` | A = 0.595, B = 0.400, total 0.995. The fee can be traced. B keeps its ID after the rename. |
 | A05 | `tests/acceptance/test_a05_backfill_adoption.py` | 120 on 1 October. The old opening becomes a checkpoint. A 125 statement shows +5. Manual and import variants. |
 | A06 | `tests/acceptance/test_a06_display_currency.py` | 200.00 USD, then 540.00 GEL, then 200.00 USD with the override, then GEL by default again. Partial coverage. The later quote is excluded. Other preferences are unchanged. |
-| A07 | `tests/acceptance/test_a07_unfamiliar_layouts.py` (+ `tests/smoke/test_extractor_end_to_end.py`) | All five formats, through their recorded results. No bank hint. Two accounts. Repeated headers. An ambiguous currency that can be reviewed. The opening balance persists. Unreadable files get a specific reason. The downloads carry the detected content type. The reading itself is tested in the extractor's repository. |
+| A07 | `tests/acceptance/test_a07_unfamiliar_layouts.py` (+ `tests/smoke/test_extractor_end_to_end.py`, [not built yet](#end-to-end-tests-with-the-extractor)) | All five formats, through their recorded results. No bank hint. Two accounts. Repeated headers. An ambiguous currency that can be reviewed. The opening balance persists. Unreadable files get a specific reason. The downloads carry the detected content type. The reading itself is tested in the extractor's repository. |
 | A08 | `tests/acceptance/test_a08_duplicates.py` | A reupload, an overlapping statement and the receiving leg each give one transfer with two pieces of evidence. A repeated commit is a no-op. Two genuine same-day entries stay separate. |
 | A09 | `tests/acceptance/test_a09_concurrency_rollback.py` | Same key and payload sent concurrently give one record. A changed payload gets `409`. Concurrent over-debits leave the units correct. A failure injected into a commit leads to a clean retry. |
 | A10 | `tests/acceptance/test_a10_corrections_recovery.py` | A correction or void keeps the original and its reason. A stale revision gets `409`. An extractor stopped after a chunk is taken over after its lease expires, and the job resumes from that chunk without duplicate chunks, evidence or items. |
@@ -243,8 +265,8 @@ The steps that deliver each scenario are listed in [development-plan.md](develop
 | A12 | `tests/acceptance/test_a12_api_worker_isolation.py` | Identical bytes and identical keys from two owners are independent. Foreign IDs and references return `404`. An owner override returns `422`, at `/internal/v1` too. Lists, candidates, extraction results and summaries contain only the caller's records. A job's context holds only its owner's catalog. |
 | A13 | `tests/acceptance/test_a13_access_lifecycle.py` (+ `tests/smoke/test_oidc_end_to_end.py`) | Alice and Boris reach only their own users and rows, every token of one identity reaches one user. No token, a tampered, expired or foreign-audience token and an ID token get `401`. A token without the role and a disabled user get `403`, and no refused request creates a user. Boris keeps his access when the administrator disables Alice. The extractor's token gets `403` at `/api/v1`, Alice's token `403` at `/internal/v1`, and invalid service credentials `401`. |
 | A14 | `tests/acceptance/test_a14_postgres_isolation.py` | A `SELECT` without `WHERE` returns only the owner's rows. A foreign reference is rejected. With no owner, there are zero rows and writes fail. A pooled connection is reused safely. Consecutive jobs of two owners are claimed and completed on one pooled connection under `portled_api`, without leaking context. The retired worker role can't sign in and holds no privilege. |
-| A15 | `tests/smoke/test_a15_compose_smoke.py` + `.github/workflows/ci.yml` | Every check passes. Migrations run before the API. Readiness, sign-in through Keycloak, a request with an access token, a statement reaching review with the extractor's pinned image, and persistence of the database and the object store across a restart. |
-| A16 | `tests/acceptance/test_a16_extractor_offline.py` (+ `tests/smoke/test_extractor_end_to_end.py`) | With no extractor for 180 days on the `FixedClock`: readiness `200`, accounting requests work, uploads get `202` and stay `queued` with no technical failure, originals download. Then two controlled extractors: every job reaches `review`, one lease per job at a time, a takeover after a stop, a stale instance refused, repeated chunks and completions without effect, no duplicate evidence or items. |
+| A15 | `tests/smoke/test_a15_compose_smoke.py` + `.github/workflows/ci.yml` | Every check passes. Migrations run before the API. Readiness, sign-in through Keycloak, a request with an access token, uploads that stay `queued` and download while no extractor runs, and persistence of the database and the object store across `docker compose down` and `up`. Still missing: a statement reaching `review` with the extractor's pinned image ([End-to-end tests with the extractor](#end-to-end-tests-with-the-extractor)). |
+| A16 | `tests/acceptance/test_a16_extractor_offline.py` (+ `tests/smoke/test_extractor_end_to_end.py`, [not built yet](#end-to-end-tests-with-the-extractor)) | With no extractor for 180 days on the `FixedClock`: readiness `200`, accounting requests work, uploads get `202` and stay `queued` with no technical failure, originals download. Then two controlled extractors: every job reaches `review`, one lease per job at a time, a takeover after a stop, a stale instance refused, repeated chunks and completions without effect, no duplicate evidence or items. |
 
 ### Concurrency tests
 
