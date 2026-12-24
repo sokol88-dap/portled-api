@@ -83,7 +83,7 @@ class OidcSettings(BaseModel):
     algorithms: list[str] = ["RS256"]
     required_role: str = "portled-user"
     # Only these clients' tokens, by client_id or else azp, reach a user.
-    user_clients: list[str] = ["portled-swagger", "portled-cli"]
+    user_clients: list[str] = ["portled-swagger", "portled-cli", "portled-ui"]
     jwks_cache_seconds: PositiveInt = 300
     http_timeout_seconds: PositiveInt = 5
     # /docs writes it into an inline script, hence the character set.

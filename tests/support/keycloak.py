@@ -8,11 +8,16 @@ a call that takes a token or a code before the ``assert``.
 import base64
 import hashlib
 import html
+import json
 import os
 import re
 import secrets
+from collections.abc import Generator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
+from http.cookiejar import CookieJar, DefaultCookiePolicy
 from http.cookies import SimpleCookie
+from typing import cast
 from urllib.parse import parse_qs, urlsplit
 
 import httpx2
@@ -25,6 +30,7 @@ USER_ROLE = "portled-user"
 # In seconds. The first answer of a service that has just started can take longer than
 # the 5 seconds httpx2 waits by default.
 FIRST_ANSWER_TIMEOUT = 30
+CLIENT_SESSION_LIMITS = ("client.session.idle.timeout", "client.session.max.lifespan")
 LOGIN_FORM = re.compile(r'<form[^>]*id="kc-form-login"[^>]*action="([^"]+)"')
 
 
@@ -64,6 +70,30 @@ class Person:
     user_id: str
     username: str
     password: str = field(repr=False)
+
+
+@dataclass(frozen=True)
+class SignInClient:
+    """A client that acts for a person, and how it asks Keycloak for a code."""
+
+    client_id: str
+    redirect_uri: str
+    scope: str
+    response_mode: str
+    # A public client has none.
+    secret: str | None = field(default=None, repr=False)
+
+    @property
+    def credentials(self) -> dict[str, str]:
+        """What it sends to an endpoint that only clients call."""
+        if self.secret is None:
+            return {"client_id": self.client_id}
+        return {"client_id": self.client_id, "client_secret": self.secret}
+
+
+def swagger_client(stack: Stack) -> SignInClient:
+    """As ``/docs`` signs in."""
+    return SignInClient(SWAGGER_CLIENT, stack.redirect_uri, "openid", "fragment")
 
 
 @dataclass(frozen=True)
@@ -198,11 +228,37 @@ class KeycloakAdmin:
         mappings = self._http.get(f"/users/{account['id']}/role-mappings/realm").json()
         return sorted(role["name"] for role in mappings)
 
-    def clean_up(self) -> None:
-        """Delete what this made. It signs in again: the administrator's token lives
-        for a minute, less than a restart of the stack can take."""
+    @contextmanager
+    def short_sessions(self, client_id: str, seconds: int) -> Generator[None]:
+        """The client's sessions, and so its refresh tokens, last ``seconds``."""
+        self._set_session_limits(client_id, str(seconds))
+        try:
+            yield
+        finally:
+            self._sign_in_again()
+            # Keycloak removes an attribute that is given empty.
+            self._set_session_limits(client_id, "")
+
+    def _set_session_limits(self, client_id: str, seconds: str) -> None:
+        """Send the whole client back: Keycloak fills in web origins from the redirect
+        addresses when an update leaves them out."""
+        client = self.client(client_id)
+        # Keycloak's JSON object of strings.
+        attributes = cast("dict[str, str]", client["attributes"])
+        limits = dict.fromkeys(CLIENT_SESSION_LIMITS, seconds)
+        self._http.put(
+            f"/clients/{client['id']}",
+            json={**client, "attributes": {**attributes, **limits}},
+        ).raise_for_status()
+
+    def _sign_in_again(self) -> None:
+        """The administrator's token lives for a minute."""
         self._http.close()
         self._http = self._sign_in()
+
+    def clean_up(self) -> None:
+        """Delete what this made. A restart of the stack can outlast the token."""
+        self._sign_in_again()
         for path in reversed(self._made):
             self._http.delete(path).raise_for_status()
         self._http.close()
@@ -212,11 +268,60 @@ def _b64url(data: bytes) -> str:
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
 
 
+def unverified_claims(token: str) -> dict[str, object]:
+    """Read without checking: only to see what Keycloak put in it."""
+    payload = token.split(".")[1]
+    claims: dict[str, object] = json.loads(
+        base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4))
+    )
+    return claims
+
+
+def new_browser() -> httpx2.Client:
+    """It follows no redirect. It keeps Keycloak's cookies and sends the ``Secure``
+    ones over plain HTTP too, as a browser does to ``http://localhost``."""
+    policy = DefaultCookiePolicy(secure_protocols=("http", "https"))
+    return httpx2.Client(
+        cookies=CookieJar(policy), follow_redirects=False, timeout=FIRST_ANSWER_TIMEOUT
+    )
+
+
+@dataclass(frozen=True)
+class CodeRequest:
+    """A client's request for a code, and Keycloak's answer: its page, or a redirect."""
+
+    client: SignInClient
+    verifier: str = field(repr=False)
+    state: str
+    # Its address can hold a code.
+    answer: httpx2.Response = field(repr=False)
+
+
+def ask_for_code(
+    stack: Stack, browser: httpx2.Client, client: SignInClient
+) -> CodeRequest:
+    verifier = secrets.token_urlsafe(48)
+    state = secrets.token_urlsafe(16)
+    answer = browser.get(
+        f"{stack.issuer}/protocol/openid-connect/auth",
+        params={
+            "client_id": client.client_id,
+            "redirect_uri": client.redirect_uri,
+            "response_type": "code",
+            "scope": client.scope,
+            "state": state,
+            "code_challenge": _b64url(hashlib.sha256(verifier.encode()).digest()),
+            "code_challenge_method": "S256",
+            "response_mode": client.response_mode,
+        },
+    )
+    return CodeRequest(client, verifier, state, answer)
+
+
 @dataclass(frozen=True)
 class LoginPage:
     action: str
-    verifier: str = field(repr=False)
-    state: str
+    request: CodeRequest
     # Secure cookies, which httpx sends only over HTTPS, unlike a browser on localhost.
     cookies: str = field(repr=False)
 
@@ -230,22 +335,12 @@ class LoginPage:
         )
 
 
-def login_page(stack: Stack, browser: httpx2.Client) -> LoginPage:
-    verifier = secrets.token_urlsafe(48)
-    state = secrets.token_urlsafe(16)
-    page = browser.get(
-        f"{stack.issuer}/protocol/openid-connect/auth",
-        params={
-            "client_id": SWAGGER_CLIENT,
-            "redirect_uri": stack.redirect_uri,
-            "response_type": "code",
-            "scope": "openid",
-            "state": state,
-            "code_challenge": _b64url(hashlib.sha256(verifier.encode()).digest()),
-            "code_challenge_method": "S256",
-            "response_mode": "fragment",
-        },
-    )
+def login_page(
+    stack: Stack, browser: httpx2.Client, client: SignInClient | None = None
+) -> LoginPage:
+    """Keycloak's sign-in page for ``client``, by default the documentation's."""
+    request = ask_for_code(stack, browser, client or swagger_client(stack))
+    page = request.answer
     assert page.status_code == 200, page.text
     form = LOGIN_FORM.search(page.text)
     assert form is not None, "no sign-in form on Keycloak's page"
@@ -254,39 +349,69 @@ def login_page(stack: Stack, browser: httpx2.Client) -> LoginPage:
         cookies.load(header)
     return LoginPage(
         action=html.unescape(form[1]),
-        verifier=verifier,
-        state=state,
+        request=request,
         cookies="; ".join(f"{name}={morsel.value}" for name, morsel in cookies.items()),
     )
 
 
-def sign_in(stack: Stack, person: Person) -> Tokens:
-    with httpx2.Client(follow_redirects=False, timeout=FIRST_ANSWER_TIMEOUT) as browser:
-        page = login_page(stack, browser)
-        answer = page.submit(browser, person.username, person.password)
-        assert answer.status_code == 302, answer.text
-        location = urlsplit(answer.headers["location"])
-        assert f"{location.scheme}://{location.netloc}{location.path}" == (
-            stack.redirect_uri
-        )
-        # A boolean, so a failure never prints the code itself.
-        code_in_query = "code" in parse_qs(location.query)
-        assert not code_in_query
-        query = parse_qs(location.fragment)
-        assert query["state"] == [page.state]
-        token = browser.post(
-            f"{stack.issuer}/protocol/openid-connect/token",
-            data={
-                "grant_type": "authorization_code",
-                "client_id": SWAGGER_CLIENT,
-                "code": query["code"][0],
-                "redirect_uri": stack.redirect_uri,
-                "code_verifier": page.verifier,
-            },
-        )
+def code_in(request: CodeRequest, answer: httpx2.Response) -> str:
+    """The code in Keycloak's redirect, in the part of the address that the client
+    asked for and in no other."""
+    assert answer.status_code == 302, answer.text
+    location = urlsplit(answer.headers["location"])
+    assert f"{location.scheme}://{location.netloc}{location.path}" == (
+        request.client.redirect_uri
+    )
+    parts = {"query": parse_qs(location.query), "fragment": parse_qs(location.fragment)}
+    given = parts.pop(request.client.response_mode)
+    [other] = parts.values()
+    # A boolean, so a failure never prints the code itself.
+    code_elsewhere = "code" in other
+    assert not code_elsewhere
+    assert given["state"] == [request.state]
+    return given["code"][0]
+
+
+def exchange(
+    stack: Stack, request: CodeRequest, answer: httpx2.Response
+) -> httpx2.Response:
+    """Exchange the code in ``answer``, Keycloak's redirect, for tokens."""
+    client = request.client
+    return httpx2.post(
+        f"{stack.issuer}/protocol/openid-connect/token",
+        data={
+            "grant_type": "authorization_code",
+            "code": code_in(request, answer),
+            "redirect_uri": client.redirect_uri,
+            "code_verifier": request.verifier,
+            **client.credentials,
+        },
+        timeout=FIRST_ANSWER_TIMEOUT,
+    )
+
+
+def tokens_for(stack: Stack, request: CodeRequest, answer: httpx2.Response) -> Tokens:
+    token = exchange(stack, request, answer)
     assert token.status_code == 200, token.text
     body = token.json()
     return Tokens(body["access_token"], body["refresh_token"], body["id_token"])
+
+
+def sign_in_with(
+    browser: httpx2.Client,
+    stack: Stack,
+    person: Person,
+    client: SignInClient | None = None,
+) -> Tokens:
+    page = login_page(stack, browser, client)
+    answer = page.submit(browser, person.username, person.password)
+    return tokens_for(stack, page.request, answer)
+
+
+def sign_in(stack: Stack, person: Person, client: SignInClient | None = None) -> Tokens:
+    """Sign in with the password, in a browser of its own."""
+    with new_browser() as browser:
+        return sign_in_with(browser, stack, person, client)
 
 
 def me(stack: Stack, token: str) -> httpx2.Response:

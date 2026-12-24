@@ -23,12 +23,13 @@ This document covers configuration, local runtime, the Docker image, upgrades an
 | `PORTLED_DATABASE__USER` | `migrate`, `api`, CLI | The process's own role: `portled_migrator` or `portled_api`. No default. | no |
 | `PORTLED_DATABASE__PASSWORD` | `migrate`, `api`, CLI | That role's password. Compose sets it from `PORTLED_DB_PASSWORD`. No default. | yes |
 | `PORTLED_PUBLIC_URL` | `api`, `keycloak` | `http://127.0.0.1:8000`. A loopback HTTP URL turns on local mode. Any other `http://` URL stops the API at start, and so does one without a host, with a port that isn't valid, a trailing slash, a query or a fragment. A path, such as `https://ledger.example/ledger`, is the prefix a proxy serves the API under: OpenAPI names it as the server, so `/docs` sends its requests under it. Its segments hold only letters, digits and `-._~`, and none is empty, `.` or `..`, so it can never name another host, as `//elsewhere.example` would. Compose passes it as optional, so an empty value keeps the default. Keycloak's realm import registers `<this>/docs/oauth2-redirect` for the documentation client. | no |
+| `PORTLED_UI_PUBLIC_URL` | `keycloak` | `http://127.0.0.1:3000`. Where browsers reach the web interface, portled-ui, which has the same value in its own environment. No trailing slash. Keycloak's realm import registers `<this>/auth/callback` and `<this>/signed-out` for the client `portled-ui` ([The web interface's client](#the-web-interfaces-client)). The API doesn't read it. | no |
 | `PORTLED_OIDC__ISSUER` | `api`, CLI | No default. The issuer the API trusts, compared exactly with every token's `iss`. `https://`, or `http://` on loopback. Compose sets it from `KEYCLOAK_PUBLIC_URL`. | no |
 | `PORTLED_OIDC__DISCOVERY_URL` | `api`, CLI | `<issuer>/.well-known/openid-configuration`. Where the API reads the discovery document, when that differs from the issuer's address. Compose sets `http://keycloak:8080/realms/portled/.well-known/openid-configuration` ([Identity provider](#identity-provider)). | no |
 | `PORTLED_OIDC__AUDIENCE` | `api`, CLI | `portled-api`. The `aud` value that names the API. | no |
 | `PORTLED_OIDC__ALGORITHMS` | `api`, CLI | `["RS256"]`, a JSON list. Only asymmetric JWS algorithms are allowed; any other value stops the process at start. | no |
 | `PORTLED_OIDC__REQUIRED_ROLE` | `api`, CLI | `portled-user`. The role in a token's `roles` claim that lets the identity use Portled. | no |
-| `PORTLED_OIDC__USER_CLIENTS` | `api`, CLI | `["portled-swagger", "portled-cli"]`, a JSON list. The clients whose tokens act for a person, by the token's `client_id` or `azp`. Only their tokens reach or provision a user ([security.md](security.md#local-users)). It must include `PORTLED_OIDC__SWAGGER_CLIENT_ID`, or the process stops at start. A future web client's BFF joins the list. | no |
+| `PORTLED_OIDC__USER_CLIENTS` | `api`, CLI | `["portled-swagger", "portled-cli", "portled-ui"]`, a JSON list. A list set in `.env` replaces this one, so it has to name `portled-ui` too. The clients whose tokens act for a person, by the token's `client_id` or `azp`. Only their tokens reach or provision a user ([security.md](security.md#local-users)). It must include `PORTLED_OIDC__SWAGGER_CLIENT_ID`, or the process stops at start. | no |
 | `PORTLED_OIDC__JWKS_CACHE_SECONDS` / `__HTTP_TIMEOUT_SECONDS` | `api`, CLI | `300` / `5`. How long the signing keys are used before they are fetched again, and the longest one request to the provider may take, from connecting to its last byte. Zero or less stops the process at start. | no |
 | `PORTLED_OIDC__SWAGGER_CLIENT_ID` | `api`, CLI | `portled-swagger`. The public client that `/docs` signs in as. | no |
 | `PORTLED_MAX_UPLOAD_BYTES` | `api` | `26214400` (25 MB). The largest file `POST /imports` takes. Compose passes it as optional, so an empty value keeps the default. If you raise it, raise the size of the `api` service's `/tmp` with it ([Read-only containers](#compose)). | no |
@@ -275,7 +276,7 @@ Keycloak signs people in and issues the tokens the API accepts ([ADR-0017](decis
 
 ### The realm
 
-`deploy/keycloak/import/portled-realm.json` defines the realm `portled`. Keycloak imports it on start when the realm doesn't exist yet, and never changes an existing realm. To apply a change to the file, change the realm in the admin console too, or start from a new Keycloak database. The file holds no people and no secrets. From step 3.3 its one user entry is the extractor's service account, which has no credential. `${PORTLED_PUBLIC_URL}` in it is filled in from the `keycloak` service's environment.
+`deploy/keycloak/import/portled-realm.json` defines the realm `portled`. Keycloak imports it on start when the realm doesn't exist yet, and never changes an existing realm. To apply a change to the file, change the realm in the admin console too, or start from a new Keycloak database. The file holds no people and no secrets. From step 3.3 its one user entry is the extractor's service account, which has no credential. `${PORTLED_PUBLIC_URL}` and `${PORTLED_UI_PUBLIC_URL}` in it are filled in from the `keycloak` service's environment.
 
 | Setting | Value | Why |
 |---|---|---|
@@ -291,14 +292,15 @@ Keycloak signs people in and issues the tokens the API accepts ([ADR-0017](decis
 | Role `portled-user` | granted by an administrator, no one has it by default | The one role that lets an identity use Portled. |
 | Role `portled-extractor` | granted by the import to the extractor's service account only, from step 3.3 | Lets a service process `document_extraction` jobs at `/internal/v1` ([The extractor's client](#the-extractors-client)). |
 
-Two public clients come with the realm. Neither has a secret.
+Three clients that act for a person come with the realm. The first two are public and have no secret.
 
 | Client | Flow | Settings |
 |---|---|---|
 | `portled-swagger` | Authorization code with PKCE (`S256` required) | The API documentation. Redirect URI `${PORTLED_PUBLIC_URL}/docs/oauth2-redirect` only, web origin `+` (the redirect URI's origin). |
 | `portled-cli` | Device authorization grant | Terminals and scripts. No redirect URIs. |
+| `portled-ui` | Authorization code with PKCE (`S256` required) and a client secret | The web interface's server ([The web interface's client](#the-web-interfaces-client)). |
 
-Both clients issue access tokens with:
+All three issue access tokens with:
 - the header `typ` `at+jwt` (RFC 9068), from the client attribute `access.token.header.type.rfc9068`
 - the audience `portled-api`, from an audience mapper
 - the realm roles as a flat `roles` claim, from a realm-role mapper
@@ -426,6 +428,65 @@ On separate PCs, **Signed JWT** client authentication (`private_key_jwt`) can re
 3. Put the new secret in the extractor's secret store and restart it. Its next token request uses it.
 4. After the grace period the old secret stops working. A leaked secret is cut off at once by regenerating without a grace period, or by disabling the client. Access tokens issued before stay valid for five minutes at most.
 
+### The web interface's client
+
+portled-ui, the web interface, signs people in on its server ([security.md](security.md#browser-clients)). From step 5.2, the realm import declares its confidential client, `portled-ui`. portled-ui is configured to match [the same values](https://github.com/sokol88-dap/portled-platform/blob/main/docs/system/contracts.md#the-client-portled-ui).
+
+| Setting | Value |
+|---|---|
+| Client authentication | On (a confidential client). The import holds no secret: Keycloak generates one. |
+| Grants | Authorization code only, and the refresh that comes with it. No implicit flow, no direct access grant, no service account, no device grant. |
+| PKCE | `S256`, required |
+| Redirect URI | `${PORTLED_UI_PUBLIC_URL}/auth/callback` only |
+| Address after signing out | `${PORTLED_UI_PUBLIC_URL}/signed-out` only |
+| Web origins | None. Only portled-ui's server calls the token endpoint. |
+| Front-channel logout | Off |
+| Mappers | `portled-api` audience, realm roles as `roles`, `at+jwt` access tokens, as on the other clients |
+
+- **Its scopes** are Keycloak's default ones, `profile` among them. portled-ui asks for `openid profile`, and the ID token then holds the person's name.
+- **The addresses** are filled in once, at the import. If you change `PORTLED_UI_PUBLIC_URL` later, change both addresses of the client in the admin console too.
+- **A realm imported before step 5.2** lacks the client: [add it](#upgrading-to-the-web-interfaces-client).
+
+**Read its secret** in the admin console under **Clients → portled-ui → Credentials**, or with `kcadm.sh`. Sign it in first. It asks for the administrator's password:
+
+```bash
+docker compose exec keycloak /opt/keycloak/bin/kcadm.sh config credentials \
+  --server http://localhost:8080 --realm master --user admin
+```
+
+Then write the secret to a file that only you can read, so that it never appears in the terminal, a command line or the shell history:
+
+```bash
+kcadm() { docker compose exec -T keycloak /opt/keycloak/bin/kcadm.sh "$@" < /dev/null; }
+CLIENT=$(kcadm get clients -r portled -q clientId=portled-ui --fields id --format csv --noquotes)
+SECRET_FILE=$(mktemp)
+kcadm get "clients/$CLIENT/client-secret" -r portled --fields value --format csv --noquotes > "$SECRET_FILE"
+```
+
+Copy it from there to portled-ui's own environment with an editor, never to this repository. Then delete the file:
+
+```bash
+rm "$SECRET_FILE"
+```
+
+### Rotating the web interface's secret
+
+Keycloak generates a new secret, and refuses the old one from that moment. Sign `kcadm.sh` in as [above](#the-web-interfaces-client), then:
+
+```bash
+kcadm() { docker compose exec -T keycloak /opt/keycloak/bin/kcadm.sh "$@" < /dev/null; }
+CLIENT=$(kcadm get clients -r portled -q clientId=portled-ui --fields id --format csv --noquotes)
+kcadm create "clients/$CLIENT/client-secret" -r portled
+```
+
+The last command prints nothing, the new secret included. Read it as [above](#the-web-interfaces-client), put it in portled-ui's environment and restart portled-ui.
+
+Until portled-ui has the new secret:
+- **Nobody can sign in there.** Keycloak answers the exchange of the code with `401 unauthorized_client`.
+- **An open session can't renew its access token.** The refresh gets the same `401`. The access token it holds works until it expires, five minutes at most.
+
+The old secret's `401` uses up no refresh token: the same one works with the new secret. But portled-ui keeps its sessions in memory, so its restart drops them. The next request goes through Keycloak, which asks for no password while its own session lasts ([system ADR-0002](https://github.com/sokol88-dap/portled-platform/blob/main/docs/system/decisions/0002-portled-ui-is-a-backend-for-frontend.md)).
+
 ### Linking an identity
 
 `users link <user-id> <subject>` gives an existing local user a new identity. Use it when:
@@ -473,7 +534,7 @@ The API logs why it refuses a token, as `auth.token_rejected` with a `reason`, n
 | `403 access_denied` | `auth.access_denied` with `missing_role` | The person lacks the `portled-user` role. Assign it in Keycloak, then sign in again. |
 | `403 access_denied` | `auth.access_denied` with `not_a_user_client` | The token was issued to a client that isn't in `PORTLED_OIDC__USER_CLIENTS`, such as a service's. A new client that acts for people joins that list. |
 | `403 account_disabled` | `auth.access_denied` with `account_disabled` | `users disable` disabled the local user. |
-| Keycloak says "Invalid parameter: redirect_uri" | — | `/docs` was opened at another address than `PORTLED_PUBLIC_URL`, or the realm was imported with another `PORTLED_PUBLIC_URL`. A trailing slash stops the API at start, because the realm would register `…//docs/oauth2-redirect`. |
+| Keycloak says "Invalid parameter: redirect_uri" | — | `/docs` was opened at another address than `PORTLED_PUBLIC_URL`, or the realm was imported with another `PORTLED_PUBLIC_URL`. For portled-ui, the same holds of `PORTLED_UI_PUBLIC_URL`. A trailing slash in `PORTLED_PUBLIC_URL` stops the API at start, because the realm would register `…//docs/oauth2-redirect`. |
 | `/docs` can't reach Keycloak | — | The browser blocks a cross-origin call: open `/docs` at `PORTLED_PUBLIC_URL`, whose origin the client allows. |
 
 ## Upgrading an existing database
@@ -540,6 +601,38 @@ Revision 0013 marks `unresolved` each leg that took non-fiat units out of an acc
 
 An upgrade that applies it stops the old API before `migrate` runs, at step 4 of [the usual steps](#upgrading-an-existing-database). The old API names no lot and marks no leg, so a draw it posted after the migration would look like units that came with no lot.
 
+### Upgrading to the web interface's client
+
+Step 5.2 adds the client `portled-ui` to the realm file, for the web interface ([The web interface's client](#the-web-interfaces-client)). Keycloak never imports a realm again that it already has, so add the client once. Nothing else needs it: without portled-ui you can do this later.
+
+1. Add `PORTLED_UI_PUBLIC_URL` to `.env`, the address where browsers will reach portled-ui, without a trailing slash. If `.env` sets `PORTLED_OIDC__USER_CLIENTS`, add `portled-ui` to that list. Otherwise the API answers portled-ui's tokens with `403 access_denied`.
+2. Run [the usual steps](#upgrading-an-existing-database).
+3. Give Keycloak the new variable. This restarts it, so nobody can sign in for a moment:
+   ```bash
+   docker compose up -d --wait keycloak
+   ```
+4. Sign `kcadm.sh` in. It asks for the administrator's password:
+   ```bash
+   docker compose exec keycloak /opt/keycloak/bin/kcadm.sh config credentials \
+     --server http://localhost:8080 --realm master --user admin
+   ```
+5. Take the client from the realm file, fill in the address that Keycloak now has, and create it:
+   ```bash
+   python3 -c 'import json, sys
+   realm = open("deploy/keycloak/import/portled-realm.json").read()
+   clients = json.loads(realm.replace("${PORTLED_UI_PUBLIC_URL}", sys.argv[1]))["clients"]
+   print(json.dumps(next(each for each in clients if each["clientId"] == "portled-ui")))' \
+     "$(docker compose exec -T keycloak printenv PORTLED_UI_PUBLIC_URL < /dev/null)" |
+     docker compose exec -T keycloak /opt/keycloak/bin/kcadm.sh create clients -r portled -f -
+   ```
+   It prints `Created new client with id '…'`.
+6. Check the two addresses, which must start with your `PORTLED_UI_PUBLIC_URL`:
+   ```bash
+   docker compose exec -T keycloak /opt/keycloak/bin/kcadm.sh get clients -r portled -q clientId=portled-ui \
+     --fields 'clientId,redirectUris,attributes(post.logout.redirect.uris)' < /dev/null
+   ```
+7. [Read the secret](#the-web-interfaces-client) that Keycloak generated, for portled-ui's environment.
+
 ### Upgrading to Keycloak
 
 Revision 0006 replaces logins, passwords, sessions and personal tokens with Keycloak's identities ([ADR-0017](decisions/0017-keycloak-oidc-local-authorization.md)). It is destructive for credentials and keeps all data:
@@ -575,7 +668,7 @@ docker compose exec db psql -U postgres portled
 ## Backups and restore
 
 - **Database:** `docker compose exec db pg_dump -U postgres -Fc portled > portled-$(date +%F).dump`
-- **Keycloak:** `docker compose exec db pg_dump -U postgres -Fc keycloak > keycloak-$(date +%F).dump`. It holds the people, their credentials, the extractor's client and the realm. Back it up with the portled database: a restore of one without the other can leave a user's identity pointing at no one.
+- **Keycloak:** `docker compose exec db pg_dump -U postgres -Fc keycloak > keycloak-$(date +%F).dump`. It holds the people, their credentials, the clients with their secrets and the realm. Back it up with the portled database: a restore of one without the other can leave a user's identity pointing at no one.
 - **Originals:** copy the bucket with any S3 tool, using the API's key, for example `rclone sync` from the store's `127.0.0.1:3900` to a backup location. On one PC you can archive the store's volume instead while the store is stopped: `docker run --rm -v portled_objectstore:/data -v "$PWD":/backup alpine tar czf /backup/objectstore.tgz -C /data .`
 - **Order.** Back up the database first, then the bucket. An object without a row is harmless, because the sweep removes it. A row without its object is not.
 - **Restore.** Restore the database and the bucket from the same backup pair, then run `storage verify` and `storage sweep` ([Storage commands](#storage-commands)). `verify` marks every file whose object didn't come back and fails its open jobs. Uploading the same bytes again makes such a file `stored` again.
