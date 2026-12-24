@@ -1,5 +1,7 @@
-"""The reason codes of error responses (docs/api.md#reason-codes)."""
+"""The reason codes of error responses, and the lists of them that the contracts
+publish (docs/api.md#reason-codes)."""
 
+from http import HTTPStatus
 from typing import Final
 from uuid import UUID
 
@@ -82,6 +84,130 @@ NOT_ACTIVE: Final = "not_active"
 UNKNOWN_ACCOUNT_REF: Final = "unknown_account_ref"
 UNKNOWN_ASSET: Final = "unknown_asset"
 DUPLICATE_TERMS: Final = "duplicate_terms"
+
+
+def status_reason(status: HTTPStatus) -> str:
+    """The reason of an error that the framework raises, named after its status."""
+    return status.name.lower()
+
+
+# What a client of the public API can meet, which its contract lists
+# (docs/api.md#the-public-contract). A new code goes into one of these three.
+ERROR_REASONS: Final[tuple[str, ...]] = (
+    INVALID_HOST,
+    status_reason(HTTPStatus.BAD_REQUEST),
+    NOT_AUTHENTICATED,
+    INVALID_TOKEN,
+    ACCESS_DENIED,
+    ACCOUNT_DISABLED,
+    status_reason(HTTPStatus.NOT_FOUND),
+    status_reason(HTTPStatus.METHOD_NOT_ALLOWED),
+    IDEMPOTENCY_KEY_REUSED,
+    STALE_REVISION,
+    INSUFFICIENT_QUANTITY,
+    LOT_NOT_AVAILABLE,
+    LOT_ALLOCATION_CONFLICT,
+    OPENING_EXISTS,
+    ASSET_IDENTIFIER_EXISTS,
+    IMPORT_NOT_IN_REVIEW,
+    UNRESOLVED_ITEMS,
+    IMPORT_ALREADY_COMMITTED,
+    CANDIDATE_ALREADY_LINKED,
+    ORIGINAL_UNAVAILABLE,
+    FILE_TOO_LARGE,
+    VALIDATION_ERROR,
+    INTERNAL_SERVER_ERROR,
+    OBJECT_STORE_UNAVAILABLE,
+    IDENTITY_PROVIDER_UNAVAILABLE,
+)
+# Why a field is invalid: the API's own codes, then the types of Pydantic's errors
+# that the public request models can give.
+FIELD_REASONS: Final[tuple[str, ...]] = (
+    MISSING,
+    EXTRA_FORBIDDEN,
+    INVALID_DECIMAL,
+    SCALE_EXCEEDED,
+    INVALID_DATE,
+    INVALID_CURSOR,
+    UNKNOWN_CURRENCY,
+    UNKNOWN_COUNTRY,
+    OWNER_OVERRIDE_FORBIDDEN,
+    INVALID_ISIN,
+    CLOSED_BEFORE_OPENED,
+    INSTITUTION_CHANGE_FORBIDDEN,
+    NOT_A_TERM_DEPOSIT,
+    RECEIVED_BEFORE_SENT,
+    SETTLED_BEFORE_TRADED,
+    NOT_POSITIVE,
+    DUPLICATE_LOT,
+    LOTS_EXCEED_QUANTITY,
+    NOT_BEFORE_OPENING,
+    INVALID_VARIANT,
+    AMBIGUOUS_ASSET,
+    ACCOUNT_NOT_OPENED,
+    ACCOUNT_CLOSED,
+    LEGS_BEFORE_OPENING,
+    SNAPSHOTS_BEFORE_OPENING,
+    LEGS_AFTER_CLOSING,
+    SNAPSHOTS_AFTER_CLOSING,
+    SAME_ACCOUNT,
+    FIAT_ASSET,
+    ALREADY_SUPERSEDED,
+    BELOW_ZERO,
+    BREAKDOWN_MISMATCH,
+    IN_TRANSIT_AT_ACCOUNT,
+    SAME_CURRENCY,
+    EMPTY_FILE,
+    NOT_APPLICABLE,
+    NOT_CLASSIFIED,
+    NOT_JOINABLE,
+    NOT_ACTIVE,
+    UNKNOWN_ACCOUNT_REF,
+    UNKNOWN_ASSET,
+    DUPLICATE_TERMS,
+    "json_invalid",
+    "model_attributes_type",
+    "string_type",
+    "string_unicode",
+    "string_too_short",
+    "string_too_long",
+    "string_pattern_mismatch",
+    "int_type",
+    "int_parsing",
+    "int_parsing_size",
+    "int_from_float",
+    "finite_number",
+    "greater_than_equal",
+    "less_than_equal",
+    "bool_type",
+    "bool_parsing",
+    "uuid_type",
+    "uuid_parsing",
+    "enum",
+    "literal_error",
+    "list_type",
+    "too_long",
+    "union_tag_invalid",
+    "union_tag_not_found",
+)
+# The codes of /internal/v1 alone, as an error or of a field. A failed import has
+# cloud_processing_disabled too, as its failure_reason.
+INTERNAL_REASONS: Final[tuple[str, ...]] = (
+    UNSUPPORTED_CONTRACT_VERSION,
+    CLOUD_PROCESSING_DISABLED,
+    LEASE_LOST,
+    ATTEMPT_MISMATCH,
+    CHUNK_OUT_OF_ORDER,
+    CHUNK_CONFLICT,
+    CHUNKS_MISSING,
+    PAYLOAD_TOO_LARGE,
+    DUPLICATE_JOB_TYPE,
+    CHUNK_NO_MISMATCH,
+    DUPLICATE_FRAGMENT_REF,
+    UNKNOWN_FRAGMENT_REF,
+    DUPLICATE_ITEM_NO,
+    ITEM_NUMBERS_NOT_CONTIGUOUS,
+)
 
 
 class NotFound(Exception):

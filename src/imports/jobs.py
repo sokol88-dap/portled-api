@@ -26,8 +26,6 @@ from src.auth.identity import ServiceCaller
 from src.catalog import repository as catalog
 from src.common.clock import Clock
 from src.common.errors import (
-    CLOUD_PROCESSING_DISABLED,
-    ORIGINAL_UNAVAILABLE,
     AttemptMismatch,
     ChunkConflict,
     ChunkOutOfOrder,
@@ -50,10 +48,10 @@ from src.imports.core.results import (
     refs_named,
 )
 from src.imports.core.retries import (
-    EXTRACTION_RETRIES_EXHAUSTED,
     LEASE_EXPIRED,
     FailureClass,
     FailureReason,
+    ImportFailureReason,
     RetryPolicy,
     classify,
     exhausted_detail,
@@ -668,7 +666,7 @@ async def _consent(session: AsyncSession, held: _Held) -> bool | None:
             held.job.id,
             held.lease.id,
             held.now,
-            CLOUD_PROCESSING_DISABLED,
+            ImportFailureReason.CLOUD_PROCESSING_DISABLED,
             CONSENT_DETAIL,
         )
         return None
@@ -724,10 +722,13 @@ async def _apply_failure(
     different. Marking it fails every open job of the file, this one too."""
     if kind is FailureClass.PERMANENT:
         return await _fail(
-            session, held, request.reason, permanent_detail(request.reason)
+            session,
+            held,
+            ImportFailureReason(request.reason),
+            permanent_detail(request.reason),
         )
     if blamed is not None and await service.mark_unavailable(session, *blamed):
-        return _failed(held, ORIGINAL_UNAVAILABLE)
+        return _failed(held, ImportFailureReason.ORIGINAL_UNAVAILABLE)
     return await _count_technical_failure(session, retries, held, request)
 
 
@@ -742,7 +743,7 @@ async def _count_technical_failure(
         return await _fail(
             session,
             held,
-            EXTRACTION_RETRIES_EXHAUSTED,
+            ImportFailureReason.EXTRACTION_RETRIES_EXHAUSTED,
             exhausted_detail(request.reason),
         )
     next_claim_at = held.now + retries.backoff(failures)
@@ -757,7 +758,7 @@ async def _count_technical_failure(
 
 
 async def _fail(
-    session: AsyncSession, held: _Held, reason: str, detail: str
+    session: AsyncSession, held: _Held, reason: ImportFailureReason, detail: str
 ) -> FailResponse:
     await repository.fail_leased_job(
         session, held.job.id, held.lease.id, held.now, reason, detail
@@ -765,7 +766,7 @@ async def _fail(
     return _failed(held, reason)
 
 
-def _failed(held: _Held, reason: str) -> FailResponse:
+def _failed(held: _Held, reason: ImportFailureReason) -> FailResponse:
     return FailResponse(
         job_id=held.job.id,
         outcome="failed",
@@ -800,7 +801,7 @@ async def _hand_out(
                 leased.job_id,
                 leased.lease_id,
                 clock.now(),
-                CLOUD_PROCESSING_DISABLED,
+                ImportFailureReason.CLOUD_PROCESSING_DISABLED,
                 CONSENT_DETAIL,
             )
             return _Passed.REFUSED_FOR_CONSENT

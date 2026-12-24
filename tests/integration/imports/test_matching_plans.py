@@ -32,7 +32,7 @@ from support.controlled_extractor import ControlledExtractor
 from support.drafts import committed, import_items
 
 if TYPE_CHECKING:
-    from conftest import IdentityProvider, WorkerDatabase
+    from conftest import CheckReasons, IdentityProvider, WorkerDatabase
 
 # What a commit writes and matching reads.
 TABLES = (
@@ -106,13 +106,15 @@ def bank(
     api_settings: ApiSettings,
     clock: FixedClock,
     identity_provider: IdentityProvider,
+    check_reasons: CheckReasons,
 ) -> Iterator[Bank]:
     database = unmigrated_database.settings_for("portled_api")
     settings = api_settings.model_copy(update={"database": database})
     headers = identity_provider.bearer("alice")
-    with TestClient(
-        create_app(settings, clock), base_url=settings.public_url
-    ) as client:
+    with (
+        check_reasons(create_app(settings, clock)) as app,
+        TestClient(app, base_url=settings.public_url) as client,
+    ):
         institution = created(
             client.post(
                 "/api/v1/institutions",

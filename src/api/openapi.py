@@ -1,13 +1,17 @@
-"""The version, security schemes and error responses of the OpenAPI document."""
+"""The version, security schemes, error responses and lists of reason codes of the
+OpenAPI document."""
 
+from collections.abc import Iterable
 from http import HTTPStatus
 
 from fastapi import FastAPI
 
-from src.api.errors import ErrorEnvelope
+from src.api.errors import ErrorDetail, ErrorEnvelope, FieldError
 from src.common.errors import (
     ASSET_IDENTIFIER_EXISTS,
     CANDIDATE_ALREADY_LINKED,
+    ERROR_REASONS,
+    FIELD_REASONS,
     IDEMPOTENCY_KEY_REUSED,
     IMPORT_ALREADY_COMMITTED,
     IMPORT_NOT_IN_REVIEW,
@@ -19,10 +23,14 @@ from src.common.errors import (
     STALE_REVISION,
     UNRESOLVED_ITEMS,
 )
+from src.imports.core.checks import InvalidValueReason, IssueCode, ItemIssue
+from src.imports.core.reconciliation import StatedBalances, UncountedReason
+from src.imports.core.retries import ImportFailureReason
+from src.imports.schemas import Import
 
 # The version of the public API's contract, docs/contracts/portled-api-v1.json, and
 # not of the package (docs/api.md#openapi says when to raise it).
-PUBLIC_CONTRACT_VERSION = "1.0.0"
+PUBLIC_CONTRACT_VERSION = "1.1.0"
 
 ACCESS_TOKEN: dict[str, object] = {"security": [{"oidc": []}, {"bearerToken": []}]}
 
@@ -109,6 +117,48 @@ _OBJECT_STORE_UNAVAILABLE = (
     " depends on it."
 )
 _ERROR_ENVELOPE_REF = {"$ref": f"#/components/schemas/{ErrorEnvelope.__name__}"}
+# The reason codes of each place, by the name of the schema that lists them.
+_CODE_LISTS: dict[str, tuple[str, Iterable[str]]] = {
+    "ErrorReason": ("Why a request was refused.", ERROR_REASONS),
+    "FieldReason": (
+        "Why a field is invalid: a code of this API, or the type of a Pydantic error.",
+        FIELD_REASONS,
+    ),
+    "ImportFailureReason": ("Why an import failed.", ImportFailureReason),
+    "IssueCode": (
+        "What is wrong or uncertain about an item of an import.",
+        IssueCode,
+    ),
+    "InvalidValueReason": (
+        "Why the fields that an invalid_value names are invalid.",
+        InvalidValueReason,
+    ),
+    "UncountedReason": (
+        "What keeps an item from being counted in a reconciliation.",
+        UncountedReason,
+    ),
+    "StatedBalances": (
+        "The opening balance of a section, its closing balance, or both.",
+        StatedBalances,
+    ),
+}
+# Each field that holds a code: its schema, its name and its list.
+_FIELDS_OF_CODES = (
+    (ErrorDetail.__name__, "reason", "ErrorReason"),
+    (FieldError.__name__, "reason", "FieldReason"),
+    (Import.__name__, "failure_reason", "ImportFailureReason"),
+    (ItemIssue.__name__, "code", "IssueCode"),
+)
+# The keys of an issue's detail that hold a code, the issue that has them, and the
+# list. Every other key holds a reference, a currency, a number or a date.
+_DETAILS_OF_CODES = (
+    ("reason", IssueCode.INVALID_VALUE, "InvalidValueReason"),
+    ("uncounted", IssueCode.RECONCILIATION_INSUFFICIENT_DATA, "UncountedReason"),
+    ("unstated", IssueCode.RECONCILIATION_INSUFFICIENT_DATA, "StatedBalances"),
+    ("conflicting", IssueCode.RECONCILIATION_DISCREPANCY, "StatedBalances"),
+)
+_ANY_STRING = {"type": "string"}
+_OPEN_LIST = "A client must accept a code it doesn't know: a later version may add one."
 
 
 def error_responses(*statuses: HTTPStatus) -> dict[int | str, dict[str, object]]:
@@ -172,3 +222,39 @@ def publish_validation_errors_as_envelopes(app: FastAPI) -> None:
                 }
     for fastapi_schema in ("HTTPValidationError", "ValidationError"):
         schema["components"]["schemas"].pop(fastapi_schema, None)
+
+
+def publish_reason_codes(app: FastAPI) -> None:
+    """List the reason codes, and let each field that holds one take a code of its
+    list or any other string: a closed list would make the next code a breaking
+    change (docs/api.md#the-public-contract)."""
+    schemas = app.openapi()["components"]["schemas"]
+    for name, (description, codes) in _CODE_LISTS.items():
+        schemas[name] = {
+            "title": name,
+            "description": description,
+            "type": "string",
+            "enum": list(codes),
+        }
+    for schema, name, listed in _FIELDS_OF_CODES:
+        published = schemas[schema]["properties"][name]
+        # A field that can be null already has a branch for it.
+        branches = published.get("anyOf", [_ANY_STRING])
+        published.pop("type", None)
+        published.pop("$ref", None)
+        published |= {
+            "description": _OPEN_LIST,
+            "anyOf": [_schema_ref(listed), *branches],
+        }
+    detail, _null = schemas[ItemIssue.__name__]["properties"]["detail"]["anyOf"]
+    detail["properties"] = {
+        key: {
+            "description": f"Of {issue}. {_OPEN_LIST}",
+            "anyOf": [_schema_ref(listed), _ANY_STRING],
+        }
+        for key, issue, listed in _DETAILS_OF_CODES
+    }
+
+
+def _schema_ref(name: str) -> dict[str, str]:
+    return {"$ref": f"#/components/schemas/{name}"}

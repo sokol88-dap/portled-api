@@ -51,6 +51,7 @@ from sqlalchemy import (
     text,
 )
 from sqlalchemy.ext.asyncio import AsyncEngine
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from testcontainers.community.postgres import PostgresContainer
 from testcontainers.core.container import DockerContainer
 from testcontainers.core.wait_strategies import HttpWaitStrategy
@@ -60,7 +61,7 @@ from src.auth.identity import AuthenticatedIdentity
 from src.auth.service import user_for
 from src.catalog.tables import accounts, assets
 from src.common.clock import FixedClock
-from src.common.errors import ObjectStoreUnavailable
+from src.common.errors import ERROR_REASONS, FIELD_REASONS, ObjectStoreUnavailable
 from src.common.ids import OwnerId, new_id
 from src.config import (
     ApiSettings,
@@ -1222,6 +1223,71 @@ def clock() -> FixedClock:
     return FixedClock(START)
 
 
+def unlisted_reasons(body: bytes) -> list[str]:
+    """The codes in an error body that no list of the public contract has. The 503
+    of ``/health/ready`` has no error."""
+    error = json.loads(body).get("error")
+    if error is None:
+        return []
+    fields = [field["reason"] for field in error["fields"]]
+    return [
+        *({error["reason"]} - {*ERROR_REASONS}),
+        *(reason for reason in fields if reason not in FIELD_REASONS),
+    ]
+
+
+@contextmanager
+def reasons_checked(app: ASGIApp) -> Generator[ASGIApp]:
+    """The app, whose block fails at its end if an error body had a reason code that
+    the public contract doesn't list. ``/internal/v1`` has a contract of its own.
+
+    It watches what the app sends, so it works for every client and server, and only
+    copies the body of an error: a download still streams.
+    """
+    unlisted: list[str] = []
+
+    async def checked(scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await app(scope, receive, send)
+            return
+        # A server may leave the path prefix it serves the app under in the path.
+        path: str = scope["path"].removeprefix(scope.get("root_path", ""))
+        status = 0
+        body = b""
+
+        async def send_checked(message: Message) -> None:
+            nonlocal status, body
+            if message["type"] == "http.response.start":
+                status = message["status"]
+            elif status >= HTTPStatus.BAD_REQUEST:
+                body += message.get("body", b"")
+                if not message.get("more_body", False):
+                    unlisted.extend(
+                        f"{scope['method']} {path}: {status} {reason}"
+                        for reason in unlisted_reasons(body)
+                    )
+            await send(message)
+
+        is_internal = path.startswith("/internal/v1/")
+        await app(scope, receive, send if is_internal else send_checked)
+
+    yield checked
+    assert unlisted == [], (
+        "The API answered with a reason code outside ERROR_REASONS and FIELD_REASONS"
+        " (src/common/errors.py), which the public contract lists."
+    )
+
+
+type CheckReasons = Callable[[ASGIApp], AbstractContextManager[ASGIApp]]
+
+
+@pytest.fixture(scope="session")
+def check_reasons() -> CheckReasons:
+    """``with check_reasons(app) as checked``, for a test that opens a client of its
+    own on the real ``/api/v1`` routes. Every client and server here has it."""
+    return reasons_checked
+
+
 class OpenClient(Protocol):
     def __call__(
         self,
@@ -1239,8 +1305,9 @@ def open_client(api_settings: ApiSettings, clock: FixedClock) -> Iterator[OpenCl
             original_store: OriginalStore | None = None,
         ) -> TestClient:
             settings = settings or api_settings
+            app = create_app(settings, clock, original_store)
             client = TestClient(
-                create_app(settings, clock, original_store),
+                clients.enter_context(reasons_checked(app)),
                 base_url=settings.public_url,
                 follow_redirects=False,
             )
@@ -1261,9 +1328,12 @@ def serving(app: FastAPI) -> Generator[str]:
 
     The socket listens before the thread starts, so nothing polls for startup.
     """
-    with socket.create_server(("127.0.0.1", 0)) as listener:
+    with (
+        reasons_checked(app) as checked,
+        socket.create_server(("127.0.0.1", 0)) as listener,
+    ):
         host, port = listener.getsockname()
-        config = uvicorn.Config(app, log_config=None)
+        config = uvicorn.Config(checked, log_config=None)
         server = uvicorn.Server(config)
         thread = threading.Thread(target=server.run, kwargs={"sockets": [listener]})
         thread.start()

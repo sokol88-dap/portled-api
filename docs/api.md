@@ -54,8 +54,8 @@ Every error uses the same envelope. FastAPI's default `422` body is replaced wit
 
 - `reason` is machine-readable and stable. `message` is meant for people and may change.
 - `fields[].path` uses dotted paths with list indexes, for example `lots.0.quantity`. It leaves out where the field was sent (body, query string or path). An empty path means the whole body. Inside a discriminated union, Pydantic names the variant after the index, for example `identifiers.0.ticker.exchange`. An operation's own fields are the exception: in `POST /operations` and its corrections, paths are relative to the operation and leave out its `type`, as in `lots.0.quantity`. The ledger core refuses some of those fields itself ([accounting.md](accounting.md#operation-variants)), so a field has the same path whichever check refuses it. An `owner_id` in a JSON body is the exception: it is named by its place in the body, such as `identifiers.0.owner_id`, and listed after the other fields. A field refused twice for one reason is listed once.
-- `fields[].reason` is a field-level reason from the [table below](#reason-codes), or else Pydantic's error type, such as `string_type`. A body that is not valid JSON gives one field with an empty path and the reason `json_invalid`.
-- Errors that the framework raises, and exceptions that nothing handles, are named after their HTTP status: `not_found`, `method_not_allowed` or `internal_server_error`. A `405` keeps its `Allow` header.
+- `fields[].reason` is a field-level reason from the [table below](#reason-codes), or else Pydantic's error type, such as `string_type`. The public contract lists the types that a public request can get, as `FieldReason`. A body that is not valid JSON gives one field with an empty path and the reason `json_invalid`.
+- Errors that the framework raises, and exceptions that nothing handles, are named after their HTTP status: `bad_request`, `not_found`, `method_not_allowed` or `internal_server_error`. A `405` keeps its `Allow` header.
 - An unhandled exception gets `500 internal_server_error` with a generic message. Its log line names the route and the exception's class, never its message or the request body ([operations.md](operations.md#observability)).
 - An error body never echoes a submitted value, which can be a token or document text.
 - A service raises `NotFound`, `InvalidFields` (or `InvalidField` for one field) or `AssetIdentifierExists` from `common/errors.py`. The app answers `NotFound` with `404 not_found`, the same answer as an unknown route, `InvalidFields` with `422 validation_error`, naming each field and its reason, and `AssetIdentifierExists` with `409 asset_identifier_exists`. `InvalidFields` is for a value whose answer depends on what the database holds, such as a country code that `ref_countries` doesn't hold, or a change that the stored record rules out. The ledger core raises it too, for a rule on a command that every entry point shares, such as `received_before_sent` ([accounting.md](accounting.md#operation-variants)).
@@ -68,9 +68,18 @@ Every error uses the same envelope. FastAPI's default `422` body is replaced wit
 
 ### Reason codes
 
+The codes live in `common/errors.py`, where each belongs to one of three tuples:
+
+- `ERROR_REASONS`: an error's `reason` at `/api/v1`, at `/health/ready` or for an unknown route.
+- `FIELD_REASONS`: a field's `reason` at `/api/v1`, Pydantic's error types included.
+- `INTERNAL_REASONS`: the codes that only `/internal/v1` gives, as an error or of a field.
+
+The [public contract](#the-public-contract) publishes the first two. A new code goes into its tuple and into this table.
+
 | Status | `reason` | When |
 |---|---|---|
 | 400 | `invalid_host` | Local HTTP mode, and the `Host` header is not a loopback name or one of `PORTLED_LOCAL_HOST_ALIASES` ([security.md](security.md#local-http-mode)). |
+| 400 | `bad_request` | An upload's multipart body is malformed, ends early or has no boundary, or a JSON body can't be read: it isn't UTF-8, it nests too deep, or a number in it has too many digits. A body that is only invalid JSON gets `422` with the field reason `json_invalid`. |
 | 400 | `unsupported_contract_version` | `/internal/v1` only: `Portled-Contract-Version` names a minor version newer than the API's ([ADR-0021](decisions/0021-internal-job-api-over-postgresql-queue.md)). |
 | 401 | `not_authenticated` | No `Authorization` header was sent. The response carries `WWW-Authenticate: Bearer`. |
 | 401 | `invalid_token` | The header isn't `Bearer <token>`, or the token isn't a valid access token for this API: forged, expired, for another audience or issuer, or an ID token. The response carries `WWW-Authenticate: Bearer error="invalid_token"` ([security.md](security.md#access-tokens)). |
@@ -98,7 +107,7 @@ Every error uses the same envelope. FastAPI's default `422` body is replaced wit
 | 409 | `chunks_missing` | Internal API only. `complete` named another number of chunks than are saved. `next_chunk_no` is the one after the last saved. |
 | 413 | `file_too_large` | The upload is larger than `PORTLED_MAX_UPLOAD_BYTES`. |
 | 413 | `payload_too_large` | Internal API only. The body is over the byte limit of the contract's `limits`: 2 MiB for a chunk, 64 KiB for any other request. It is answered before the body is parsed or the token checked. |
-| 422 | `validation_error` | Wraps field-level reasons: `missing`, `extra_forbidden`, `invalid_decimal`, `scale_exceeded`, `invalid_date`, `invalid_timestamp`, `invalid_cursor`, `unknown_currency`, `unknown_country`, `invalid_isin`, `closed_before_opened`, `institution_change_forbidden`, `not_a_term_deposit`, `received_before_sent`, `settled_before_traded`, `not_positive`, `duplicate_lot`, `lots_exceed_quantity`, `not_before_opening`, `owner_override_forbidden`, `account_closed`, `empty_file`, `invalid_variant`, `ambiguous_asset`, `account_not_opened`, `legs_before_opening`, `snapshots_before_opening`, `legs_after_closing`, `snapshots_after_closing`, `same_account`, `fiat_asset`, `already_superseded`, `below_zero`, `breakdown_mismatch`, `in_transit_at_account`, `same_currency`, `duplicate_job_type`, and at the internal API's chunks `chunk_no_mismatch`, `duplicate_fragment_ref`, `unknown_fragment_ref`, `duplicate_item_no` and `item_numbers_not_contiguous`, and at a [review change](import-pipeline.md#which-decisions-are-possible) `not_applicable`, `not_classified`, `not_joinable`, `not_active` and `unknown_account_ref`, and at a [commit](import-pipeline.md#items-that-cant-be-posted) `unknown_asset` and `duplicate_terms`. |
+| 422 | `validation_error` | Wraps field-level reasons: `missing`, `extra_forbidden`, `invalid_decimal`, `scale_exceeded`, `invalid_date`, `invalid_cursor`, `unknown_currency`, `unknown_country`, `invalid_isin`, `closed_before_opened`, `institution_change_forbidden`, `not_a_term_deposit`, `received_before_sent`, `settled_before_traded`, `not_positive`, `duplicate_lot`, `lots_exceed_quantity`, `not_before_opening`, `owner_override_forbidden`, `account_closed`, `empty_file`, `invalid_variant`, `ambiguous_asset`, `account_not_opened`, `legs_before_opening`, `snapshots_before_opening`, `legs_after_closing`, `snapshots_after_closing`, `same_account`, `fiat_asset`, `already_superseded`, `below_zero`, `breakdown_mismatch`, `in_transit_at_account`, `same_currency`, `duplicate_job_type`, and at the internal API's chunks `chunk_no_mismatch`, `duplicate_fragment_ref`, `unknown_fragment_ref`, `duplicate_item_no` and `item_numbers_not_contiguous`, and at a [review change](import-pipeline.md#which-decisions-are-possible) `not_applicable`, `not_classified`, `not_joinable`, `not_active` and `unknown_account_ref`, and at a [commit](import-pipeline.md#items-that-cant-be-posted) `unknown_asset` and `duplicate_terms`. |
 | 500 | `internal_server_error` | An exception that nothing handled. |
 | 503 | `object_store_unavailable` | An upload or a download can't reach the object store. Everything else works. |
 | 503 | `identity_provider_unavailable` | No trusted signing key can decide the access token, because the identity provider can't be reached. The response includes `Retry-After` ([security.md](security.md#signing-keys)). |
@@ -521,6 +530,7 @@ The plan adds these to the spec's API surface. Each one is also listed under [op
 - **Errors.** Each route lists the error statuses it answers with, through `error_responses(...)` in `api/openapi.py`. A `409` is described by the reasons that route can give, through `conflict_responses(...)`.
 - **Replays.** The `201` of `POST /operations` declares the `Idempotent-Replayed` header. Every `/api/v1` route lists `422`, because the owner guard can refuse its query string (`api_v1_router` in `api/app.py`). FastAPI adds a `422` to any route that takes parameters, with a schema of its own. `publish_validation_errors_as_envelopes` points those at `ErrorEnvelope` too, and removes FastAPI's `HTTPValidationError` and `ValidationError` schemas.
 - Operation variants are published as a `oneOf` with `discriminator.propertyName = "type"`.
+- **Reason codes.** `publish_reason_codes` adds the [lists of codes](#the-public-contract), to the running document too, and opens each field that holds a code.
 - The `/internal/v1` routes are left out (`include_in_schema=False`). Their contract is [`contracts/document-extraction-v1.yaml`](contracts/document-extraction-v1.yaml).
 - Every error response references the shared `ErrorEnvelope` schema.
 - `tests/integration/api/test_openapi.py` checks that every route declares its security, its request and response types, and its error responses. So far it checks the security schemes, and each `/api/v1` route's security and error statuses.
@@ -532,6 +542,21 @@ The plan adds these to the spec's API surface. Each one is also listed under [op
 - **Left out,** because it depends on the deployment: `servers`, which names the path prefix, and the scheme `oidc`, whose URL holds the issuer, with its entry in each operation's security. `bearerToken` stays, so each operation still says that it needs an access token. The running `/openapi.json` has both.
 - **Format.** UTF-8 JSON, two spaces, keys sorted, non-ASCII characters as they are, one newline at the end. Lists keep the app's order.
 - **Schema names** are part of the contract, because a client's types are named after them. None may be a generated one, such as `DepositTerms-Input`. FastAPI and Pydantic make those when a model serves a request and an answer with schemas that differ, so split it, or when two published models share a name, so rename one.
+- **Reason codes.** Seven string schemas list the codes a program can meet at `/api/v1`, each as an `enum`. Each list comes from the code that raises its codes:
+
+  | Schema | Where it stands | Source |
+  |---|---|---|
+  | `ErrorReason` | `error.reason` | `ERROR_REASONS` in `common/errors.py` |
+  | `FieldReason` | `error.fields[].reason` | `FIELD_REASONS` in `common/errors.py` |
+  | `ImportFailureReason` | `failure_reason` of an import | `imports/core/retries.py` ([Stages](import-pipeline.md#stages)) |
+  | `IssueCode` | `code` of an item's issue | `imports/core/checks.py` ([Validation checks](import-pipeline.md#validation-checks)) |
+  | `InvalidValueReason` | `detail.reason` of `invalid_value` | `imports/core/checks.py` |
+  | `UncountedReason` | `detail.uncounted` of `reconciliation_insufficient_data` | `imports/core/reconciliation.py` |
+  | `StatedBalances` | `detail.unstated` of `reconciliation_insufficient_data`, `detail.conflicting` of `reconciliation_discrepancy` | `imports/core/reconciliation.py` |
+
+  - **The lists are open.** A field that holds a code is `anyOf` its list and any other string, and `null` where it can be null. A client must accept a code it doesn't know, because a later minor version may add one.
+  - **Without a list.** The other keys of an issue's `detail` hold a reference, a currency, a number or a date. `detail_code` is the extractor's own diagnostic, not meant for a person.
+  - **Left out:** the codes that only `/internal/v1` gives. `cloud_processing_disabled` is one of them as an error, but a failed import has it, so it stands in `ImportFailureReason`.
 - **Raising the version.** It is `PUBLIC_CONTRACT_VERSION` in `api/openapi.py`.
 
   | Change | Version |

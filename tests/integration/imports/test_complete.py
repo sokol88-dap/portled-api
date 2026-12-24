@@ -26,7 +26,7 @@ from src.config import ApiSettings
 from src.db.uow import UnitOfWork
 from src.imports import jobs, repository
 from src.imports.core.results import ChunkResult, CompleteRequest
-from src.imports.core.retries import RetryPolicy
+from src.imports.core.retries import ImportFailureReason, RetryPolicy
 from src.imports.internal_schemas import ClaimRequest
 from src.imports.jobs import JobQueue, LeaseTerms
 from src.imports.object_store import OriginalStore
@@ -972,7 +972,10 @@ async def test_a_completion_locks_its_original_before_its_job(
         )
         await until_a_transaction_waits_for_a_lock(api_engine)
         await repository.fail_open_jobs(
-            marking, found.file.id, "original_unavailable", UNAVAILABLE_DETAIL
+            marking,
+            found.file.id,
+            ImportFailureReason.ORIGINAL_UNAVAILABLE,
+            UNAVAILABLE_DETAIL,
         )
 
     with pytest.raises(LeaseLost) as refusal:

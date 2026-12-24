@@ -32,7 +32,7 @@ from src.db.errors import sqlstate
 from src.db.uow import UnitOfWork
 from src.imports import jobs, repository, service
 from src.imports.core.checkpoints import ExtractorVersions
-from src.imports.core.retries import RetryPolicy
+from src.imports.core.retries import ImportFailureReason, RetryPolicy
 from src.imports.internal_schemas import ClaimRequest
 from src.imports.jobs import JobQueue, LeaseTerms
 from src.imports.object_store import OriginalStore, PresignedUrl, S3OriginalStore
@@ -48,6 +48,7 @@ from support.controlled_extractor import (
 
 if TYPE_CHECKING:
     from conftest import (
+        CheckReasons,
         IdentityProvider,
         MakeUser,
         OpenClient,
@@ -397,13 +398,16 @@ def test_a_claim_too_slow_to_sign_before_its_lease_ends_gets_204(
 
 
 def test_by_the_stores_clock_the_url_expires_before_the_lease(
-    api_settings: ApiSettings, identity_provider: IdentityProvider
+    api_settings: ApiSettings,
+    identity_provider: IdentityProvider,
+    check_reasons: CheckReasons,
 ) -> None:
     """The API's clock is the system's here, as in production, so the lease's end
     and the signature's date can be compared."""
-    with TestClient(
-        create_app(api_settings), base_url=api_settings.public_url
-    ) as client:
+    with (
+        check_reasons(create_app(api_settings)) as app,
+        TestClient(app, base_url=api_settings.public_url) as client,
+    ):
         uploaded(client, identity_provider.bearer("alice"))
         claimed = ControlledExtractor(client, identity_provider.service_token())
         body = claimed.claim().json()
@@ -958,7 +962,7 @@ async def test_a_file_with_more_open_jobs_than_a_statement_takes_arguments_fails
 
     async with api_uow.owner_transaction(owner) as session:
         await repository.fail_open_jobs(
-            session, file_id, "original_unavailable", "Gone."
+            session, file_id, ImportFailureReason.ORIGINAL_UNAVAILABLE, "Gone."
         )
         still_open = await session.scalar(
             select(func.count())
