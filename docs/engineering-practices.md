@@ -127,6 +127,7 @@ Tests are written first and run against real PostgreSQL wherever the database ma
 | Complete and consistent annotations | `mypy` and `pyright` (strict, on `src` and `tests`) |
 | Pure core, no `float` in core | `tests/unit/test_architecture.py` |
 | The internal API matches its contract | `tests/contract/` (from step 3.3) |
+| The public contract file matches the code | `tests/contract/` (from step 5.1) |
 | Settings of one concern form a group ([ADR-0016](decisions/0016-settings-groups.md)) | `tests/unit/test_config.py` |
 | Behaviour | `pytest` |
 | Domain names, SOLID, KISS, DRY, YAGNI, comments, docstrings | Review, with the `reviewing-code` skill |

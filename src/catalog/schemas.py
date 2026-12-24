@@ -113,11 +113,9 @@ class NewAccount(RequestModel):
         return institution_id
 
 
-class ExpectedPayment(RequestModel):
+class ExpectedPaymentRequest(RequestModel):
     """A payment the contract says the deposit will make. It is a term, and never
     a movement."""
-
-    model_config = ConfigDict(from_attributes=True)
 
     due_on: Date
     amount: DecimalStr
@@ -125,12 +123,10 @@ class ExpectedPayment(RequestModel):
     kind: PaymentKind
 
 
-class DepositTerms(RequestModel):
+class DepositTermsRequest(RequestModel):
     """A version of a deposit's terms, in effect from ``effective_on`` until the
     next version. A term left out or ``null`` is one the contract doesn't
     state."""
-
-    model_config = ConfigDict(from_attributes=True)
 
     effective_on: Date
     rate: RateStr
@@ -141,8 +137,8 @@ class DepositTerms(RequestModel):
     renewal: Renewal | None = None
     early_withdrawal: EarlyWithdrawal | None = None
     notes: Text | None = None
-    expected_payments: list[ExpectedPayment] = Field(
-        default_factory=list[ExpectedPayment]
+    expected_payments: list[ExpectedPaymentRequest] = Field(
+        default_factory=list[ExpectedPaymentRequest]
     )
 
 
@@ -159,7 +155,7 @@ class AccountChanges(RequestModel):
     opened_on: Date | MISSING = MISSING
     closed_on: Date | MISSING = MISSING
     institution_id: UUID | MISSING = MISSING
-    terms: DepositTerms | MISSING = MISSING
+    terms: DepositTermsRequest | MISSING = MISSING
 
 
 class AccountFilters(RequestModel):
@@ -179,6 +175,39 @@ class AccountQuery(RequestModel):
     default today."""
 
     as_of: Date | None = None
+
+
+class ExpectedPayment(BaseModel):
+    """A payment the contract says the deposit will make. It is a term, and never
+    a movement."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    due_on: Date
+    amount: DecimalStr
+    currency: CurrencyCode
+    kind: PaymentKind
+
+
+class DepositTerms(BaseModel):
+    """A version of a deposit's terms, in effect from ``effective_on`` until the
+    next version. A term left out or ``null`` is one the contract doesn't
+    state."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    effective_on: Date
+    rate: RateStr
+    rate_unit: RateUnit
+    maturity_on: Date | None = None
+    compounding: Compounding | None = None
+    top_ups: StrictBool | None = None
+    renewal: Renewal | None = None
+    early_withdrawal: EarlyWithdrawal | None = None
+    notes: Text | None = None
+    expected_payments: list[ExpectedPayment] = Field(
+        default_factory=list[ExpectedPayment]
+    )
 
 
 class Account(BaseModel):

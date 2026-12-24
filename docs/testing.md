@@ -8,7 +8,7 @@ This document explains how the checks in [spec §7](../portfolio-ledger-spec-en.
 |---|---|---|---|
 | Unit | `tests/unit/` | No database and no network | Accounting rules on `Decimal` values, access-token validation and the signing keys' cache, stages, checkpoint keys, checks, matching, rediff, logging redaction, architecture rules |
 | Integration | `tests/integration/` | Real PostgreSQL under the runtime roles, and from step 3.2 a real S3-compatible store | Routes, RLS, grants, definer functions, uploads and downloads, the internal job API, leases, idempotency, concurrent transactions |
-| Contract | `tests/contract/` | The YAML contract and the API's models, no network | That the internal API and [its contract](contracts/document-extraction-v1.yaml) agree ([Contract tests](#contract-tests)) |
+| Contract | `tests/contract/` | The two contract files and the app, its routes and models, no network | That the internal API and [its contract](contracts/document-extraction-v1.yaml) agree, and that the [public contract](contracts/portled-api-v1.json) is the one of the code ([Contract tests](#contract-tests)) |
 | Acceptance | `tests/acceptance/` | The HTTP API (TestClient or `live_server`) plus the [controlled extractor](#controlled-extractor) | One file per scenario A01–A14 and A16, plus the stage demos |
 | Smoke | `tests/smoke/` | A running Compose stack built from the real image, with Keycloak and the object store. The extractor's image isn't published yet ([End-to-end tests with the extractor](#end-to-end-tests-with-the-extractor)). | A15 without the extractor, sign-in through Keycloak end to end, and what survives a restart |
 
@@ -191,7 +191,11 @@ The API's tests never run the real extractor ([ADR-0023](decisions/0023-controll
 
 ## Contract tests
 
-`tests/contract/` checks that the API and [`contracts/document-extraction-v1.yaml`](contracts/document-extraction-v1.yaml) agree. It arrives with step 3.3 and grows with each step that adds an endpoint.
+`tests/contract/` checks the API against its two contract files. The internal one is written by hand, and the public one is generated.
+
+### The internal contract
+
+`test_document_extraction_contract.py` checks that the API and [`contracts/document-extraction-v1.yaml`](contracts/document-extraction-v1.yaml) agree. It arrives with step 3.3 and grows with each step that adds an endpoint.
 
 - **Routes.** Every path and method in the YAML file is routed under `/internal/v1`, and no other route is. The internal router's own routes are compared with the YAML's operations, less `NOT_YET_ROUTED`, the operations of later steps, which each step shrinks until it is empty. Through the app, without a token, each routed operation gets `401` and each later one `404`.
 - **Requests.** Every example in the YAML file, and every recorded result (chunk, completion or `fail`), validates against both the YAML schemas (with `jsonschema`) and the API's request models. A model that accepts something the contract forbids, or the reverse, fails.
@@ -200,6 +204,16 @@ The API's tests never run the real extractor ([ADR-0023](decisions/0023-controll
 - **Version.** `info.version` in the YAML file matches the version the API sends in `Portled-Contract-Version`.
 
 A contract change is additive within v1 ([ADR-0021](decisions/0021-internal-job-api-over-postgresql-queue.md)), so a change that breaks an existing example fails these tests.
+
+### The public contract
+
+`test_public_contract.py` checks [`contracts/portled-api-v1.json`](contracts/portled-api-v1.json), which `tests/support/public_contract.py` writes ([api.md](api.md#the-public-contract)).
+
+- **File and code.** The file equals the contract of an app, byte for byte. The failure names the command that writes it.
+- **No deployment in it.** Two apps with different issuers, public URLs, clients and upload limits have the same contract. The file has no `servers` and no `openIdConnectUrl`, and the running document keeps both.
+- **Routes and security.** The file has no path outside `/api/v1` but `/health/ready`. Every `/api/v1` operation requires `bearerToken`, and no operation names a scheme that the file doesn't define.
+- **Version.** `info.version` is `PUBLIC_CONTRACT_VERSION`, in the file and at `/openapi.json`.
+- **Schema names.** No name is one that FastAPI or Pydantic generated. The failure says which model is used both ways, or which two share a name.
 
 ## End-to-end tests with the extractor
 

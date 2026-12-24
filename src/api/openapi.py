@@ -1,4 +1,4 @@
-"""The security schemes and error responses of the OpenAPI document."""
+"""The version, security schemes and error responses of the OpenAPI document."""
 
 from http import HTTPStatus
 
@@ -19,6 +19,10 @@ from src.common.errors import (
     STALE_REVISION,
     UNRESOLVED_ITEMS,
 )
+
+# The version of the public API's contract, docs/contracts/portled-api-v1.json, and
+# not of the package (docs/api.md#openapi says when to raise it).
+PUBLIC_CONTRACT_VERSION = "1.0.0"
 
 ACCESS_TOKEN: dict[str, object] = {"security": [{"oidc": []}, {"bearerToken": []}]}
 

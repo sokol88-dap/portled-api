@@ -22,7 +22,7 @@ A test that passes on its first run proves nothing. Make it fail first. If the c
 |---|---|---|
 | Accounting rules, parsing, checks and matching, token validation, on plain values | Unit | `tests/unit/` |
 | Routes, RLS, grants, definer functions, the signing keys over HTTP, provisioning, uploads and downloads, the internal job API, leases, idempotency and concurrency | Integration, on real PostgreSQL under the runtime roles and a real S3-compatible store | `tests/integration/` |
-| That the internal API and its YAML contract agree | Contract | `tests/contract/` |
+| That the internal API and its YAML contract agree, and that the public contract file is the one of the code | Contract | `tests/contract/` |
 | A spec scenario A01–A16, over HTTP | Acceptance | `tests/acceptance/test_aNN_*.py` |
 | The built image with Keycloak, sign-in end to end, what survives a restart, and once step 4.2 is done, extraction with the extractor's pinned image | Smoke (`-m smoke`) | `tests/smoke/` |
 

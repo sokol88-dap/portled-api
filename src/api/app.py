@@ -11,12 +11,12 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from starlette.exceptions import HTTPException
 from starlette.middleware import Middleware
 
-from src import __version__
 from src.api import errors
 from src.api.documentation import documentation_router
 from src.api.health import readiness_router
 from src.api.local_mode import loopback_hosts_only
 from src.api.openapi import (
+    PUBLIC_CONTRACT_VERSION,
     error_responses,
     publish_security_schemes,
     publish_validation_errors_as_envelopes,
@@ -107,7 +107,7 @@ def create_app(
     )
     app = FastAPI(
         title=TITLE,
-        version=__version__,
+        version=PUBLIC_CONTRACT_VERSION,
         # Behind a prefixing proxy, Try it out must send requests under the prefix.
         servers=[{"url": settings.public_path}] if settings.public_path else None,
         docs_url=None,
