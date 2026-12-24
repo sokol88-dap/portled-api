@@ -135,6 +135,7 @@ The full standard, with its reasons, is in `docs/engineering-practices.md`. In s
   - Never take an owner ID from the client, including the extractor. It comes from the `CurrentUser` of a validated access token, or at `/internal/v1` from the job row that the request's lease names.
 - **Private tables.** Each one has `owner_id`, `UNIQUE (owner_id, id)` and composite foreign keys. Its migration calls `enable_owner_rls()` and `grant_runtime()`.
 - **Postings.** Every ledger posting goes through `ledger/posting_handler.py`. The extractor never posts, approves or decides anything financial.
+- **The public contract.** From step 5.1 on, a change to `/api/v1` updates `docs/contracts/portled-api-v1.json` and raises its `info.version` in the same pull request: an addition raises the minor version ([step 5.1](docs/development-plan.md#51-the-public-contract-as-a-file)). Never make a change in v1 that breaks a client which ignores unknown response fields. That needs `/api/v2` and a new ADR.
 - **The extractor** ([ADR-0019](docs/decisions/0019-document-extraction-service.md) to [ADR-0024](docs/decisions/0024-extractor-owned-source-checks.md)).
   - Share no code with portled-doc-extractor, and never import it. The contract file is the only shared artefact, and this repo owns it.
   - Change the contract only additively within v1, with its minor version bumped and the contract tests first ([build-prompts.md](docs/build-prompts.md#change-the-internal-contract)). A breaking change is v2, with a new ADR.

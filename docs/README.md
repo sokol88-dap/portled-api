@@ -18,6 +18,7 @@ If a document here disagrees with the spec, the spec wins. Fix the document.
 | 2. Manual accounting | Ledger, transfers, lots, restrictions, snapshots, corrections, valuation | Done: steps 2.1–2.11 merged |
 | 3. Documents | Retiring the bundled worker, object storage and intake, service authentication, the job queue and leases, results and checkpoints, checks, matching, review, commit, re-extraction | Done: steps 3.1–3.11 merged, tested with the controlled extractor. Replanned on 2026-12-15 for the separate extraction service ([ADR-0019](decisions/0019-document-extraction-service.md)). Step 3.12 is deferred. |
 | 4. Build and acceptance | API image hardening, Compose smoke test with the extractor's image, A01–A16, evaluation evidence, handoff | In progress: step 4.1 merged. Step 4.2 is not done: it [waits for the extractor's published image](development-plan.md#42-integration-smoke-tests-and-restart-persistence). Step 4.3 is not done: the acceptance tests that need no image are complete, and the [evaluation report](development-plan.md#43-full-acceptance-matrix-and-evaluation-evidence) hasn't been supplied. Step 4.4 is not done: the README and the [handoff](handoff.md) are written, and the dry run [waits for the extractor's repository](development-plan.md#44-readme-quickstart-and-handoff). |
+| 5. What the web interface needs | The public contract as a file, with its reason codes, the web interface's Keycloak client, the value and the latest statement of each holding, newest first and what was voided, currencies and countries, cash in a new currency, an operation in the form its correction takes, what an import still needs, one item and its record, a controlled extractor for a throwaway stack | Open: steps 5.1–5.7, with 5.1.1, 5.5.1, 5.5.2 and 5.6.1, are [planned](development-plan.md#stage-5--what-the-web-interface-needs), none is built |
 
 Update this table when a stage's *Done when* checks pass in CI.
 
@@ -68,6 +69,11 @@ Update this table when a stage's *Done when* checks pass in CI.
 | [0022](decisions/0022-service-authentication-for-internal-endpoints.md) | The extractor's Keycloak client and role, a service-caller dependency for `/internal/v1`, and local HTTP mode's host aliases |
 | [0023](decisions/0023-controlled-extractor-in-ci.md) | A controlled extractor in this repository's CI, the extractor's image pinned by digest end to end |
 | [0024](decisions/0024-extractor-owned-source-checks.md) | The extractor owns every check against the source, and the API never interprets document text |
+| [0025](decisions/0025-holdings-in-the-portfolio-summary.md) | The portfolio summary returns each holding with its value and its latest statement, when asked. Built in step 5.3. |
+| [0026](decisions/0026-stored-counts-of-an-imports-items.md) | Which items are clear, and an import's item counts, are stored. Built in step 5.6. |
+| [0027](decisions/0027-controlled-extractor-against-a-throwaway-stack.md) | The controlled extractor runs from this checkout against a throwaway stack. Built in step 5.7. |
+| [0028](decisions/0028-a-currency-beside-the-asset-id.md) | A command names cash by its currency wherever it names an asset. Built in step 5.5.1. |
+| [0029](decisions/0029-an-operations-facts-in-the-form-of-a-command.md) | An operation shows its facts in the form a command takes. Built in step 5.5.2. |
 
 **Writing a new ADR.** Copy the shape of an existing one: Status, Spec reference, Context, Decision, Consequences, and Alternatives considered where there were any. Give it the next number. Never rewrite an accepted ADR. Add a new one that supersedes it.
 

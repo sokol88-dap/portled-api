@@ -167,6 +167,9 @@ First write a test that reproduces it and fails. Then fix it. Check whether the 
 | 4.2 | | Publish the extractor's image and give its name and contract version |
 | 4.3 | | Run the extractor's real-model evaluation in its repository, and give the report |
 | 4.4 | | Read both READMEs as a newcomer would, and fill in the TODOs in the handoff |
+| 5.1, 5.1.1, 5.3, 5.4, 5.5, 5.5.1, 5.5.2, 5.6.1 | | |
+| 5.2 | | After the merge, add the client `portled-ui` once to the realm of a stack you already have, as `docs/operations.md` then says. If your `.env` sets `PORTLED_OIDC__USER_CLIENTS`, add `portled-ui` to it. |
+| 5.6, 5.7 | yes | |
 
 The prompts for steps 0.1 to 2.11 are kept as they were run. Some of them mention the bundled worker, the `originals` volume or Docling, which step 3.1 removes or which moved to the extractor.
 
@@ -936,4 +939,220 @@ Focus:
 - Do the dry run yourself. Clone both repositories into a temporary directory, follow only the READMEs, and note every place where you had to improvise. Fix this README until there are none, and list what the extractor's README needs. Stop my stack with docker compose stop first and start it again afterwards. Never run down -v on it.
 - docs/handoff.md fills every checklist item with real evidence: the commands actually run, CI run URLs, the commit SHA, the image ID and size, and the extractor's digest and contract version. Leave a TODO wherever only I can supply something, and list those TODOs.
 - Update the status table in docs/README.md and the plan status in docs/development-plan.md.
+```
+
+### Stage 5 — What the web interface needs
+
+portled-ui is a separate repository with its own plan. No step here waits for it or changes it. Each of these steps but 5.2 and 5.7 changes the public contract ([development-plan.md](development-plan.md#51-the-public-contract-as-a-file)).
+
+#### 5.1 The public contract as a file
+
+```text
+Implement step 5.1 (The public contract as a file) from docs/development-plan.md.
+
+Read: docs/api.md#openapi, docs/testing.md#contract-tests, docs/testing.md#test-layers, src/api/openapi.py, src/api/app.py, and docs/system/decisions/0004-public-api-contract-file.md in portled-platform.
+
+Decision: open decision #20. Use the default.
+
+Focus:
+- The file must not depend on a deployment. Build the contract from two apps with different settings, one of them under a path prefix, and compare. Taking the oidc scheme out means taking it out of every operation's security list too, or the document names a scheme it doesn't define.
+- Change only a copy of the schema. FastAPI caches app.openapi(), and /openapi.json and /docs must keep the oidc scheme and servers.
+- info.version is the contract's, not the package's. portfolio-ledger --version doesn't change.
+- The command is a development tool in tests/support. Nothing of it goes into src/, the CLI or the image.
+- Give the five schemas in the step's table their names before you write the file for the first time. Later it would break clients. Split the model, don't rename in the finished document, and don't turn separate_input_output_schemas off: it changes which fields other answers require.
+- No body and no refusal changes with the split. The tests of deposit terms and imports stay as they are.
+- Two runs give the same bytes. Check it in two processes, because a set written into the schema changes its order between them.
+```
+
+#### 5.1.1 Reason codes in the contract
+
+```text
+Implement step 5.1.1 (Reason codes in the contract) from docs/development-plan.md.
+
+Read: docs/api.md#reason-codes, docs/api.md#errors, docs/api.md#openapi, docs/import-pipeline.md#stages, docs/import-pipeline.md#validation-checks, docs/testing.md#contract-tests, src/common/errors.py, src/api/openapi.py, src/imports/core/checks.py, src/imports/core/reconciliation.py, src/imports/core/retries.py and tests/unit/test_reason_codes.py.
+
+Decision: open decision #27. Use the default.
+
+Focus:
+- The lists of reason codes are open: the field accepts any string beside its list. A closed enum would make the next code a breaking change.
+- Take each list from where the code raises it. A list typed a second time will drift. Codes that only /internal/v1 gives stay out.
+- Pydantic's error types reach fields[].reason too. Derive them from the public request models, as the step says, and let an unknown kind of schema node fail the test.
+- The check of every error body belongs into the client fixtures, so that every test helps to prove the lists. If it finds a code that api.md doesn't have, add it to both.
+- No answer changes, only what the schema says of it.
+- Raise the contract's minor version and write the file in this pull request.
+```
+
+#### 5.2 The web interface's client in Keycloak
+
+```text
+Implement step 5.2 (The web interface's client in Keycloak) from docs/development-plan.md.
+
+Read: docs/operations.md#the-realm, docs/operations.md#the-extractors-client, docs/operations.md#rotating-the-extractors-secret, docs/operations.md#upgrading-an-existing-database, docs/security.md#browser-clients, docs/security.md#local-users, docs/testing.md#end-to-end-tests-with-keycloak, and in portled-platform docs/system/contracts.md, "The client portled-ui" with its row on signing out, and docs/system/decisions/0002-portled-ui-is-a-backend-for-frontend.md.
+
+Focus:
+- The step has a table of what was proved in a bare Keycloak and what wasn't. Adding the client to an existing realm, reading its secret and rotating it with kcadm.sh are unproven. Run them on a throwaway stack before you write them down, and write only what worked. Never run them on my stack.
+- Make that throwaway stack from the realm file of the commit before this step, so the realm really lacks the client.
+- Take the client's definition from the realm file, with the address filled in. Don't write the JSON a second time in the docs.
+- No secret or password in a command line, a log, the shell history or your report. In the tests, call whatever takes a token, a code or the secret before the assert, and compare booleans.
+- The code comes back in the query here, not in the fragment as for /docs. Nothing listens on port 3000 in the test: read the redirect's Location and don't follow it.
+- Try signing out first. It was read in Keycloak's source and never run: revoke the refresh token with the client's secret, then open the end-session endpoint with client_id and post_logout_redirect_uri only. If the running Keycloak asks without another client in the session, keeps the session, or refuses a second revocation, stop and report it with the output. Don't change the test to fit and don't look for another way: system ADR-0002 rests on it.
+- For the second client, the same browser signs in through portled-swagger without a password. Check that it really is one session before you judge what Keycloak does.
+- Don't list client scopes in the realm file: an import that does replaces Keycloak's own.
+- PORTLED_OIDC__USER_CLIENTS set in .env replaces the default, so an operator who set it has to add portled-ui.
+- CORS stays off.
+```
+
+#### 5.3 The value of each holding
+
+```text
+Implement step 5.3 (The value of each holding) from docs/development-plan.md.
+
+Read: docs/decisions/0025-holdings-in-the-portfolio-summary.md, docs/accounting.md#valuation-and-report-currency, docs/accounting.md#statement-checkpoints, docs/api.md#ledger-and-portfolio (positions, balance snapshots and the portfolio summary), src/portfolio/service.py, src/ledger/core/balances.py, _checkpoints and _described in src/ledger/service.py, src/portfolio/core/grouping.py and src/portfolio/core/valuation.py.
+
+Decision: open decision #21. Use the default.
+
+Focus:
+- summary() already has the positions and their exact values side by side. Keep them. Don't read or value anything twice.
+- Round only in the route, each value on its own. Never add up rounded values, and never adjust one so that they fit the total.
+- A holding of nothing is listed with its key, but groups stays exactly as it is today.
+- The latest statement needs no new query: _read_holdings has every snapshot and every leg up to as_of. Reconcile one statement for each holding, with reconcile_checkpoint, and only when holdings are asked for.
+- Whether a snapshot is a checkpoint is decided once, in the ledger's core. Both routes use it. A snapshot-mode holding has none.
+- Move the wire model Reconciliation, don't copy it: two classes of one name rename both in the contract.
+- Without holdings=true the body has no new key. Compare whole bodies in the test, not single fields.
+- Raise the contract's minor version and write the file in this pull request.
+```
+
+#### 5.4 Newest first
+
+```text
+Implement step 5.4 (Newest first) from docs/development-plan.md.
+
+Read: docs/api.md#pagination, docs/testing.md#query-plans, docs/data-model.md#migration-conventions, src/api/pagination.py, list_operations in src/ledger/repository.py, list_imports in src/imports/repository.py, and tests/integration/imports/test_matching_plans.py.
+
+Decision: open decision #22. Use the default.
+
+Focus:
+- An ascending cursor keeps its bytes. Only the descending one carries its order.
+- Both sort keys turn around together: the date or time, and the ID. The comparison after a cursor turns with them.
+- Test days shared by several operations, with a page that ends in the middle of one.
+- Judge a plan by the rows it reads under the runtime role with its row policies, never by time and never as superuser.
+- One index per table serves both orders. Don't add a second, descending one.
+- include_voided looks at the last revision that isn't a void, not at any earlier leg: an active operation that moved from one account to another must not come back in the first one's list.
+- A leg of a voided operation has to meet all the filters by itself, as a current one does. The default list doesn't change.
+- Raise the contract's minor version and write the file in this pull request.
+```
+
+#### 5.5 Currencies and countries
+
+```text
+Implement step 5.5 (Currencies and countries) from docs/development-plan.md.
+
+Read: docs/api.md#catalog-and-settings, docs/data-model.md#conventions (the two reference tables), docs/architecture.md#source-layout, src/catalog/repository.py and src/imports/core/currencies.py.
+
+Decision: open decision #23. Use the default.
+
+Focus:
+- Read the tables that validation reads. Don't write a second list, and don't read the CSV files at runtime: they belong to the baseline revision.
+- XTS and XXX are left out. catalog must not import from imports to do it. The test compares the answer with CURRENCIES.
+- minor_units is null where ISO 4217 states none, and 0 is a known zero. Don't mix them up.
+- The routes need the access token although the data is public, and Cache-Control says private.
+- Raise the contract's minor version and write the file in this pull request.
+```
+
+#### 5.5.1 Cash in a currency that wasn't used before
+
+```text
+Implement step 5.5.1 (Cash in a currency that wasn't used before) from docs/development-plan.md.
+
+Read: docs/decisions/0028-a-currency-beside-the-asset-id.md, docs/decisions/0013-idempotency-in-write-transaction.md, docs/accounting.md#operation-variants, docs/accounting.md#idempotency, docs/accounting.md#concurrency-and-locking, docs/testing.md#concurrency-tests, src/ledger/schemas.py, _command and _fiat_asset in src/ledger/service.py, and ensure_fiat_assets in src/catalog/repository.py.
+
+Decision: open decision #25. Use the default.
+
+Focus:
+- Before you touch a request model, write down the fingerprint of a full body of each type and place as main gives it. A new field that shows up as null in the dump breaks every key stored before.
+- FxLeg.leg() and DisclosedAmount.disclosed() pass their own dump to the core. With a new field that breaks.
+- Collect every currency of the command first, then call ensure_fiat_assets once. One call for each field can deadlock with a command that names the same two the other way round.
+- The asset is made in the command's transaction, so a refusal takes it away. Test it for a refusal of every kind, by the list of assets before and after.
+- Write the rule of one of the two once, cash_in and cash_out included. Their answers and their fingerprints don't change.
+- The core, the payload and the answers don't learn about currency.
+- Raise the contract's minor version and write the file in this pull request.
+```
+
+#### 5.5.2 An operation in the form its correction takes
+
+```text
+Implement step 5.5.2 (An operation in the form its correction takes) from docs/development-plan.md.
+
+Read: docs/decisions/0029-an-operations-facts-in-the-form-of-a-command.md, docs/accounting.md#corrections, docs/accounting.md#lots-and-cost-lineage, docs/import-pipeline.md#commit, src/ledger/core/commands.py, src/ledger/schemas.py, _payload in src/ledger/posting_handler.py, find_operation in src/ledger/repository.py, and posting in src/imports/core/commit.py.
+
+Decision: open decision #26. Use the default.
+
+Focus:
+- Go through the core command, not from one dict to another. Payloads of before lack later fields, and a small Decimal has an exponent there that the API refuses.
+- Write the round-trip test first, for all twelve types, and let it find the optional fields in the request models itself.
+- A corrected buy opens a new lot, and one that was sold from can't be corrected. That is how corrections work: state it in the test, and don't change it.
+- A model used in a request and in an answer makes FastAPI rename its schema. The names in the contract must stay, and step 5.1's test holds that. Don't turn separate_input_output_schemas off for the whole app: it changes which fields other answers require.
+- A void's payload is empty. Take the last revision that isn't a void.
+- Raise the contract's minor version and write the file in this pull request.
+```
+
+#### 5.6 What an import needs from its owner
+
+```text
+Implement step 5.6 (What an import needs from its owner) from docs/development-plan.md.
+
+Read: docs/decisions/0026-stored-counts-of-an-imports-items.md, docs/import-pipeline.md#review, docs/import-pipeline.md#joining-two-legs, docs/import-pipeline.md#outdated-proposals, docs/import-pipeline.md#re-extraction, docs/data-model.md#imports, docs/data-model.md#migration-conventions, units in src/imports/core/commit.py, src/imports/drafts.py, src/imports/review.py and src/imports/commit.py.
+
+Decision: open decision #24. Use the default.
+
+Focus:
+- One function decides whether an undecided item is clear. units calls it, and the one function that stores its result. No query repeats it. The tests of units stay as they are.
+- A joined leg is clear only with its partner. A change to the partner can turn this item's is_clear, which then belongs in affected.
+- needs_decision is a filter on stored columns. If you find yourself joining the partner in it, stop: the stored flag is wrong or missing somewhere.
+- Find every transaction that writes a proposal, an issue, a decision or changed_since_revision, and store is_clear and the counts last in it. A refused commit is one: its second transaction saves new proposals.
+- The list sends the same number of statements whatever it holds, and never names draft_items. Count the statements in the test.
+- The revision fills in completed attempts of every owner. Turn FORCE off and on again as revision 0025's downgrade does, and compare the result with the function's in the upgrade test.
+- document.period is thrown away today. Store it at completion. For attempts from before, only the sections are left.
+- Raise the contract's minor version and write the file in this pull request.
+
+Plan first: before writing code, show me your plan (the rule's function, each transaction that stores its result, the revision with its SQL and grants, and the tests) and wait for my OK.
+```
+
+#### 5.6.1 One item, its place, and what became of it
+
+```text
+Implement step 5.6.1 (One item, its place, and what became of it) from docs/development-plan.md.
+
+Read: docs/import-pipeline.md#review, docs/import-pipeline.md#commit, docs/import-pipeline.md#evidence-after-the-commit, docs/import-pipeline.md#re-extraction, docs/api.md#documents-and-review, docs/api.md#pagination, docs/data-model.md#imports, src/imports/drafts.py, src/imports/review.py, and _link in src/imports/commit.py.
+
+Decision: open decision #28. Use the default.
+
+Focus:
+- The one item and the list come from the same function and the same schema. Compare whole bodies in the test.
+- after_seq is a filter, not a cursor. It says greater than, and it combines with every other filter.
+- record is read from evidence_links. Add no column and no migration, and don't touch the commit. If you find a created or linked item without a link, stop and tell me.
+- Read the records of a page in one statement, and none for an import that isn't committed.
+- An import's items get new IDs when it is extracted again. An old ID gets 404, unless the item was withdrawn.
+- Raise the contract's minor version and write the file in this pull request.
+```
+
+#### 5.7 A controlled extractor that runs against a local stack
+
+```text
+Implement step 5.7 (A controlled extractor that runs against a local stack) from docs/development-plan.md.
+
+Read: docs/decisions/0027-controlled-extractor-against-a-throwaway-stack.md, docs/decisions/0023-controlled-extractor-in-ci.md, docs/testing.md#controlled-extractor, docs/testing.md#smoke-tests-of-the-compose-stack, docs/testing.md#end-to-end-tests-with-keycloak, docs/import-pipeline.md#jobs-leases-and-retries, tests/support/controlled_extractor.py, and the claim, context, fail and release operations in docs/contracts/document-extraction-v1.yaml.
+
+Focus:
+- Safety comes first. A claim can take a real statement of any owner. Write the tests of the refusals and of the unknown file before anything else.
+- fail ends an import for good. Send it only for a file whose own recording is a fail.json. Everything else that goes wrong ends with a release, SIGTERM included.
+- Release an unknown file only once the queue is empty. Released at once, it is the next one claimed again. Keep its lease alive until then.
+- Declare inference_location local. With external, the claim itself fails the jobs of owners who didn't consent.
+- portled-api on the shared network can be another project's container. Check it before the first claim.
+- The command needs Docker only: no uv, no Python and no .env of the caller. Try it in a shell whose PATH has neither.
+- Never read a document's content. Match by the SHA-256 that the claim states.
+- The arguments, the exit status and the output are an interface that portled-ui's CI relies on. Document them in docs/testing.md as the step's table says.
+- Test only on a throwaway project. Never run the command, or anything else that claims a job, against my stack.
+
+Plan first: before writing code, show me your plan (how each refusal is checked, what happens to an unknown file on every way out, the image, the script and the tests) and wait for my OK.
 ```
