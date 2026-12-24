@@ -54,6 +54,7 @@ from src.common.errors import (
     ObjectStoreUnavailable,
     OriginalUnavailable,
     UnresolvedItems,
+    status_reason,
 )
 from src.ledger.core.balances import OpeningExists
 from src.ledger.core.corrections import StaleRevision
@@ -407,7 +408,7 @@ def status_error(
     status: HTTPStatus, headers: Mapping[str, str] | None = None
 ) -> JSONResponse:
     return JSONResponse(
-        envelope(status.name.lower(), status.phrase),
+        envelope(status_reason(status), status.phrase),
         status_code=status,
         headers=headers,
     )

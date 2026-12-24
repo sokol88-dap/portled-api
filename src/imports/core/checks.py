@@ -14,10 +14,10 @@ from enum import StrEnum
 from re import Pattern
 from typing import Final
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
+from src.common import errors
 from src.common.decimals import STORABLE_DECIMAL_STRING, STORABLE_RATE_STRING
-from src.common.errors import INVALID_DATE, SCALE_EXCEEDED
 from src.imports.core.currencies import CURRENCIES
 from src.imports.core.results import (
     DraftAccount,
@@ -51,6 +51,13 @@ class IssueCode(StrEnum):
     OCR_CORRECTION_UNCONFIRMED = "ocr_correction_unconfirmed"
     MODEL_RETRY_EXHAUSTED = "model_retry_exhausted"
     AMBIGUOUS_LAYOUT = "ambiguous_layout"
+
+
+class InvalidValueReason(StrEnum):
+    """``detail.reason`` of an ``invalid_value``."""
+
+    SCALE_EXCEEDED = errors.SCALE_EXCEEDED
+    INVALID_DATE = errors.INVALID_DATE
 
 
 SEVERITIES: Final[Mapping[IssueCode, Severity]] = {
@@ -104,7 +111,11 @@ class ItemIssue(BaseModel):
     severity: Severity
     source: IssueSource
     fields: tuple[str, ...] = ()
-    detail_code: str | None = None
+    detail_code: str | None = Field(
+        default=None,
+        description="The extractor's own diagnostic, for whoever runs it. It has no"
+        " list of codes, and isn't meant for a person who reviews the import.",
+    )
     detail: dict[str, str] | None = None
 
 
@@ -264,8 +275,8 @@ def _has_evidence(checked: _Checked, field: str) -> bool:
 def _invalid_values(checked: _Checked) -> list[ItemIssue]:
     """One issue for each reason, which names every field at fault."""
     found = (
-        (SCALE_EXCEEDED, _fields_beyond_their_columns(checked.item)),
-        (INVALID_DATE, _fields_of_no_calendar_date(checked.item)),
+        (InvalidValueReason.SCALE_EXCEEDED, _fields_beyond_their_columns(checked.item)),
+        (InvalidValueReason.INVALID_DATE, _fields_of_no_calendar_date(checked.item)),
     )
     return [
         api_issue(IssueCode.INVALID_VALUE, fields, {"reason": reason})

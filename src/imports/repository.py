@@ -26,6 +26,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.common import errors
 from src.common.ids import OwnerId, new_id
 from src.imports.core.checkpoints import ExtractorVersions, checkpoint_key
+from src.imports.core.retries import ImportFailureReason
 from src.imports.core.stages import LEASED_STAGES, OPEN_STAGES, ImportStage
 from src.imports.tables import (
     import_attempts,
@@ -314,7 +315,7 @@ async def insert_job(session: AsyncSession, owner: OwnerId, job: NewJob) -> None
 
 
 async def fail_open_jobs(
-    session: AsyncSession, file_id: UUID, reason: str, detail: str
+    session: AsyncSession, file_id: UUID, reason: ImportFailureReason, detail: str
 ) -> None:
     """Fail the file's open jobs, then end every lease and attempt of its failed
     jobs that is still open, so no extractor goes on with one.
@@ -479,7 +480,7 @@ async def fail_leased_job(
     job_id: UUID,
     lease_id: UUID,
     ended_at: datetime,
-    reason: str,
+    reason: ImportFailureReason,
     detail: str,
 ) -> None:
     """End the job's lease as failed, and fail the job and its open attempt."""

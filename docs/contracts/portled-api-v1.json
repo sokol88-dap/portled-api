@@ -1883,8 +1883,16 @@
             "title": "Operation Ids"
           },
           "reason": {
-            "title": "Reason",
-            "type": "string"
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ErrorReason"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "description": "A client must accept a code it doesn't know: a later version may add one.",
+            "title": "Reason"
           },
           "shortfall": {
             "anyOf": [
@@ -1917,6 +1925,38 @@
         ],
         "title": "ErrorEnvelope",
         "type": "object"
+      },
+      "ErrorReason": {
+        "description": "Why a request was refused.",
+        "enum": [
+          "invalid_host",
+          "bad_request",
+          "not_authenticated",
+          "invalid_token",
+          "access_denied",
+          "account_disabled",
+          "not_found",
+          "method_not_allowed",
+          "idempotency_key_reused",
+          "stale_revision",
+          "insufficient_quantity",
+          "lot_not_available",
+          "lot_allocation_conflict",
+          "opening_exists",
+          "asset_identifier_exists",
+          "import_not_in_review",
+          "unresolved_items",
+          "import_already_committed",
+          "candidate_already_linked",
+          "original_unavailable",
+          "file_too_large",
+          "validation_error",
+          "internal_server_error",
+          "object_store_unavailable",
+          "identity_provider_unavailable"
+        ],
+        "title": "ErrorReason",
+        "type": "string"
       },
       "Evidence": {
         "description": "What one fragment of the document supports of the item.",
@@ -2143,8 +2183,16 @@
             "type": "string"
           },
           "reason": {
-            "title": "Reason",
-            "type": "string"
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FieldReason"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "description": "A client must accept a code it doesn't know: a later version may add one.",
+            "title": "Reason"
           }
         },
         "required": [
@@ -2153,6 +2201,79 @@
         ],
         "title": "FieldError",
         "type": "object"
+      },
+      "FieldReason": {
+        "description": "Why a field is invalid: a code of this API, or the type of a Pydantic error.",
+        "enum": [
+          "missing",
+          "extra_forbidden",
+          "invalid_decimal",
+          "scale_exceeded",
+          "invalid_date",
+          "invalid_cursor",
+          "unknown_currency",
+          "unknown_country",
+          "owner_override_forbidden",
+          "invalid_isin",
+          "closed_before_opened",
+          "institution_change_forbidden",
+          "not_a_term_deposit",
+          "received_before_sent",
+          "settled_before_traded",
+          "not_positive",
+          "duplicate_lot",
+          "lots_exceed_quantity",
+          "not_before_opening",
+          "invalid_variant",
+          "ambiguous_asset",
+          "account_not_opened",
+          "account_closed",
+          "legs_before_opening",
+          "snapshots_before_opening",
+          "legs_after_closing",
+          "snapshots_after_closing",
+          "same_account",
+          "fiat_asset",
+          "already_superseded",
+          "below_zero",
+          "breakdown_mismatch",
+          "in_transit_at_account",
+          "same_currency",
+          "empty_file",
+          "not_applicable",
+          "not_classified",
+          "not_joinable",
+          "not_active",
+          "unknown_account_ref",
+          "unknown_asset",
+          "duplicate_terms",
+          "json_invalid",
+          "model_attributes_type",
+          "string_type",
+          "string_unicode",
+          "string_too_short",
+          "string_too_long",
+          "string_pattern_mismatch",
+          "int_type",
+          "int_parsing",
+          "int_parsing_size",
+          "int_from_float",
+          "finite_number",
+          "greater_than_equal",
+          "less_than_equal",
+          "bool_type",
+          "bool_parsing",
+          "uuid_type",
+          "uuid_parsing",
+          "enum",
+          "literal_error",
+          "list_type",
+          "too_long",
+          "union_tag_invalid",
+          "union_tag_not_found"
+        ],
+        "title": "FieldReason",
+        "type": "string"
       },
       "FxLeg": {
         "additionalProperties": false,
@@ -2300,12 +2421,16 @@
           "failure_reason": {
             "anyOf": [
               {
+                "$ref": "#/components/schemas/ImportFailureReason"
+              },
+              {
                 "type": "string"
               },
               {
                 "type": "null"
               }
             ],
+            "description": "A client must accept a code it doesn't know: a later version may add one.",
             "title": "Failure Reason"
           },
           "file_url": {
@@ -2391,6 +2516,24 @@
         ],
         "title": "ImportAccepted",
         "type": "object"
+      },
+      "ImportFailureReason": {
+        "description": "Why an import failed.",
+        "enum": [
+          "unsupported_format",
+          "xls_is_html",
+          "password_protected",
+          "corrupt_file",
+          "empty_document",
+          "no_text_after_ocr",
+          "document_too_large",
+          "model_refused",
+          "cloud_processing_disabled",
+          "original_unavailable",
+          "extraction_retries_exhausted"
+        ],
+        "title": "ImportFailureReason",
+        "type": "string"
       },
       "ImportProgress": {
         "properties": {
@@ -2566,6 +2709,15 @@
         "title": "InterestRequest",
         "type": "object"
       },
+      "InvalidValueReason": {
+        "description": "Why the fields that an invalid_value names are invalid.",
+        "enum": [
+          "scale_exceeded",
+          "invalid_date"
+        ],
+        "title": "InvalidValueReason",
+        "type": "string"
+      },
       "IsinIdentifier": {
         "additionalProperties": false,
         "description": "An ISIN, which names a security wherever it trades.",
@@ -2590,6 +2742,7 @@
         "type": "object"
       },
       "IssueCode": {
+        "description": "What is wrong or uncertain about an item of an import.",
         "enum": [
           "invalid_value",
           "currency_ambiguous",
@@ -3348,13 +3501,67 @@
         "description": "An issue on a draft item, as ``draft_items.issues`` stores it.",
         "properties": {
           "code": {
-            "$ref": "#/components/schemas/IssueCode"
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/IssueCode"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "description": "A client must accept a code it doesn't know: a later version may add one."
           },
           "detail": {
             "anyOf": [
               {
                 "additionalProperties": {
                   "type": "string"
+                },
+                "properties": {
+                  "conflicting": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/components/schemas/StatedBalances"
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ],
+                    "description": "Of reconciliation_discrepancy. A client must accept a code it doesn't know: a later version may add one."
+                  },
+                  "reason": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/components/schemas/InvalidValueReason"
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ],
+                    "description": "Of invalid_value. A client must accept a code it doesn't know: a later version may add one."
+                  },
+                  "uncounted": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/components/schemas/UncountedReason"
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ],
+                    "description": "Of reconciliation_insufficient_data. A client must accept a code it doesn't know: a later version may add one."
+                  },
+                  "unstated": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/components/schemas/StatedBalances"
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ],
+                    "description": "Of reconciliation_insufficient_data. A client must accept a code it doesn't know: a later version may add one."
+                  }
                 },
                 "type": "object"
               },
@@ -3373,6 +3580,7 @@
                 "type": "null"
               }
             ],
+            "description": "The extractor's own diagnostic, for whoever runs it. It has no list of codes, and isn't meant for a person who reviews the import.",
             "title": "Detail Code"
           },
           "fields": {
@@ -5353,6 +5561,16 @@
         "title": "SnapshotRequest",
         "type": "object"
       },
+      "StatedBalances": {
+        "description": "The opening balance of a section, its closing balance, or both.",
+        "enum": [
+          "opening",
+          "closing",
+          "opening_and_closing"
+        ],
+        "title": "StatedBalances",
+        "type": "string"
+      },
       "SummaryGroup": {
         "description": "The holdings of one ``key``: ``null`` where they have none, as units in\ntransit have no account.",
         "properties": {
@@ -5629,6 +5847,20 @@
         ],
         "type": "string"
       },
+      "UncountedReason": {
+        "description": "What keeps an item from being counted in a reconciliation.",
+        "enum": [
+          "account",
+          "amount",
+          "currency",
+          "sign",
+          "components",
+          "unclassified",
+          "section"
+        ],
+        "title": "UncountedReason",
+        "type": "string"
+      },
       "Unvalued": {
         "description": "A holding with no value, and why: its quantity, its price or the FX rate\ninto the report currency is unknown. ``account_id`` is ``null`` for units in\ntransit, which ``operation_id`` names by their transfer; it is ``null``\notherwise.",
         "properties": {
@@ -5693,7 +5925,7 @@
   },
   "info": {
     "title": "Portfolio Ledger",
-    "version": "1.0.0"
+    "version": "1.1.0"
   },
   "openapi": "3.1.0",
   "paths": {

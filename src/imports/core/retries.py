@@ -6,8 +6,8 @@ from datetime import timedelta
 from enum import Enum, StrEnum, auto
 from typing import Final
 
-# The job failure reason once technical failures reach the limit.
-EXTRACTION_RETRIES_EXHAUSTED: Final = "extraction_retries_exhausted"
+from src.common import errors
+
 # The technical failure the claim counts for a lease that expired with no
 # progress. Revision 0019's claim writes it too.
 LEASE_EXPIRED: Final = "lease_expired"
@@ -32,6 +32,25 @@ class FailureReason(StrEnum):
     EXTRACTOR_INTERNAL_ERROR = "extractor_internal_error"
     ORIGINAL_NOT_FOUND = "original_not_found"
     ORIGINAL_CHECKSUM_MISMATCH = "original_checksum_mismatch"
+
+
+class ImportFailureReason(StrEnum):
+    """Why an import failed, as its owner sees it (docs/import-pipeline.md#stages):
+    a permanent failure that the extractor reported, or a reason of the API's own.
+    The public contract lists them."""
+
+    UNSUPPORTED_FORMAT = FailureReason.UNSUPPORTED_FORMAT
+    XLS_IS_HTML = FailureReason.XLS_IS_HTML
+    PASSWORD_PROTECTED = FailureReason.PASSWORD_PROTECTED
+    CORRUPT_FILE = FailureReason.CORRUPT_FILE
+    EMPTY_DOCUMENT = FailureReason.EMPTY_DOCUMENT
+    NO_TEXT_AFTER_OCR = FailureReason.NO_TEXT_AFTER_OCR
+    DOCUMENT_TOO_LARGE = FailureReason.DOCUMENT_TOO_LARGE
+    MODEL_REFUSED = FailureReason.MODEL_REFUSED
+    CLOUD_PROCESSING_DISABLED = errors.CLOUD_PROCESSING_DISABLED
+    ORIGINAL_UNAVAILABLE = errors.ORIGINAL_UNAVAILABLE
+    # Once technical failures reach the limit. Revision 0019's claim writes it too.
+    EXTRACTION_RETRIES_EXHAUSTED = "extraction_retries_exhausted"
 
 
 class FailureClass(Enum):

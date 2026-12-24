@@ -20,9 +20,10 @@ their dates tell them apart as successive.
 """
 
 from collections import Counter
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from decimal import Decimal, localcontext
+from enum import StrEnum
 from typing import Final
 
 from src.common.decimals import (
@@ -41,6 +42,26 @@ _DEDUCTIONS: Final = frozenset({"withholding", "fee"})
 _ROLES: Final = ("opening", "closing")
 
 type _Where = tuple[str | None, str | None, str | None]
+
+
+class UncountedReason(StrEnum):
+    """``detail.uncounted``: why no ledger can count an item."""
+
+    ACCOUNT = "account"
+    AMOUNT = "amount"
+    CURRENCY = "currency"
+    SIGN = "sign"
+    COMPONENTS = "components"
+    UNCLASSIFIED = "unclassified"
+    SECTION = "section"
+
+
+class StatedBalances(StrEnum):
+    """``detail.unstated`` and ``detail.conflicting``: one role's balance, or both."""
+
+    OPENING = "opening"
+    CLOSING = "closing"
+    OPENING_AND_CLOSING = "opening_and_closing"
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,7 +98,7 @@ class _Uncounted:
 
     seq: int
     where: _Where
-    reason: str
+    reason: UncountedReason
     moves: bool
 
 
@@ -188,7 +209,9 @@ class Reconciliation:
         elif item.kind == "operation" and item.type not in _NOT_MOVEMENTS:
             self._add_movement(entry.seq, item, counted)
         elif item.kind == "unclassified" and item.amount is not None:
-            self._uncount(entry.seq, item, counted.currency, "unclassified")
+            self._uncount(
+                entry.seq, item, counted.currency, UncountedReason.UNCLASSIFIED
+            )
 
     def issues(self) -> dict[int, list[ItemIssue]]:
         """The issues by item ``seq``, read without changing the totals. Each
@@ -220,7 +243,12 @@ class Reconciliation:
         covered = {pattern for key in self._ledgers for pattern in key.patterns()}
         uncounted = [u for u in self._uncounted if u.moves or u.where not in covered]
         uncounted += [
-            _Uncounted(seq, (None, key.account_ref, key.currency), "section", True)
+            _Uncounted(
+                seq,
+                (None, key.account_ref, key.currency),
+                UncountedReason.SECTION,
+                True,
+            )
             for key, ledger in unplaced.items()
             for seq in ledger.moving_seqs()
         ]
@@ -272,7 +300,7 @@ class Reconciliation:
     def _add_movement(self, seq: int, item: DraftItem, counted: Counted) -> None:
         reason = _uncountable(item, counted)
         if reason is None and item.components and not is_net_income(item, counted):
-            reason = "components"
+            reason = UncountedReason.COMPONENTS
         if reason is not None:
             self._uncount(seq, item, counted.currency, reason)
             return
@@ -288,7 +316,7 @@ class Reconciliation:
         seq: int,
         item: DraftItem,
         currency: str | None,
-        reason: str,
+        reason: UncountedReason,
         *,
         moves: bool = True,
     ) -> None:
@@ -308,16 +336,16 @@ class Reconciliation:
         return section if section in self._section_refs else None
 
 
-def _uncountable(item: DraftItem, counted: Counted) -> str | None:
+def _uncountable(item: DraftItem, counted: Counted) -> UncountedReason | None:
     """Why no ledger can count the item, or ``None``."""
     if item.account_ref is None:
-        return "account"
+        return UncountedReason.ACCOUNT
     if item.amount is None or not STORABLE_DECIMAL_STRING.fullmatch(item.amount):
-        return "amount"
+        return UncountedReason.AMOUNT
     if counted.currency is None:
-        return "currency"
+        return UncountedReason.CURRENCY
     if counted.signed is None:
-        return "sign"
+        return UncountedReason.SIGN
     return None
 
 
@@ -374,6 +402,10 @@ def _ledger_issue(key: _LedgerKey, ledger: _Ledger, uncounted: int) -> list[Item
     ]
 
 
+def _stated_balances(roles: Iterable[str]) -> StatedBalances:
+    return StatedBalances("_and_".join(roles))
+
+
 def _insufficient(
     detail: dict[str, str], ledger: _Ledger, uncounted: int
 ) -> ItemIssue | None:
@@ -383,7 +415,7 @@ def _insufficient(
         if balance is None
     ]
     if unstated:
-        detail["unstated"] = "_and_".join(unstated)
+        detail["unstated"] = _stated_balances(unstated)
     if uncounted:
         detail["uncounted_items"] = str(uncounted)
     if unstated or uncounted:
@@ -419,7 +451,7 @@ def _conflict(detail: dict[str, str], conflicts: dict[str, str | None]) -> ItemI
     movements: a discrepancy, whichever is right."""
     roles = [role for role in _ROLES if role in conflicts]
     days = [day for day in dict.fromkeys(conflicts[role] for role in roles) if day]
-    named = {"conflicting": "_and_".join(roles)}
+    named: dict[str, str] = {"conflicting": _stated_balances(roles)}
     if days:
         named["on"] = "_and_".join(days)
     return api_issue(

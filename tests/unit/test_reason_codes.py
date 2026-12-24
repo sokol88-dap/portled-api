@@ -1,4 +1,5 @@
-"""Reason codes live in ``src/common/errors.py`` and are all documented."""
+"""Reason codes live in ``src/common/errors.py``, each in a list of its own kind, and
+are all documented."""
 
 import ast
 import re
@@ -12,19 +13,25 @@ CATALOGUE = PACKAGE_ROOT / "common" / "errors.py"
 API_DOC = PACKAGE_ROOT.parent / "docs" / "api.md"
 
 
-def documented_reasons() -> set[str]:
+def documented_rows() -> dict[str, str]:
+    """What the table of docs/api.md says of each code of an error."""
     section = API_DOC.read_text(encoding="utf-8").split("### Reason codes\n")[1]
     table = section.split("\n#")[0]
-    reasons: set[str] = set()
+    rows: dict[str, str] = {}
     for row in table.splitlines():
         cells = [cell.strip() for cell in row.strip().strip("|").split("|")]
         if len(cells) != 3 or not cells[0].isdigit() or not cells[1].startswith("`"):
             continue
-        reason = cells[1].strip("`")
-        reasons.add(reason)
-        if reason == "validation_error":
-            reasons.update(re.findall(r"`([a-z_]+)`", cells[2]))
-    return reasons
+        rows[cells[1].strip("`")] = cells[2]
+    return rows
+
+
+def documented_field_reasons() -> set[str]:
+    return set(re.findall(r"`([a-z_]+)`", documented_rows()["validation_error"]))
+
+
+def documented_reasons() -> set[str]:
+    return {*documented_rows()} | documented_field_reasons()
 
 
 def catalogued_reasons() -> dict[str, str]:
@@ -43,6 +50,24 @@ def test_every_catalogued_reason_is_documented() -> None:
     }
 
     assert undocumented == {}
+
+
+def test_every_catalogued_reason_is_public_or_internal() -> None:
+    public = {*errors.ERROR_REASONS, *errors.FIELD_REASONS}
+    internal = {*errors.INTERNAL_REASONS}
+
+    assert {*catalogued_reasons().values()} - public == internal
+
+
+def test_the_lists_hold_what_the_document_says_an_error_and_a_field_can_have() -> None:
+    """Pydantic's own types aren't in the document's table. That no list lacks one,
+    or has one too many, tests/contract/test_reason_lists.py checks."""
+    internal = {*errors.INTERNAL_REASONS}
+    own_field_reasons = {*errors.FIELD_REASONS} & {*catalogued_reasons().values()}
+
+    assert {*errors.ERROR_REASONS} == {*documented_rows()} - internal
+    assert own_field_reasons == documented_field_reasons() - internal
+    assert internal <= documented_reasons()
 
 
 def test_each_constant_is_named_after_its_reason() -> None:

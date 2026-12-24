@@ -28,6 +28,7 @@ from src.db.uow import UnitOfWork
 from src.imports import jobs, repository
 from src.imports.core.retries import (
     FailureReason,
+    ImportFailureReason,
     RetryPolicy,
     exhausted_detail,
     permanent_detail,
@@ -662,7 +663,10 @@ async def test_a_report_on_a_missing_original_locks_its_file_before_its_job(
         )
         await until_a_transaction_waits_for_a_lock(api_engine)
         await repository.fail_open_jobs(
-            marking, found.file.id, "original_unavailable", UNAVAILABLE_DETAIL
+            marking,
+            found.file.id,
+            ImportFailureReason.ORIGINAL_UNAVAILABLE,
+            UNAVAILABLE_DETAIL,
         )
 
     with pytest.raises(LeaseLost) as refusal:

@@ -18,6 +18,7 @@ from src.api.local_mode import loopback_hosts_only
 from src.api.openapi import (
     PUBLIC_CONTRACT_VERSION,
     error_responses,
+    publish_reason_codes,
     publish_security_schemes,
     publish_validation_errors_as_envelopes,
 )
@@ -196,6 +197,7 @@ def create_app(
     )
     publish_security_schemes(app, settings.oidc.issuer)
     publish_validation_errors_as_envelopes(app)
+    publish_reason_codes(app)
     return app
 
 

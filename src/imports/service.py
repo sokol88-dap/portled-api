@@ -20,7 +20,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.catalog import repository as catalog
 from src.common.clock import Clock
 from src.common.errors import (
-    ORIGINAL_UNAVAILABLE,
     ImportNotInReview,
     NotFound,
     OriginalUnavailable,
@@ -29,6 +28,7 @@ from src.common.fingerprints import fingerprint
 from src.common.ids import OwnerId, new_id
 from src.db.uow import UnitOfWork
 from src.imports import repository, schemas
+from src.imports.core.retries import ImportFailureReason
 from src.imports.core.stages import ImportStage
 from src.imports.object_store import (
     CHUNK_BYTES,
@@ -328,6 +328,6 @@ async def mark_unavailable(
     if not await repository.change_file_state(session, seen, state):
         return False
     await repository.fail_open_jobs(
-        session, seen.id, ORIGINAL_UNAVAILABLE, UNAVAILABLE_DETAIL
+        session, seen.id, ImportFailureReason.ORIGINAL_UNAVAILABLE, UNAVAILABLE_DETAIL
     )
     return True
