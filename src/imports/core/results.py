@@ -235,7 +235,7 @@ class DraftComponent(ContractModel):
     currency: CurrencyCode
 
 
-class ExpectedPayment(ContractModel):
+class DraftExpectedPayment(ContractModel):
     due_on: Date
     amount: DecimalString
     currency: CurrencyCode
@@ -253,7 +253,7 @@ class DraftTerms(ContractModel):
     top_ups: Annotated[str, StringConstraints(max_length=200)] | None = None
     renewal: Literal["none", "automatic"] | None = None
     early_withdrawal: Literal["allowed", "with_penalty", "not_allowed"] | None = None
-    expected_payments: Annotated[list[ExpectedPayment], Field(max_length=50)] = []
+    expected_payments: Annotated[list[DraftExpectedPayment], Field(max_length=50)] = []
 
 
 class EvidenceCite(ContractModel):

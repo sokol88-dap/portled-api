@@ -498,7 +498,7 @@ RESULT_MODELS: dict[str, type[BaseModel]] = {
     f"{SCHEMAS}/DraftComponent": results.DraftComponent,
     f"{SCHEMAS}/DraftTerms": results.DraftTerms,
     f"{SCHEMAS}/DraftTerms/properties/expected_payments/items": (
-        results.ExpectedPayment
+        results.DraftExpectedPayment
     ),
     f"{SCHEMAS}/EvidenceCite": results.EvidenceCite,
     f"{SCHEMAS}/ExtractorIssue": results.ExtractorIssue,

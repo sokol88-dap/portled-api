@@ -9,6 +9,7 @@ This repo is the Portfolio Ledger service, portled-api: a FastAPI API, PostgreSQ
 - **How code is written here:** `docs/engineering-practices.md`.
 - **Build order:** `docs/development-plan.md`. The work is done one step at a time.
 - **Prompts for each step:** `docs/build-prompts.md`.
+- **The public contract, for clients of `/api/v1`:** `docs/contracts/portled-api-v1.json`, generated from the code ([api.md](docs/api.md#openapi)).
 - **The internal contract with portled-doc-extractor:** `docs/contracts/document-extraction-v1.yaml`. What that service must do: `docs/extractor-requirements.md`.
 
 ## Sources of truth

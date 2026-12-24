@@ -309,7 +309,7 @@ def _on(account: repository.Account, day: date) -> repository.Account:
     )
 
 
-def _deposit_terms(sent: schemas.DepositTerms) -> DepositTerms:
+def _deposit_terms(sent: schemas.DepositTermsRequest) -> DepositTerms:
     return DepositTerms(
         **sent.model_dump(exclude={"expected_payments"}),
         expected_payments=tuple(
