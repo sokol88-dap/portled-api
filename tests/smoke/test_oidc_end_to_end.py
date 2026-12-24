@@ -5,7 +5,6 @@ that take a token or a code run before the ``assert``. Users provisioned here
 stay: run it as docs/testing.md#end-to-end-tests-with-keycloak says.
 """
 
-import base64
 import json
 import secrets
 import subprocess
@@ -26,6 +25,7 @@ from support.keycloak import (
     required,
     sign_in,
     stack_under_test,
+    unverified_claims,
 )
 
 pytestmark = pytest.mark.smoke
@@ -69,15 +69,6 @@ def refresh(stack: Stack, refresh_token: str) -> httpx2.Response:
             "refresh_token": refresh_token,
         },
     )
-
-
-def unverified_claims(token: str) -> dict[str, object]:
-    """Read without checking: only to see what Keycloak put in it."""
-    payload = token.split(".")[1]
-    claims: dict[str, object] = json.loads(
-        base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4))
-    )
-    return claims
 
 
 def reason(response: httpx2.Response) -> tuple[int, str]:

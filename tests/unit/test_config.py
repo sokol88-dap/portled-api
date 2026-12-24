@@ -161,7 +161,7 @@ def test_defaults_match_operations_md(monkeypatch: pytest.MonkeyPatch) -> None:
         "portled-user",
         "portled-swagger",
     )
-    assert oidc.user_clients == ["portled-swagger", "portled-cli"]
+    assert oidc.user_clients == ["portled-swagger", "portled-cli", "portled-ui"]
     assert (oidc.jwks_cache_seconds, oidc.http_timeout_seconds) == (300, 5)
     store = settings.object_store
     assert (store.presign_endpoint_url, store.presign_seconds) == (None, 300)
@@ -761,6 +761,22 @@ def test_compose_and_the_example_pass_on_every_job_setting() -> None:
     assert [
         (variable, variable in passed, variable in example) for variable in jobs
     ] == [(variable, True, True) for variable in jobs]
+
+
+def test_the_realm_file_holds_no_secret() -> None:
+    """Keycloak generates the secret of each confidential client on import."""
+    path = REPO_ROOT / "deploy" / "keycloak" / "import" / "portled-realm.json"
+    text = path.read_text(encoding="utf-8")
+
+    confidential = [
+        client["clientId"]
+        for client in json.loads(text)["clients"]
+        if not client["publicClient"]
+    ]
+    # A boolean, so a failure never prints the file with the secret in it.
+    holds_a_secret = '"secret"' in text
+    assert confidential == ["portled-ui", "portled-doc-extractor"]
+    assert not holds_a_secret
 
 
 def test_the_local_host_aliases_are_read_as_a_json_list(

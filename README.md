@@ -365,6 +365,8 @@ The API and Keycloak lose their connections to the database in this restart, so 
 
 The realm of such a version has no client for the extractor, and Keycloak never changes a realm it has imported: add it as [The extractor's client](docs/operations.md#the-extractors-client) says. [Upgrading past the bundled worker](docs/operations.md#upgrading-past-the-bundled-worker) covers the rest, such as the old volume.
 
+**Before the web interface's client.** For the same reason, a realm imported before step 5.2 has no client for the web interface, portled-ui. Add it before you run portled-ui, as [Upgrading to the web interface's client](docs/operations.md#upgrading-to-the-web-interfaces-client) says.
+
 ## Choosing the model
 
 This API calls no model and holds no provider key. The model, its effort and its key are settings of portled-doc-extractor, by default `anthropic:claude-opus-5-5` at effort `high`. [Model selection](docs/operations.md#model-selection) says how to compare models.
