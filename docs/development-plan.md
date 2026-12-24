@@ -3,19 +3,19 @@
 This is the ordered build plan for the Portfolio Ledger service. The behaviour it implements is defined in the [specification](../portfolio-ledger-spec-en.md). The design decisions behind each step are in the other documents in this folder.
 
 - **Spec version:** 1.5, 22 December 2026
-- **Plan status:** in progress. Stages 0 and 1 are done, with authentication rebuilt on Keycloak ([ADR-0017](decisions/0017-keycloak-oidc-local-authorization.md)). Steps 2.1–2.11 are done. Stages 3 and 4 were replanned on 2026-12-15 for the separate extraction service, portled-doc-extractor ([ADR-0019](decisions/0019-document-extraction-service.md)). Steps 3.1 to 3.11 and 4.1 are merged. Step 4.2 is not done: its API-only smoke tests are built, and the rest [waits for the extractor's published image](#42-integration-smoke-tests-and-restart-persistence). Step 4.3 is not done: every assertion of A01–A16 that needs no extractor image has a test, and the evaluation report [waits for the extractor](#43-full-acceptance-matrix-and-evaluation-evidence). Step 4.4 is not done: the README and the [handoff](handoff.md) are written, and this repository's dry run is recorded. The dry run with both repositories and the extractor's part of the handoff [wait for the extractor](#44-readme-quickstart-and-handoff).
+- **Plan status:** in progress. Stages 0 and 1 are done, with authentication rebuilt on Keycloak ([ADR-0017](decisions/0017-keycloak-oidc-local-authorization.md)). Steps 2.1–2.11 are done. Stages 3 and 4 were replanned on 2026-12-15 for the separate extraction service, portled-doc-extractor ([ADR-0019](decisions/0019-document-extraction-service.md)). Steps 3.1 to 3.11 and 4.1 are merged. Step 4.2 is not done: its API-only smoke tests are built, and the rest [waits for the extractor's published image](#42-integration-smoke-tests-and-restart-persistence). Step 4.3 is not done: every assertion of A01–A16 that needs no extractor image has a test, and the evaluation report [waits for the extractor](#43-full-acceptance-matrix-and-evaluation-evidence). Step 4.4 is not done: the README and the [handoff](handoff.md) are written, and this repository's dry run is recorded. The dry run with both repositories and the extractor's part of the handoff [wait for the extractor](#44-readme-quickstart-and-handoff). [Stage 5](#stage-5--what-the-web-interface-needs), what the web interface needs, was added on 2026-12-24 and is open: none of its steps is built.
 
 ## How to use this plan
 
-- The work runs in **five stages**. Stage 0 adds the foundation that the spec takes for granted. Stages 1–4 match the [spec's delivery sequence](../portfolio-ledger-spec-en.md#7-delivery-sequence-and-artifacts).
+- The work runs in **six stages**. Stage 0 adds the foundation that the spec takes for granted. Stages 1–4 match the [spec's delivery sequence](../portfolio-ledger-spec-en.md#7-delivery-sequence-and-artifacts). Stage 5 adds what the web interface, portled-ui, needs from this service.
 - Every step of Stages 0 to 2 lists:
   - **Goal:** what the step achieves.
   - **Build:** the main pieces of work.
   - **Files:** the main modules or files touched.
   - **Done when:** a check you can run over HTTP, in the browser, or as a named test.
-- A step of Stages 3 and 4 lists more, as [Stage 3](#stage-3--documents) explains, including what it needs from portled-doc-extractor.
+- A step of Stages 3 to 5 lists more, as [Stage 3](#stage-3--documents) explains, including what it needs from portled-doc-extractor.
 - The extraction service has a plan of its own, in its own repository. This plan covers portled-api only, and hands the extraction requirements over in [extractor-requirements.md](extractor-requirements.md).
-- Do not start a step until the previous step's *Done when* passes in CI.
+- Do not start a step until the previous step's *Done when* passes in CI. Stage 5 is the exception: it doesn't wait for the parts of steps 4.2 to 4.4 that wait for the extractor.
 - One pull request per step is the default. Two small adjacent steps can share one.
 - The CI workflow from step 0.7 must stay green from then on. A failing check is never merged.
 - Acceptance tests (`tests/acceptance/test_aNN_*.py`) are written **at the step that first delivers the behaviour** and extended later. They are not left until Stage 4.
@@ -28,6 +28,7 @@ flowchart LR
     S1 --> S2["Stage 2<br/>Manual accounting"]
     S2 --> S3["Stage 3<br/>Documents"]
     S3 --> S4["Stage 4<br/>Build and acceptance"]
+    S4 --> S5["Stage 5<br/>Web interface"]
 ```
 
 | Stage | Outcome you can demonstrate | Steps |
@@ -37,6 +38,7 @@ flowchart LR
 | 2. Manual accounting | Operations, transfers, lots, restrictions, balance observations, corrections and as-of queries all go through the shared ledger. A01–A06 pass. | 2.1–2.11 |
 | 3. Documents | Upload to private object storage, private download, the internal job API with leases and checkpoints, results from the extraction service, validation, review and atomic commit work end to end, also after the extractor was off for months. A07, A08, A10 and A16 pass. | 3.1–3.11 (3.12 deferred) |
 | 4. Build and acceptance | CI builds the API image and smoke-tests it with Compose, PostgreSQL, Keycloak, the object store and the extractor's pinned image. A01–A16 pass. The handoff is written. | 4.1–4.4 |
+| 5. What the web interface needs | **Open.** A web client signs a person in at Keycloak. It reads every holding with its value and its latest statement, the newest operations first, the accepted currencies and countries, an operation in the form a correction takes, and what each import still needs and became, from an API whose contract is a file with every reason code. It records cash in a currency that wasn't used before. One command brings synthetic statements on a throwaway stack to review. | 5.1–5.7, with 5.1.1, 5.5.1, 5.5.2 and 5.6.1 |
 
 ---
 
@@ -1330,6 +1332,625 @@ Fill in the [handoff checklist](#handoff-checklist).
 
 ---
 
+## Stage 5 — What the web interface needs
+
+portled-ui, the web interface, is a service of its own with its own repository and plan. The system documents say what the two need from each other: [contracts](https://github.com/sokol88-dap/portled-platform/blob/main/docs/system/contracts.md), [architecture](https://github.com/sokol88-dap/portled-platform/blob/main/docs/system/architecture.md) and [roadmap](https://github.com/sokol88-dap/portled-platform/blob/main/docs/system/roadmap.md). portled-ui's plan names the steps below by their numbers.
+
+- **Every step is additive.** An answer that a client gets today stays as it is, apart from new response fields. Nothing here changes the spec, an accepted ADR or `document-extraction-v1.yaml`.
+- **No step waits for another service**, and none waits for what remains of steps 4.2 to 4.4. The smoke tests drive the web client's sign-in themselves, so no portled-ui has to run.
+- The steps have the [form of Stages 3 and 4](#stage-3--documents). Each one also updates the documents it names, which until then describe only what is built.
+
+```mermaid
+flowchart LR
+    S51["5.1 Contract file"] --> S511["5.1.1 Reason codes"]
+    S511 --> S52["5.2 Keycloak client"]
+    S52 --> S53["5.3 Holdings"]
+    S53 --> S54["5.4 Newest first, voided"]
+    S54 --> S55["5.5 Currencies, countries"]
+    S55 --> S551["5.5.1 Cash in a new currency"]
+    S551 --> S552["5.5.2 Facts for a correction"]
+    S552 --> S56["5.6 Import counts"]
+    S56 --> S561["5.6.1 One item, its record"]
+    S561 --> S57["5.7 Controlled extractor"]
+```
+
+### 5.1 The public contract as a file
+
+**Goal.** The public API is a versioned file in this repository, so a client can be built and tested without a running API, and every change to `/api/v1` shows as a diff.
+
+**Prerequisites.** Step 4.4 merged. System [ADR-0004](https://github.com/sokol88-dap/portled-platform/blob/main/docs/system/decisions/0004-public-api-contract-file.md). Open decision #20.
+
+**Scope.**
+- In: `docs/contracts/portled-api-v1.json`; the command that writes it; the contract's version; proper names for the schemas that have none; the test that compares file and app.
+- Out: the lists of reason codes (5.1.1), any change to a body that a route takes or answers, and the internal contract.
+
+**Files.**
+- New: `docs/contracts/portled-api-v1.json`, `tests/support/public_contract.py`, `tests/contract/test_public_contract.py`.
+- Changed: `src/api/openapi.py`, `src/api/app.py`, `src/catalog/schemas.py`, `src/catalog/service.py`, `src/imports/core/results.py`, `tests/contract/test_document_extraction_contract.py` (its map of model names), `AGENTS.md` (the list of contracts at its top), `docs/api.md#openapi`, `docs/testing.md#test-layers` and `#contract-tests`, `docs/README.md#reading-order`.
+
+**Implementation requirements.**
+- **The command** is `uv run --locked python tests/support/public_contract.py`. It builds the app from settings of its own, takes `app.openapi()` and writes the file. It needs no environment variable, database, store or network. It is a tool of the repository, so nothing of it is in `src/` or the image.
+- **What the file leaves out,** because it depends on the deployment:
+  - `servers`, which names the path prefix of `PORTLED_PUBLIC_URL`
+  - the security scheme `oidc`, whose required `openIdConnectUrl` holds the issuer, and the `{"oidc": []}` of every operation. `bearerToken` stays, so each operation still says that it needs an access token.
+
+  The running `/openapi.json` keeps both. Leaving the scheme out is better than a made-up issuer, which a client could take for a real one.
+- **Format.** UTF-8 JSON, two spaces, keys sorted, non-ASCII characters as they are, one newline at the end. Lists keep the app's order. Don't mark the file as generated in `.gitattributes`: GitHub would fold away the diff that reviewers read.
+- **Schema names.** A client's types are named after the schemas, so the names are part of the contract from the first version on. Five of today's come from FastAPI and Pydantic, because one model serves a request and an answer, or because two models share a name. Before the file is first written:
+
+  | Today | In the contract | Model |
+  |---|---|---|
+  | `DepositTerms-Input` | `DepositTermsRequest` | The request, in `AccountChanges` |
+  | `DepositTerms-Output` | `DepositTerms` | The answer, in `Account`: a model of its own |
+  | `ExpectedPayment-Input` | `ExpectedPaymentRequest` | The request, in `DepositTermsRequest` |
+  | `src__catalog__schemas__ExpectedPayment` | `ExpectedPayment` | The answer, in `DepositTerms`: a model of its own |
+  | `src__imports__core__results__ExpectedPayment` | `DraftExpectedPayment` | An import item's, in `DraftTerms`. The internal contract doesn't name it, so `document-extraction-v1.yaml` doesn't change. |
+
+  Every body stays as it is, and so do its refusals. The two models for answers are plain ones, as `Account` is: they don't forbid other fields, which a request does.
+- **Version.** `PUBLIC_CONTRACT_VERSION` in `src/api/openapi.py`, `1.0.0` in this step. `create_app` passes it as the app's `version`, so `/openapi.json` names it too, in place of the package's version. `portfolio-ledger --version` still prints the package's.
+- **Raising it.** `docs/api.md#openapi` says:
+  - An addition raises the minor version: a route, an optional parameter whose default keeps today's answer, a response field, a reason code or another new value.
+  - A change of wording, or of what the generator writes for the same API, raises the patch version.
+  - Anything that breaks a client which ignores unknown response fields isn't made in v1. It needs `/api/v2` and a new ADR.
+  - To do it: change the API, raise the constant, run the command, and read the diff.
+
+**Tests to write first.** Contract, `tests/contract/test_public_contract.py`:
+- The file equals the contract of an app, byte for byte. The failure names the command.
+- Two apps with different issuers, public URLs (one with a path prefix), clients and upload limits have the same contract.
+- The file has no `servers`, no `openIdConnectUrl` and no path outside `/api/v1` but `/health/ready`. Every `/api/v1` operation requires `bearerToken`, and no `security` entry names a scheme that the file doesn't define.
+- `info.version` is `PUBLIC_CONTRACT_VERSION`, in the file and at `/openapi.json`.
+- No schema name ends in `-Input` or `-Output`, and none holds `__`. The message says which model is used both ways, or which two share a name.
+- The existing tests of deposit terms and of imports pass unchanged: the bodies are the same.
+
+**Acceptance criteria.** None of A01–A16 changes.
+
+**Done when.**
+- The tests above pass.
+- Running the command on a clean checkout leaves `git status --short` empty.
+- With one response field renamed by hand in `src/`, `tests/contract/test_public_contract.py` fails. The report shows it, and the edit is undone.
+
+**Verification.**
+```bash
+uv run --locked python tests/support/public_contract.py && git diff --exit-code docs/contracts
+uv run --locked pytest tests/contract tests/integration/api tests/integration/catalog/test_deposit_terms.py tests/integration/imports
+```
+
+**Dependencies on portled-doc-extractor.** None.
+
+### 5.1.1 Reason codes in the contract
+
+**Goal.** The contract file lists every reason code that a program can meet at `/api/v1`, so a client can prove that it has words for each.
+
+**Prerequisites.** Step 5.1. Open decision #27.
+
+**Scope.**
+- In: the lists in the contract file and in `/openapi.json`; the tests that hold lists and code together.
+- Out: new or renamed codes, any change to an answer, the internal contract.
+
+**Files.**
+- New: `tests/contract/test_reason_lists.py`.
+- Changed: `src/api/openapi.py`, `src/common/errors.py`, `src/imports/core/checks.py`, `retries.py` and `reconciliation.py`, `tests/conftest.py`, `tests/unit/test_reason_codes.py`, `docs/contracts/portled-api-v1.json`.
+- Docs: `api.md#reason-codes` and `#openapi`, `testing.md#contract-tests`.
+
+**Implementation requirements.**
+- **Reason codes.** Seven named string schemas list the codes a program can meet at `/api/v1`, each as an `enum`:
+
+  | Schema | Where it stands | Codes |
+  |---|---|---|
+  | `ErrorReason` | `error.reason` | Those of `/api/v1`, `/health/ready` and an unknown route, the ones named after a status (`not_found`, `method_not_allowed`, `bad_request`, `internal_server_error`) and `invalid_host` included |
+  | `FieldReason` | `error.fields[].reason` | The API's own, and the Pydantic error types that a public request can get |
+  | `ImportFailureReason` | `failure_reason` of an import | The eleven of [Stages](import-pipeline.md#stages). The technical codes of the internal contract aren't among them: they only stand inside the sentence of `failure_detail`. |
+  | `IssueCode` | `code` of an item's issue | The ten of [Validation checks](import-pipeline.md#validation-checks), the extractor's three included |
+  | `InvalidValueReason` | `detail.reason` of `invalid_value` | `scale_exceeded`, `invalid_date` |
+  | `UncountedReason` | `detail.uncounted` of `reconciliation_insufficient_data` | `account`, `amount`, `currency`, `sign`, `components`, `unclassified`, `section` |
+  | `StatedBalances` | `detail.unstated` and `detail.conflicting` | `opening`, `closing`, `opening_and_closing` |
+
+  - **Open lists.** The field that holds a code is published as `anyOf` the list and `{"type": "string"}`, and also `null` where it can be. So a generated type knows every code, and a validator still accepts one that was added later. The description says that a client must accept codes it doesn't know. `IssueCode`, a closed `enum` in step 5.1's file, opens the same way. No client reads that file before this step.
+  - `detail` stays an object of strings. Its four keys above are named as optional properties. The others hold a ref, a currency, a number or a date. `detail_code` is the extractor's own diagnostic: it is free by the contract, so the file says that it has no list and is not for a person.
+  - **Left out:** every code that only `/internal/v1` gives, as an error or of a field. `cloud_processing_disabled` is such an error, but a failed import has it, so it stands in `ImportFailureReason` only.
+  - The running `/openapi.json` has the lists too: `src/api/openapi.py` adds them, as it adds the error envelope. No answer changes.
+- **One source for each list.** The first two are tuples in `src/common/errors.py`, beside the constants, with a third for the internal codes. The others come from the code that raises them: a type or a tuple in `imports/core` that the raising code uses. No list is typed a second time in `src/api`.
+
+**Tests to write first.** Contract, `tests/contract/test_reason_lists.py`, and `tests/unit/test_reason_codes.py`, which hold each list equal to what the code can raise:
+- **Nothing is missing.** Every constant in `common/errors.py` is in the public or the internal lists. Every error body that the test suite gets from `/api/v1` is checked: the `client` fixtures in `tests/conftest.py` fail a test whose response has a reason, or a field reason, outside its list.
+- **Nothing is too much.** Every code listed is used by a module that a public route reaches, found as `test_reason_codes.py` finds spelled-out codes. The `409`s are exactly those that the public routes declare through `conflict_responses`.
+- **Pydantic's own types.** The test walks the core schemas of every public request body, form, query and header. A table maps each kind of schema node and its constraints to the error types it can give, such as a string with a minimum length to `string_type` and `string_too_short`. Their union, with `json_invalid`, is what `FieldReason` holds beside the API's own codes. A kind of node that the table doesn't know fails the test, so a new kind of field can't slip through.
+- A failed import: the permanent reasons of `classify`, and the three that the API sets itself. An issue: `IssueCode`, and for its details the values that `checks.py` and `reconciliation.py` take from their types.
+- An error body, an import and an item with a code that no list has are still valid against the file.
+
+**Acceptance criteria.** None of A01–A16 changes.
+
+**Done when.**
+- The tests above pass, in the whole suite, and the contract file has the lists at version 1.1.0.
+- With a new reason raised by hand in a public route and not listed, the tests fail. The report shows it, and the edit is undone.
+
+**Verification.**
+```bash
+uv run --locked pytest tests/contract tests/unit/test_reason_codes.py
+uv run --locked pytest -n auto   # checks every error body against the lists
+```
+
+**Dependencies on portled-doc-extractor.** None.
+
+### 5.2 The web interface's client in Keycloak
+
+**Goal.** portled-ui can sign a person in at this stack's Keycloak as a confidential client, and `/api/v1` accepts the access token it gets.
+
+**Prerequisites.** Step 5.1.1. System [ADR-0002](https://github.com/sokol88-dap/portled-platform/blob/main/docs/system/decisions/0002-portled-ui-is-a-backend-for-frontend.md), and [the client's values](https://github.com/sokol88-dap/portled-platform/blob/main/docs/system/contracts.md#the-client-portled-ui), which both sides rely on.
+
+**Scope.**
+- In: the client in the realm file; `PORTLED_UI_PUBLIC_URL`; the default of `PORTLED_OIDC__USER_CLIENTS`; the operator's instructions; the smoke tests.
+- Out: portled-ui itself, and CORS, which stays off. No route changes, so the public contract keeps its version.
+
+**Files.**
+- New: `tests/smoke/test_web_client_sign_in.py`.
+- Changed: `deploy/keycloak/import/portled-realm.json`, `deploy/docker/compose.yaml` (the `keycloak` service), `.env.example`, `src/config.py`, `tests/support/keycloak.py`, `tests/unit/test_config.py`.
+- Docs: `operations.md`, `security.md`, `testing.md#end-to-end-tests-with-keycloak`, as below.
+
+**Implementation requirements.**
+- **The client** `portled-ui`, beside the other three:
+
+  | Setting | Value |
+  |---|---|
+  | Kind | Confidential: `publicClient` false, `clientAuthenticatorType` `client-secret`. The file holds no secret: Keycloak generates one. |
+  | Grants | `standardFlowEnabled` only. Implicit flow, direct access grants, service account and the device grant are off. |
+  | PKCE | `pkce.code.challenge.method` `S256`, which makes it required |
+  | `redirectUris` | `${PORTLED_UI_PUBLIC_URL}/auth/callback`, nothing else |
+  | `post.logout.redirect.uris` | `${PORTLED_UI_PUBLIC_URL}/signed-out`, nothing else |
+  | `webOrigins` | Empty: only its server calls Keycloak's token endpoint |
+  | `frontchannelLogout` | false |
+  | Access token | The same attribute and two mappers as `portled-swagger`: `at+jwt`, audience `portled-api`, flat `roles` |
+
+  List no client scopes in the file, for the reason [the realm](operations.md#the-realm) gives. The client then has Keycloak's default ones, `profile` among them.
+- **`PORTLED_UI_PUBLIC_URL`** reaches the `keycloak` service with the default `http://127.0.0.1:3000`. It has no trailing slash. The API doesn't read it, so `src/config.py` gets no field for it.
+- **`portled-ui` joins the default of `PORTLED_OIDC__USER_CLIENTS`.** An operator who set that variable in `.env` has to add it there: say so in `.env.example` and in the upgrade section.
+- **`docs/operations.md`:**
+  - The two variables in [Environment variables](operations.md#environment-variables), and the client in [The realm](operations.md#the-realm).
+  - A section **The web interface's client**: its settings, and how to read its secret.
+  - A section **Rotating the web interface's secret**, with what an open session notices: the refresh fails until portled-ui has the new secret.
+  - Under [Upgrading an existing database](operations.md#upgrading-an-existing-database), a section **Upgrading to the web interface's client**: adding the client once to a realm that exists, because Keycloak never re-imports one. Take the client from the realm file, with the address filled in, so that it is defined in one place.
+  - **Only commands that were run, on a throwaway stack, and worked** go in. None puts a secret or a password in a command line, a log or the shell history.
+- **`docs/security.md`:** [Browser clients](security.md#browser-clients) describes the backend for frontend as real and names system ADR-0002. It cites [RFC 10017](https://www.rfc-editor.org/rfc/rfc10017) in place of the draft. Its authorization code arrives in the query of a request to portled-ui's server, so that server's log must not keep it. It also says how a person [signs out](https://github.com/sokol88-dap/portled-platform/blob/main/docs/system/contracts.md#the-client-portled-ui): portled-ui's server revokes the refresh token, which ends Keycloak's session if no other client shares it. If one does, such as `/docs` in the same browser, Keycloak asks, and its session stays until the person confirms or it ends by itself. An access token issued before works until it expires, five minutes at most. [Local users](security.md#local-users) and the [test map](security.md#security-test-map) name the client.
+- `sign_in` and `login_page` in `tests/support/keycloak.py` take the client, its secret if it has one, its redirect address, the scope and the response mode. A test that signs out needs a browser that keeps Keycloak's session cookies, `Secure` ones included, over plain HTTP, as `LoginPage` does for one form. The existing tests keep their behaviour.
+
+**What is proved, and what isn't.** On 2026-12-24 the client above was imported into a throwaway Keycloak 26.8.2, on its own and without this API:
+
+| Proved there | Still to prove in this step |
+|---|---|
+| Both addresses are filled in from the environment, the one in `attributes` too | `/api/v1` accepts the access token |
+| The code flow with PKCE and the secret; `typ` `at+jwt`, `portled-api` in `aud`, `roles`, 300 seconds | The second use of a refresh token is refused for this client. Today's test shows it for `portled-swagger`. |
+| With scope `openid profile`, the ID token has `name`. It also has `email` and `preferred_username`, from Keycloak's default scopes. | **Adding the client to a realm that exists already, with `kcadm.sh`** |
+| A refresh gives a new refresh token. | **Reading the secret with `kcadm.sh`.** Only the admin REST API was tried. |
+| Without PKCE, or with `plain`: back to the redirect address with `error=invalid_request`, and no sign-in page | **Rotating the secret**, and that the old one stops working |
+| Another redirect address: `400`, with no redirect | **Signing out as portled-ui does it.** That the revocation ends the session, and that Keycloak then doesn't ask, was read in the source of 26.8.2 (`DefaultRefreshTokenProvider.revokeToken`, `LogoutEndpoint.logout`) and never run. |
+| Client credentials, the password grant and the device grant are refused | |
+
+**If signing out behaves differently on the running Keycloak, stop and report it.** System [ADR-0002](https://github.com/sokol88-dap/portled-platform/blob/main/docs/system/decisions/0002-portled-ui-is-a-backend-for-frontend.md) rests on it, so the step neither changes a test to fit nor looks for another way. Try it first, before the rest of the step is built.
+
+**Tests to write first.**
+- Smoke, `tests/smoke/test_web_client_sign_in.py`, against the real Keycloak:
+  - The code flow with PKCE and the secret. The ID token's `name` is the person's, with scope `openid profile`. `GET /api/v1/auth/me` accepts the access token, and names the same user as a sign-in through `portled-swagger`.
+  - A refresh rotates the refresh token. A second use of the old one gets `400 invalid_grant`.
+  - **Signing out.** With the refresh token of a browser that signed in, the test does what portled-ui does: its server's part revokes the token at the revocation endpoint with the client's secret, which answers `200`. Then the browser opens the end-session endpoint with `client_id` and `post_logout_redirect_uri`, and nothing else. It is redirected to `<PORTLED_UI_PUBLIC_URL>/signed-out` at once, with no page. The refresh token gets `400 invalid_grant`. A new sign-in in the same browser shows the password form.
+  - **Another client in the session.** The same browser has also signed in through `portled-swagger`, without a password. After the same revocation, the end-session request shows Keycloak's question. Confirmed, the browser ends at the same address, and a new sign-in shows the password form. Left alone, a new sign-in gets a code without a password. In both cases portled-ui's refresh token is refused.
+  - **Revoking again.** Revoking the same token a second time, and one that has expired, answers `200`. For the expired one, the client's session settings are made short through the admin API and put back afterwards, and the test waits once, until the token's own `exp`.
+  - Another redirect address, and another address after signing out, are refused with no redirect.
+  - A sign-in without PKCE is sent back with an error and no code.
+  - A code exchanged without the secret gets `401`. Client credentials get no token.
+  - The realm holds exactly the settings above. The secret has at least 32 characters, compared without printing it.
+- Unit, `tests/unit/test_config.py`: the default of `user_clients`; the realm file holds no `secret`.
+
+**Acceptance criteria.** A13 for the third client that acts for a person.
+
+**Done when.**
+- The tests above pass in CI's `image` job.
+- On a throwaway stack whose realm was imported from the realm file of the commit before this step, the commands of **Upgrading to the web interface's client** add the client. `pytest -m smoke tests/smoke/test_web_client_sign_in.py` then passes against it.
+- On that stack, the commands that read and rotate the secret were run: a sign-in works with the new secret, and the old one gets `401`.
+- The report shows the commands with their output, secrets left out. A command that didn't work isn't in `docs/operations.md`.
+
+**Verification.** The commands of [End-to-end tests with Keycloak](testing.md#end-to-end-tests-with-keycloak), then:
+```bash
+uv run --locked pytest tests/unit/test_config.py
+grep -n '"secret"' deploy/keycloak/import/portled-realm.json   # prints nothing
+```
+
+**Dependencies on portled-doc-extractor.** None.
+
+### 5.3 The value of each holding
+
+**Goal.** One request gives every holding with its value, its group, and how it compares with its latest statement, from the reading the totals come from.
+
+**Prerequisites.** Step 5.2. [ADR-0025](decisions/0025-holdings-in-the-portfolio-summary.md). Open decision #21.
+
+**Scope.**
+- In: `holdings` on `GET /portfolio/summary`.
+- Out: any change to `GET /positions`, to a total or to a group. Pagination.
+
+**Files.** Changed: `src/portfolio/service.py`, `schemas.py`, `routes.py`, `src/ledger/core/balances.py`, `src/ledger/service.py`, `src/ledger/schemas.py`, `src/api/schemas.py`, `src/api/openapi.py` (the version), `tests/unit/ledger/test_balances.py`, `tests/integration/portfolio/test_summary.py`, `docs/contracts/portled-api-v1.json`. Docs: `api.md` (the number row of Conventions, the portfolio summary, its example, Spec additions), `accounting.md#valuation-and-report-currency` and `#statement-checkpoints`.
+
+**Implementation requirements.**
+- The parameter, the entry, the order and the rounding exactly as [ADR-0025](decisions/0025-holdings-in-the-portfolio-summary.md) says. `holdings` is left out of the answer unless it was asked for, as `groups` is.
+- The entry extends `Position`, so the two routes can't drift apart. `reason` has the values of `unvalued`.
+- `group_key`, `value_holding` and `round_to_minor_units` stay the only places of their rules. Work out each key once, for the entry and for the groups. An entry of nothing gets its key too, and still joins no group.
+- **`statement`** is the holding's latest active `statement` snapshot dated on or before `as_of`: `{id, observed_on, document_date, source, reconciliation}`, with `reconciliation` `{calculated, stated, difference, history_status}` as `GET /balance-snapshots` gives it. Of two on one day the later recorded one counts, then the greater ID, as for an observation. It is `null` without one, for units in transit, and at a snapshot-mode account, whose `observation` says it already.
+  - The latest statement is picked by a pure function in `ledger/core/balances.py`, beside `snapshot_mode_balance`. Which snapshots are checkpoints (active, a statement, at a ledger-mode account) is decided in `ledger/service.py::_checkpoints` today. Move that rule there too, so that both routes use it.
+  - `reconcile_checkpoint` compares it, with the anchor and the legs that the position is worked out from.
+  - **It reads nothing more.** `_read_holdings` already reads every snapshot, superseded ones included, and every leg through `as_of`, and a statement is never dated later. So the summary sends the same statements with and without `holdings`. Each holding gets one more pass over its own legs, for one statement, whatever number it has, and only when `holdings` was asked for.
+  - The wire model `Reconciliation` moves to `src/api/schemas.py` and keeps its name. A second class of that name would rename both in the contract.
+- `docs/api.md` says in one sentence each: the rounded values may not add up to a total; a zero holding's key may be missing from `groups`; the list is as long as that of `GET /positions`.
+
+**Tests to write first.** Integration, `test_summary.py`:
+- Without `holdings`, and with `holdings=false`, the body is what it was, key for key.
+- For the state of A06 with a blocked part, a transfer in transit, a pension before its first statement and an unpriced security: every entry equals the entry of `GET /positions` in its shared fields, in the same order. Values, available values and reasons are as worked out by hand.
+- For each `group_by`, the values of each key's entries add up to its group, with amounts chosen so that nothing rounds. Units in transit have the key `null`, but not by `currency`.
+- Three holdings worth a third of a dollar each, through an inverse rate of 3: the rounded values add up to 0.99, and the total is 1.00.
+- A holding of nothing has the value `0.00`, its key, and no group of its own.
+- **The statement:** for a holding with statements before, on and after `as_of`, a corrected one, two on one day and an adopted opening, the entry has the right one, and its reconciliation equals that of `GET /balance-snapshots` for the same ID, field by field. A statement before the anchor has `calculated` and `difference` `null` with `before_first_anchor`. A zero holding whose statement says 5.00 has the difference `5.00`. `null` for no statement, in transit, and at a snapshot-mode account.
+- The summary sends the same number of statements to the database with `holdings=true` as without, for one holding and for 50, each with 20 statements. No more than one checkpoint per holding is reconciled.
+- Boris's holdings are never in Alice's answer.
+- A quote and an operation committed between two statements of the reading change neither the totals nor the entries.
+
+**Acceptance criteria.** The spec's row for `GET /portfolio/summary`, whose answer without `holdings` is unchanged: `test_a06_display_currency.py` passes as it is.
+
+**Done when.** The tests above pass, `tests/acceptance/test_a06_display_currency.py` passes unchanged, and the contract file has the addition at version 1.2.0.
+
+**Verification.**
+```bash
+uv run --locked pytest tests/integration/portfolio tests/unit/portfolio tests/acceptance/test_a06_display_currency.py tests/contract
+```
+
+**Dependencies on portled-doc-extractor.** None.
+
+### 5.4 Newest first
+
+**Goal.** A client can page through operations and imports from the newest on, and an account's history can show what was voided in it.
+
+**Prerequisites.** Step 5.3. Open decision #22.
+
+**Scope.**
+- In: `order` on `GET /operations` and `GET /imports`; the indexes both orders read; `include_voided` on `GET /operations`.
+- Out: other sort keys; `order` on lots, import items and the lists that aren't paginated.
+
+**Files.**
+- New: revision `0026_list_order_indexes.py`, `tests/integration/api/test_list_plans.py`, `tests/integration/db/test_downgrade_to_0025.py`.
+- Changed: `src/api/pagination.py`, `src/api/openapi.py` (the version), and in `src/ledger/` and `src/imports/`: `schemas.py`, `service.py`, `repository.py`, `routes.py`. Tests: `tests/unit/test_pagination.py`, `tests/integration/ledger/test_operations.py`, `tests/integration/imports/test_intake.py`. `docs/contracts/portled-api-v1.json`.
+- Docs: `api.md#pagination` with the two rows, Spec additions, `data-model.md`, `testing.md#query-plans`.
+
+**Implementation requirements.**
+- **The parameter** is `order`: `asc`, the default and today's order, or `desc`, its exact reverse. So `desc` is by `occurred_on` or `queued_at`, then by ID, both descending. Any other value gets `422`.
+- **Cursors.** An ascending cursor stays the bytes it is today, `[<sort value>, <id>]`, so a client can go on with one it holds. A descending one is `["desc", <sort value>, <id>]`. Each order decodes only its own form, so the other's gets `422` with `invalid_cursor` at `cursor`. `CursorPagination` holds this once, for both lists.
+- **Filters** work with either order, and keep their meaning.
+- **Indexes.** No index has the sort keys today. The revision adds `operations (owner_id, occurred_on, id)` and `import_jobs (owner_id, queued_at, id)`. PostgreSQL reads one index in both directions, so one per table is enough. It changes no row.
+- **`include_voided`** on `GET /operations`, a boolean, `false` by default.
+  - Today a voided operation stands in the list without filters, and in one by type or date. The filters `account_id`, `asset_id` and `lot_id` look for a current leg, and a void leaves none, so it vanishes there. That stays the default.
+  - With `true`, those filters also match a voided operation through the legs of the last revision that stated any, the last one that isn't a void. One leg has to meet all the filters sent, as for a current one. An active operation is matched as before, never through a leg that a correction replaced.
+  - The operation is shown as everywhere: `status` `voided`, its `type` and `occurred_on`, and no `movements`. What it stated is in `GET /operations/{id}`.
+  - Without one of the three filters the parameter changes nothing. It goes with either order, and the cursor doesn't hold it: like a filter, it is sent again with each page.
+  - The legs of a voided operation are looked up by the operation, through `ix_movements_owner_id_operation_id`, and only for operations that are voided.
+
+**Tests to write first.**
+- Unit, `test_pagination.py`: each form decodes only in its order; a cursor written today still decodes; a forged third form is refused.
+- Integration, for each list: pages of two in `desc` give the reverse of the whole `asc` list, with days shared by several records; the filters in both orders; the other order's cursor gets `422 invalid_cursor`; without `order` the answer is today's. A record added while a client pages from the newest on is neither repeated nor makes another one go missing.
+- Integration, `test_operations.py`, for `include_voided`:
+  - A voided transfer is in the list of its sender, of its receiver and of its asset, in its old place, in both orders and across pages. It isn't in that of another account. Without the parameter, or with `false`, it is in none of them.
+  - An operation corrected from account A to account B and then voided is only in B's list. One corrected from A to B and still active is only in B's. One voided twice is there once.
+  - An account and an asset that only two different legs meet don't match. A lot matches as the other two do.
+  - Without filters the list is the same with and without the parameter. Boris's voided operations are never in Alice's.
+- Integration, `test_list_plans.py`, as [Query plans](testing.md#query-plans) does it: with 2,000 records of the owner and 2,000 of another, the first page and one from the middle, in each order, read a few rows for each record of the page, not the owner's 2,000. It asserts on rows, never on time, and fails if a page is empty. It also runs with `account_id`, with and without `include_voided` and with 200 voided operations, and may then read each of the owner's operations and each leg once at most.
+
+**Acceptance criteria.** The spec's "chronological history" stays the default.
+
+**Done when.** The tests above pass, the suite passes on a database migrated from empty to 0026, and the contract file has the addition at version 1.3.0.
+
+**Verification.**
+```bash
+uv run --locked pytest tests/unit/test_pagination.py tests/integration/ledger/test_operations.py tests/integration/imports tests/integration/api/test_list_plans.py tests/integration/db tests/contract
+```
+
+**Dependencies on portled-doc-extractor.** None.
+
+### 5.5 Currencies and countries
+
+**Goal.** A client can offer exactly the currencies and countries that the API takes, by name.
+
+**Prerequisites.** Step 5.4. Open decision #23.
+
+**Scope.**
+- In: `GET /currencies` and `GET /countries`.
+- Out: changing the lists, other languages, symbols, and which countries or currencies the owner uses.
+
+**Files.** New: `tests/integration/catalog/test_reference_lists.py`. Changed: `src/catalog/tables.py` (`ref_countries.name`), `repository.py`, `service.py`, `schemas.py`, `routes.py`, `src/api/openapi.py` (the version), `docs/contracts/portled-api-v1.json`. Docs: `api.md#catalog-and-settings` and Spec additions.
+
+**Implementation requirements.**
+- **`GET /api/v1/currencies`** returns a JSON array of `{code, name, minor_units}` by code. `minor_units` is `null` where ISO 4217 states none: amounts in such a currency are rounded to 18 places.
+- **`GET /api/v1/countries`** returns a JSON array of `{code, name}` by code.
+- They are arrays without pagination, like `GET /institutions`: 176 and 249 entries. They take no parameter.
+- **Both come from the tables that the API checks a code against**, so the lists can't differ from what it accepts. The currencies leave out `XTS` and `XXX`, which name no currency: some fields take them, a review refuses them, and no one should be offered them. So every currency listed is accepted by every field that takes one. A test holds the answer equal to `CURRENCIES` in `imports/core/currencies.py`.
+- Names are the ISO lists' English ones, as they are stored.
+- **Behind the Bearer token** like every `/api/v1` route, from `current_user_dependency`.
+- **`Cache-Control: private, max-age=86400`.** A client may keep a list for one day. `private` keeps it out of caches on the way, because the request carries a token. The lists are the same for everyone, so `docs/api.md` says that a server which calls the API for several people, as portled-ui does, may keep one copy for all of them. It changes only with an upgrade of the API, and a day later at most every client has the new one. OpenAPI declares the header.
+
+**Tests to write first.** Integration, `test_reference_lists.py`: codes, names and minor units of a few entries, `XAU` with `null` and `JPY` with `0` among them; the order; the currencies equal `CURRENCIES`, and the countries every code of `ref_countries`; the header; `401` without a token; an `owner_id` in the query gets `422`. An account can be created in the first and the last currency listed, and an institution in the first and the last country.
+
+**Acceptance criteria.** None new.
+
+**Done when.** The tests above pass, and the contract file has the two routes at version 1.4.0.
+
+**Verification.**
+```bash
+uv run --locked pytest tests/integration/catalog/test_reference_lists.py tests/integration/api tests/contract
+```
+
+**Dependencies on portled-doc-extractor.** None.
+
+### 5.5.1 Cash in a currency that wasn't used before
+
+**Goal.** A person can record an exchange, income, a fee, a tax, a balance and a rate in a currency they have never used, by naming the currency.
+
+**Prerequisites.** Step 5.5. [ADR-0028](decisions/0028-a-currency-beside-the-asset-id.md). Open decision #25.
+
+**Scope.**
+- In: `currency` beside `asset_id` in the commands below, in `POST /operations` and in a correction's `replace`.
+- Out: `transfer`, `restrict`, `release` and `related_asset_id`, which name what is there already; new currencies for an existing account; filters; the import's commit, which makes its fiat assets already.
+
+**Files.** Changed: `src/ledger/schemas.py`, `src/ledger/service.py`, `src/portfolio/schemas.py`, `src/portfolio/service.py`, `src/api/openapi.py` (the version). Tests: `tests/integration/catalog/test_fiat_assets.py`, `tests/integration/ledger/test_operations.py`, `test_balance_snapshots.py`, `test_idempotency.py`, `tests/integration/portfolio/test_quotes.py`, `tests/unit/ledger/test_request_fingerprint.py`. `docs/contracts/portled-api-v1.json`. Docs: `api.md#ledger-and-portfolio` and Spec additions, `accounting.md#operation-variants` and `#idempotency`.
+
+**Implementation requirements.**
+- **Where it stands:**
+
+  | Body | Place |
+  |---|---|
+  | `fx` | `debit`, `credit` |
+  | `interest`, `dividend` | the operation itself, `components.gross`, each of `components.withholding` and `components.fees` |
+  | `fee`, `tax_withheld` | the operation itself |
+  | `transfer`, `fx`, `buy`, `sell` | each of `fees` |
+  | `POST /balance-snapshots` | the snapshot itself |
+  | `POST /quotes` | the quote itself: the currency that is priced. `{"currency": "USD", "quote_currency": "GEL", "price": "2.70", …}` says that 1 USD is 2.70 GEL. |
+
+- **Exactly one of the two**, with the refusals of `cash_in` at the field's own path, such as `fees.0.currency`. Every such field at fault is named in one answer. A quote of a currency in itself gets `same_currency` at `quote_currency`, before any asset is made.
+- **All currencies of a command in one call** of `ensure_fiat_assets`, with those of a `buy`, a `sell` and their fees together, right after the idempotency key is claimed and before any other lock. Two calls in one transaction could take two currencies in opposite orders and deadlock with another command.
+- **The rule of "one of the two" stands once**, for all bodies, `cash_in` and `cash_out` included.
+- **Fingerprints.** `currency` is excluded from the dump when it is `None`, as `related_asset_id` is. `cash_in` and `cash_out` keep the dump they have, `null` included. Some request models build their command from their own dump (`FxLeg.leg`, `DisclosedAmount.disclosed`): name the fields there.
+- Commands, payloads, plans and answers keep the asset's ID.
+
+**Tests to write first.**
+- Integration, `test_fiat_assets.py`: a new owner with an account in GEL records, each in a currency never used before, both legs of an `fx`, an `interest` and a `dividend` with every component, a `fee`, a `tax_withheld`, an itemised fee of a `transfer`, an `fx`, a `buy` and a `sell`, a balance snapshot, and a quote. Each gives one fiat asset per currency, and the answer names it.
+- **Refused commands make nothing:** for each of them, a refusal of the body, of the plan, of the invariants and of a foreign account leaves the owner's list of assets as it was.
+- **Concurrency**, as [Concurrency tests](testing.md#concurrency-tests) does it: a quote, a snapshot and an exchange that need the same new currency at once give one asset. Two exchanges at once, USD to GEL and GEL to USD, for an owner who has neither, both succeed, 20 times.
+- Refusals: both, neither, an unknown code, at each place, with its path; several at once in one answer.
+- Unit, `test_request_fingerprint.py`: the fingerprint of one full body of each type and place, as it is on `main` before this step, written down as a constant. Integration, `test_idempotency.py`: a key stored under it replays.
+- The same body with `asset_id` and with `currency` posts the same payload and legs.
+
+**Acceptance criteria.** The spec's `POST` rows for operations, balance snapshots and quotes. A01 to A06 pass unchanged.
+
+**Done when.** The tests above pass, `tests/acceptance` passes unchanged, and the contract file has the addition at version 1.5.0.
+
+**Verification.**
+```bash
+uv run --locked pytest tests/unit/ledger tests/integration/catalog tests/integration/ledger tests/integration/portfolio tests/acceptance tests/contract
+```
+
+**Dependencies on portled-doc-extractor.** None.
+
+### 5.5.2 An operation in the form its correction takes
+
+**Goal.** A client can open an operation, change one field and send the rest back as it got it, without translating a recorded payload.
+
+**Prerequisites.** Step 5.5.1. [ADR-0029](decisions/0029-an-operations-facts-in-the-form-of-a-command.md). Open decision #26.
+
+**Scope.**
+- In: `facts` on `GET /operations/{id}`, and so in the `operation` that a correction answers with.
+- Out: `payload`, which stays; `GET /operations`; how a correction works, the new lot of a corrected `buy` included.
+
+**Files.** New: `tests/integration/ledger/test_operation_facts.py`. Changed: `src/ledger/schemas.py`, `service.py`, `repository.py`, `src/api/openapi.py` (the version, and the reference to the request's schemas), `tests/integration/api/test_openapi.py`, `docs/contracts/portled-api-v1.json`. Docs: `api.md#ledger-and-portfolio` and Spec additions, `accounting.md#corrections`.
+
+**Implementation requirements.**
+- **From the payload to the request:** the payload is read back into its core `Command`, whose defaults stand for fields that were added later, and the command into the request model of its type. A `match` over the twelve commands does the second part, so the type checkers fail when one is missing.
+  - `buy`: `trade_currency` is the code of its asset. `sell`: `currency` is the code of the asset `cash_asset_id` names, read with the operation. Everything else keeps its name, and cash is named by `asset_id`.
+  - Numbers go through `DecimalStr`, never as the payload's text: JSON of a `Decimal` may have an exponent there.
+- **Which revision:** the current one, or for a voided operation the last one before it that isn't a void. The original never is one, so there always is one.
+- **The field** is always in the answer of `GET /operations/{id}`. It isn't required in the schema, because an old answer that an `Idempotency-Key` replays lacks it, as with `evidence`.
+- **The contract's schemas keep their names.** `facts` refers to the schemas that the body of `POST /operations` has. FastAPI makes `…-Input` and `…-Output` twins of a model used both ways, which would rename published schemas. The test of step 5.1 fails on such a name.
+- `docs/api.md` says what sending it back does and doesn't change, with the two exceptions of [ADR-0029](decisions/0029-an-operations-facts-in-the-form-of-a-command.md).
+
+**Tests to write first.** Integration, `test_operation_facts.py`:
+- **The round trip.** For each of the twelve types, with every optional field set and again with none: read the operation, send `facts` as `replace`, read it again.
+  - `facts` is the same. The new revision's payload equals the old one's. `type`, `status`, `occurred_on`, every leg with its components and lots, the evidence, the related operation and every position are the same.
+  - `revision` is one higher, and the reason is the one sent. The answer's `balances` have `before` equal to `after`.
+  - The one exception: the lot of a `buy`, which has a new ID and otherwise the same facts.
+- The list of types and of optional fields comes from the request models, so a new one fails the test until it has a case.
+- A quantity of `0.0000001` comes back as it was sent.
+- **Posted by an import:** the same round trip for one of each type that a commit posts, among them a joined exchange, a joined transfer with a fee taken on the way, a pending transfer, a completed one, income with components, and a restriction. The evidence stays linked.
+- After two corrections, `facts` is the latest. After a void, it is what was stated before, also after a second void. Sent back as `replace`, it makes the operation active, with the legs it had. Sent to `POST /operations`, it posts a new one.
+- A `buy` whose lot was sold from: `facts` as `replace` gets `409 lot_allocation_conflict`, as any correction of it does today.
+- Boris gets `404`. An answer replayed from before this step still validates against the contract.
+
+**Acceptance criteria.** The spec's `replace` "with the full replacement". `test_a10_corrections_recovery.py` passes unchanged.
+
+**Done when.** The tests above pass, `tests/contract/test_public_contract.py` with its test of the schema names among them, no schema of the contract has another name than before, and the file has the addition at version 1.6.0.
+
+**Verification.**
+```bash
+uv run --locked pytest tests/integration/ledger tests/integration/imports/test_commit.py tests/integration/api tests/acceptance/test_a10_corrections_recovery.py tests/contract
+```
+
+**Dependencies on portled-doc-extractor.** None.
+
+### 5.6 What an import needs from its owner
+
+**Goal.** The list of imports tells, for each statement, whose accounts it covers, for which period, and how many items still need a decision. A client can page through just those.
+
+**Prerequisites.** Step 5.5.2. [ADR-0026](decisions/0026-stored-counts-of-an-imports-items.md). Open decision #24.
+
+**Scope.**
+- In: `item_counts`, `accounts` and `period` on `GET /imports` and `GET /imports/{id}`; `clear` on every item; the filter `needs_decision` on `GET /imports/{id}/items`; what is stored for them, and a revision that fills it in.
+- Out: coverage and checks on `GET /imports/{id}`; any change to the rule itself or to the internal contract.
+
+**Files.**
+- New: revision `0027_clear_items_and_counts.py`, `tests/integration/imports/test_item_counts.py`, `tests/integration/db/test_upgrade_to_0027.py`, `test_downgrade_to_0026.py`.
+- Changed in `src/imports/`: `core/commit.py`, `commit.py`, `drafts.py`, `jobs.py`, `repository.py`, `review.py`, `routes.py`, `schemas.py`, `service.py`, `tables.py`. `src/api/openapi.py` (the version). Tests: `tests/unit/imports/test_commit_rules.py`, `tests/integration/imports/test_review.py`. `docs/contracts/portled-api-v1.json`.
+- Docs: `api.md#documents-and-review` and Spec additions, `import-pipeline.md#review`, `data-model.md#imports`.
+
+**Implementation requirements.**
+- **The fields** of an import, in the list and alone:
+
+  | Field | Value |
+  |---|---|
+  | `item_counts` | `{total, clear, needs_decision, decided}`, or `null` until the current extraction has completed. The last three add up to `total`. Withdrawn items don't count. |
+  | `accounts` | Each account the document names, by `ref`: `{ref, label, number_tail, currency, institution_hint, account_id}`. `account_id` is the owner's account it is mapped to, or `null`. Empty until the extraction has completed. A ref that only the owner added at review (`owner:<uuid>`) isn't among them. |
+  | `period` | `{start, end}`, dates, either of them `null` if unknown. `null` if neither is known. |
+
+- **`clear`** on an item is `true` when it has no decision yet and the commit would take its proposal: it has one, it has no blocking issue, no re-extraction changed it, and the same holds for the leg its proposal joins it to. A decided or withdrawn item has `false`, so the items agree with the counts.
+- **One rule.** `imports/core/commit.py::units` holds it today. Move the test for one undecided item and its partner into a pure function there, and call it from `units` and from the function that stores its result. The commit behaves as before.
+- **Its result is stored**, by one repository function: `is_clear` on each item where it changed, and the counts on the attempt. It is called last in each transaction that can move them: a completion, a review change, a refused commit that saved new proposals, and a commit, after which every item is `decided`. A re-extraction leaves the import without a current attempt, so without counts.
+- **The filter** `needs_decision=true` on `GET /imports/{id}/items` gives the items that are pending and not clear, in the document's order, with today's `limit` and `cursor`. `false` gives the others. It combines with `kind` and `status`. It is a condition on the two stored columns, so it needs neither the rule nor the partner, which may be on another page. The partial index `draft_items (owner_id, attempt_id, seq, id) WHERE status = 'pending' AND NOT is_clear` lets a page read only what it shows.
+- **The list stays cheap.** The counts and the period are columns of the attempt's row, which the list joins already. The accounts of a whole page come from one more statement, by an array of attempt IDs. So a page takes the same number of statements whatever it holds, and reads no draft item. The two statements run in one `REPEATABLE READ` transaction.
+- **The period** is the document's own, `document.period` of the completion, which is received and not stored today. Without one, it runs from the earliest `period_start` to the latest `period_end` of the sections.
+- **`affected`** of a review change also lists an item whose `clear` changed only because the leg it is joined to did: the storing function returns every item it changed.
+- **Revision 0027** adds the index and the columns. An attempt that hasn't completed has `NULL` counts and period, and an item that isn't its import's current one, or is decided, is not clear. It fills in the completed attempts and their items. The period comes from the stored sections, because the document's own was never kept. Its SQL sees every owner's rows as revision 0025's downgrade does. The runtime role's grants on `import_attempts` cover the new columns. On `draft_items` it gets `UPDATE (is_clear)`, as revision 0023 granted the columns of a review.
+
+**Tests to write first.**
+- Unit, `test_commit_rules.py`: the rule, case by case: no proposal, a blocking issue, a warning, a changed item, a clear pair, a pair with one blocked leg. The existing tests of `units` pass unchanged.
+- Integration, `test_item_counts.py`:
+  - After each kind of change, every item's `clear` and the counts equal what the function gives for the whole draft worked out again: an extraction, a mapping that clears the whole statement, an edit that blocks one leg of a pair, each decision, a decision taken back by an edit, a refused commit that changed a proposal, a commit, a re-extraction.
+  - `needs_decision=true`, in pages of one, gives exactly the pending items that aren't clear, in order, with a joined pair whose legs are on different pages and only one of them blocked: both are in it. Deciding or clearing an item takes it out of the next page. `false` gives the rest, and `kind` narrows either. A cursor goes on across a change.
+  - With 2,000 items of which 3 need a decision, the last three among them, a page reads a few rows for each item it shows, as [Query plans](testing.md#query-plans) checks it.
+  - An import whose `needs_decision` is 0 commits. One with 1 gets `409 unresolved_items`, naming that item.
+  - `accounts` with and without a mapping, and without an account the owner added. The period of the document, of its sections, and of neither.
+  - A queued and a failed import have `null` counts, no accounts and no period.
+  - A list of 20 imports sends as many statements as a list of 2, and none of them names `draft_items`.
+  - Boris sees nothing of Alice's.
+- Integration, `test_upgrade_to_0027.py`: a database at 0026 holds attempts in review, committed, extracted again, joined pairs with and without a blocked leg, and an open attempt. After the upgrade, each item's `is_clear` and each count equal the function's result.
+
+**Acceptance criteria.** The spec's "inferred accounts and period" in the row for `GET /imports/{id}`.
+
+**Done when.** The tests above pass, `tests/acceptance` passes unchanged, and the contract file has the additions at version 1.7.0.
+
+**Verification.**
+```bash
+uv run --locked pytest tests/unit/imports tests/integration/imports tests/integration/db tests/acceptance tests/contract
+```
+
+**Dependencies on portled-doc-extractor.** None.
+
+### 5.6.1 One item, its place, and what became of it
+
+**Goal.** A client can open one item by its ID, go to the next one that needs a decision after a place in the document, and follow an item of a recorded import to its record.
+
+**Prerequisites.** Step 5.6. Open decision #28.
+
+**Scope.**
+- In: `GET /imports/{id}/items/{item_id}`; `after_seq` on `GET /imports/{id}/items`; `record` on every item.
+- Out: a way backwards; records by external ID; a route for one balance snapshot or one version of deposit terms; any change to the commit.
+
+**Files.** New: `tests/integration/imports/test_items.py`. Changed in `src/imports/`: `drafts.py`, `review.py`, `routes.py`, `schemas.py`. `src/api/openapi.py` (the version), `tests/integration/api/test_openapi.py`, `docs/contracts/portled-api-v1.json`. Docs: `api.md#documents-and-review` and Spec additions, `import-pipeline.md#evidence-after-the-commit`, `data-model.md#imports`, which announces a column `result_target_id` that isn't needed.
+
+**Implementation requirements.**
+- **`GET /imports/{id}/items/{item_id}`** returns the item as the list shows it, the same schema with the same fields. It finds what the list can show: an item of the current extraction, or a withdrawn one of the extraction before. `404` for any other, for an item of another import, and for another owner's. After a [re-extraction](import-pipeline.md#re-extraction) the items have new IDs, so an old address gets `404`, unless the item was withdrawn.
+- **`after_seq`**, a whole number from 0: only items whose `seq` is greater. It is a filter like the others: it combines with `kind`, `status`, `needs_decision` and `limit`, and with `cursor`, where both must hold. So `needs_decision=true&after_seq=37&limit=1` is the next item that needs the owner after place 37. An empty page means that none follows, and the client asks again from the start if it wants to go round. An `after_seq` past the end is no error. With `needs_decision`, the partial index of step 5.6 answers it.
+- **`record`** is `{kind, id}`, or `null`. `kind` is `operation`, `balance_snapshot` or `deposit_terms`, as in a candidate's `target_kind`.
+  - It names the record that the commit created from the item, or linked it to. Both legs of a pair name the same one. A receipt that completed a pending transfer names that transfer.
+  - `null` until the import is committed, and for a skipped item.
+  - **Read from the evidence links,** which the commit writes for every item it creates or links. Every item has evidence, so every such item has a link, and all of its links name one record. No column, migration or backfill is needed, and imports committed before this step have it too.
+  - One statement for a page, by the array of its item IDs, and only for a committed import. `evidence_refs` and `evidence_links` are looked up by their unique indexes.
+  - The record is named as it was at the commit. If the owner voided or superseded it since, the ID still leads to it, and it says so itself.
+
+**Tests to write first.** Integration, `test_items.py`:
+- **One item** equals its entry in the list, for a pending, a clear, a decided, a joined, a withdrawn and a committed one. `404` for an unknown ID, an item of another import of the owner, one of an extraction before that isn't withdrawn, while a re-extraction waits, and for Boris.
+- **The place:** `after_seq` of 0, of the middle, of the last item and beyond it; with `needs_decision=true&limit=1`, a walk from each answer's `seq` meets every item that needs a decision once, in order, while each one is decided on the way. With `kind`, with `status=withdrawn`, and with a cursor. A negative number and text get `422`.
+- **The record**, after a commit with a created operation of each kind, a joined exchange, a transfer with a fee on the way, a balance, terms, a link by the owner, a proposed link, a completed receipt and a skipped item: `record` leads to what `GET /operations/{id}`, `GET /balance-snapshots` or the account's terms show, and the IDs created are those of the commit's answer. It is `null` before the commit and for the skipped item.
+- A voided operation, and an opening demoted since: the item still names it.
+- An import committed by the code of before this step is no special case: the test reads one whose rows the commit wrote, and no other write happens.
+- A page of 50 items of a committed import sends as many statements as a page of 2.
+
+**Acceptance criteria.** The definition of done's way from an operation to its fragment now goes back as well.
+
+**Done when.** The tests above pass, and the contract file has the additions at version 1.8.0.
+
+**Verification.**
+```bash
+uv run --locked pytest tests/integration/imports tests/integration/api tests/acceptance/test_a07_unfamiliar_layouts.py tests/acceptance/test_a08_duplicates.py tests/contract
+```
+
+**Dependencies on portled-doc-extractor.** None.
+
+### 5.7 A controlled extractor that runs against a local stack
+
+**Goal.** With one command, anyone with Docker and this checkout can bring the synthetic statements on a throwaway stack to review, and no command of this repository can spoil a real statement.
+
+**Prerequisites.** Step 5.6.1. [ADR-0027](decisions/0027-controlled-extractor-against-a-throwaway-stack.md).
+
+**Scope.**
+- In: the command, its image, its refusals, its tests in CI, and its documentation as an interface.
+- Out: reading a document; a daemon; fixtures for new layouts; the extractor's own image, which stays with step 4.2.
+
+**Files.**
+- New: `tests/support/controlled-extractor` (the command, executable), `tests/support/controlled_extraction.py` (what runs in the container), `tests/support/controlled_extractor.Dockerfile` with its `.dockerignore`, `tests/unit/test_controlled_extraction.py`, `tests/integration/imports/test_controlled_extraction.py`, `tests/smoke/test_controlled_extraction.py`.
+- Changed: `tests/support/controlled_extractor.py`, `pyproject.toml` and `uv.lock` (a dependency group with the image's one library, `httpx2`, which `dev` includes), `.github/workflows/ci.yml` (hadolint and shellcheck), `AGENTS.md#checks`.
+- Docs: `testing.md#controlled-extractor`, the marker table and the smoke tests, `operations.md#ci-workflow`.
+
+**Implementation requirements.**
+- **The interface**, documented in `docs/testing.md`. Another repository's CI relies on it.
+
+  | | |
+  |---|---|
+  | Command | `tests/support/controlled-extractor <compose-project>`, from any folder. It needs Docker and nothing else. |
+  | Environment | It reads no variable of its own, no `.env` and no secret from the caller. Docker's own variables, such as `DOCKER_HOST`, work as usual. |
+  | Standard output | One JSON object per line for each job it claimed: `{"import_id", "statement", "stage"}`. `statement` is the recording's name, or `null` for an unknown file. `stage` is `review`, `failed` or `queued`. |
+  | Standard error | Progress and errors, in words. Never a token, a secret, a presigned URL, a file name or document text. |
+  | Exit status 0 | The queue is empty, and every file was known. Also when there was nothing to do. |
+  | 1 | Something else went wrong, such as an answer that isn't the contract's. Every job it held was released. |
+  | 2 | Refused before anything was claimed: a missing or extra argument, or a project that isn't a running throwaway one |
+  | 3 | The queue is empty, but some files had no recording. They are `queued` again. |
+
+- **The refusals and the handling of an unknown file** exactly as [ADR-0027](decisions/0027-controlled-extractor-against-a-throwaway-stack.md) says. The name is checked first, before Docker is called. Held leases are kept alive with heartbeats, and released on every way out, SIGINT and SIGTERM included.
+- **The network** is the one on which the project's API answers to `portled-api`, so the command also works with the [override beside a running stack](testing.md#end-to-end-tests-with-keycloak).
+- **Only the contract.** `controlled_extraction.py` uses `ControlledExtractor`, and imports nothing from `src`. Asserts in `run()` become errors that end in a release, because an optimised Python drops asserts.
+- **The account.** For a recording that names exactly one account, `suggested_account_id` becomes `hints.account_id` of the job's context, if it has one. So a statement uploaded for an account arrives mapped.
+- **The image** is built from the Python image and the uv version that `deploy/docker/Dockerfile` pins, runs as its own user, and holds no recording's private twin: `tests/fixtures/private/` never enters its build context. CI lints its Dockerfile, and the script with the shellcheck in the pinned actionlint image.
+- **What a caller can count on**, as a table in `docs/testing.md`:
+
+  | Statement in `tests/fixtures/statements/` | After the command |
+  |---|---|
+  | `bank_a_deposit_gel.xlsx`, uploaded with the `account_id` of a GEL term deposit opened on 2026-10-01 | `review`, and all four items are clear. Without the hint, one mapping clears them. |
+  | `ambiguous_currency.csv` | `review`, and every item needs a decision |
+  | `bank_c_card_eur.pdf` | `review`. The evidence has pages 1 and 2, each with a `bbox` in PDF points from the bottom left. |
+  | `password_protected.pdf` | `failed` with `password_protected` |
+
+  The recording of `bank_c_card_eur.pdf` has its boxes already. On 2026-12-24 they were compared with the positions of the text in the file's content streams, and enclose them. So no new recording is needed.
+
+**Tests to write first.**
+- Unit, `test_controlled_extraction.py`:
+  - No argument, two arguments and `portled` exit with 2, with a stand-in `docker` first in `PATH` that fails the test if it is called.
+  - Every file in `tests/fixtures/statements/` has a recording, and no two have the same SHA-256.
+  - The suggestion: one account with a hint, two accounts, no hint.
+- Integration, `test_controlled_extraction.py`, over the real internal API:
+  - Known files of two owners reach `review` or `failed` as recorded.
+  - An unknown file, first in the queue, is never downloaded, and doesn't stop those behind it. Afterwards its import is `queued`, with no technical failure, no chunk and the same `next_claim_at`, and a second extractor can claim it.
+  - An answer of `500` in the middle of a run releases every held job, and sends no `fail`.
+- Smoke, `tests/smoke/test_controlled_extraction.py`, on the throwaway stack, with the command itself:
+  - Alice uploads the four statements above and one unknown file. The command exits with 3 and prints five lines. The API then shows what the table says, with the counts of step 5.6. The unknown file still downloads.
+  - The output holds no secret, URL or file name.
+  - A project that doesn't exist exits with 2.
+
+**Acceptance criteria.** None new. A07 and A16 still wait for the extractor's image in step 4.2: this command doesn't replace it.
+
+**Done when.**
+- The tests above pass, the smoke tests in CI's `image` job.
+- On a throwaway stack made only from the documentation, on a machine or in a shell without uv and Python, the command brings the four statements to the states in the table. The report shows its output.
+- `docker run --rm --entrypoint find portfolio-ledger:local / -name '*controlled*' -not -path '/proc/*'` prints nothing: the API's image has none of it.
+
+**Verification.** The commands of [End-to-end tests with Keycloak](testing.md#end-to-end-tests-with-keycloak), and:
+```bash
+uv run --locked pytest tests/unit/test_controlled_extraction.py tests/integration/imports/test_controlled_extraction.py tests/contract
+hadolint tests/support/controlled_extractor.Dockerfile
+tests/support/controlled-extractor portled; echo $?   # refuses, 2
+```
+
+**Dependencies on portled-doc-extractor.** None. Its recorded output replaces the hand-written recordings once it exists (open decision #19).
+
+---
+
 ## Step migration from the previous plan
 
 Every step of the earlier Stages 3 and 4 has a destination. "Extractor" means [portled-doc-extractor's plan](extractor-requirements.md#suggested-build-plan).
@@ -1452,6 +2073,15 @@ Its automated twin is `tests/acceptance/test_stage3_documents.py`.
 6. Commit with `POST /imports/{id}/commit {"expected_revision": <revision>}`, the revision `GET /imports/{id}` shows. Every item takes its proposal: four are created. `GET /positions?as_of=2026-10-31` shows 2,020 GEL at the account.
 7. Open the operation with `GET /operations/{id}` and follow its evidence to `GET /imports/{id}/file`.
 
+### Stage 5 demo
+Run it on a throwaway project, never on the stack you keep: step 3 takes every job in the queue. `tests/smoke/test_web_client_sign_in.py` and `tests/smoke/test_controlled_extraction.py` are its automated twins.
+
+1. Start the project and invite alice, as [testing.md](testing.md#end-to-end-tests-with-keycloak) and [operations.md](operations.md#inviting-a-person) say. `GET /currencies` and `GET /countries` fill the choices for her first bank and account.
+2. Create a `term_deposit` in GEL at Bank A opened on 2026-10-01. Upload `bank_a_deposit_gel.xlsx` with its `account_id`, then `ambiguous_currency.csv` and `password_protected.pdf` without one.
+3. Run `tests/support/controlled-extractor <project>`. It prints three lines and exits with 0.
+4. `GET /imports?order=desc` lists the three from the newest on. The deposit's statement has the period of October 2026, its account mapped, and four of four items clear. The ambiguous one says how many items need a decision, and the third why it failed.
+5. Commit the deposit's statement. `GET /portfolio/summary?as_of=2026-10-31&currency=GEL&group_by=country&holdings=true` lists the deposit with a `value` of `2020.00` and the `group_key` `GE`.
+
 ---
 
 ## Acceptance matrix
@@ -1525,6 +2155,15 @@ Each item below has a working default that the plan builds on. The user, as prod
 | 17 | The extractor's polling backoff | 2 seconds, doubling to 60 seconds when the queue is empty ([extractor-requirements.md](extractor-requirements.md#operating-modes)). | Extractor E1 |
 | 18 | How the extractor authenticates its client | A client secret on one PC. Signed JWT (`private_key_jwt`) on separate PCs. | The first deployment on two PCs |
 | 19 | Where the controlled extractor's recordings come from | Hand-written from the synthetic fixtures until the extractor produces them, then its real output ([ADR-0023](decisions/0023-controlled-extractor-in-ci.md)). | 3.5 |
+| 20 | The public contract as a file, and what `info.version` means | Decided by the architect: `docs/contracts/portled-api-v1.json`, from `1.0.0` on. `/openapi.json` names this version in place of the package's. The file has no `servers` and no `oidc` scheme, because both depend on the deployment. Five schemas with generated names get proper ones first. | 5.1 |
+| 21 | `holdings` on `GET /portfolio/summary`, which is not in the spec's table | Decided by the architect: a boolean, off by default. Each entry is one of `GET /positions` with `value`, `available_value`, `reason`, `group_key` and its latest `statement`, reconciled ([ADR-0025](decisions/0025-holdings-in-the-portfolio-summary.md)). | 5.3 |
+| 22 | `order` on `GET /operations` and `GET /imports`, and `include_voided` on `GET /operations` | Decided by the architect: `asc`, the default, or `desc`. A cursor belongs to its order. `include_voided` is off by default. With it, the filters by account, asset and lot also find an operation by what it stated last before its void. | 5.4 |
+| 23 | `GET /currencies` and `GET /countries`, which are not in the spec's table | Decided by the architect: two arrays behind the access token, which a client may keep for a day. `XTS` and `XXX` are left out. | 5.5 |
+| 24 | `item_counts`, `accounts` and `period` on `GET /imports` and `GET /imports/{id}`, `clear` on each item, and the filter `needs_decision` on `GET /imports/{id}/items`. The spec asks for the accounts and the period of one import. | Decided by the architect: add them to the list too, and store which items are clear and the counts ([ADR-0026](decisions/0026-stored-counts-of-an-imports-items.md)). | 5.6 |
+| 25 | `currency` beside `asset_id` in an `fx` leg, income and its components, a `fee`, a `tax_withheld`, an itemised fee, a balance snapshot and a quote | Decided by the architect: exactly one of the two, as in `cash_in`. The fiat asset is made in the command's transaction ([ADR-0028](decisions/0028-a-currency-beside-the-asset-id.md)). | 5.5.1 |
+| 26 | `facts` on `GET /operations/{id}` | Decided by the architect: the current facts in the schema of `POST /operations`, and for a voided operation the ones it stated last ([ADR-0029](decisions/0029-an-operations-facts-in-the-form-of-a-command.md)). | 5.5.2 |
+| 27 | The reason codes in the contract file | Decided by the architect: a named `enum` for each place, and a field that also takes any other string. Codes that only `/internal/v1` gives are left out. | 5.1.1 |
+| 28 | `GET /imports/{id}/items/{item_id}`, `after_seq` on the list of items, and `record` on each item | Decided by the architect: `after_seq` is a filter by place, and `record` is read from the evidence links that the commit writes. | 5.6.1 |
 
 ## Risks
 
