@@ -1,8 +1,8 @@
 """Holdings valued in a report currency (docs/accounting.md#valuation-and-report-currency).
 
 v1 takes one FX step at most, and never triangulates through a third currency.
-A value is an exact ``Fraction`` until a total is rounded to a ``Decimal`` for
-the response: an inverse rate divides, and no decimal precision holds every
+A value is an exact ``Fraction`` until it or a total is rounded to a ``Decimal``
+for the response: an inverse rate divides, and no decimal precision holds every
 quotient.
 """
 
@@ -227,8 +227,8 @@ def quotes_used(valuations: Iterable[Valuation]) -> list[Quote]:
 
 
 def round_to_minor_units(amount: Fraction, minor_units: int | None) -> Decimal:
-    """The exact total rounded half to even, once the response is built, to the
-    currency's minor units, or to the stored scale where ISO 4217 states none.
+    """The exact total or value rounded half to even, once the response is built, to
+    the currency's minor units, or to the stored scale where ISO 4217 states none.
     A whole number of minor units carries no sign at zero."""
     places = _UNSTATED_MINOR_UNITS if minor_units is None else minor_units
     units = round(amount * 10**places)

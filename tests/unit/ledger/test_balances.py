@@ -36,11 +36,13 @@ from src.ledger.core.balances import (
     balances_on,
     bucket_anchor,
     bucket_balances_as_of,
+    latest_checkpoint,
     reconcile_checkpoint,
     reconcile_checkpoints,
     refuse_transit_opening,
     select_anchor,
     snapshot_mode_balance,
+    statement_checkpoints,
 )
 from src.ledger.core.commands import CashIn, RecordSnapshot, Release, Restrict
 from src.ledger.core.movements import Bucket, Movement
@@ -393,6 +395,68 @@ def test_a_superseded_observation_is_not_reported() -> None:
     corrected = superseding(original, 75500)
 
     assert snapshot_mode_balance([original, corrected], date(2026, 6, 30)) == corrected
+
+
+def test_only_active_statements_are_checkpoints() -> None:
+    mistaken = statement(125, OCTOBER_1)
+    corrected = superseding(mistaken, 121)
+    earlier = statement(90, date(2026, 9, 15))
+    snapshots = [earlier, opening(100, SEPTEMBER_30), mistaken, corrected]
+
+    assert statement_checkpoints(snapshots, "ledger") == [earlier, corrected]
+
+
+def test_a_snapshot_mode_account_has_no_checkpoint() -> None:
+    snapshots = [statement(75000, SEPTEMBER_30)]
+
+    assert statement_checkpoints(snapshots, "snapshot") == []
+    assert latest_checkpoint(snapshots, "snapshot", OCTOBER_1) is None
+
+
+@pytest.mark.parametrize(
+    ("as_of", "expected"),
+    [
+        (date(2026, 9, 14), None),
+        (date(2026, 9, 15), 90),
+        (SEPTEMBER_30, 90),
+        (OCTOBER_1, 121),
+        (date(2026, 10, 31), 121),
+    ],
+    ids=["before-the-first", "on-its-day", "after-an-opening", "corrected", "later"],
+)
+def test_the_latest_checkpoint_is_dated_on_or_before_the_date(
+    as_of: date, expected: int | None
+) -> None:
+    mistaken = statement(125, OCTOBER_1)
+    snapshots = [
+        superseding(mistaken, 121),
+        mistaken,
+        opening(100, SEPTEMBER_30),
+        statement(90, date(2026, 9, 15)),
+        statement(500, date(2026, 11, 5)),
+    ]
+
+    latest = latest_checkpoint(snapshots, "ledger", as_of)
+
+    assert (None if latest is None else latest.quantity) == expected
+
+
+def test_of_two_checkpoints_on_one_day_the_later_recorded_counts() -> None:
+    # Created first, so its ID is the smaller one, though it was recorded later.
+    later = statement(122, OCTOBER_1, datetime(2026, 10, 4, tzinfo=UTC))
+    earlier = statement(130, OCTOBER_1, datetime(2026, 10, 3, tzinfo=UTC))
+
+    for snapshots in ([earlier, later], [later, earlier]):
+        assert latest_checkpoint(snapshots, "ledger", OCTOBER_1) == later
+
+
+def test_of_two_checkpoints_recorded_at_once_the_greater_id_counts() -> None:
+    first, second = statement(130, OCTOBER_1), statement(122, OCTOBER_1)
+
+    for snapshots in ([first, second], [second, first]):
+        assert latest_checkpoint(snapshots, "ledger", OCTOBER_1) == max(
+            first, second, key=lambda snapshot: snapshot.id
+        )
 
 
 def record(

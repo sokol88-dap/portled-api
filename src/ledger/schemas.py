@@ -15,6 +15,7 @@ from src.api.schemas import (
     Date,
     DecimalStr,
     Holder,
+    Reconciliation,
     RequestModel,
     Text,
     TotalStr,
@@ -592,19 +593,6 @@ class SnapshotFilters(RequestModel):
     asset_id: UUID | None = None
     date: Date | None = None
     purpose: SnapshotPurpose | None = None
-
-
-class Reconciliation(BaseModel):
-    """A checkpoint against the ledger's balance on its day, reported and never
-    enforced: ``difference = stated − calculated``. Both are ``null`` before the
-    holding's history starts."""
-
-    model_config = ConfigDict(from_attributes=True)
-
-    calculated: TotalStr | None
-    stated: DecimalStr
-    difference: TotalStr | None
-    history_status: HistoryStatus
 
 
 class BalanceSnapshot(BaseModel):

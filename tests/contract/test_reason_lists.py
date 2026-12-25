@@ -544,6 +544,7 @@ TEXT = Source(
             "int_type",
             "int_from_float",
             "finite_number",
+            "bool_type",
             "uuid_type",
             # FastAPI, or the route, builds the mapping itself.
             "model_attributes_type",

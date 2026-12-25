@@ -2356,6 +2356,49 @@
         ],
         "type": "string"
       },
+      "HoldingStatement": {
+        "description": "A holding's latest active statement dated on or before ``as_of``. Its\n``reconciliation`` compares it with the ledger on ``observed_on``, not on\n``as_of``.",
+        "properties": {
+          "document_date": {
+            "anyOf": [
+              {
+                "format": "date",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Document Date"
+          },
+          "id": {
+            "format": "uuid",
+            "title": "Id",
+            "type": "string"
+          },
+          "observed_on": {
+            "format": "date",
+            "title": "Observed On",
+            "type": "string"
+          },
+          "reconciliation": {
+            "$ref": "#/components/schemas/Reconciliation"
+          },
+          "source": {
+            "title": "Source",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "observed_on",
+          "document_date",
+          "source",
+          "reconciliation"
+        ],
+        "title": "HoldingStatement",
+        "type": "object"
+      },
       "Import": {
         "properties": {
           "account_id": {
@@ -4452,7 +4495,7 @@
         "type": "string"
       },
       "PortfolioSummary": {
-        "description": "The value of every holding at the end of ``as_of`` in ``currency``,\nrounded to its minor units. ``known_total`` counts blocked, restricted and\nin-transit units once each; ``available_known_total`` only what is available.\nCoverage is ``partial`` while anything is ``unvalued``. ``groups`` come only\nwith ``group_by``.",
+        "description": "The value of every holding at the end of ``as_of`` in ``currency``,\nrounded to its minor units. ``known_total`` counts blocked, restricted and\nin-transit units once each; ``available_known_total`` only what is available.\nCoverage is ``partial`` while anything is ``unvalued``. ``groups`` come only\nwith ``group_by``, and ``holdings`` only when asked for: every position, in the\norder of the position list. Their rounded values may not add up to a total.",
         "properties": {
           "as_of": {
             "format": "date",
@@ -4485,6 +4528,20 @@
               }
             ],
             "title": "Groups"
+          },
+          "holdings": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/SummaryHolding"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Holdings"
           },
           "known_total": {
             "pattern": "^-?[0-9]+(\\.[0-9]+)?$",
@@ -5608,6 +5665,139 @@
         "title": "SummaryGroup",
         "type": "object"
       },
+      "SummaryHolding": {
+        "description": "A position with its ``value`` and that of its available part in the report\ncurrency, each rounded on its own, or the ``reason`` it has none.\n``group_key`` is its key in ``group_by``, and ``null`` without one. A holding\nof nothing has a key too, but joins no group. ``statement`` is ``null``\nwithout one, in transit, and at a snapshot-mode account, whose balance is its\n``observation``.",
+        "properties": {
+          "asset_id": {
+            "format": "uuid",
+            "title": "Asset Id",
+            "type": "string"
+          },
+          "availability": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Availability"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "available_value": {
+            "anyOf": [
+              {
+                "pattern": "^-?[0-9]+(\\.[0-9]+)?$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Available Value"
+          },
+          "group_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Group Key"
+          },
+          "history_status": {
+            "$ref": "#/components/schemas/HistoryStatus"
+          },
+          "holder": {
+            "discriminator": {
+              "mapping": {
+                "account": "#/components/schemas/AccountHolder",
+                "transit": "#/components/schemas/TransitTransfer"
+              },
+              "propertyName": "kind"
+            },
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/AccountHolder"
+              },
+              {
+                "$ref": "#/components/schemas/TransitTransfer"
+              }
+            ],
+            "title": "Holder"
+          },
+          "observation": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Observation"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "quantity": {
+            "anyOf": [
+              {
+                "pattern": "^-?[0-9]+(\\.[0-9]+)?$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Quantity"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UnvaluedReason"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "statement": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/HoldingStatement"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "value": {
+            "anyOf": [
+              {
+                "pattern": "^-?[0-9]+(\\.[0-9]+)?$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Value"
+          }
+        },
+        "required": [
+          "holder",
+          "asset_id",
+          "quantity",
+          "availability",
+          "history_status",
+          "observation",
+          "value",
+          "available_value",
+          "reason",
+          "group_key",
+          "statement"
+        ],
+        "title": "SummaryHolding",
+        "type": "object"
+      },
       "TargetKind": {
         "enum": [
           "operation",
@@ -5925,7 +6115,7 @@
   },
   "info": {
     "title": "Portfolio Ledger",
-    "version": "1.1.0"
+    "version": "1.2.0"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -9218,7 +9408,7 @@
     },
     "/api/v1/portfolio/summary": {
       "get": {
-        "description": "The value of every holding at the end of ``as_of`` in ``currency``, by\ndefault the saved display currency, from the latest quotes on or before\nthat day, with at most one FX step. Holdings with no value are listed with\nthe reason, and make the coverage partial. ``group_by`` adds the totals of\neach account kind, institution, country or currency.",
+        "description": "The value of every holding at the end of ``as_of`` in ``currency``, by\ndefault the saved display currency, from the latest quotes on or before\nthat day, with at most one FX step. Holdings with no value are listed with\nthe reason, and make the coverage partial. ``group_by`` adds the totals of\neach account kind, institution, country or currency. ``holdings`` adds\nevery holding with its value, its group and its latest statement.",
         "operationId": "portfolio_summary_api_v1_portfolio_summary_get",
         "parameters": [
           {
@@ -9262,6 +9452,16 @@
                 }
               ],
               "title": "Group By"
+            }
+          },
+          {
+            "in": "query",
+            "name": "holdings",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Holdings",
+              "type": "boolean"
             }
           }
         ],

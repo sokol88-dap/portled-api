@@ -26,9 +26,13 @@ from src.ledger import repository as ledger
 from src.ledger.core.balances import (
     Anchor,
     HistoryStatus,
+    Reconciliation,
+    Snapshot,
     active_snapshots,
     balance_as_of,
     bucket_balances_as_of,
+    latest_checkpoint,
+    reconcile_checkpoint,
     select_anchor,
     snapshot_mode_balance,
 )
@@ -64,6 +68,7 @@ from src.portfolio.core.valuation import (
     Quote,
     Totals,
     UnvaluedReason,
+    Valuation,
     holds_nothing,
     index_market,
     quotes_used,
@@ -124,9 +129,34 @@ class UnvaluedHolding:
 
 
 @dataclass(frozen=True, slots=True)
+class Statement:
+    """A holding's latest statement, and how it reconciles with the ledger on its
+    own day."""
+
+    id: UUID
+    observed_on: date
+    document_date: date | None
+    source: str
+    reconciliation: Reconciliation
+
+
+@dataclass(frozen=True, slots=True)
+class ValuedHolding:
+    """A position with its exact value, or the reason it has none, and the key of
+    its group, None without ``group_by``. A holding of nothing has a key, but is in
+    no group."""
+
+    position: Position
+    valuation: Valuation
+    group_key: str | None
+    statement: Statement | None
+
+
+@dataclass(frozen=True, slots=True)
 class Summary:
-    """Unrounded: totals are rounded to the currency's minor units only as the
-    response is built. ``groups`` is None without ``group_by``."""
+    """Unrounded: totals and values are rounded to the currency's minor units only
+    as the response is built. ``groups`` is None without ``group_by``, and
+    ``holdings`` unless they were asked for."""
 
     as_of: date
     currency: catalog.Currency
@@ -134,6 +164,7 @@ class Summary:
     unvalued: list[UnvaluedHolding]
     quotes_used: list[Quote]
     groups: list[Group] | None
+    holdings: list[ValuedHolding] | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -213,7 +244,8 @@ async def summary(
     one asked for, or else the saved display currency.
 
     The positions, the quotes and the catalog are read in one ``REPEATABLE READ``
-    transaction, so they see one committed state.
+    transaction, so they see one committed state. The holdings come from that
+    reading too: asking for them sends nothing more to the database.
     """
     async with uow.owner_transaction(owner, isolation="REPEATABLE READ") as session:
         currency = await _report_currency(session, owner, query.currency)
@@ -237,23 +269,31 @@ async def summary(
     )
     holdings = [_as_holding(position) for position in held]
     valuations = [value_holding(holding, market) for holding in holdings]
+    keys: list[str | None] = [None] * len(held)
     groups = None
     if query.group_by is not None:
-        # A holding of nothing adds nothing to any group, and has no currency.
-        groups = group_valuations(
-            (
-                group_key(
-                    query.group_by,
-                    _location(position, records.accounts, countries),
-                    valuation,
-                ),
+        keys = [
+            group_key(
+                query.group_by,
+                _location(position, records.accounts, countries),
                 valuation,
             )
-            for position, holding, valuation in zip(
-                held, holdings, valuations, strict=True
-            )
+            for position, valuation in zip(held, valuations, strict=True)
+        ]
+        # A holding of nothing adds nothing to any group, and may have no currency.
+        groups = group_valuations(
+            (key, valuation)
+            for key, holding, valuation in zip(keys, holdings, valuations, strict=True)
             if not holds_nothing(holding)
         )
+    valued = None
+    if query.holdings:
+        valued = [
+            ValuedHolding(
+                position, valuation, key, _statement(position, records, query.as_of)
+            )
+            for position, valuation, key in zip(held, valuations, keys, strict=True)
+        ]
     return Summary(
         query.as_of,
         currency,
@@ -265,6 +305,7 @@ async def summary(
         ],
         quotes_used(valuations),
         groups,
+        valued,
     )
 
 
@@ -303,6 +344,42 @@ def _location(
         account.custody_country,
         None if institution is None else countries.get(institution),
     )
+
+
+def _statement(
+    position: Position, records: HoldingRecords, as_of: date
+) -> Statement | None:
+    """The holding's latest checkpoint on or before ``as_of``, reconciled with the
+    legs and the anchor its position is worked out from. Units in transit have
+    none, and nor has a snapshot-mode holding, whose balance is a statement."""
+    if not isinstance(position.holder, AccountHolder):
+        return None
+    account = records.accounts[position.holder.account_id]
+    holding = account.id, position.asset_id
+    recorded = records.snapshots.get(holding, [])
+    snapshots = [entry.snapshot for entry in recorded]
+    latest = latest_checkpoint(snapshots, account.tracking_mode, as_of)
+    if latest is None:
+        return None
+    stated = _as_recorded(latest, recorded)
+    return Statement(
+        latest.id,
+        latest.observed_on,
+        stated.document_date,
+        stated.source,
+        reconcile_checkpoint(
+            latest,
+            select_anchor(snapshots, account.opened_on),
+            records.legs.get(holding, []),
+        ),
+    )
+
+
+def _as_recorded(
+    snapshot: Snapshot, recorded: Iterable[StoredSnapshot]
+) -> StoredSnapshot:
+    """The row of ``recorded`` that ``snapshot`` was read from."""
+    return next(entry for entry in recorded if entry.snapshot.id == snapshot.id)
 
 
 def _unvalued(position: Position, reason: UnvaluedReason) -> UnvaluedHolding:
@@ -527,7 +604,7 @@ def _observed(
         if account.opened_on is not None and as_of < account.opened_on:
             return None
         return Position(holder, asset_id, None, None, "before_first_anchor")
-    reported = next(entry for entry in recorded if entry.snapshot.id == latest.id)
+    reported = _as_recorded(latest, recorded)
     parts = reported.stated
     derived = DerivedRestrictions(
         observed=derived_restriction(
@@ -565,7 +642,7 @@ def _counted_by_sender(
         return False
     if latest.observed_on < holding.holder.sent_on:
         return True
-    reported = next(entry for entry in recorded if entry.snapshot.id == latest.id)
+    reported = _as_recorded(latest, recorded)
     in_transit = reported.stated.completed(latest.quantity).in_transit
     return in_transit is not None and in_transit > 0
 
