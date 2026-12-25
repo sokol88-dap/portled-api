@@ -202,6 +202,7 @@ async def list_imports(
             session,
             account_id=filters.account_id,
             stage=filters.stage,
+            order=filters.order,
             after=after,
             limit=filters.limit,
             now=now,

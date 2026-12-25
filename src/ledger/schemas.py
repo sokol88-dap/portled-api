@@ -20,6 +20,7 @@ from src.api.schemas import (
     Text,
     TotalStr,
 )
+from src.common.ordering import SortOrder
 from src.ledger.core import commands
 from src.ledger.core.balances import HistoryStatus
 from src.ledger.core.commands import OperationType
@@ -394,6 +395,17 @@ class OperationFilters(RequestModel):
     type: OperationType | None = None
     from_date: Date | None = None
     to_date: Date | None = None
+    include_voided: bool = Field(
+        default=False,
+        description="With true, account_id, asset_id and lot_id also match a voided"
+        " operation, by the legs it had before it was voided. Without one of the"
+        " three it changes nothing: the list then has the voided operations anyway.",
+    )
+    order: SortOrder = Field(
+        default="asc",
+        description="By occurred_on, then ID, both ascending or both descending."
+        " A cursor goes on only in the order it was given in.",
+    )
     limit: int = Field(default=DEFAULT_LIMIT, ge=1, le=MAX_LIMIT)
     cursor: str | None = None
 

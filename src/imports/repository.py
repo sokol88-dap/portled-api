@@ -17,7 +17,6 @@ from sqlalchemy import (
     not_,
     or_,
     select,
-    tuple_,
     update,
 )
 from sqlalchemy.dialects.postgresql import insert as upsert
@@ -25,6 +24,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.common import errors
 from src.common.ids import OwnerId, new_id
+from src.common.ordering import SortOrder
+from src.db.ordering import ordered_after
 from src.imports.core.checkpoints import ExtractorVersions, checkpoint_key
 from src.imports.core.retries import ImportFailureReason
 from src.imports.core.stages import LEASED_STAGES, OPEN_STAGES, ImportStage
@@ -803,22 +804,21 @@ async def list_imports(
     *,
     account_id: UUID | None,
     stage: ImportStage | None,
+    order: SortOrder,
     after: tuple[datetime, UUID] | None,
     limit: int,
     now: datetime,
 ) -> list[Import]:
-    """Up to ``limit + 1`` imports after ``after``, in (queued_at, id) order. A
+    """Up to ``limit + 1`` imports after ``after``, by (queued_at, id) in ``order``. A
     ``stage`` matches the stage an owner sees at ``now``."""
     query: Select[*tuple[Any, ...]] = _IMPORTS
     if account_id is not None:
         query = query.where(import_jobs.c.account_hint_id == account_id)
     if stage is not None:
         query = query.where(_shown_as(stage, now))
-    if after is not None:
-        query = query.where(
-            tuple_(import_jobs.c.queued_at, import_jobs.c.id) > tuple_(*after)
-        )
-    query = query.order_by(import_jobs.c.queued_at, import_jobs.c.id).limit(limit + 1)
+    query = ordered_after(
+        query, (import_jobs.c.queued_at, import_jobs.c.id), order, after
+    ).limit(limit + 1)
     return [_import(row) for row in await session.execute(query)]
 
 

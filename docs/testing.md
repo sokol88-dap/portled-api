@@ -413,6 +413,12 @@ A change committed in the middle of a read is placed exactly, not raced. `after_
 - It holds records of every kind that matching looks for, and fails if a query finds none: one with nothing to find passes whatever its plan.
 - It runs with statistics from when each table held one record, and with none at all. Its tables are in `unmigrated_database`, with autovacuum off, so nothing analyzes them meanwhile.
 
+`api/test_list_plans.py` checks the pages of `GET /operations` and `GET /imports` the same way, as the API role under the row policies. Its owner has 2,000 records of each kind, and so has another owner. It reads the first page and one from the middle, in each [order](api.md#pagination), and fails if a page isn't full.
+- With current statistics, a page reads a few rows for each record it shows, not the owner's 2,000. The parts beside a record count too: an operation's legs with their components and lots, and an import's file, lease, attempt and chunks. The test fails if a page comes without them.
+- With `account_id`, a statement reads each of the owner's operations and each of their legs once at most, with and without `include_voided`. 200 of the operations are voided. This holds with current statistics, with those from when each table held one record of each owner, and with none.
+
+`tests/support/query_plans.py` holds what both files use: the statements a call sends, the plan each one ran with, and the rows it read.
+
 ### Failure injection
 
 - **Commit (A09).** The test monkeypatches `posting_handler.post_operation` so that it raises on the N-th call. It checks that no movements, evidence links or idempotency rows exist afterwards, that the import is still in `review`, and that the next commit succeeds.

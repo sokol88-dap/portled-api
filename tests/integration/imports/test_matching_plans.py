@@ -5,10 +5,8 @@ A plan is judged by the rows it reads for each item, never by its time. The tabl
 in a database of the test's own, where nothing analyzes them behind its back.
 """
 
-import json
 from collections import Counter, defaultdict
-from collections.abc import AsyncIterator, Generator, Iterator, Sequence
-from contextlib import contextmanager
+from collections.abc import AsyncIterator, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import date, timedelta
 from typing import TYPE_CHECKING, Any
@@ -17,7 +15,7 @@ from uuid import UUID
 import httpx2
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import Engine, event, text
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from src.api.app import create_app
@@ -30,6 +28,7 @@ from src.imports import drafts, repository, results
 from src.imports.core.matching import Outcome
 from support.controlled_extractor import ControlledExtractor
 from support.drafts import committed, import_items
+from support.query_plans import Sent, plan_of, rows_read, statements_sent
 
 if TYPE_CHECKING:
     from conftest import CheckReasons, IdentityProvider, WorkerDatabase
@@ -205,23 +204,7 @@ def receipts(numbers: range) -> list[Json]:
     ]
 
 
-@contextmanager
-def statements_sent() -> Generator[list[tuple[str, Any]]]:
-    sent: list[tuple[str, Any]] = []
-
-    def note(*args: Any) -> None:
-        sent.append((args[2], args[3]))
-
-    event.listen(Engine, "before_cursor_execute", note)
-    try:
-        yield sent
-    finally:
-        event.remove(Engine, "before_cursor_execute", note)
-
-
-async def matched(
-    bank: Bank, import_id: str
-) -> tuple[list[Outcome], list[tuple[str, Any]]]:
+async def matched(bank: Bank, import_id: str) -> tuple[list[Outcome], list[Sent]]:
     """What matching finds for the import, and the statements it sends."""
     async with UnitOfWork(bank.engine).owner_transaction(bank.owner) as session:
         job = await repository.find_import(session, UUID(import_id))
@@ -240,27 +223,6 @@ async def matched(
         return found, sent
 
 
-def nodes(plan: Json) -> Iterator[Json]:
-    yield plan
-    for inner in plan.get("Plans", []):
-        yield from nodes(inner)
-
-
-def rows_read(plan: Json) -> float:
-    """Every row a node returned or threw away, over all its loops."""
-    thrown_away = (
-        "Rows Removed by Filter",
-        "Rows Removed by Join Filter",
-        "Rows Removed by Index Recheck",
-    )
-    read: float = sum(
-        (node["Actual Rows"] + sum(node.get(name, 0) for name in thrown_away))
-        * node["Actual Loops"]
-        for node in nodes(plan)
-    )
-    return read
-
-
 @dataclass(slots=True)
 class Reads:
     """How many rows a statement read at most, and returned, over its runs."""
@@ -269,23 +231,13 @@ class Reads:
     returned: float = 0
 
 
-async def explained(
-    bank: Bank, sent: Sequence[tuple[str, Any]]
-) -> defaultdict[str, Reads]:
+async def explained(bank: Bank, sent: Sequence[Sent]) -> defaultdict[str, Reads]:
     """Run each statement again as it was sent, and add up what it read."""
     found: defaultdict[str, Reads] = defaultdict(Reads)
     async with UnitOfWork(bank.engine).owner_transaction(bank.owner) as session:
-        connection = await session.connection()
-        for statement_sent, parameters in sent:
-            rows = await connection.exec_driver_sql(
-                f"EXPLAIN (ANALYZE, FORMAT JSON) {statement_sent}", parameters
-            )
-            # asyncpg returns json as text, and psycopg as the value.
-            sent_back: object = rows.scalar_one()
-            text_of = sent_back if isinstance(sent_back, str) else json.dumps(sent_back)
-            plans: list[Json] = json.loads(text_of)
-            plan = plans[0]["Plan"]
-            reads = found[statement_sent]
+        for each in sent:
+            plan = await plan_of(session, each)
+            reads = found[each[0]]
             reads.read = max(reads.read, rows_read(plan))
             reads.returned += plan["Actual Rows"]
     return found

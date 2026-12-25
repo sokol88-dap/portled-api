@@ -5618,6 +5618,13 @@
         "title": "SnapshotRequest",
         "type": "object"
       },
+      "SortOrder": {
+        "enum": [
+          "asc",
+          "desc"
+        ],
+        "type": "string"
+      },
       "StatedBalances": {
         "description": "The opening balance of a section, its closing balance, or both.",
         "enum": [
@@ -6115,7 +6122,7 @@
   },
   "info": {
     "title": "Portfolio Ledger",
-    "version": "1.2.0"
+    "version": "1.3.0"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -7269,7 +7276,7 @@
     },
     "/api/v1/imports": {
       "get": {
-        "description": "The caller's imports that match every filter sent, oldest first.",
+        "description": "The caller's imports that match every filter sent, by ``queued_at``, then\nID, in ``order``: oldest first, or newest first.",
         "operationId": "list_imports_api_v1_imports_get",
         "parameters": [
           {
@@ -7303,6 +7310,17 @@
                 }
               ],
               "title": "Stage"
+            }
+          },
+          {
+            "description": "By queued_at, then ID, both ascending or both descending. A cursor goes on only in the order it was given in.",
+            "in": "query",
+            "name": "order",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/SortOrder",
+              "default": "asc",
+              "description": "By queued_at, then ID, both ascending or both descending. A cursor goes on only in the order it was given in."
             }
           },
           {
@@ -8798,7 +8816,7 @@
     },
     "/api/v1/operations": {
       "get": {
-        "description": "The caller's operations that match every filter sent, in order of\n``occurred_on``, then ID.",
+        "description": "The caller's operations that match every filter sent, by ``occurred_on``,\nthen ID, in ``order``: chronological, or from the newest on.",
         "operationId": "list_operations_api_v1_operations_get",
         "parameters": [
           {
@@ -8900,6 +8918,29 @@
                 }
               ],
               "title": "To Date"
+            }
+          },
+          {
+            "description": "With true, account_id, asset_id and lot_id also match a voided operation, by the legs it had before it was voided. Without one of the three it changes nothing: the list then has the voided operations anyway.",
+            "in": "query",
+            "name": "include_voided",
+            "required": false,
+            "schema": {
+              "default": false,
+              "description": "With true, account_id, asset_id and lot_id also match a voided operation, by the legs it had before it was voided. Without one of the three it changes nothing: the list then has the voided operations anyway.",
+              "title": "Include Voided",
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "By occurred_on, then ID, both ascending or both descending. A cursor goes on only in the order it was given in.",
+            "in": "query",
+            "name": "order",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/SortOrder",
+              "default": "asc",
+              "description": "By occurred_on, then ID, both ascending or both descending. A cursor goes on only in the order it was given in."
             }
           },
           {
