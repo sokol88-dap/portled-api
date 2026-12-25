@@ -201,6 +201,16 @@ async def change_account(
     return _on(changed, today)
 
 
+async def list_currencies(uow: UnitOfWork, owner: OwnerId) -> list[repository.Currency]:
+    async with uow.owner_transaction(owner) as session:
+        return await repository.list_currencies(session)
+
+
+async def list_countries(uow: UnitOfWork, owner: OwnerId) -> list[repository.Country]:
+    async with uow.owner_transaction(owner) as session:
+        return await repository.list_countries(session)
+
+
 async def get_settings(uow: UnitOfWork, owner: OwnerId) -> OwnerSettings:
     async with uow.owner_transaction(owner) as session:
         return await repository.find_owner_settings(session, owner)

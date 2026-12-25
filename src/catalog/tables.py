@@ -16,7 +16,10 @@ from sqlalchemy import (
 from src.db.base import Base, Quantity
 
 ref_countries = Table(
-    "ref_countries", Base.metadata, Column("code", String(2), primary_key=True)
+    "ref_countries",
+    Base.metadata,
+    Column("code", String(2), primary_key=True),
+    Column("name", Text, nullable=False),
 )
 ref_currencies = Table(
     "ref_currencies",

@@ -150,17 +150,32 @@ Signing in, signing out, and issuing, refreshing and revoking tokens happen at t
 | `POST /assets` | B | Body `{class, name, identifiers?}`, where `class` is `security` or `crypto`. Returns `201 {id, …}`. If another asset has one of the identifiers, the response is `409 asset_identifier_exists` with that asset's ID. |
 | `GET /assets/{id}` | B | |
 | `PATCH /assets/{id}` | B | Accepts `name`, and `identifiers`, which replaces all of the asset's identifiers. The ID and the class stay the same. An identifier of another asset gets `409 asset_identifier_exists`, and nothing changes. |
+| `GET /currencies` | B | Every currency a client can offer, by code: `[{code, name, minor_units}]` ([currencies and countries](#currencies-and-countries)). |
+| `GET /countries` | B | Every country a client can offer, by code: `[{code, name}]`. |
 | `GET /settings` | B | `{display_currency, goal_currency, spending_currency, spending_country, allow_cloud_processing}`. A new owner has `USD`, `USD`, `null`, `null` and `false`. |
 | `PATCH /settings` | B | Each field can be changed on its own, and the others keep their values. An unknown currency returns `422 unknown_currency`, and an unknown `spending_country` `422 unknown_country`, each named by its field. `allow_cloud_processing` is `true` or `false`; anything else gets `422 bool_type`. Returns the settings as they are now. |
 
 - **Lists.** `GET /institutions`, `GET /accounts` and `GET /assets` return a JSON array, oldest first, of the records that match every filter sent. They aren't paginated: a catalog is small. An unknown query parameter gets `422 extra_forbidden`.
 - **Records.** An institution is `{id, name, type, country}`. An account is `{id, institution_id, kind, label, tracking_mode, currencies, custody_country, opened_on, closed_on, allow_negative, status, terms}`, where `status` and `terms` are those of the day the account is shown for: the `as_of` of `GET /accounts/{id}`, and today for every other response. `status` is `open` before the account's `closed_on`, and `closed` from that day on, so an account closed on a later day is still open today. `terms` is the version of its [deposit terms](#deposit-terms) in effect on that day, or `null`. `currencies` are in alphabetical order, and a currency sent twice is held once. `allow_negative` is `false` unless it is sent as `true`: then the account's available fiat may go below zero ([accounting.md](accounting.md#invariants)). An asset is `{id, class, name, fiat_code, identifiers}`.
-- **Codes.** `country`, `custody_country` and each currency are upper-case ISO codes, in a body and in the `country` filter. A code of the right form that the reference list doesn't hold gets `422 unknown_country` or `unknown_currency`. An unknown currency is named by its place in the list, such as `currencies.1`.
+- **Codes.** `country`, `custody_country` and each currency are upper-case ISO codes, in a body and in the `country` filter. A code of the right form that the [reference list](#currencies-and-countries) doesn't hold gets `422 unknown_country` or `unknown_currency`. An unknown currency is named by its place in the list, such as `currencies.1`.
 - **Changes.** A `PATCH` sets only the fields it sends. `null` is refused (`422`): no field can be cleared, and a closed account isn't reopened. Renaming an account keeps its ID.
   - `closed_on` before the account's `opened_on` gets `422 closed_before_opened`. A day before the account's latest current leg gets `422 legs_after_closing`, and a day before its latest active balance snapshot gets `422 snapshots_after_closing`, all at `closed_on`: nothing happens at an account after it closed ([accounting.md](accounting.md#closing-day)). A later day is always accepted.
   - `opened_on` corrects the day the account opened. A day after its `closed_on` gets `422 closed_before_opened`, a day after the account's earliest current leg gets `422 legs_before_opening`, and a day more than one after its earliest active balance snapshot gets `422 snapshots_before_opening`, all at `opened_on`. An earlier day is always accepted, so older history can then be posted ([accounting.md](accounting.md#opening-day)).
   - `institution_id` records a pension account's provider when the account has none. Any other change of institution gets `422 institution_change_forbidden`. Sending the institution the account already has changes nothing.
 - **Other owners.** Another owner's institution, account or asset gets `404`, as a missing one does. So does a command that refers to one, such as an account at Alice's institution created by Boris: the composite foreign key refuses it ([data-model.md](data-model.md#conventions)).
+
+#### Currencies and countries
+
+`GET /currencies` and `GET /countries` list what a client can offer a person to choose from. Both read the tables that the API checks a code against, `ref_currencies` and `ref_countries` ([data-model.md](data-model.md#conventions)), so every code listed is accepted by every field that takes one.
+
+- **Shape.** Each is a JSON array in order of code, without pagination: 176 currencies and 249 countries. They take no parameter, and an `owner_id` gets `422 owner_override_forbidden` as everywhere.
+- **Names** are the English ones of ISO 4217 and ISO 3166-1, as the tables hold them.
+- **`minor_units`** is how many decimal places ISO 4217 states for the currency. `0` is a known zero, as for `JPY`. `null` means that ISO 4217 states none, as for gold (`XAU`): amounts in such a currency are rounded to 18 places.
+- **Left out:** `XTS`, which is for testing, and `XXX`, which says that no currency is involved. Neither names a currency. Some fields take them, and a review refuses them ([import-pipeline.md](import-pipeline.md#validation-checks)).
+- **Keeping a copy.** The `200` has `Cache-Control: private, max-age=86400`, so a client may keep a list for one day. An error has no such header.
+  - `private` keeps the answer out of the caches on the way, because the request carries a token.
+  - The lists are the same for everyone. So a server that calls the API for several people, as portled-ui does, may keep one copy for all of them.
+  - A list changes only with an upgrade of the API. At most a day later, every client has the new one.
 
 #### Deposit terms
 
@@ -554,6 +569,7 @@ The plan adds these to the spec's API surface. Each one is also listed under [op
 | `holdings` on `GET /portfolio/summary` | A client can show each holding with its value, its group and its latest statement from the reading the totals come from, and repeats no accounting rule ([ADR-0025](decisions/0025-holdings-in-the-portfolio-summary.md)). |
 | `order` on `GET /operations` and `GET /imports` | A client can page from the newest record on. The spec's chronological order stays the default. |
 | `include_voided` on `GET /operations` | The history of an account, an asset or a lot can show what was voided in it. |
+| `GET /currencies` and `GET /countries` | A client can offer exactly the currencies and countries that the API takes, by name, and keeps no list of its own. |
 | `allow_cloud_processing` in settings | Spec §6 makes external inference depend on the owner's choice. |
 | `allow_negative` on accounts | Overdraft and margin accounts. All other accounts reject negative balances (A09). |
 | `issuer` and `subject` in `GET /auth/me` | A client can see which identity it is signed in as, and an administrator can find the subject to disable or link ([operations.md](operations.md#managing-users)). |
@@ -571,6 +587,7 @@ The plan adds these to the spec's API surface. Each one is also listed under [op
 - **Signing in from `/docs`.** Swagger UI's Authorize dialog lists one entry per grant type in the provider's discovery document. Use **authorization_code with PKCE**: the client ID `portled-swagger` (`PORTLED_OIDC__SWAGGER_CLIENT_ID`) is filled in, and no secret is needed. The page asks for the code in the fragment (`response_mode=fragment`), which never reaches the server. The provider sends the browser back to `<PORTLED_PUBLIC_URL>/docs/oauth2-redirect`, path prefix included, which must be registered for that client; a proxy that serves the API under a prefix strips it before the API. The other entries are refused by the client's settings in Keycloak.
 - **Errors.** Each route lists the error statuses it answers with, through `error_responses(...)` in `api/openapi.py`. A `409` is described by the reasons that route can give, through `conflict_responses(...)`.
 - **Replays.** The `201` of `POST /operations` declares the `Idempotent-Replayed` header. Every `/api/v1` route lists `422`, because the owner guard can refuse its query string (`api_v1_router` in `api/app.py`). FastAPI adds a `422` to any route that takes parameters, with a schema of its own. `publish_validation_errors_as_envelopes` points those at `ErrorEnvelope` too, and removes FastAPI's `HTTPValidationError` and `ValidationError` schemas.
+- **Caching.** The `200` of `GET /currencies` and of `GET /countries` declares its `Cache-Control` header.
 - Operation variants are published as a `oneOf` with `discriminator.propertyName = "type"`.
 - **Reason codes.** `publish_reason_codes` adds the [lists of codes](#the-public-contract), to the running document too, and opens each field that holds a code.
 - The `/internal/v1` routes are left out (`include_in_schema=False`). Their contract is [`contracts/document-extraction-v1.yaml`](contracts/document-extraction-v1.yaml).

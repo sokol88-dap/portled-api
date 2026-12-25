@@ -92,7 +92,16 @@ class Currency:
     for gold."""
 
     code: str
+    name: str
     minor_units: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class Country:
+    """An ISO 3166-1 country, by its alpha-2 code."""
+
+    code: str
+    name: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,6 +134,13 @@ class Asset:
     fiat_code: str | None
     identifiers: tuple[Identifier, ...]
 
+
+_ISO_CURRENCIES = select(
+    ref_currencies.c.code, ref_currencies.c.name, ref_currencies.c.minor_units
+)
+# ISO 4217 codes that name no currency: one is for testing, and the other says
+# that no currency is involved.
+_NOT_A_CURRENCY = ("XTS", "XXX")
 
 _INSTITUTIONS = select(
     institutions.c.id,
@@ -322,13 +338,28 @@ async def known_currencies(session: AsyncSession, codes: Collection[str]) -> set
 
 async def find_currency(session: AsyncSession, code: str) -> Currency | None:
     row = (
-        await session.execute(
-            select(ref_currencies.c.code, ref_currencies.c.minor_units).where(
-                ref_currencies.c.code == code
-            )
-        )
+        await session.execute(_ISO_CURRENCIES.where(ref_currencies.c.code == code))
     ).one_or_none()
-    return None if row is None else Currency(row.code, row.minor_units)
+    return None if row is None else Currency(row.code, row.name, row.minor_units)
+
+
+async def list_currencies(session: AsyncSession) -> list[Currency]:
+    """Every currency by code, without the codes that name none."""
+    rows = await session.execute(
+        _ISO_CURRENCIES.where(ref_currencies.c.code.not_in(_NOT_A_CURRENCY)).order_by(
+            ref_currencies.c.code
+        )
+    )
+    return [Currency(row.code, row.name, row.minor_units) for row in rows]
+
+
+async def list_countries(session: AsyncSession) -> list[Country]:
+    rows = await session.execute(
+        select(ref_countries.c.code, ref_countries.c.name).order_by(
+            ref_countries.c.code
+        )
+    )
+    return [Country(row.code, row.name) for row in rows]
 
 
 def _codes(codes: Collection[str]) -> BindParameter[Sequence[str]]:

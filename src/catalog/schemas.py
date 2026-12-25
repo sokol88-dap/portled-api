@@ -337,6 +337,27 @@ class Asset(BaseModel):
     identifiers: list[AssetIdentifier]
 
 
+class Currency(BaseModel):
+    """An ISO 4217 currency. ``minor_units`` is how many decimal places the list
+    states for it: ``0`` is a known zero, as for the yen, and ``null`` means that it
+    states none, as for gold."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    code: str
+    name: str
+    minor_units: int | None
+
+
+class Country(BaseModel):
+    """A country, by its ISO 3166-1 alpha-2 code."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    code: str
+    name: str
+
+
 class SettingsChanges(RequestModel):
     """The settings to change. A setting left out keeps its value, and none can
     be cleared."""

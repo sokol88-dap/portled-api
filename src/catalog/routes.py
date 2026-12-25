@@ -5,7 +5,7 @@ from http import HTTPStatus
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Response
 
 from src.api.openapi import ACCESS_TOKEN, conflict_responses, error_responses
 from src.auth.dependencies import CurrentUserDependency
@@ -19,6 +19,8 @@ from src.catalog.schemas import (
     Asset,
     AssetChanges,
     AssetFilters,
+    Country,
+    Currency,
     Institution,
     InstitutionChanges,
     InstitutionFilters,
@@ -48,6 +50,21 @@ _SENDING_IDENTIFIERS = {
 _SENDING_IDENTIFIERS_FOR_A_RECORD = {
     **_ABOUT_A_RECORD,
     **conflict_responses(ASSET_IDENTIFIER_EXISTS),
+}
+# The reference lists change only with an upgrade of the API. "private" keeps them
+# out of shared caches, because the request carries a token.
+_KEPT_FOR_A_DAY = {"Cache-Control": "private, max-age=86400"}
+_REFERENCE_LIST: dict[int | str, dict[str, object]] = {
+    **_AUTHENTICATED,
+    HTTPStatus.OK.value: {
+        "headers": {
+            "Cache-Control": {
+                "description": "How long a client may keep the list: private,"
+                " max-age=86400, which is one day.",
+                "schema": {"type": "string"},
+            }
+        },
+    },
 }
 
 
@@ -195,6 +212,24 @@ def catalog_router(
     ) -> Asset:
         asset = await service.change_asset(uow, user.owner_id, asset_id, changes)
         return Asset.model_validate(asset)
+
+    @router.get("/currencies", openapi_extra=ACCESS_TOKEN, responses=_REFERENCE_LIST)
+    async def list_currencies(
+        user: Annotated[CurrentUser, caller], response: Response
+    ) -> list[Currency]:
+        """The currencies that every field for one accepts, in order of code."""
+        found = await service.list_currencies(uow, user.owner_id)
+        response.headers.update(_KEPT_FOR_A_DAY)
+        return [Currency.model_validate(currency) for currency in found]
+
+    @router.get("/countries", openapi_extra=ACCESS_TOKEN, responses=_REFERENCE_LIST)
+    async def list_countries(
+        user: Annotated[CurrentUser, caller], response: Response
+    ) -> list[Country]:
+        """The countries that every field for one accepts, in order of code."""
+        found = await service.list_countries(uow, user.owner_id)
+        response.headers.update(_KEPT_FOR_A_DAY)
+        return [Country.model_validate(country) for country in found]
 
     @router.get("/settings", openapi_extra=ACCESS_TOKEN, responses=_AUTHENTICATED)
     async def get_settings(user: Annotated[CurrentUser, caller]) -> Settings:
