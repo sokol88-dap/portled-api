@@ -1,5 +1,7 @@
 """The caller's holdings (docs/api.md#ledger-and-portfolio)."""
 
+from decimal import Decimal
+from fractions import Fraction
 from http import HTTPStatus
 from operator import attrgetter
 from typing import Annotated
@@ -16,6 +18,7 @@ from src.db.uow import UnitOfWork
 from src.portfolio import service
 from src.portfolio.core.valuation import round_to_minor_units
 from src.portfolio.schemas import (
+    HoldingStatement,
     LotHolding,
     LotQuery,
     PortfolioSummary,
@@ -27,6 +30,7 @@ from src.portfolio.schemas import (
     QuoteRequest,
     QuoteUsed,
     SummaryGroup,
+    SummaryHolding,
     SummaryQuery,
     Unvalued,
 )
@@ -87,7 +91,8 @@ def portfolio_router(current_user: CurrentUserDependency, uow: UnitOfWork) -> AP
         default the saved display currency, from the latest quotes on or before
         that day, with at most one FX step. Holdings with no value are listed with
         the reason, and make the coverage partial. ``group_by`` adds the totals of
-        each account kind, institution, country or currency."""
+        each account kind, institution, country or currency. ``holdings`` adds
+        every holding with its value, its group and its latest statement."""
         found = await service.summary(uow, user.owner_id, query)
         return _summary(found)
 
@@ -119,7 +124,8 @@ def portfolio_router(current_user: CurrentUserDependency, uow: UnitOfWork) -> AP
 
 
 def _summary(found: service.Summary) -> PortfolioSummary:
-    """Totals are rounded to the currency's minor units here, and nowhere before."""
+    """Totals and values are rounded to the currency's minor units here, each on its
+    own, and nowhere before."""
     minor_units = found.currency.minor_units
     groups = None
     if found.groups is not None:
@@ -154,4 +160,26 @@ def _summary(found: service.Summary) -> PortfolioSummary:
             for quote in found.quotes_used
         ],
         groups=groups,
+        holdings=None
+        if found.holdings is None
+        else [_valued(holding, minor_units) for holding in found.holdings],
+    )
+
+
+def _valued(holding: service.ValuedHolding, minor_units: int | None) -> SummaryHolding:
+    """The holding's entry in the position list, and what the summary adds to it."""
+
+    def rounded(value: Fraction | None) -> Decimal | None:
+        return None if value is None else round_to_minor_units(value, minor_units)
+
+    statement = holding.statement
+    return SummaryHolding(
+        **dict(Position.model_validate(holding.position)),
+        value=rounded(holding.valuation.value),
+        available_value=rounded(holding.valuation.available_value),
+        reason=holding.valuation.reason,
+        group_key=holding.group_key,
+        statement=None
+        if statement is None
+        else HoldingStatement.model_validate(statement),
     )

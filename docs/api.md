@@ -8,7 +8,7 @@ This document adds the conventions and design decisions behind the [HTTP API con
 |---|---|
 | Base path | `/api/v1`. `GET /health/ready`, `/openapi.json`, `/docs` and `/docs/oauth2-redirect` live outside it, and so does `/internal/v1`, which only the extraction service may use ([Internal job API](#internal-job-api)). Paths match exactly: one with an extra trailing slash gets `404`, never a redirect ([security.md](security.md#http-security-headers)). |
 | Media types | Requests and responses use `application/json`. Uploads use `multipart/form-data`. |
-| Money, quantities, prices, rates | **Decimal strings** such as `"2700.00"` or `"0.005"`: an optional `-`, ASCII digits, and optionally a point and more digits. A JSON number in one of these fields is rejected with `422 invalid_decimal`. So are an exponent, `NaN`, `Infinity`, a `+` sign, whitespace and a bare point such as `".5"`. More digits than `NUMERIC(38,18)` holds, which is more than 18 decimal places or more than 20 digits before the point, gives `422 scale_exceeded`. A rate is held in `NUMERIC(12,8)`, so for a rate the limits are 8 decimal places and 4 digits before the point (`RateStr`, pattern `^-?0*[0-9]{1,4}(\.[0-9]{1,8})?$`). Leading zeros don't count as digits; trailing zeros after the point do, because they are kept. Responses never use an exponent. They keep the stored precision, and only valuation totals are rounded to minor units. OpenAPI publishes the same limits as the pattern `^-?0*[0-9]{1,20}(\.[0-9]{1,18})?$`. `DecimalStr` in `api/schemas.py`. A total the API derives, such as a position's `quantity` or a shortfall, can need more digits than one stored value. It is written out in full, never refused, and published as `^-?[0-9]+(\.[0-9]+)?$` (`TotalStr`). |
+| Money, quantities, prices, rates | **Decimal strings** such as `"2700.00"` or `"0.005"`: an optional `-`, ASCII digits, and optionally a point and more digits. A JSON number in one of these fields is rejected with `422 invalid_decimal`. So are an exponent, `NaN`, `Infinity`, a `+` sign, whitespace and a bare point such as `".5"`. More digits than `NUMERIC(38,18)` holds, which is more than 18 decimal places or more than 20 digits before the point, gives `422 scale_exceeded`. A rate is held in `NUMERIC(12,8)`, so for a rate the limits are 8 decimal places and 4 digits before the point (`RateStr`, pattern `^-?0*[0-9]{1,4}(\.[0-9]{1,8})?$`). Leading zeros don't count as digits; trailing zeros after the point do, because they are kept. Responses never use an exponent. They keep the stored precision, and only the totals and values of a valuation are rounded to minor units. OpenAPI publishes the same limits as the pattern `^-?0*[0-9]{1,20}(\.[0-9]{1,18})?$`. `DecimalStr` in `api/schemas.py`. A total the API derives, such as a position's `quantity` or a shortfall, can need more digits than one stored value. It is written out in full, never refused, and published as `^-?[0-9]+(\.[0-9]+)?$` (`TotalStr`). |
 | Dates | `YYYY-MM-DD` business dates, `Date` in `api/schemas.py`. Any other form, or a day the calendar doesn't have, gives `422 invalid_date`. `as_of` includes the whole business day. Where a date defaults to today, today is the current date in UTC. |
 | Timestamps | RFC 3339 in UTC, for example `recorded_at`. |
 | IDs | UUIDv7 strings. |
@@ -213,7 +213,7 @@ One security or cryptoasset has one asset in an owner's catalog, whichever broke
 | `POST /balance-snapshots` | B | Body `{account_id, asset_id, observed_on, quantity, available?, blocked?, restricted?, in_transit?, purpose, document_date?, source, supersedes_id?, reason?, adopt_as_opening?}`. Returns `201` with the snapshot as `GET /balance-snapshots` lists it. |
 | `GET /positions` | B | Requires `as_of`. Optional `account_id` and `asset_id`. Returns native quantities by holder, with the availability breakdown and the history status. |
 | `GET /lots` | B | Requires `as_of` and `asset_id`. Optional `account_id`. Paginated. Returns open lot portions, the attributable cost, the currency, and the original purchase, and the units no lot accounts for, with a reason. |
-| `GET /portfolio/summary` | B | Requires `as_of`. Optional `currency` and `group_by` (`account_kind` \| `institution` \| `country` \| `currency`). Returns the holdings at the end of `as_of` valued in `currency`, by default the saved `display_currency` ([summary](#portfolio-summary-a06-currencyusd)). |
+| `GET /portfolio/summary` | B | Requires `as_of`. Optional `currency`, `group_by` (`account_kind` \| `institution` \| `country` \| `currency`) and `holdings` (`true` or `false`, by default `false`). Returns the holdings at the end of `as_of` valued in `currency`, by default the saved `display_currency`, and with `holdings=true` lists each one ([summary](#portfolio-summary-a06-currencyusd)). |
 | `GET /quotes` | B | Filters: `asset_id`, `quote_currency`, `from_date`, `to_date`. |
 | `POST /quotes` | B | Body `{asset_id, quote_currency, quoted_on, price, source}`. Returns `201` with the quote as `GET /quotes` lists it. |
 
@@ -286,10 +286,17 @@ One security or cryptoasset has one asset in an owner's catalog, whichever broke
   - `price` is above zero, or gets `422 not_positive` at `price`: an FX step can divide by it. A `quote_currency` the ISO 4217 list doesn't hold gets `422 unknown_currency` there, and a fiat asset priced in its own currency gets `422 same_currency` there: no valuation reads it, as cash in its own currency has a factor of one. These are refused at once. An asset of another owner gets `404`, as a missing one does.
   - `GET /quotes` is not paginated. It lists every quote that matches the filters, ordered by asset, currency, `quoted_on`, `recorded_at` and ID. `from_date` and `to_date` bound `quoted_on`, and both count. A filter that names another owner's asset matches nothing.
 - **Portfolio summary.** `GET /portfolio/summary` values every position `GET /positions` lists for `as_of`, the units in transit included, with the quotes dated on or before it ([valuation](accounting.md#valuation-and-report-currency)).
-  - The response is `{as_of, currency, known_total, available_known_total, coverage, unvalued, quotes_used}`, and `groups` with `group_by` ([example](#portfolio-summary-a06-currencyusd)). The totals are rounded to the minor units of `currency`, or to 18 places where ISO 4217 states none.
+  - The response is `{as_of, currency, known_total, available_known_total, coverage, unvalued, quotes_used}`, and `groups` with `group_by` and `holdings` with `holdings=true` ([example](#portfolio-summary-a06-currencyusd)). The totals are rounded to the minor units of `currency`, or to 18 places where ISO 4217 states none.
   - `currency` falls back to the owner's saved `display_currency`. A code the ISO 4217 list doesn't hold gets `422 unknown_currency` at `currency`.
   - `unvalued` lists each position with no value, in the positions' order, as `{account_id, operation_id, asset_id, reason}`. `reason` is `unknown_quantity`, `missing_price` or `missing_fx_rate`. `account_id` is `null` for units in transit, which `operation_id` names by their transfer, and `operation_id` is `null` at an account.
   - A group is `{key, known_total, available_known_total, coverage}`, ordered by key, the `null` key last ([groups](accounting.md#valuation-and-report-currency)).
+  - `holdings` lists what `GET /positions` lists for `as_of`, in the same order ([ADR-0025](decisions/0025-holdings-in-the-portfolio-summary.md)). An entry is an entry of `GET /positions` with `value`, `available_value`, `reason`, `group_key` and `statement`.
+    - `value` and `available_value` are the holding's value and that of its `available` part, in `currency`. Both are `null` when it has none, and `reason` then says why, as in `unvalued`. Otherwise `reason` is `null`.
+    - `group_key` is the holding's key in `group_by`. It is `null` where the group's key is, and always without `group_by`.
+    - `statement` is the latest active statement dated on or before `as_of`, `{id, observed_on, document_date, source, reconciliation}`, with the `reconciliation` that `GET /balance-snapshots` gives it. It compares on `observed_on`, not on `as_of`. `statement` is `null` without one, in transit, and at a snapshot-mode account, whose balance is its `observation`.
+    - Each value is rounded on its own, so the rounded values may not add up to a total.
+    - A holding of nothing is listed with the value `0` and its key, but joins no group, so its key may be missing from `groups`.
+    - The list isn't paginated: it is as long as that of `GET /positions`.
   - The positions, the catalog and the quotes are read in one `REPEATABLE READ` transaction, so they see one committed state.
 
 ### Documents and review
@@ -485,6 +492,30 @@ The response matches the [spec's example](../portfolio-ledger-spec-en.md#8-accep
 
 With `group_by`, the response also contains `groups: [{"key": …, "known_total": …, "available_known_total": …, "coverage": …}]`.
 
+With `holdings=true`, it also contains `holdings`. With `group_by=currency`, and once a statement of 275 GEL is recorded, the entry of the 270 GEL is (quantities shortened):
+
+```json
+{
+  "holder": {"kind": "account", "account_id": "…-current"},
+  "asset_id": "…-gel",
+  "quantity": "270",
+  "availability": {"available": "270", "blocked": "0", "contractually_restricted": "0", "pension_restricted": "0", "in_transit": "0"},
+  "history_status": "anchored",
+  "observation": null,
+  "value": "100.00",
+  "available_value": "100.00",
+  "reason": null,
+  "group_key": "GEL",
+  "statement": {
+    "id": "…-statement",
+    "observed_on": "2026-10-31",
+    "document_date": "2026-11-02",
+    "source": "Bank A statement for October",
+    "reconciliation": {"calculated": "270", "stated": "275", "difference": "5", "history_status": "anchored"}
+  }
+}
+```
+
 ### Upload
 
 ```http
@@ -512,6 +543,7 @@ The plan adds these to the spec's API surface. Each one is also listed under [op
 | `Idempotency-Key` on `POST /imports` | An upload whose commit outcome is unknown can be retried without making a second import ([import-pipeline.md](import-pipeline.md#storage-recovery)). |
 | `progress` on `GET /imports/{id}`, and the public stage `queued` for a job no extractor holds | The owner can see that a job waits for the extraction service. |
 | `adopt_as_opening` on `POST /balance-snapshots` and on review `PATCH` | The owner needs an explicit way to adopt an earlier anchor (A05). |
+| `holdings` on `GET /portfolio/summary` | A client can show each holding with its value, its group and its latest statement from the reading the totals come from, and repeats no accounting rule ([ADR-0025](decisions/0025-holdings-in-the-portfolio-summary.md)). |
 | `allow_cloud_processing` in settings | Spec §6 makes external inference depend on the owner's choice. |
 | `allow_negative` on accounts | Overdraft and margin accounts. All other accounts reject negative balances (A09). |
 | `issuer` and `subject` in `GET /auth/me` | A client can see which identity it is signed in as, and an administrator can find the subject to disable or link ([operations.md](operations.md#managing-users)). |

@@ -40,6 +40,7 @@ from src.ledger.core.balances import (
     active_snapshots,
     reconcile_checkpoints,
     select_anchor,
+    statement_checkpoints,
 )
 from src.ledger.core.commands import Command, FiatAsset
 from src.ledger.core.corrections import Correction
@@ -327,20 +328,14 @@ async def _snapshot_entries(
 def _checkpoints(
     holding: Sequence[StoredSnapshot], account: PostingAccount
 ) -> list[StoredSnapshot]:
-    """One holding's active statements, if its account is in ledger mode: a
-    snapshot-mode balance never comes from its legs, so nothing there is reconciled
-    (docs/accounting.md#snapshot-mode)."""
-    if account.tracking_mode != "ledger":
-        return []
-    active = {
+    """The rows of one holding's checkpoints (``statement_checkpoints``)."""
+    checkpoints = {
         snapshot.id
-        for snapshot in active_snapshots(entry.snapshot for entry in holding)
+        for snapshot in statement_checkpoints(
+            (entry.snapshot for entry in holding), account.tracking_mode
+        )
     }
-    return [
-        entry
-        for entry in holding
-        if entry.snapshot.id in active and entry.snapshot.purpose == "statement"
-    ]
+    return [entry for entry in holding if entry.snapshot.id in checkpoints]
 
 
 def _described(

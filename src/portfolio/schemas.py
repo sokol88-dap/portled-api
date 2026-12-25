@@ -13,6 +13,7 @@ from src.api.schemas import (
     Date,
     DecimalStr,
     Holder,
+    Reconciliation,
     RequestModel,
     Text,
     TotalStr,
@@ -176,11 +177,13 @@ class Quote(BaseModel):
 
 class SummaryQuery(RequestModel):
     """The day whose end the holdings are valued at, the report currency, by
-    default the saved ``display_currency``, and what to group them by."""
+    default the saved ``display_currency``, what to group them by, and whether to
+    list them."""
 
     as_of: Date
     currency: CurrencyCode | None = None
     group_by: GroupBy | None = None
+    holdings: bool = False
 
 
 class Unvalued(BaseModel):
@@ -217,12 +220,42 @@ class SummaryGroup(BaseModel):
     coverage: Coverage
 
 
+class HoldingStatement(BaseModel):
+    """A holding's latest active statement dated on or before ``as_of``. Its
+    ``reconciliation`` compares it with the ledger on ``observed_on``, not on
+    ``as_of``."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    observed_on: Date
+    document_date: Date | None
+    source: str
+    reconciliation: Reconciliation
+
+
+class SummaryHolding(Position):
+    """A position with its ``value`` and that of its available part in the report
+    currency, each rounded on its own, or the ``reason`` it has none.
+    ``group_key`` is its key in ``group_by``, and ``null`` without one. A holding
+    of nothing has a key too, but joins no group. ``statement`` is ``null``
+    without one, in transit, and at a snapshot-mode account, whose balance is its
+    ``observation``."""
+
+    value: TotalStr | None
+    available_value: TotalStr | None
+    reason: UnvaluedReason | None
+    group_key: str | None
+    statement: HoldingStatement | None
+
+
 class PortfolioSummary(BaseModel):
     """The value of every holding at the end of ``as_of`` in ``currency``,
     rounded to its minor units. ``known_total`` counts blocked, restricted and
     in-transit units once each; ``available_known_total`` only what is available.
     Coverage is ``partial`` while anything is ``unvalued``. ``groups`` come only
-    with ``group_by``."""
+    with ``group_by``, and ``holdings`` only when asked for: every position, in the
+    order of the position list. Their rounded values may not add up to a total."""
 
     as_of: Date
     currency: CurrencyCode
@@ -233,4 +266,7 @@ class PortfolioSummary(BaseModel):
     quotes_used: list[QuoteUsed]
     groups: list[SummaryGroup] | None = Field(
         default=None, exclude_if=lambda groups: groups is None
+    )
+    holdings: list[SummaryHolding] | None = Field(
+        default=None, exclude_if=lambda holdings: holdings is None
     )

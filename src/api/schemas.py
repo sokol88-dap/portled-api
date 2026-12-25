@@ -29,6 +29,7 @@ from src.common.decimals import (
     parse_decimal,
 )
 from src.common.errors import INVALID_DATE, INVALID_DECIMAL
+from src.ledger.core.balances import HistoryStatus
 
 _DECIMAL_MESSAGE: Final = (
     'Send a decimal string such as "2700.00", without an exponent, with at most'
@@ -153,3 +154,16 @@ class TransitHolder(BaseModel):
 
 
 Holder = Annotated[AccountHolder | TransitHolder, Field(discriminator="kind")]
+
+
+class Reconciliation(BaseModel):
+    """A checkpoint against the ledger's balance on its day, reported and never
+    enforced: ``difference = stated − calculated``. Both are ``null`` before the
+    holding's history starts."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    calculated: TotalStr | None
+    stated: DecimalStr
+    difference: TotalStr | None
+    history_status: HistoryStatus

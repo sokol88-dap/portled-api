@@ -199,7 +199,8 @@ Each active `statement` snapshot is a reconciliation checkpoint (`reconcile_chec
 - `difference = stated − calculated`.
 - A statement's `quantity` is the whole holding, so it is reconciled against the balance of every bucket together.
 - A statement's bucket breakdown is stored and returned as stated, but only the whole holding is reconciled. Reconciling each bucket needs the reported [availability](#availability), which depends on the account's kind and deposit terms.
-- Only an active statement at a ledger-mode account is a checkpoint. A snapshot-mode statement is the balance itself ([snapshot mode](#snapshot-mode)).
+- Only an active statement at a ledger-mode account is a checkpoint (`statement_checkpoints`). A snapshot-mode statement is the balance itself ([snapshot mode](#snapshot-mode)).
+- `GET /balance-snapshots` reconciles every checkpoint it lists. `GET /portfolio/summary` with `holdings=true` reconciles one for each holding, the latest dated on or before `as_of` (`latest_checkpoint`), with the anchor and the legs that its position is worked out from. Of two on one day, the later recorded counts, then the greater ID, as for a snapshot-mode observation.
 - A discrepancy is reported, not enforced.
 - A stated blocked balance **does not** create a `restrict` operation, because the statement does not say when the units became blocked. An opening's stated blocked part does set where the blocked bucket starts ([ledger mode](#ledger-mode)), with no operation either.
 
@@ -342,7 +343,7 @@ The valuation logic lives in `portfolio/core/valuation.py`. The quotes are index
 
    v1 has one FX step at most and no multi-hop triangulation. Cash in `C` is never converted through a third currency, so a quote of GEL in EUR never values GEL in USD.
 
-A value stays exact until a total is rounded: each position's value, and the totals (`total_valuations`), are `fractions.Fraction`s, which the stored `Decimal` quantities and prices convert to exactly. An inverse rate divides, and no decimal precision holds every quotient: rounding each one would make a total depend on how its holdings are split between accounts, and the quotients of several rates could sum past a half-cent that their exact values reach.
+A value stays exact until the response is built: each position's value, and the totals (`total_valuations`), are `fractions.Fraction`s, which the stored `Decimal` quantities and prices convert to exactly. An inverse rate divides, and no decimal precision holds every quotient: rounding each one would make a total depend on how its holdings are split between accounts, and the quotients of several rates could sum past a half-cent that their exact values reach.
 
 A later quote never changes an earlier report: a quote dated after `as_of` is never read. `portfolio/repository.py::latest_quotes` reads the latest quote on or before `as_of` of each asset in each currency, which is all a valuation on that day can choose from.
 
@@ -352,7 +353,8 @@ The response contains:
 - `coverage`: `complete` when `unvalued` is empty, otherwise `partial`.
 - `unvalued`: each position with no value, `{account_id, operation_id, asset_id, reason}`. Units in transit have no account: `account_id` is `null` and `operation_id` names their transfer.
 - `quotes_used`: each quote applied, deduplicated, as `{asset_id, quote_currency, price, date, source}`, by asset, currency and date (`quotes_used`). This includes any FX step from a security's quote currency.
-- Rounding to the minor units of `R` (`ROUND_HALF_EVEN`) happens only when the response is built (`round_to_minor_units`), for the totals and for each group's. A currency whose minor units ISO 4217 doesn't state, such as gold (`XAU`), is rounded to 18 places, the scale a quantity is stored at. The exact total is rounded to a whole number of minor units, so a total of any size rounds, and one that rounds to zero is `0`, never `-0`.
+- `holdings`, only when asked for: every position with its own value and that of its `available` part, or the reason it has none, its group's key, and its [latest statement](#statement-checkpoints) ([api.md](api.md#ledger-and-portfolio)).
+- Rounding to the minor units of `R` (`ROUND_HALF_EVEN`) happens only when the response is built (`round_to_minor_units`), for the totals, for each group's, and for each holding's value on its own. A total is rounded once, from the exact sum, so the rounded values may not add up to it: three holdings worth a third of a dollar each show 0.33, and their total is 1.00. A currency whose minor units ISO 4217 doesn't state, such as gold (`XAU`), is rounded to 18 places, the scale a quantity is stored at. The exact total is rounded to a whole number of minor units, so a total of any size rounds, and one that rounds to zero is `0`, never `-0`.
 
 **Groups.** `group_by` adds the totals of each group (`portfolio/core/grouping.py`). `group_key` places each position:
 
@@ -363,7 +365,7 @@ The response contains:
 | `country` | The account's `custody_country`, or else its institution's `country` |
 | `currency` | The currency the position is priced in before any FX step: a fiat asset's own, or its latest quote's, whether its quantity is known or not. A position of unknown quantity then makes its currency's group `partial`. `null` for any other asset that no quote prices. |
 
-Units in transit are at no account, so every key but `currency` is `null` for them. An account without an institution has the `null` institution key, and the `null` country key unless it states a `custody_country`, as a self-custody wallet may. A position of nothing, with nothing available (`holds_nothing`, step 2), joins no group: it adds nothing to a total, and needs no price to have a currency. `group_valuations` totals each key's positions as above, with its own `coverage`, ordered by key, `null` last.
+Units in transit are at no account, so every key but `currency` is `null` for them. An account without an institution has the `null` institution key, and the `null` country key unless it states a `custody_country`, as a self-custody wallet may. A position of nothing, with nothing available (`holds_nothing`, step 2), joins no group: it adds nothing to a total, and needs no price to have a currency. In `holdings` it still has its key, which `groups` may not have. `group_valuations` totals each key's positions as above, with its own `coverage`, ordered by key, `null` last.
 
 **Report currency.**
 - `?currency=XXX` overrides the default for one request. Otherwise the owner's saved `display_currency` is used.
@@ -495,7 +497,7 @@ The ledger holds exactly one FX conversion, one internal transfer and 20 GEL of 
 | Module | Function | Used by |
 |---|---|---|
 | `ledger/core/posting.py` | `plan_cash_in`, `plan_cash_out`, `plan_transfer`, `plan_fx`, `plan_buy`, `plan_sell`, `plan_interest`, `plan_dividend`, `plan_fee`, `plan_tax_withheld`, `plan_restrict`, `plan_release`, `refuse_outside_open_days`, `refuse_fiat_trade`, `name_new_lots`, `attribute_draws` | `posting_handler.post_operation` |
-| `ledger/core/balances.py` | `select_anchor`, `bucket_anchor`, `balance_as_of`, `balances_on`, `bucket_balances_as_of`, `end_of_day_balances`, `reconcile_checkpoint`, `reconcile_checkpoints`, `snapshot_mode_balance`, `admit_snapshot`, `adopt_earlier_opening`, `active_snapshots` | positions, snapshots, import checks, invariants |
+| `ledger/core/balances.py` | `select_anchor`, `bucket_anchor`, `balance_as_of`, `balances_on`, `bucket_balances_as_of`, `end_of_day_balances`, `reconcile_checkpoint`, `reconcile_checkpoints`, `snapshot_mode_balance`, `statement_checkpoints`, `latest_checkpoint`, `admit_snapshot`, `adopt_earlier_opening`, `active_snapshots` | positions, summary, snapshots, import checks, invariants |
 | `ledger/core/lots.py` | `attribute_lots`, `attributable_cost`, `lot_portions_as_of`, `anchor_leg`, `measures_holdings` | posting, `GET /lots` |
 | `ledger/core/invariants.py` | `refuse_shortfall`, `checked_buckets`, `lot_overdrafts`, `unsettled_inferences` | posting, corrections |
 | `ledger/core/invariants.py` | `refuse_anchor_shortfall`, `anchor_lot_conflicts`, `first_negative_end_of_day`, `anchor_shortfall`, `lot_overdrafts`, `unsettled_inferences` | snapshots |

@@ -328,16 +328,40 @@ def snapshot_mode_balance(
     Movements never change a snapshot-mode balance, and the difference between two
     observations is never income (docs/accounting.md#snapshot-mode).
     """
-    observed = [
+    return _latest(active_snapshots(snapshots), as_of)
+
+
+def statement_checkpoints(
+    snapshots: Iterable[Snapshot], tracking_mode: str
+) -> list[Snapshot]:
+    """One holding's active statements, if its account is in ledger mode: a
+    snapshot-mode balance never comes from its legs, so nothing there is reconciled
+    (docs/accounting.md#statement-checkpoints)."""
+    if tracking_mode != "ledger":
+        return []
+    return [
         snapshot
         for snapshot in active_snapshots(snapshots)
-        if snapshot.observed_on <= as_of
+        if snapshot.purpose == "statement"
     ]
-    # Of two observations of one day, the later recorded counts. Two rows can share
-    # recorded_at, as a demoted opening's copy shares the opening's, and then the ID
-    # settles it (ADR-0003), so the answer never depends on the order they are read.
+
+
+def latest_checkpoint(
+    snapshots: Iterable[Snapshot], tracking_mode: str, as_of: date
+) -> Snapshot | None:
+    """The latest of one holding's checkpoints on or before ``as_of``, if any."""
+    return _latest(statement_checkpoints(snapshots, tracking_mode), as_of)
+
+
+def _latest(snapshots: Iterable[Snapshot], as_of: date) -> Snapshot | None:
+    """The latest snapshot on or before ``as_of``, if any.
+
+    Of two of one day, the later recorded counts. Two rows can share
+    ``recorded_at``, as a demoted opening's copy shares the opening's, and then the
+    ID settles it (ADR-0003), so the answer never depends on the order they are read.
+    """
     return max(
-        observed,
+        (snapshot for snapshot in snapshots if snapshot.observed_on <= as_of),
         key=lambda snapshot: (snapshot.observed_on, snapshot.recorded_at, snapshot.id),
         default=None,
     )
