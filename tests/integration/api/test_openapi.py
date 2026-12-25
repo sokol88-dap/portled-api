@@ -32,6 +32,8 @@ ERROR_STATUSES = {
     "POST /api/v1/assets": ["401", "403", "409", "422", "503"],
     "GET /api/v1/assets/{asset_id}": ABOUT_A_RECORD,
     "PATCH /api/v1/assets/{asset_id}": ["401", "403", "404", "409", "422", "503"],
+    "GET /api/v1/currencies": AUTHENTICATED,
+    "GET /api/v1/countries": AUTHENTICATED,
     "GET /api/v1/settings": AUTHENTICATED,
     "PATCH /api/v1/settings": AUTHENTICATED,
     "POST /api/v1/operations": ["401", "403", "404", "409", "422", "503"],
@@ -262,6 +264,22 @@ def test_a_posted_operation_declares_the_replay_header(
         "type": "string",
         "enum": ["true"],
     }
+
+
+@pytest.mark.parametrize(
+    "operation", ["GET /api/v1/currencies", "GET /api/v1/countries"]
+)
+def test_only_the_list_itself_declares_that_a_client_may_keep_it(
+    client: TestClient, operation: str
+) -> None:
+    responses = api_operations(client)[operation]["responses"]
+
+    declared = {
+        status: response["headers"]["Cache-Control"]["schema"]
+        for status, response in responses.items()
+        if "headers" in response
+    }
+    assert declared == {"200": {"type": "string"}}
 
 
 def test_a_shortfall_names_its_bucket_from_the_leg_buckets(client: TestClient) -> None:

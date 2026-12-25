@@ -134,7 +134,7 @@ src/
   db/              engine per role, unit of work (owner_transaction / system_transaction), declarative base, the order of a page's rows, database errors read alike from either driver
   migrations/      Alembic env, versions, helpers (enable_owner_rls, grants)
   auth/            access-token validation, signing keys (discovery + JWKS), the current-user and service-caller dependencies, local users
-  catalog/         institutions, accounts, assets, deposit terms, owner settings
+  catalog/         institutions, accounts, assets, deposit terms, currencies and countries, owner settings
     core/          PURE: owner settings, account rules, canonical asset identifiers, terms in effect, maturity
   ledger/          operations, movements, lots, balance snapshots, corrections, idempotency
     core/          PURE: commands, posting plans, balances, lots, invariants, corrections, the records matching reads
