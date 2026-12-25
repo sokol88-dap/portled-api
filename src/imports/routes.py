@@ -233,12 +233,20 @@ def imports_router(
         user: Annotated[CurrentUser, caller],
         filters: Annotated[schemas.ImportFilters, Query()],
     ) -> Page[schemas.Import]:
-        """The caller's imports that match every filter sent, oldest first."""
-        after = None if filters.cursor is None else pagination.decode(filters.cursor)
+        """The caller's imports that match every filter sent, by ``queued_at``, then
+        ID, in ``order``: oldest first, or newest first."""
+        after = (
+            None
+            if filters.cursor is None
+            else pagination.decode(filters.cursor, filters.order)
+        )
         now = clock.now()
         found = await service.list_imports(uow, user.owner_id, filters, after, now)
         page = pagination.page(
-            found, filters.limit, lambda item: (item.queued_at, item.id)
+            found,
+            filters.limit,
+            lambda item: (item.queued_at, item.id),
+            filters.order,
         )
         return Page(
             items=[shown(item, now) for item in page.items],

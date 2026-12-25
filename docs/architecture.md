@@ -128,10 +128,10 @@ There is one package, `src/`, and its import name is `src` ([ADR-0014](decisions
 
 ```
 src/
-  common/          PURE: ids (NewTypes, new_id = uuid7), decimals (context, parse, format), dates, errors, clock
+  common/          PURE: ids (NewTypes, new_id = uuid7), decimals (context, parse, format), dates, errors, clock, sort order
   config.py        one settings class per process, made of groups such as DatabaseSettings
   logging.py       JSON formatter + redaction filter
-  db/              engine per role, unit of work (owner_transaction / system_transaction), declarative base, database errors read alike from either driver
+  db/              engine per role, unit of work (owner_transaction / system_transaction), declarative base, the order of a page's rows, database errors read alike from either driver
   migrations/      Alembic env, versions, helpers (enable_owner_rls, grants)
   auth/            access-token validation, signing keys (discovery + JWKS), the current-user and service-caller dependencies, local users
   catalog/         institutions, accounts, assets, deposit terms, owner settings

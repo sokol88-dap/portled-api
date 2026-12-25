@@ -23,6 +23,7 @@ from src.api.schemas import (
     UtcTimestamp,
 )
 from src.common.errors import UNKNOWN_CURRENCY
+from src.common.ordering import SortOrder
 from src.imports.core.checks import ItemIssue
 from src.imports.core.currencies import CURRENCIES
 from src.imports.core.matching import Candidate, ProposedDecision
@@ -130,6 +131,11 @@ class ImportFilters(RequestModel):
 
     account_id: UUID | None = None
     stage: ImportStage | None = None
+    order: SortOrder = Field(
+        default="asc",
+        description="By queued_at, then ID, both ascending or both descending. A"
+        " cursor goes on only in the order it was given in.",
+    )
     limit: int = Field(default=DEFAULT_LIMIT, ge=1, le=MAX_LIMIT)
     cursor: str | None = None
 

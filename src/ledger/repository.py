@@ -30,7 +30,6 @@ from sqlalchemy import (
     literal,
     or_,
     select,
-    tuple_,
     union,
     union_all,
     update,
@@ -40,7 +39,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.catalog.tables import accounts, assets
 from src.common.ids import OwnerId, new_id
+from src.common.ordering import SortOrder
 from src.db.base import Quantity
+from src.db.ordering import ordered_after
 from src.imports.tables import document_fragments, evidence_links, evidence_refs
 from src.ledger.core.balances import Snapshot, StatedParts
 from src.ledger.core.commands import (
@@ -291,6 +292,18 @@ _LEGS = select(
     movements.c.role,
     movements.c.lot_status,
 ).where(movements.c.is_current)
+# Of the operation in the enclosing query: the last revision that isn't a void.
+_LAST_STATED_REVISION = (
+    select(operation_revisions.c.id)
+    .where(
+        operation_revisions.c.operation_id == operations.c.id,
+        operation_revisions.c.kind != "void",
+    )
+    .order_by(operation_revisions.c.revision.desc())
+    .limit(1)
+    .correlate(operations)
+    .scalar_subquery()
+)
 
 
 async def insert_operation(
@@ -1051,18 +1064,22 @@ async def list_operations(
     operation_type: str | None,
     from_date: date | None,
     to_date: date | None,
+    include_voided: bool,
+    order: SortOrder,
     after: tuple[date, UUID] | None,
     limit: int,
 ) -> list[Operation]:
-    """Up to ``limit + 1`` operations after ``after``, in (occurred_on, id) order.
+    """Up to ``limit + 1`` operations after ``after``, by (occurred_on, id) in
+    ``order``.
 
     An account, an asset and a lot match an operation through one current leg that
     meets all of them, so an account finds the transfers it sent and those it
-    received.
+    received. With ``include_voided`` they match a voided operation, which has no
+    current leg, through one of the legs it stated last.
     """
     query = _OPERATIONS
     matching_legs = select(movements.c.id).where(
-        movements.c.is_current, movements.c.operation_id == operations.c.id
+        movements.c.operation_id == operations.c.id
     )
     if account_id is not None:
         matching_legs = matching_legs.where(movements.c.account_id == account_id)
@@ -1073,19 +1090,31 @@ async def list_operations(
             lot_allocations, lot_allocations.c.movement_id == movements.c.id
         ).where(lot_allocations.c.lot_id == lot_id)
     if any(sent is not None for sent in (account_id, asset_id, lot_id)):
-        query = query.where(matching_legs.exists())
+        stated_last = movements.c.revision_id == _LAST_STATED_REVISION
+        # ``include_voided`` is sent as a parameter, so the condition is an OR either
+        # way. PostgreSQL turns an EXISTS on its own into a join, and may then read
+        # every owner's operations, or the account's legs again for each operation.
+        # In an OR it reads the operations in their order, and each leg once.
+        query = query.where(
+            or_(
+                matching_legs.where(movements.c.is_current).exists(),
+                and_(
+                    literal(include_voided),
+                    operations.c.status == "voided",
+                    matching_legs.where(stated_last).exists(),
+                ),
+            )
+        )
     if operation_type is not None:
         query = query.where(operations.c.type == operation_type)
     if from_date is not None:
         query = query.where(operations.c.occurred_on >= from_date)
     if to_date is not None:
         query = query.where(operations.c.occurred_on <= to_date)
-    if after is not None:
-        query = query.where(tuple_(operations.c.occurred_on, operations.c.id) > after)
-    return await _operations(
-        session,
-        query.order_by(operations.c.occurred_on, operations.c.id).limit(limit + 1),
+    query = ordered_after(
+        query, (operations.c.occurred_on, operations.c.id), order, after
     )
+    return await _operations(session, query.limit(limit + 1))
 
 
 async def holdings_as_of(

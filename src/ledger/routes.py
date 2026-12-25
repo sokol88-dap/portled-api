@@ -212,14 +212,19 @@ def ledger_router(
         user: Annotated[CurrentUser, caller],
         filters: Annotated[schemas.OperationFilters, Query()],
     ) -> Page[schemas.Operation]:
-        """The caller's operations that match every filter sent, in order of
-        ``occurred_on``, then ID."""
-        after = None if filters.cursor is None else pagination.decode(filters.cursor)
+        """The caller's operations that match every filter sent, by ``occurred_on``,
+        then ID, in ``order``: chronological, or from the newest on."""
+        after = (
+            None
+            if filters.cursor is None
+            else pagination.decode(filters.cursor, filters.order)
+        )
         found = await service.list_operations(uow, user.owner_id, filters, after)
         page = pagination.page(
             found,
             filters.limit,
             lambda operation: (operation.occurred_on, operation.id),
+            filters.order,
         )
         return Page(
             items=[schemas.Operation.model_validate(item) for item in page.items],

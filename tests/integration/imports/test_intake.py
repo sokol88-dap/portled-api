@@ -2,6 +2,7 @@
 
 import socket
 import tempfile
+from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, BinaryIO
 from uuid import UUID
@@ -13,6 +14,7 @@ from pydantic import TypeAdapter
 
 from src.api.app import create_app
 from src.api.pagination import CursorPagination
+from src.common.clock import FixedClock
 from src.common.ids import OwnerId, new_id
 from src.config import ApiSettings
 from src.imports import uploads
@@ -338,6 +340,117 @@ def test_the_list_comes_in_pages(client: TestClient, alice: dict[str, str]) -> N
         uploaded[2:],
         None,
     )
+
+
+def pages(client: TestClient, headers: dict[str, str], **query: str) -> list[list[str]]:
+    """The IDs on each page of two, from the first page to the last."""
+    found: list[list[str]] = []
+    cursor: dict[str, str] = {}
+    while True:
+        response = client.get(
+            IMPORTS, params={"limit": "2", **query, **cursor}, headers=headers
+        )
+        assert response.status_code == 200, response.text
+        page = response.json()
+        found.append([item["id"] for item in page["items"]])
+        if page["next_cursor"] is None:
+            return found
+        cursor = {"cursor": page["next_cursor"]}
+
+
+def uploaded_each_minute(
+    client: TestClient, clock: FixedClock, headers: dict[str, str], sizes: Sequence[int]
+) -> list[str]:
+    """That many imports queued at one time, for each of ``sizes`` a minute later."""
+    uploaded: list[str] = []
+    for size in sizes:
+        uploaded += [accepted(upload(client, headers)) for _ in range(size)]
+        clock.advance(timedelta(minutes=1))
+    return uploaded
+
+
+def test_newest_first_is_the_exact_reverse_of_the_list(
+    client: TestClient, clock: FixedClock, alice: dict[str, str]
+) -> None:
+    """The first page ends among imports queued at one time, and so does the second."""
+    whole = uploaded_each_minute(client, clock, alice, (1, 3, 1))
+
+    assert pages(client, alice) == [whole[:2], whole[2:4], whole[4:]]
+    assert pages(client, alice, order="asc") == pages(client, alice)
+    newest = whole[::-1]
+    assert pages(client, alice, order="desc") == [newest[:2], newest[2:4], newest[4:]]
+
+
+def test_the_filters_work_newest_first_too(
+    client: TestClient, clock: FixedClock, alice: dict[str, str]
+) -> None:
+    account = client.post(ACCOUNTS, json=WALLET, headers=alice).json()["id"]
+    mapped = [
+        accepted(upload(client, alice, data=data))
+        for data in ({"account_id": account}, None, {"account_id": account})
+    ]
+    clock.advance(timedelta(minutes=1))
+    last = accepted(upload(client, alice, data={"account_id": account}))
+
+    of_account = pages(client, alice, order="desc", account_id=account)
+    assert of_account == [[last, mapped[2]], [mapped[0]]]
+    queued = pages(client, alice, order="desc", stage="queued")
+    assert queued == [[last, mapped[2]], [mapped[1], mapped[0]]]
+    assert pages(client, alice, order="desc", stage="review") == [[]]
+
+
+@pytest.mark.parametrize(
+    ("issued", "sent"), [("asc", "desc"), ("desc", "asc"), ("desc", None)]
+)
+def test_a_cursor_of_the_other_order_is_refused(
+    client: TestClient, alice: dict[str, str], issued: str, sent: str | None
+) -> None:
+    for _ in range(2):
+        accepted(upload(client, alice))
+    first = client.get(
+        IMPORTS, params={"limit": "1", "order": issued}, headers=alice
+    ).json()
+
+    response = client.get(
+        IMPORTS,
+        params={"cursor": first["next_cursor"]}
+        | ({} if sent is None else {"order": sent}),
+        headers=alice,
+    )
+
+    assert error_of(response) == (
+        422,
+        "validation_error",
+        [{"path": "cursor", "reason": "invalid_cursor"}],
+    )
+
+
+def test_any_other_order_is_refused(client: TestClient, alice: dict[str, str]) -> None:
+    response = client.get(IMPORTS, params={"order": "newest"}, headers=alice)
+
+    assert error_of(response) == (
+        422,
+        "validation_error",
+        [{"path": "order", "reason": "literal_error"}],
+    )
+
+
+def test_an_import_added_meanwhile_moves_no_other_between_the_newest_pages(
+    client: TestClient, clock: FixedClock, alice: dict[str, str]
+) -> None:
+    uploaded = [accepted(upload(client, alice)) for _ in range(4)]
+    newest = {"limit": "2", "order": "desc"}
+    first = client.get(IMPORTS, params=newest, headers=alice).json()
+
+    accepted(upload(client, alice))
+    clock.advance(timedelta(minutes=1))
+    accepted(upload(client, alice))
+    rest = client.get(
+        IMPORTS, params={**newest, "cursor": first["next_cursor"]}, headers=alice
+    ).json()
+
+    assert [item["id"] for item in first["items"] + rest["items"]] == uploaded[::-1]
+    assert rest["next_cursor"] is None
 
 
 @pytest.mark.parametrize(

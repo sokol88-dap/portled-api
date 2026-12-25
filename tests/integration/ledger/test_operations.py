@@ -1,8 +1,10 @@
 """Manual operations over HTTP (docs/api.md#ledger-and-portfolio)."""
 
+import base64
 from collections.abc import Callable
 from dataclasses import dataclass
 from decimal import Decimal
+from itertools import chain
 from typing import TYPE_CHECKING, Any
 
 import httpx2
@@ -588,6 +590,117 @@ def test_pages_follow_the_cursor_to_the_end(client: TestClient, alice: Book) -> 
     assert rest["next_cursor"] is None
 
 
+def pages(client: TestClient, book: Book, **query: str) -> list[list[str]]:
+    """The IDs on each page of two, from the first page to the last."""
+    found: list[list[str]] = []
+    cursor: dict[str, str] = {}
+    while True:
+        response = client.get(
+            OPERATIONS,
+            params={"limit": "2", **query, **cursor},
+            headers=book.headers,
+        )
+        assert response.status_code == 200, response.text
+        page = response.json()
+        found.append([operation["id"] for operation in page["items"]])
+        if page["next_cursor"] is None:
+            return found
+        cursor = {"cursor": page["next_cursor"]}
+
+
+def test_newest_first_is_the_exact_reverse_of_the_list(
+    client: TestClient, alice: Book
+) -> None:
+    """The first page ends in the middle of a day, and so does the second."""
+    [last, *shared, first] = [
+        post(client, alice, cash_in(alice, booked_on))
+        for booked_on in (NEXT_DAY, DAY, DAY, DAY, "2026-11-01")
+    ]
+    whole = [first, *shared, last]
+
+    assert listed(client, alice) == whole
+    assert pages(client, alice) == [whole[:2], whole[2:4], whole[4:]]
+    assert pages(client, alice, order="desc") == [
+        [last, shared[2]],
+        [shared[1], shared[0]],
+        [first],
+    ]
+
+
+def test_without_an_order_the_list_and_its_cursor_are_the_ascending_ones(
+    client: TestClient, alice: Book
+) -> None:
+    posted = [post(client, alice, cash_in(alice)) for _ in range(3)]
+
+    unordered, ascending = (
+        client.get(OPERATIONS, params={"limit": 2, **order}, headers=alice.headers)
+        for order in ({}, {"order": "asc"})
+    )
+
+    assert unordered.json() == ascending.json()
+    key = f'["{DAY}","{posted[1]}"]'.encode()
+    assert (
+        unordered.json()["next_cursor"]
+        == base64.urlsafe_b64encode(key).rstrip(b"=").decode()
+    )
+
+
+@pytest.mark.parametrize(
+    ("issued", "sent"), [("asc", "desc"), ("desc", "asc"), ("desc", None)]
+)
+def test_a_cursor_of_the_other_order_is_refused(
+    client: TestClient, alice: Book, issued: str, sent: str | None
+) -> None:
+    for _ in range(2):
+        post(client, alice, cash_in(alice))
+    first = client.get(
+        OPERATIONS, params={"limit": 1, "order": issued}, headers=alice.headers
+    ).json()
+
+    response = client.get(
+        OPERATIONS,
+        params={"cursor": first["next_cursor"]}
+        | ({} if sent is None else {"order": sent}),
+        headers=alice.headers,
+    )
+
+    assert response.status_code == 422
+    assert response.json()["error"]["fields"] == [
+        {"path": "cursor", "reason": "invalid_cursor"}
+    ]
+
+
+@pytest.mark.parametrize("order", ["", "DESC", "newest"])
+def test_any_other_order_is_refused(
+    client: TestClient, alice: Book, order: str
+) -> None:
+    response = client.get(OPERATIONS, params={"order": order}, headers=alice.headers)
+
+    assert response.status_code == 422
+    assert response.json()["error"]["fields"] == [
+        {"path": "order", "reason": "literal_error"}
+    ]
+
+
+def test_an_operation_added_meanwhile_moves_no_other_between_the_newest_pages(
+    client: TestClient, alice: Book
+) -> None:
+    posted = [post(client, alice, cash_in(alice)) for _ in range(4)]
+    newest = {"limit": "2", "order": "desc"}
+    first = client.get(OPERATIONS, params=newest, headers=alice.headers).json()
+
+    for booked_on in (DAY, NEXT_DAY):
+        post(client, alice, cash_in(alice, booked_on))
+    rest = client.get(
+        OPERATIONS,
+        params={**newest, "cursor": first["next_cursor"]},
+        headers=alice.headers,
+    ).json()
+
+    assert [item["id"] for item in first["items"] + rest["items"]] == posted[::-1]
+    assert rest["next_cursor"] is None
+
+
 def test_a_cursor_the_api_did_not_write_is_refused(
     client: TestClient, alice: Book
 ) -> None:
@@ -628,6 +741,22 @@ def test_the_list_filters_by_asset_type_and_date(
         sent,
         deposited,
     ]
+
+
+def test_the_filters_work_newest_first_too(client: TestClient, alice: Book) -> None:
+    funded = fund(client, alice, alice.wallet_a, alice.coin)
+    sent = post(client, alice, transfer(alice))
+    deposited = post(client, alice, cash_in(alice, NEXT_DAY))
+
+    for filters, matching in (
+        ({"account_id": alice.wallet_a}, [sent, funded]),
+        ({"asset_id": alice.coin}, [sent, funded]),
+        ({"type": "cash_in"}, [deposited, funded]),
+        ({"from_date": NEXT_DAY}, [deposited]),
+        ({"to_date": DAY}, [sent, funded]),
+    ):
+        found = pages(client, alice, order="desc", limit="1", **filters)
+        assert found == [[operation] for operation in matching]
 
 
 def test_an_account_and_an_asset_match_only_on_the_same_leg(
@@ -771,6 +900,190 @@ def test_another_owners_operations_are_never_listed(
 
     assert listed(client, alice) == [own]
     assert listed(client, alice, account_id=boris.bank) == []
+
+
+def correct(
+    client: TestClient, book: Book, operation_id: str, revision: int, **changes: object
+) -> None:
+    """Replace or void the operation, whose current revision is ``revision``."""
+    response = client.post(
+        f"{OPERATIONS}/{operation_id}/corrections",
+        json={"expected_revision": revision, "reason": "Mistyped", **changes},
+        headers=book.headers,
+    )
+    assert response.status_code == 201, response.text
+
+
+def test_a_voided_transfer_is_listed_in_its_old_place_when_asked(
+    client: TestClient, alice: Book
+) -> None:
+    funded = fund(client, alice, alice.wallet_a, alice.coin)
+    held = fund(client, alice, alice.wallet_b, alice.coin)
+    sent = post(client, alice, transfer(alice))
+    later_a, later_b = (
+        post(
+            client,
+            alice,
+            cash_in(alice, NEXT_DAY, account_id=wallet, asset_id=alice.coin),
+        )
+        for wallet in (alice.wallet_a, alice.wallet_b)
+    )
+    deposited = post(client, alice, cash_in(alice))
+    correct(client, alice, sent, 1, void=True)
+
+    for filters, matching in (
+        ({"account_id": alice.wallet_a}, [funded, sent, later_a]),
+        ({"account_id": alice.wallet_b}, [held, sent, later_b]),
+        ({"asset_id": alice.coin}, [funded, held, sent, later_a, later_b]),
+        ({"account_id": alice.bank}, [deposited]),
+    ):
+        asked = {**filters, "include_voided": "true"}
+        assert list(chain(*pages(client, alice, **asked))) == matching
+        newest = pages(client, alice, order="desc", limit="1", **asked)
+        assert newest == [[operation] for operation in matching[::-1]]
+        left = [operation for operation in matching if operation != sent]
+        assert listed(client, alice, **filters) == left
+        assert listed(client, alice, **filters, include_voided="false") == left
+
+
+def test_a_voided_operation_is_shown_without_what_it_stated(
+    client: TestClient, alice: Book
+) -> None:
+    voided = post(client, alice, cash_in(alice))
+    correct(client, alice, voided, 1, void=True)
+
+    found = client.get(
+        OPERATIONS,
+        params={"account_id": alice.bank, "include_voided": "true"},
+        headers=alice.headers,
+    )
+
+    assert found.json()["items"] == [
+        {
+            "id": voided,
+            "type": "cash_in",
+            "status": "voided",
+            "revision": 2,
+            "occurred_on": DAY,
+            "movements": [],
+        }
+    ]
+
+
+def test_an_operation_is_listed_only_where_it_stood_last(
+    client: TestClient, alice: Book
+) -> None:
+    """Both moved from Wallet A to Wallet B. One of them was voided, twice."""
+    moved, voided = (
+        post(client, alice, cash_in(alice, account_id=alice.wallet_a)) for _ in range(2)
+    )
+    replacement = cash_in(alice, account_id=alice.wallet_b)
+    for operation in (moved, voided):
+        correct(client, alice, operation, 1, replace=replacement)
+    correct(client, alice, voided, 2, void=True)
+    correct(client, alice, voided, 3, void=True)
+
+    def at_wallet(account_id: str) -> list[str]:
+        return listed(client, alice, account_id=account_id, include_voided="true")
+
+    assert at_wallet(alice.wallet_a) == []
+    assert at_wallet(alice.wallet_b) == [moved, voided]
+
+
+def test_a_voided_operation_replaced_since_is_matched_by_its_current_legs_alone(
+    client: TestClient, alice: Book
+) -> None:
+    revived = post(client, alice, cash_in(alice, account_id=alice.wallet_a))
+    correct(client, alice, revived, 1, void=True)
+    replacement = cash_in(alice, account_id=alice.wallet_b)
+    correct(client, alice, revived, 2, replace=replacement)
+
+    for wallet, matching in ((alice.wallet_a, []), (alice.wallet_b, [revived])):
+        found = listed(client, alice, account_id=wallet, include_voided="true")
+        assert found == matching
+
+
+def test_a_voided_operation_matches_an_account_and_an_asset_only_on_the_same_leg(
+    client: TestClient, alice: Book
+) -> None:
+    """The fee was paid at Wallet A in USD, so Wallet B held no USD leg."""
+    fund(client, alice, alice.wallet_a, alice.coin)
+    fund(client, alice, alice.wallet_a, alice.usd)
+    fee = {"account_id": alice.wallet_a, "asset_id": alice.usd, "quantity": "1"}
+    sent = post(client, alice, transfer(alice, fees=[fee]))
+    correct(client, alice, sent, 1, void=True)
+
+    def met(account_id: str, asset_id: str) -> bool:
+        return sent in listed(
+            client,
+            alice,
+            account_id=account_id,
+            asset_id=asset_id,
+            include_voided="true",
+        )
+
+    assert met(alice.wallet_a, alice.usd)
+    assert met(alice.wallet_b, alice.coin)
+    assert not met(alice.wallet_b, alice.usd)
+
+
+def test_a_voided_operation_matches_a_lot_on_a_leg_that_carried_it(
+    client: TestClient, alice: Book
+) -> None:
+    fund(client, alice, alice.bank, alice.usd)
+    buy = {
+        "type": "buy",
+        "custody_account_id": alice.wallet_a,
+        "asset_id": alice.coin,
+        "units": "10",
+        "cash_account_id": alice.bank,
+        "trade_amount": "100",
+        "trade_currency": "USD",
+        "trade_on": DAY,
+    }
+    bought = post(client, alice, buy)
+    [lot] = client.get(
+        "/api/v1/lots",
+        params={"as_of": DAY, "asset_id": alice.coin},
+        headers=alice.headers,
+    ).json()["items"]
+    sent = post(client, alice, transfer(alice))
+    correct(client, alice, sent, 1, void=True)
+
+    def moving_the_lot(**filters: str) -> list[str]:
+        return listed(client, alice, lot_id=lot["lot"]["id"], **filters)
+
+    assert moving_the_lot() == [bought]
+    assert moving_the_lot(include_voided="true") == [bought, sent]
+    received = {"account_id": alice.wallet_b, "include_voided": "true"}
+    assert moving_the_lot(**received) == [sent]
+    # The bank's leg of the buy carried no lot.
+    paid = {"account_id": alice.bank, "include_voided": "true"}
+    assert moving_the_lot(**paid) == []
+
+
+def test_without_an_account_an_asset_or_a_lot_voided_operations_are_always_listed(
+    client: TestClient, alice: Book
+) -> None:
+    voided = post(client, alice, cash_in(alice))
+    kept = post(client, alice, cash_in(alice))
+    correct(client, alice, voided, 1, void=True)
+
+    for filters in ({}, {"type": "cash_in"}, {"from_date": DAY, "to_date": DAY}):
+        assert listed(client, alice, **filters) == [voided, kept]
+        assert listed(client, alice, **filters, include_voided="true") == [voided, kept]
+
+
+def test_another_owners_voided_operations_are_never_listed(
+    client: TestClient, alice: Book, boris: Book
+) -> None:
+    voided = post(client, boris, cash_in(boris))
+    correct(client, boris, voided, 1, void=True)
+
+    asked = {"account_id": boris.bank, "include_voided": "true"}
+    assert listed(client, boris, **asked) == [voided]
+    assert listed(client, alice, **asked) == []
+    assert listed(client, alice, include_voided="true") == []
 
 
 async def test_a_lot_lists_the_operations_that_move_it(

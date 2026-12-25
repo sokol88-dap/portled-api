@@ -30,7 +30,7 @@ from src.imports.schemas import Import
 
 # The version of the public API's contract, docs/contracts/portled-api-v1.json, and
 # not of the package (docs/api.md#openapi says when to raise it).
-PUBLIC_CONTRACT_VERSION = "1.2.0"
+PUBLIC_CONTRACT_VERSION = "1.3.0"
 
 ACCESS_TOKEN: dict[str, object] = {"security": [{"oidc": []}, {"bearerToken": []}]}
 

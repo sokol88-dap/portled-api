@@ -174,6 +174,8 @@ async def list_operations(
             operation_type=filters.type,
             from_date=filters.from_date,
             to_date=filters.to_date,
+            include_voided=filters.include_voided,
+            order=filters.order,
             after=after,
             limit=filters.limit,
         )
