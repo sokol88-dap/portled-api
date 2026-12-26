@@ -1,6 +1,7 @@
 """Manual operations over HTTP (docs/api.md#ledger-and-portfolio)."""
 
 import base64
+import json
 from collections.abc import Callable
 from dataclasses import dataclass
 from decimal import Decimal
@@ -448,6 +449,240 @@ def test_cash_naming_both_an_asset_and_a_currency_is_refused(
     assert response.json()["error"]["fields"] == [
         {"path": "asset_id", "reason": "ambiguous_asset"}
     ]
+
+
+def usd_fees(book: Book) -> list[Json]:
+    fee = {"account_id": book.bank, "currency": "USD", "quantity": "1"}
+    return [fee, {**fee, "currency": "GEL"}]
+
+
+def exchange_by_currency(book: Book) -> Json:
+    leg = {"account_id": book.bank, "amount": "1", "booked_on": DAY}
+    return {
+        "type": "fx",
+        "debit": {**leg, "currency": "USD"},
+        "credit": {**leg, "currency": "GEL"},
+        "fees": usd_fees(book),
+    }
+
+
+def income_by_currency(kind: str) -> Callable[[Book], Json]:
+    def body(book: Book) -> Json:
+        part = {"currency": "GEL", "amount": "1"}
+        return {
+            **without(income(kind)(book)[0], "asset_id"),
+            "currency": "GEL",
+            "components": {
+                "gross": part,
+                "withholding": [part, part],
+                "fees": [part],
+            },
+        }
+
+    return body
+
+
+def charge_by_currency(kind: str) -> Callable[[Book], Json]:
+    def body(book: Book) -> Json:
+        return {**without(charge(kind)(book)[0], "asset_id"), "currency": "USD"}
+
+    return body
+
+
+def cash_by_currency(kind: str) -> Callable[[Book], Json]:
+    def body(book: Book) -> Json:
+        return {
+            **without(cash_in(book), "asset_id"),
+            "type": kind,
+            "currency": "USD",
+        }
+
+    return body
+
+
+def trade_by_currency(kind: str) -> Callable[[Book], Json]:
+    def body(book: Book) -> Json:
+        terms = (
+            {"trade_amount": "1", "trade_currency": "USD"}
+            if kind == "buy"
+            else {"proceeds": "1", "currency": "USD"}
+        )
+        return {
+            "type": kind,
+            "custody_account_id": book.wallet_a,
+            "asset_id": book.coin,
+            "units": "1",
+            "cash_account_id": book.bank,
+            "trade_on": DAY,
+            "fees": usd_fees(book),
+            **terms,
+        }
+
+    return body
+
+
+BY_CURRENCY: dict[str, Callable[[Book], Json]] = {
+    "cash_in": cash_by_currency("cash_in"),
+    "cash_out": cash_by_currency("cash_out"),
+    "transfer": lambda book: transfer(book, fees=usd_fees(book)),
+    "fx": exchange_by_currency,
+    "buy": trade_by_currency("buy"),
+    "sell": trade_by_currency("sell"),
+    "interest": income_by_currency("interest"),
+    "dividend": income_by_currency("dividend"),
+    "fee": charge_by_currency("fee"),
+    "tax_withheld": charge_by_currency("tax_withheld"),
+}
+INCOME_PLACES = [
+    "",
+    "components.gross.",
+    "components.withholding.0.",
+    "components.withholding.1.",
+    "components.fees.0.",
+]
+# Each place of a body that names an asset or a currency, exactly one of the two.
+PLACES = [
+    (kind, place)
+    for kind, places in {
+        "cash_in": [""],
+        "cash_out": [""],
+        "transfer": ["fees.0.", "fees.1."],
+        "fx": ["debit.", "credit.", "fees.0.", "fees.1."],
+        "buy": ["fees.0.", "fees.1."],
+        "sell": ["fees.0.", "fees.1."],
+        "interest": INCOME_PLACES,
+        "dividend": INCOME_PLACES,
+        "fee": [""],
+        "tax_withheld": [""],
+    }.items()
+    for place in places
+]
+
+
+def naming(body: Json, **parts: tuple[str, Json]) -> Json:
+    """The body with what each of ``parts`` names, at its place, instead of its
+    ``currency``."""
+    # Parts written once and used twice become parts of their own.
+    changed: Json = json.loads(json.dumps(body))
+    for place, names in parts.values():
+        part: Any = changed
+        for step in place.split(".")[:-1]:
+            part = part[int(step) if step.isdigit() else step]
+        del part["currency"]
+        part.update(names)
+    return changed
+
+
+def refused_fields(response: httpx2.Response) -> list[Json]:
+    assert response.status_code == 422, response.text
+    fields: list[Json] = response.json()["error"]["fields"]
+    return fields
+
+
+@pytest.mark.parametrize(("kind", "place"), PLACES)
+def test_each_place_takes_exactly_one_known_asset_or_currency(
+    client: TestClient, alice: Book, kind: str, place: str
+) -> None:
+    body = BY_CURRENCY[kind](alice)
+
+    def refused(**names: str) -> list[Json]:
+        sent = naming(body, part=(place, names))
+        response = client.post(OPERATIONS, json=sent, headers=alice.headers)
+        return refused_fields(response)
+
+    assert refused() == [{"path": f"{place}asset_id", "reason": "missing"}]
+    assert refused(asset_id=alice.usd, currency="USD") == [
+        {"path": f"{place}asset_id", "reason": "ambiguous_asset"}
+    ]
+    assert refused(currency="XXZ") == [
+        {"path": f"{place}currency", "reason": "unknown_currency"}
+    ]
+
+
+def income_with_four_faults(book: Book) -> tuple[Json, list[Json]]:
+    body = naming(
+        BY_CURRENCY["interest"](book),
+        itself=("", {"currency": "XXZ"}),
+        gross=("components.gross.", {}),
+        second=(
+            "components.withholding.1.",
+            {"asset_id": book.gel, "currency": "GEL"},
+        ),
+        fee=("components.fees.0.", {"currency": "ZZZ"}),
+    )
+    return body, [
+        {"path": "currency", "reason": "unknown_currency"},
+        {"path": "components.gross.asset_id", "reason": "missing"},
+        {"path": "components.withholding.1.asset_id", "reason": "ambiguous_asset"},
+        {"path": "components.fees.0.currency", "reason": "unknown_currency"},
+    ]
+
+
+def exchange_with_three_faults(book: Book) -> tuple[Json, list[Json]]:
+    body = naming(
+        BY_CURRENCY["fx"](book),
+        debit=("debit.", {"currency": "XXZ"}),
+        credit=("credit.", {"asset_id": book.gel, "currency": "GEL"}),
+        fee=("fees.1.", {}),
+    )
+    return body, [
+        {"path": "debit.currency", "reason": "unknown_currency"},
+        {"path": "credit.asset_id", "reason": "ambiguous_asset"},
+        {"path": "fees.1.asset_id", "reason": "missing"},
+    ]
+
+
+def trade_with_three_faults(
+    kind: str, currency: str
+) -> Callable[[Book], tuple[Json, list[Json]]]:
+    def case(book: Book) -> tuple[Json, list[Json]]:
+        body = naming(
+            {**BY_CURRENCY[kind](book), currency: "XXZ"},
+            first=("fees.0.", {}),
+            second=("fees.1.", {"currency": "ZZZ"}),
+        )
+        return body, [
+            {"path": currency, "reason": "unknown_currency"},
+            {"path": "fees.0.asset_id", "reason": "missing"},
+            {"path": "fees.1.currency", "reason": "unknown_currency"},
+        ]
+
+    return case
+
+
+SEVERAL_FAULTS: dict[str, Callable[[Book], tuple[Json, list[Json]]]] = {
+    "interest": income_with_four_faults,
+    "fx": exchange_with_three_faults,
+    "buy": trade_with_three_faults("buy", "trade_currency"),
+    "sell": trade_with_three_faults("sell", "currency"),
+}
+
+
+@pytest.mark.parametrize("kind", SEVERAL_FAULTS)
+def test_every_part_at_fault_is_named_in_one_answer(
+    client: TestClient, alice: Book, kind: str
+) -> None:
+    body, fields = SEVERAL_FAULTS[kind](alice)
+
+    response = client.post(OPERATIONS, json=body, headers=alice.headers)
+
+    assert refused_fields(response) == fields
+
+
+@pytest.mark.parametrize("kind", SEVERAL_FAULTS)
+def test_a_correction_names_the_parts_at_fault_as_the_operation_does(
+    client: TestClient, alice: Book, kind: str
+) -> None:
+    posted = post(client, alice, cash_in(alice))
+    body, fields = SEVERAL_FAULTS[kind](alice)
+
+    response = client.post(
+        f"{OPERATIONS}/{posted}/corrections",
+        json={"expected_revision": 1, "reason": "Wrong type", "replace": body},
+        headers=alice.headers,
+    )
+
+    assert refused_fields(response) == fields
 
 
 REFUSED_FIELDS: dict[str, tuple[Callable[[Book], Json], list[Json]]] = {

@@ -142,6 +142,66 @@ def test_a_snapshot_is_recorded_and_listed_as_it_was_stated(
     assert wallet.snapshots() == [recorded]
 
 
+def cash_statement(account_id: str, **names: str) -> Json:
+    return {
+        "account_id": account_id,
+        "observed_on": "2026-11-02",
+        "quantity": "275",
+        "purpose": "statement",
+        "source": "Statement of Bank A",
+        **names,
+    }
+
+
+def test_a_snapshot_by_currency_is_the_one_by_its_fiat_asset(
+    client: TestClient, alice: dict[str, str], wallet: Holding
+) -> None:
+    def recorded(**names: str) -> Json:
+        body = cash_statement(wallet.account_id, **names)
+        return created(client.post(SNAPSHOTS, json=body, headers=alice))
+
+    by_currency = recorded(currency="GEL")
+    [gel] = client.get(ASSETS, params={"identifier": "GEL"}, headers=alice).json()
+    by_asset = recorded(asset_id=gel["id"])
+
+    assert by_currency["asset_id"] == gel["id"]
+    assert {**by_asset, "id": None} == {**by_currency, "id": None}
+
+
+@pytest.mark.parametrize(
+    ("names", "field"),
+    [
+        ({}, {"path": "asset_id", "reason": "missing"}),
+        ({"currency": "XXZ"}, {"path": "currency", "reason": "unknown_currency"}),
+    ],
+    ids=["neither", "unknown-currency"],
+)
+def test_a_snapshot_without_a_known_asset_is_refused(
+    client: TestClient,
+    alice: dict[str, str],
+    wallet: Holding,
+    names: dict[str, str],
+    field: Json,
+) -> None:
+    body = cash_statement(wallet.account_id, **names)
+
+    response = client.post(SNAPSHOTS, json=body, headers=alice)
+
+    assert response.status_code == 422, response.text
+    assert refusal(response)["fields"] == [field]
+
+
+def test_a_snapshot_naming_both_an_asset_and_a_currency_is_refused(
+    wallet: Holding,
+) -> None:
+    response = wallet.record("2026-11-02", "10", currency="GEL")
+
+    assert response.status_code == 422, response.text
+    assert refusal(response)["fields"] == [
+        {"path": "asset_id", "reason": "ambiguous_asset"}
+    ]
+
+
 def test_a_snapshot_before_the_start_of_the_opening_day_is_refused(
     client: TestClient, alice: dict[str, str]
 ) -> None:

@@ -1,8 +1,11 @@
 """Wire models of the operations endpoints (docs/api.md#ledger-and-portfolio).
 
-Each request variant turns into the core command of its ``type``.
+Each request variant turns into the core command of its ``type``. One that names
+cash lists where it does (``named_assets``), and its command takes the owner's
+fiat assets by currency, once the service has made them.
 """
 
+from collections.abc import Iterable, Mapping
 from datetime import datetime
 from typing import Annotated, Literal
 from uuid import UUID
@@ -11,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
 from src.api.pagination import DEFAULT_LIMIT, MAX_LIMIT
 from src.api.schemas import (
+    CashCurrency,
     CurrencyCode,
     Date,
     DecimalStr,
@@ -19,6 +23,12 @@ from src.api.schemas import (
     RequestModel,
     Text,
     TotalStr,
+)
+from src.catalog.core.named_assets import (
+    AssetOrCurrency,
+    NamedAsset,
+    named_asset,
+    resolved_asset,
 )
 from src.common.ordering import SortOrder
 from src.ledger.core import commands
@@ -44,11 +54,13 @@ def _lots(lots: list[LotPortion]) -> tuple[commands.LotPortion, ...]:
 
 class ItemisedFee(RequestModel):
     """A fee the statement itemises, booked on ``booked_on``, or by default on
-    the operation's own date. ``lots`` names the lots a fee in a security or a
-    coin is paid from; without it, the only lot there that could pay it."""
+    the operation's own date. It is in ``asset_id``, or in the owner's fiat asset
+    of ``currency``. ``lots`` names the lots a fee in a security or a coin is paid
+    from; without it, the only lot there that could pay it."""
 
     account_id: UUID
-    asset_id: UUID
+    asset_id: UUID | None = None
+    currency: CashCurrency = None
     quantity: DecimalStr
     booked_on: Date | None = None
     # Left out of the dump while empty, as a transfer's lots are (ADR-0013).
@@ -56,26 +68,37 @@ class ItemisedFee(RequestModel):
         default_factory=list[LotPortion], exclude_if=lambda lots: not lots
     )
 
-    def fee(self) -> commands.ItemisedFee:
+    def fee(self, fiat: Mapping[str, UUID]) -> commands.ItemisedFee:
         return commands.ItemisedFee(
             self.account_id,
-            self.asset_id,
+            resolved_asset(self, fiat),
             self.quantity,
             self.booked_on,
             _lots(self.lots),
         )
 
 
-def _fees(fees: list[ItemisedFee]) -> tuple[commands.ItemisedFee, ...]:
-    return tuple(fee.fee() for fee in fees)
+def _fees(
+    fees: list[ItemisedFee], fiat: Mapping[str, UUID]
+) -> tuple[commands.ItemisedFee, ...]:
+    return tuple(fee.fee(fiat) for fee in fees)
+
+
+def _named_in(parts: Iterable[AssetOrCurrency], place: str) -> list[NamedAsset]:
+    """The parts of the list at ``place``, each named by its index."""
+    return [named_asset(part, f"{place}.{index}.") for index, part in enumerate(parts)]
 
 
 class _Cash(RequestModel):
     account_id: UUID
     asset_id: UUID | None = None
+    # In the dump even while empty: every key stored so far has it (ADR-0013).
     currency: CurrencyCode | None = None
     quantity: DecimalStr
     booked_on: Date
+
+    def named_assets(self) -> list[NamedAsset]:
+        return [named_asset(self)]
 
 
 class CashInRequest(_Cash):
@@ -84,8 +107,13 @@ class CashInRequest(_Cash):
 
     type: Literal["cash_in"]
 
-    def command(self, asset_id: UUID) -> commands.CashIn:
-        return commands.CashIn(self.account_id, asset_id, self.quantity, self.booked_on)
+    def command(self, fiat: Mapping[str, UUID]) -> commands.CashIn:
+        return commands.CashIn(
+            self.account_id,
+            resolved_asset(self, fiat),
+            self.quantity,
+            self.booked_on,
+        )
 
 
 class CashOutRequest(_Cash):
@@ -94,9 +122,12 @@ class CashOutRequest(_Cash):
 
     type: Literal["cash_out"]
 
-    def command(self, asset_id: UUID) -> commands.CashOut:
+    def command(self, fiat: Mapping[str, UUID]) -> commands.CashOut:
         return commands.CashOut(
-            self.account_id, asset_id, self.quantity, self.booked_on
+            self.account_id,
+            resolved_asset(self, fiat),
+            self.quantity,
+            self.booked_on,
         )
 
 
@@ -119,7 +150,11 @@ class TransferRequest(RequestModel):
     )
     fees: list[ItemisedFee] = Field(default_factory=list[ItemisedFee])
 
-    def command(self) -> commands.Transfer:
+    def named_assets(self) -> list[NamedAsset]:
+        """Its fees'. The units it moves are held already, so they have an asset."""
+        return _named_in(self.fees, "fees")
+
+    def command(self, fiat: Mapping[str, UUID]) -> commands.Transfer:
         return commands.Transfer(
             from_account_id=self.from_account_id,
             to_account_id=self.to_account_id,
@@ -128,7 +163,7 @@ class TransferRequest(RequestModel):
             sent_on=self.sent_on,
             received_on=self.received_on,
             lots=_lots(self.lots),
-            fees=_fees(self.fees),
+            fees=_fees(self.fees, fiat),
         )
 
 
@@ -148,17 +183,25 @@ class BuyRequest(RequestModel):
     settle_on: Date | None = None
     fees: list[ItemisedFee] = Field(default_factory=list[ItemisedFee])
 
-    def command(self, trade_currency: commands.FiatAsset) -> commands.Buy:
+    def named_assets(self) -> list[NamedAsset]:
+        return [
+            NamedAsset(None, self.trade_currency, currency_field="trade_currency"),
+            *_named_in(self.fees, "fees"),
+        ]
+
+    def command(self, fiat: Mapping[str, UUID]) -> commands.Buy:
         return commands.Buy(
             custody_account_id=self.custody_account_id,
             asset_id=self.asset_id,
             units=self.units,
             cash_account_id=self.cash_account_id,
-            trade_currency=trade_currency,
+            trade_currency=commands.FiatAsset(
+                fiat[self.trade_currency], self.trade_currency
+            ),
             trade_amount=self.trade_amount,
             trade_on=self.trade_on,
             settle_on=self.settle_on,
-            fees=_fees(self.fees),
+            fees=_fees(self.fees, fiat),
         )
 
 
@@ -180,64 +223,97 @@ class SellRequest(RequestModel):
     lots: list[LotPortion] = Field(default_factory=list[LotPortion])
     fees: list[ItemisedFee] = Field(default_factory=list[ItemisedFee])
 
-    def command(self, cash_asset_id: UUID) -> commands.Sell:
+    def named_assets(self) -> list[NamedAsset]:
+        return [NamedAsset(None, self.currency), *_named_in(self.fees, "fees")]
+
+    def command(self, fiat: Mapping[str, UUID]) -> commands.Sell:
         return commands.Sell(
             custody_account_id=self.custody_account_id,
             asset_id=self.asset_id,
             units=self.units,
             cash_account_id=self.cash_account_id,
-            cash_asset_id=cash_asset_id,
+            cash_asset_id=fiat[self.currency],
             proceeds=self.proceeds,
             trade_on=self.trade_on,
             settle_on=self.settle_on,
             lots=_lots(self.lots),
-            fees=_fees(self.fees),
+            fees=_fees(self.fees, fiat),
         )
 
 
 class FxLeg(RequestModel):
     account_id: UUID
-    asset_id: UUID
+    asset_id: UUID | None = None
+    currency: CashCurrency = None
     amount: DecimalStr
     booked_on: Date
 
-    def leg(self) -> commands.FxLeg:
-        return commands.FxLeg(**self.model_dump())
+    def leg(self, fiat: Mapping[str, UUID]) -> commands.FxLeg:
+        return commands.FxLeg(
+            account_id=self.account_id,
+            asset_id=resolved_asset(self, fiat),
+            amount=self.amount,
+            booked_on=self.booked_on,
+        )
 
 
 class FxRequest(RequestModel):
-    """A conversion, with each side as its account booked it."""
+    """A conversion, with each side as its account booked it, in ``asset_id`` or in
+    the owner's fiat asset of ``currency``."""
 
     type: Literal["fx"]
     debit: FxLeg
     credit: FxLeg
     fees: list[ItemisedFee] = Field(default_factory=list[ItemisedFee])
 
-    def command(self) -> commands.Fx:
-        return commands.Fx(self.debit.leg(), self.credit.leg(), _fees(self.fees))
+    def named_assets(self) -> list[NamedAsset]:
+        return [
+            named_asset(self.debit, "debit."),
+            named_asset(self.credit, "credit."),
+            *_named_in(self.fees, "fees"),
+        ]
+
+    def command(self, fiat: Mapping[str, UUID]) -> commands.Fx:
+        return commands.Fx(
+            self.debit.leg(fiat), self.credit.leg(fiat), _fees(self.fees, fiat)
+        )
 
 
 class DisclosedAmount(RequestModel):
-    asset_id: UUID
+    asset_id: UUID | None = None
+    currency: CashCurrency = None
     amount: DecimalStr
     account_id: UUID | None = None
 
-    def disclosed(self) -> commands.DisclosedAmount:
-        return commands.DisclosedAmount(**self.model_dump())
+    def disclosed(self, fiat: Mapping[str, UUID]) -> commands.DisclosedAmount:
+        return commands.DisclosedAmount(
+            asset_id=resolved_asset(self, fiat),
+            amount=self.amount,
+            account_id=self.account_id,
+        )
 
 
 class IncomeComponents(RequestModel):
-    """What the statement discloses of the net amount. None of it is posted."""
+    """What the statement discloses of the net amount, each part in ``asset_id`` or in
+    the owner's fiat asset of ``currency``. None of it is posted."""
 
     gross: DisclosedAmount | None = None
     withholding: list[DisclosedAmount] = Field(default_factory=list[DisclosedAmount])
     fees: list[DisclosedAmount] = Field(default_factory=list[DisclosedAmount])
 
-    def components(self) -> commands.IncomeComponents:
+    def named_assets(self) -> list[NamedAsset]:
+        gross = [] if self.gross is None else [self.gross]
+        return [
+            *(named_asset(amount, "components.gross.") for amount in gross),
+            *_named_in(self.withholding, "components.withholding"),
+            *_named_in(self.fees, "components.fees"),
+        ]
+
+    def components(self, fiat: Mapping[str, UUID]) -> commands.IncomeComponents:
         return commands.IncomeComponents(
-            gross=None if self.gross is None else self.gross.disclosed(),
-            withholding=tuple(amount.disclosed() for amount in self.withholding),
-            fees=tuple(amount.disclosed() for amount in self.fees),
+            gross=None if self.gross is None else self.gross.disclosed(fiat),
+            withholding=tuple(amount.disclosed(fiat) for amount in self.withholding),
+            fees=tuple(amount.disclosed(fiat) for amount in self.fees),
         )
 
 
@@ -245,7 +321,8 @@ class _Income(RequestModel):
     """The net amount credited, posted once, with the parts it nets."""
 
     account_id: UUID
-    asset_id: UUID
+    asset_id: UUID | None = None
+    currency: CashCurrency = None
     net_amount: DecimalStr
     booked_on: Date
     components: IncomeComponents = Field(default_factory=IncomeComponents)
@@ -255,35 +332,40 @@ class _Income(RequestModel):
         default=None, exclude_if=lambda related: related is None
     )
 
+    def named_assets(self) -> list[NamedAsset]:
+        return [named_asset(self), *self.components.named_assets()]
+
 
 class InterestRequest(_Income):
-    """Interest credited."""
+    """Interest credited in ``asset_id``, or in the owner's fiat asset of
+    ``currency``."""
 
     type: Literal["interest"]
 
-    def command(self) -> commands.Interest:
+    def command(self, fiat: Mapping[str, UUID]) -> commands.Interest:
         return commands.Interest(
             self.account_id,
-            self.asset_id,
+            resolved_asset(self, fiat),
             self.net_amount,
             self.booked_on,
-            self.components.components(),
+            self.components.components(fiat),
             self.related_asset_id,
         )
 
 
 class DividendRequest(_Income):
-    """A dividend credited."""
+    """A dividend credited in ``asset_id``, or in the owner's fiat asset of
+    ``currency``."""
 
     type: Literal["dividend"]
 
-    def command(self) -> commands.Dividend:
+    def command(self, fiat: Mapping[str, UUID]) -> commands.Dividend:
         return commands.Dividend(
             self.account_id,
-            self.asset_id,
+            resolved_asset(self, fiat),
             self.net_amount,
             self.booked_on,
-            self.components.components(),
+            self.components.components(fiat),
             self.related_asset_id,
         )
 
@@ -292,7 +374,8 @@ class _Charge(RequestModel):
     """A debit booked on its own."""
 
     account_id: UUID
-    asset_id: UUID
+    asset_id: UUID | None = None
+    currency: CashCurrency = None
     amount: DecimalStr
     booked_on: Date
     # The operation whose disclosed fee or withholding this books. Left out of the
@@ -301,16 +384,20 @@ class _Charge(RequestModel):
         default=None, exclude_if=lambda related: related is None
     )
 
+    def named_assets(self) -> list[NamedAsset]:
+        return [named_asset(self)]
+
 
 class FeeRequest(_Charge):
-    """A fee debited."""
+    """A fee debited in ``asset_id``, or in the owner's fiat asset of
+    ``currency``."""
 
     type: Literal["fee"]
 
-    def command(self) -> commands.Fee:
+    def command(self, fiat: Mapping[str, UUID]) -> commands.Fee:
         return commands.Fee(
             self.account_id,
-            self.asset_id,
+            resolved_asset(self, fiat),
             self.amount,
             self.booked_on,
             self.related_operation_id,
@@ -318,14 +405,15 @@ class FeeRequest(_Charge):
 
 
 class TaxWithheldRequest(_Charge):
-    """Tax withheld and debited."""
+    """Tax withheld and debited in ``asset_id``, or in the owner's fiat asset of
+    ``currency``."""
 
     type: Literal["tax_withheld"]
 
-    def command(self) -> commands.TaxWithheld:
+    def command(self, fiat: Mapping[str, UUID]) -> commands.TaxWithheld:
         return commands.TaxWithheld(
             self.account_id,
-            self.asset_id,
+            resolved_asset(self, fiat),
             self.amount,
             self.booked_on,
             self.related_operation_id,
@@ -363,8 +451,6 @@ class ReleaseRequest(_Restriction):
             self.account_id, self.asset_id, self.quantity, self.on, self.evidence
         )
 
-
-type CashRequest = CashInRequest | CashOutRequest
 
 OperationRequest = Annotated[
     CashInRequest
@@ -555,7 +641,8 @@ type SnapshotPurpose = Literal["opening", "statement"]
 
 
 class SnapshotRequest(RequestModel):
-    """An end-of-day balance of one account's asset, as ``source`` states it.
+    """An end-of-day balance of one account's asset, as ``source`` states it. The
+    asset is ``asset_id``, or the owner's fiat asset of ``currency``.
 
     ``quantity`` is the whole holding, with the breakdown the source gives, if any.
     An ``opening`` anchors the balance, and a ``statement`` is a checkpoint
@@ -564,7 +651,8 @@ class SnapshotRequest(RequestModel):
     the anchor, and the current one a checkpoint."""
 
     account_id: UUID
-    asset_id: UUID
+    asset_id: UUID | None = None
+    currency: CashCurrency = None
     observed_on: Date
     quantity: DecimalStr
     available: DecimalStr | None = None
@@ -578,10 +666,13 @@ class SnapshotRequest(RequestModel):
     reason: Text | None = None
     adopt_as_opening: bool = False
 
-    def record(self) -> commands.RecordSnapshot:
+    def named_assets(self) -> list[NamedAsset]:
+        return [named_asset(self)]
+
+    def record(self, fiat: Mapping[str, UUID]) -> commands.RecordSnapshot:
         return commands.RecordSnapshot(
             self.account_id,
-            self.asset_id,
+            resolved_asset(self, fiat),
             self.observed_on,
             self.quantity,
             self.purpose,

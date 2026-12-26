@@ -12,6 +12,11 @@ from uuid import UUID
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.catalog import repository as catalog
+from src.catalog.core.named_assets import (
+    named_asset,
+    refused_names,
+    resolved_asset,
+)
 from src.common.errors import (
     NOT_POSITIVE,
     SAME_CURRENCY,
@@ -195,27 +200,37 @@ async def positions(
 async def record_quote(
     uow: UnitOfWork, owner: OwnerId, request: schemas.QuoteRequest
 ) -> Quote:
-    """Refuse every field at once: a currency priced in itself, which no
-    valuation reads, an unknown currency, and a price that isn't above zero. An
-    asset of another owner is ``NotFound``, as a missing one is."""
+    """Refuse every field at once: an asset not named by exactly one of its ID and
+    its currency, a currency priced in itself, which no valuation reads, an
+    unknown currency, and a price that isn't above zero. An asset of another owner
+    is ``NotFound``, as a missing one is. A currency the owner hasn't used yet gets
+    its fiat asset once nothing is refused."""
+    currencies = [] if request.currency is None else [request.currency]
     async with uow.owner_transaction(owner) as session:
-        asset = await catalog.find_asset(session, request.asset_id)
-        if asset is None:
-            raise NotFound()
-        refused: list[tuple[str, str]] = []
-        if asset.fiat_code == request.quote_currency:
+        priced = request.currency
+        if request.asset_id is not None and request.currency is None:
+            asset = await catalog.find_asset(session, request.asset_id)
+            if asset is None:
+                raise NotFound()
+            priced = asset.fiat_code
+        known = await catalog.known_currencies(
+            session, [*currencies, request.quote_currency]
+        )
+        refused = refused_names([named_asset(request)], known)
+        if priced == request.quote_currency:
             refused.append(("quote_currency", SAME_CURRENCY))
-        elif await catalog.find_currency(session, request.quote_currency) is None:
+        elif request.quote_currency not in known:
             refused.append(("quote_currency", UNKNOWN_CURRENCY))
         if request.price <= 0:
             refused.append(("price", NOT_POSITIVE))
         if refused:
             raise InvalidFields(*refused)
+        fiat = await catalog.ensure_fiat_assets(session, owner, currencies)
         return await repository.insert_quote(
             session,
             owner,
             repository.NewQuote(
-                request.asset_id,
+                resolved_asset(request, fiat),
                 request.quote_currency,
                 request.quoted_on,
                 request.price,

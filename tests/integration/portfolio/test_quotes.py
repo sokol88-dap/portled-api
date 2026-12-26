@@ -158,6 +158,79 @@ def test_a_currency_priced_in_itself_is_refused(
     ]
 
 
+def rate(quote_currency: str, amount: str = "2.70", **names: str) -> Json:
+    return {
+        "quote_currency": quote_currency,
+        "quoted_on": "2026-10-31",
+        "price": amount,
+        "source": "Rate of Bank A",
+        **names,
+    }
+
+
+def test_a_rate_by_currency_is_the_one_by_its_fiat_asset(
+    client: TestClient, alice: dict[str, str]
+) -> None:
+    by_currency = record(client, alice, rate("GEL", currency="USD"))
+    [usd] = client.get(ASSETS, params={"class": "fiat"}, headers=alice).json()
+    by_asset = record(client, alice, rate("GEL", asset_id=usd["id"]))
+
+    own = {"id": None, "recorded_at": None}
+    assert (usd["fiat_code"], by_currency["asset_id"]) == ("USD", usd["id"])
+    assert {**by_asset, **own} == {**by_currency, **own}
+
+
+@pytest.mark.parametrize(
+    ("body", "fields"),
+    [
+        (
+            rate("USD", "0"),
+            [("asset_id", "missing"), ("price", "not_positive")],
+        ),
+        (
+            rate("XYZ", "0", currency="XXZ"),
+            [
+                ("currency", "unknown_currency"),
+                ("quote_currency", "unknown_currency"),
+                ("price", "not_positive"),
+            ],
+        ),
+        (
+            rate("USD", "-1", currency="USD"),
+            [("quote_currency", "same_currency"), ("price", "not_positive")],
+        ),
+    ],
+    ids=["neither", "unknown-currencies", "priced-in-itself"],
+)
+def test_every_fault_of_a_quote_is_named_in_one_answer(
+    client: TestClient,
+    alice: dict[str, str],
+    body: Json,
+    fields: list[tuple[str, str]],
+) -> None:
+    response = client.post(QUOTES, json=body, headers=alice)
+
+    assert response.status_code == 422, response.text
+    assert response.json()["error"]["fields"] == [
+        {"path": path, "reason": reason} for path, reason in fields
+    ]
+    assert client.get(ASSETS, headers=alice).json() == []
+
+
+def test_a_quote_naming_both_an_asset_and_a_currency_is_refused(
+    client: TestClient, alice: dict[str, str], share: str
+) -> None:
+    body = rate("XYZ", asset_id=share, currency="USD")
+
+    response = client.post(QUOTES, json=body, headers=alice)
+
+    assert response.status_code == 422, response.text
+    assert response.json()["error"]["fields"] == [
+        {"path": "asset_id", "reason": "ambiguous_asset"},
+        {"path": "quote_currency", "reason": "unknown_currency"},
+    ]
+
+
 def test_boris_gets_404_for_a_quote_of_alices_asset(
     client: TestClient, boris: dict[str, str], share: str
 ) -> None:
