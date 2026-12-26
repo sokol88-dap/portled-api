@@ -133,6 +133,11 @@ IdempotencyKey = Annotated[
     str, StringConstraints(min_length=1, max_length=255, pattern=r"^[\x20-\x7E]*$")
 ]
 CurrencyCode = Annotated[str, StringConstraints(pattern=r"^[A-Z]{3}$")]
+# The currency a request may name cash by, beside its asset_id. Left out of the
+# dump while empty, so a key stored before it existed still matches (ADR-0013).
+CashCurrency = Annotated[
+    CurrencyCode | None, Field(exclude_if=lambda currency: currency is None)
+]
 
 
 class AccountHolder(BaseModel):

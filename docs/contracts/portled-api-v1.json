@@ -1382,13 +1382,31 @@
             "type": "string"
           },
           "asset_id": {
-            "format": "uuid",
-            "title": "Asset Id",
-            "type": "string"
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Asset Id"
+          },
+          "currency": {
+            "anyOf": [
+              {
+                "pattern": "^[A-Z]{3}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Currency"
           }
         },
         "required": [
-          "asset_id",
           "amount"
         ],
         "title": "DisclosedAmount",
@@ -1396,7 +1414,7 @@
       },
       "DividendRequest": {
         "additionalProperties": false,
-        "description": "A dividend credited.",
+        "description": "A dividend credited in ``asset_id``, or in the owner's fiat asset of\n``currency``.",
         "properties": {
           "account_id": {
             "format": "uuid",
@@ -1404,9 +1422,16 @@
             "type": "string"
           },
           "asset_id": {
-            "format": "uuid",
-            "title": "Asset Id",
-            "type": "string"
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Asset Id"
           },
           "booked_on": {
             "format": "date",
@@ -1415,6 +1440,18 @@
           },
           "components": {
             "$ref": "#/components/schemas/IncomeComponents"
+          },
+          "currency": {
+            "anyOf": [
+              {
+                "pattern": "^[A-Z]{3}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Currency"
           },
           "net_amount": {
             "pattern": "^-?0*[0-9]{1,20}(\\.[0-9]{1,18})?$",
@@ -1441,7 +1478,6 @@
         },
         "required": [
           "account_id",
-          "asset_id",
           "net_amount",
           "booked_on",
           "type"
@@ -2175,7 +2211,7 @@
       },
       "FeeRequest": {
         "additionalProperties": false,
-        "description": "A fee debited.",
+        "description": "A fee debited in ``asset_id``, or in the owner's fiat asset of\n``currency``.",
         "properties": {
           "account_id": {
             "format": "uuid",
@@ -2188,14 +2224,33 @@
             "type": "string"
           },
           "asset_id": {
-            "format": "uuid",
-            "title": "Asset Id",
-            "type": "string"
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Asset Id"
           },
           "booked_on": {
             "format": "date",
             "title": "Booked On",
             "type": "string"
+          },
+          "currency": {
+            "anyOf": [
+              {
+                "pattern": "^[A-Z]{3}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Currency"
           },
           "related_operation_id": {
             "anyOf": [
@@ -2217,7 +2272,6 @@
         },
         "required": [
           "account_id",
-          "asset_id",
           "amount",
           "booked_on",
           "type"
@@ -2339,19 +2393,37 @@
             "type": "string"
           },
           "asset_id": {
-            "format": "uuid",
-            "title": "Asset Id",
-            "type": "string"
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Asset Id"
           },
           "booked_on": {
             "format": "date",
             "title": "Booked On",
             "type": "string"
+          },
+          "currency": {
+            "anyOf": [
+              {
+                "pattern": "^[A-Z]{3}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Currency"
           }
         },
         "required": [
           "account_id",
-          "asset_id",
           "amount",
           "booked_on"
         ],
@@ -2360,7 +2432,7 @@
       },
       "FxRequest": {
         "additionalProperties": false,
-        "description": "A conversion, with each side as its account booked it.",
+        "description": "A conversion, with each side as its account booked it, in ``asset_id`` or in\nthe owner's fiat asset of ``currency``.",
         "properties": {
           "credit": {
             "$ref": "#/components/schemas/FxLeg"
@@ -2657,7 +2729,7 @@
       },
       "IncomeComponents": {
         "additionalProperties": false,
-        "description": "What the statement discloses of the net amount. None of it is posted.",
+        "description": "What the statement discloses of the net amount, each part in ``asset_id`` or in\nthe owner's fiat asset of ``currency``. None of it is posted.",
         "properties": {
           "fees": {
             "items": {
@@ -2749,7 +2821,7 @@
       },
       "InterestRequest": {
         "additionalProperties": false,
-        "description": "Interest credited.",
+        "description": "Interest credited in ``asset_id``, or in the owner's fiat asset of\n``currency``.",
         "properties": {
           "account_id": {
             "format": "uuid",
@@ -2757,9 +2829,16 @@
             "type": "string"
           },
           "asset_id": {
-            "format": "uuid",
-            "title": "Asset Id",
-            "type": "string"
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Asset Id"
           },
           "booked_on": {
             "format": "date",
@@ -2768,6 +2847,18 @@
           },
           "components": {
             "$ref": "#/components/schemas/IncomeComponents"
+          },
+          "currency": {
+            "anyOf": [
+              {
+                "pattern": "^[A-Z]{3}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Currency"
           },
           "net_amount": {
             "pattern": "^-?0*[0-9]{1,20}(\\.[0-9]{1,18})?$",
@@ -2794,7 +2885,6 @@
         },
         "required": [
           "account_id",
-          "asset_id",
           "net_amount",
           "booked_on",
           "type"
@@ -3710,7 +3800,7 @@
       },
       "ItemisedFee": {
         "additionalProperties": false,
-        "description": "A fee the statement itemises, booked on ``booked_on``, or by default on\nthe operation's own date. ``lots`` names the lots a fee in a security or a\ncoin is paid from; without it, the only lot there that could pay it.",
+        "description": "A fee the statement itemises, booked on ``booked_on``, or by default on\nthe operation's own date. It is in ``asset_id``, or in the owner's fiat asset\nof ``currency``. ``lots`` names the lots a fee in a security or a coin is paid\nfrom; without it, the only lot there that could pay it.",
         "properties": {
           "account_id": {
             "format": "uuid",
@@ -3718,9 +3808,16 @@
             "type": "string"
           },
           "asset_id": {
-            "format": "uuid",
-            "title": "Asset Id",
-            "type": "string"
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Asset Id"
           },
           "booked_on": {
             "anyOf": [
@@ -3733,6 +3830,18 @@
               }
             ],
             "title": "Booked On"
+          },
+          "currency": {
+            "anyOf": [
+              {
+                "pattern": "^[A-Z]{3}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Currency"
           },
           "lots": {
             "items": {
@@ -3749,7 +3858,6 @@
         },
         "required": [
           "account_id",
-          "asset_id",
           "quantity"
         ],
         "title": "ItemisedFee",
@@ -4837,12 +4945,31 @@
       },
       "QuoteRequest": {
         "additionalProperties": false,
-        "description": "The price of one unit of ``asset_id`` in ``quote_currency`` on\n``quoted_on``, as ``source`` states it. An FX rate is a fiat asset's price in\nanother currency: USD priced in GEL at 2.70 is 2.70 GEL per USD.",
+        "description": "The price of one unit of ``asset_id``, or of ``currency``, in\n``quote_currency`` on ``quoted_on``, as ``source`` states it. An FX rate is a\ncurrency's price in another one: ``currency`` USD with ``quote_currency`` GEL\nat 2.70 is 2.70 GEL per USD.",
         "properties": {
           "asset_id": {
-            "format": "uuid",
-            "title": "Asset Id",
-            "type": "string"
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Asset Id"
+          },
+          "currency": {
+            "anyOf": [
+              {
+                "pattern": "^[A-Z]{3}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Currency"
           },
           "price": {
             "pattern": "^-?0*[0-9]{1,20}(\\.[0-9]{1,18})?$",
@@ -4867,7 +4994,6 @@
           }
         },
         "required": [
-          "asset_id",
           "quote_currency",
           "quoted_on",
           "price",
@@ -5535,7 +5661,7 @@
       },
       "SnapshotRequest": {
         "additionalProperties": false,
-        "description": "An end-of-day balance of one account's asset, as ``source`` states it.\n\n``quantity`` is the whole holding, with the breakdown the source gives, if any.\nAn ``opening`` anchors the balance, and a ``statement`` is a checkpoint\nagainst it. A correction names the snapshot it supersedes and gives a\n``reason``. ``adopt_as_opening`` makes an opening earlier than the current one\nthe anchor, and the current one a checkpoint.",
+        "description": "An end-of-day balance of one account's asset, as ``source`` states it. The\nasset is ``asset_id``, or the owner's fiat asset of ``currency``.\n\n``quantity`` is the whole holding, with the breakdown the source gives, if any.\nAn ``opening`` anchors the balance, and a ``statement`` is a checkpoint\nagainst it. A correction names the snapshot it supersedes and gives a\n``reason``. ``adopt_as_opening`` makes an opening earlier than the current one\nthe anchor, and the current one a checkpoint.",
         "properties": {
           "account_id": {
             "format": "uuid",
@@ -5548,9 +5674,16 @@
             "type": "boolean"
           },
           "asset_id": {
-            "format": "uuid",
-            "title": "Asset Id",
-            "type": "string"
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Asset Id"
           },
           "available": {
             "anyOf": [
@@ -5575,6 +5708,18 @@
               }
             ],
             "title": "Blocked"
+          },
+          "currency": {
+            "anyOf": [
+              {
+                "pattern": "^[A-Z]{3}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Currency"
           },
           "document_date": {
             "anyOf": [
@@ -5659,7 +5804,6 @@
         },
         "required": [
           "account_id",
-          "asset_id",
           "observed_on",
           "quantity",
           "purpose",
@@ -5866,7 +6010,7 @@
       },
       "TaxWithheldRequest": {
         "additionalProperties": false,
-        "description": "Tax withheld and debited.",
+        "description": "Tax withheld and debited in ``asset_id``, or in the owner's fiat asset of\n``currency``.",
         "properties": {
           "account_id": {
             "format": "uuid",
@@ -5879,14 +6023,33 @@
             "type": "string"
           },
           "asset_id": {
-            "format": "uuid",
-            "title": "Asset Id",
-            "type": "string"
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Asset Id"
           },
           "booked_on": {
             "format": "date",
             "title": "Booked On",
             "type": "string"
+          },
+          "currency": {
+            "anyOf": [
+              {
+                "pattern": "^[A-Z]{3}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Currency"
           },
           "related_operation_id": {
             "anyOf": [
@@ -5908,7 +6071,6 @@
         },
         "required": [
           "account_id",
-          "asset_id",
           "amount",
           "booked_on",
           "type"
@@ -6172,7 +6334,7 @@
   },
   "info": {
     "title": "Portfolio Ledger",
-    "version": "1.4.0"
+    "version": "1.5.0"
   },
   "openapi": "3.1.0",
   "paths": {

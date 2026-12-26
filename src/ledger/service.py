@@ -18,12 +18,12 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.catalog import repository as catalog
+from src.catalog.core.named_assets import NamedAsset, refused_names
 from src.common.errors import (
-    AMBIGUOUS_ASSET,
     EXTRA_FORBIDDEN,
     MISSING,
-    UNKNOWN_CURRENCY,
     InvalidField,
+    InvalidFields,
     NotFound,
 )
 from src.common.ids import OwnerId
@@ -42,7 +42,7 @@ from src.ledger.core.balances import (
     select_anchor,
     statement_checkpoints,
 )
-from src.ledger.core.commands import Command, FiatAsset
+from src.ledger.core.commands import Command
 from src.ledger.core.corrections import Correction
 from src.ledger.idempotency import Reply, keyed_post
 from src.ledger.repository import AccountMovement, PostingAccount, StoredSnapshot
@@ -217,8 +217,9 @@ async def record_snapshot(
     uow: UnitOfWork, owner: OwnerId, request: schemas.SnapshotRequest
 ) -> SnapshotEntry:
     """Record the snapshot, and return it as the snapshot list shows it."""
-    record = request.record()
     async with refused_writes(_refusal), uow.owner_transaction(owner) as session:
+        fiat = await _fiat_assets(session, owner, request.named_assets())
+        record = request.record(fiat)
         snapshot_id = await posting_handler.record_snapshot(session, owner, record)
         # The account's lock keeps its snapshots and legs as they are until commit.
         around = await repository.snapshots_around(
@@ -387,46 +388,29 @@ async def _command(
     session: AsyncSession, owner: OwnerId, request: schemas.OperationRequest
 ) -> Command:
     match request:
-        case schemas.CashInRequest() | schemas.CashOutRequest():
-            return request.command(await _cash_asset(session, owner, request))
-        case schemas.BuyRequest():
-            currency = request.trade_currency
-            fiat = await _fiat_asset(session, owner, currency, "trade_currency")
-            return request.command(FiatAsset(fiat, currency))
-        case schemas.SellRequest():
-            return request.command(
-                await _fiat_asset(session, owner, request.currency, "currency")
-            )
-        case _:
+        case schemas.RestrictRequest() | schemas.ReleaseRequest():
             return request.command()
-
-
-async def _cash_asset(
-    session: AsyncSession, owner: OwnerId, request: schemas.CashRequest
-) -> UUID:
-    """The asset sent, or the owner's fiat asset of the currency sent instead."""
-    match request.asset_id, request.currency:
-        case UUID() as asset_id, None:
-            return asset_id
-        case None, str() as currency:
-            return await _fiat_asset(session, owner, currency, "currency")
-        case None, None:
-            raise InvalidField("asset_id", MISSING)
         case _:
-            raise InvalidField("asset_id", AMBIGUOUS_ASSET)
+            fiat = await _fiat_assets(session, owner, request.named_assets())
+            return request.command(fiat)
 
 
-async def _fiat_asset(
-    session: AsyncSession, owner: OwnerId, currency: str, path: str
-) -> UUID:
-    """The owner's fiat asset of ``currency``, sent at ``path``.
+async def _fiat_assets(
+    session: AsyncSession, owner: OwnerId, named: Sequence[NamedAsset]
+) -> dict[str, UUID]:
+    """The owner's fiat asset of each currency ``named``, by code, or a refusal of
+    every part at fault.
 
-    A currency the owner hasn't used yet gets its fiat asset now.
+    A currency the owner hasn't used yet gets its fiat asset now. All of them go in
+    one call, before any other lock: two calls could take two currencies in the
+    opposite order to another command's, and deadlock with it.
     """
-    fiat = await catalog.ensure_fiat_assets(session, owner, [currency])
-    if currency not in fiat:
-        raise InvalidField(path, UNKNOWN_CURRENCY)
-    return fiat[currency]
+    currencies = {part.currency for part in named if part.currency is not None}
+    fiat = await catalog.ensure_fiat_assets(session, owner, currencies)
+    refused = refused_names(named, fiat)
+    if refused:
+        raise InvalidFields(*refused)
+    return fiat
 
 
 def _replacement(

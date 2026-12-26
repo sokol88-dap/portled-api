@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from src.api.pagination import DEFAULT_LIMIT, MAX_LIMIT
 from src.api.schemas import (
     AccountHolder,
+    CashCurrency,
     CurrencyCode,
     Date,
     DecimalStr,
@@ -140,11 +141,13 @@ class LotHolding(BaseModel):
 
 
 class QuoteRequest(RequestModel):
-    """The price of one unit of ``asset_id`` in ``quote_currency`` on
-    ``quoted_on``, as ``source`` states it. An FX rate is a fiat asset's price in
-    another currency: USD priced in GEL at 2.70 is 2.70 GEL per USD."""
+    """The price of one unit of ``asset_id``, or of ``currency``, in
+    ``quote_currency`` on ``quoted_on``, as ``source`` states it. An FX rate is a
+    currency's price in another one: ``currency`` USD with ``quote_currency`` GEL
+    at 2.70 is 2.70 GEL per USD."""
 
-    asset_id: UUID
+    asset_id: UUID | None = None
+    currency: CashCurrency = None
     quote_currency: CurrencyCode
     quoted_on: Date
     price: DecimalStr
