@@ -11,9 +11,10 @@ from decimal import Decimal
 from http import HTTPStatus
 from itertools import groupby
 from operator import attrgetter
-from typing import Final
+from typing import Final, get_args
 from uuid import UUID
 
+from pydantic import TypeAdapter
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -54,6 +55,12 @@ POSTED = HTTPStatus.CREATED
 # Where an import is, below the path prefix a proxy may serve the API under. A piece
 # of evidence links to its import's file.
 IMPORTS_URL: Final = "/api/v1/imports"
+
+# The command that a revision's payload records, by the revision's type.
+_RECORDED: Final[Mapping[str, TypeAdapter[Command]]] = {
+    command.operation_type: TypeAdapter(command)
+    for command in get_args(Command.__value__)
+}
 
 # The references a command sends: each one is the caller's own record or none.
 _SENT_REFERENCES = frozenset(
@@ -196,9 +203,23 @@ async def _detail(
 ) -> schemas.OperationDetail:
     found = _found(await repository.find_operation(session, operation_id))
     evidence = await repository.evidence_of(session, "operation", {operation_id})
-    detail = schemas.OperationDetail.model_validate(found)
-    detail.evidence = _linked(evidence[operation_id], imports_url)
-    return detail
+    return schemas.OperationDetail.model_validate(
+        {
+            **asdict(found),
+            "evidence": _linked(evidence[operation_id], imports_url),
+            "facts": _facts(found.revisions),
+        }
+    )
+
+
+def _facts(revisions: Sequence[repository.Revision]) -> schemas.OperationRequest:
+    """What the operation states, or stated last before it was voided: a void's
+    payload is empty, and the original is never one."""
+    stated = next(each for each in reversed(revisions) if each.kind != "void")
+    # Through the command, whose defaults stand for fields added after the payload
+    # was written, and whose numbers have no exponent once a request states them.
+    command = _RECORDED[stated.type].validate_python(stated.payload)
+    return schemas.facts_of(command, stated.cash_currency)
 
 
 def _linked(

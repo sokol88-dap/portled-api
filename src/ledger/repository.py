@@ -178,7 +178,9 @@ class Operation:
 
 @dataclass(frozen=True, slots=True)
 class Revision:
-    """One version of an operation's facts, as it was recorded. It never changes."""
+    """One version of an operation's facts, as it was recorded. It never changes.
+    ``cash_currency`` is the currency of a sell's cash, which its payload names only
+    by asset."""
 
     revision: int
     kind: RevisionKind
@@ -186,6 +188,7 @@ class Revision:
     reason: str | None
     recorded_at: datetime
     payload: dict[str, object]
+    cash_currency: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1001,6 +1004,13 @@ async def find_operation(
             operation_revisions.c.reason,
             operation_revisions.c.recorded_at,
             operation_revisions.c.payload,
+            assets.c.fiat_code,
+        )
+        .outerjoin_from(
+            operation_revisions,
+            assets,
+            assets.c.id
+            == operation_revisions.c.payload["cash_asset_id"].astext.cast(Uuid),
         )
         .where(operation_revisions.c.operation_id == operation_id)
         .order_by(operation_revisions.c.revision)

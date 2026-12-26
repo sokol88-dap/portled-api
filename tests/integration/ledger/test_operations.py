@@ -270,8 +270,8 @@ VARIANTS: dict[str, Callable[[Book], tuple[Json, list[Json]]]] = {
 
 def as_listed(operation: Json) -> Json:
     """The operation as a posting's reply and the list give it: only
-    ``GET /operations/{id}`` adds its revisions and evidence."""
-    detail = {"revisions", "evidence"}
+    ``GET /operations/{id}`` adds its revisions, evidence and facts."""
+    detail = {"revisions", "evidence", "facts"}
     return {key: value for key, value in operation.items() if key not in detail}
 
 

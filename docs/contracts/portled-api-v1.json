@@ -4464,6 +4464,65 @@
             "title": "Evidence",
             "type": "array"
           },
+          "facts": {
+            "description": "The operation in the form that POST /operations takes, to send back as a correction's replace with what should change. A voided operation has the facts it stated last. A reply that an Idempotency-Key replays from before this field existed has none.",
+            "discriminator": {
+              "mapping": {
+                "buy": "#/components/schemas/BuyRequest",
+                "cash_in": "#/components/schemas/CashInRequest",
+                "cash_out": "#/components/schemas/CashOutRequest",
+                "dividend": "#/components/schemas/DividendRequest",
+                "fee": "#/components/schemas/FeeRequest",
+                "fx": "#/components/schemas/FxRequest",
+                "interest": "#/components/schemas/InterestRequest",
+                "release": "#/components/schemas/ReleaseRequest",
+                "restrict": "#/components/schemas/RestrictRequest",
+                "sell": "#/components/schemas/SellRequest",
+                "tax_withheld": "#/components/schemas/TaxWithheldRequest",
+                "transfer": "#/components/schemas/TransferRequest"
+              },
+              "propertyName": "type"
+            },
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CashInRequest"
+              },
+              {
+                "$ref": "#/components/schemas/CashOutRequest"
+              },
+              {
+                "$ref": "#/components/schemas/TransferRequest"
+              },
+              {
+                "$ref": "#/components/schemas/FxRequest"
+              },
+              {
+                "$ref": "#/components/schemas/BuyRequest"
+              },
+              {
+                "$ref": "#/components/schemas/SellRequest"
+              },
+              {
+                "$ref": "#/components/schemas/InterestRequest"
+              },
+              {
+                "$ref": "#/components/schemas/DividendRequest"
+              },
+              {
+                "$ref": "#/components/schemas/FeeRequest"
+              },
+              {
+                "$ref": "#/components/schemas/TaxWithheldRequest"
+              },
+              {
+                "$ref": "#/components/schemas/RestrictRequest"
+              },
+              {
+                "$ref": "#/components/schemas/ReleaseRequest"
+              }
+            ],
+            "title": "Facts"
+          },
           "id": {
             "format": "uuid",
             "title": "Id",
@@ -6334,7 +6393,7 @@
   },
   "info": {
     "title": "Portfolio Ledger",
-    "version": "1.5.0"
+    "version": "1.6.0"
   },
   "openapi": "3.1.0",
   "paths": {

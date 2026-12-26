@@ -27,10 +27,11 @@ from src.imports.core.checks import InvalidValueReason, IssueCode, ItemIssue
 from src.imports.core.reconciliation import StatedBalances, UncountedReason
 from src.imports.core.retries import ImportFailureReason
 from src.imports.schemas import Import
+from src.ledger.schemas import OperationDetail
 
 # The version of the public API's contract, docs/contracts/portled-api-v1.json, and
 # not of the package (docs/api.md#openapi says when to raise it).
-PUBLIC_CONTRACT_VERSION = "1.5.0"
+PUBLIC_CONTRACT_VERSION = "1.6.0"
 
 ACCESS_TOKEN: dict[str, object] = {"security": [{"oidc": []}, {"bearerToken": []}]}
 
@@ -254,6 +255,13 @@ def publish_reason_codes(app: FastAPI) -> None:
         }
         for key, issue, listed in _DETAILS_OF_CODES
     }
+
+
+def publish_facts_as_optional(app: FastAPI) -> None:
+    """Every answer has an operation's ``facts``, but a reply that an
+    ``Idempotency-Key`` replays from before the field existed doesn't."""
+    detail = app.openapi()["components"]["schemas"][OperationDetail.__name__]
+    detail["required"].remove("facts")
 
 
 def _schema_ref(name: str) -> dict[str, str]:

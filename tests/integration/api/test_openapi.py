@@ -160,6 +160,24 @@ def test_an_operation_is_published_as_one_of_its_variants_by_type(
     assert len(schema["oneOf"]) == len(OPERATION_TYPES)
 
 
+def test_an_operations_facts_have_the_schemas_of_a_request_and_may_be_absent(
+    client: TestClient,
+) -> None:
+    """What a client reads it can send. A reply that an Idempotency-Key replays may
+    predate the field."""
+    body = api_operations(client)["POST /api/v1/operations"]["requestBody"]
+    sent = body["content"]["application/json"]["schema"]
+    schemas = client.get("/openapi.json").json()["components"]["schemas"]
+
+    detail = schemas["OperationDetail"]
+    facts = detail["properties"]["facts"]
+    assert facts["oneOf"] == sent["oneOf"]
+    assert facts["discriminator"] == sent["discriminator"]
+    assert "facts" not in detail["required"]
+    assert "revisions" in detail["required"]
+    assert "facts" not in schemas["Operation"]["properties"]
+
+
 def test_fastapis_own_validation_error_schema_is_not_published(
     client: TestClient,
 ) -> None:
