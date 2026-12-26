@@ -2,7 +2,8 @@
 
 Each request variant turns into the core command of its ``type``. One that names
 cash lists where it does (``named_assets``), and its command takes the owner's
-fiat assets by currency, once the service has made them.
+fiat assets by currency, once the service has made them. ``facts_of`` turns a
+command back into its request, for an operation's ``facts``.
 """
 
 from collections.abc import Iterable, Mapping
@@ -33,7 +34,7 @@ from src.catalog.core.named_assets import (
 from src.common.ordering import SortOrder
 from src.ledger.core import commands
 from src.ledger.core.balances import HistoryStatus
-from src.ledger.core.commands import OperationType
+from src.ledger.core.commands import Command, OperationType
 from src.ledger.core.corrections import RevisionKind
 from src.ledger.core.movements import Bucket, ComponentKind, LotBasis, LotStatus, Role
 
@@ -469,6 +470,182 @@ OperationRequest = Annotated[
 ]
 
 
+def facts_of(command: Command, cash_currency: str | None) -> OperationRequest:
+    """The request that states what ``command`` does: the way back from the request
+    models' own ``command``. Cash is named by its asset, but a trade's by its
+    currency. ``cash_currency`` is a sell's, whose command names only the asset.
+
+    A command without a case here fails the type checks.
+    """
+    match command:
+        case commands.CashIn():
+            return CashInRequest(
+                type="cash_in",
+                account_id=command.account_id,
+                asset_id=command.asset_id,
+                quantity=command.quantity,
+                booked_on=command.booked_on,
+            )
+        case commands.CashOut():
+            return CashOutRequest(
+                type="cash_out",
+                account_id=command.account_id,
+                asset_id=command.asset_id,
+                quantity=command.quantity,
+                booked_on=command.booked_on,
+            )
+        case commands.Transfer():
+            return TransferRequest(
+                type="transfer",
+                from_account_id=command.from_account_id,
+                to_account_id=command.to_account_id,
+                asset_id=command.asset_id,
+                quantity=command.quantity,
+                sent_on=command.sent_on,
+                received_on=command.received_on,
+                lots=_lots_of(command.lots),
+                fees=_fees_of(command.fees),
+            )
+        case commands.Fx():
+            return FxRequest(
+                type="fx",
+                debit=_leg_of(command.debit),
+                credit=_leg_of(command.credit),
+                fees=_fees_of(command.fees),
+            )
+        case commands.Buy():
+            return BuyRequest(
+                type="buy",
+                custody_account_id=command.custody_account_id,
+                asset_id=command.asset_id,
+                units=command.units,
+                cash_account_id=command.cash_account_id,
+                trade_amount=command.trade_amount,
+                trade_currency=command.trade_currency.fiat_code,
+                trade_on=command.trade_on,
+                settle_on=command.settle_on,
+                fees=_fees_of(command.fees),
+            )
+        case commands.Sell():
+            # Both a request and an import sell for a fiat asset.
+            assert cash_currency is not None
+            return SellRequest(
+                type="sell",
+                custody_account_id=command.custody_account_id,
+                asset_id=command.asset_id,
+                units=command.units,
+                cash_account_id=command.cash_account_id,
+                proceeds=command.proceeds,
+                currency=cash_currency,
+                trade_on=command.trade_on,
+                settle_on=command.settle_on,
+                lots=_lots_of(command.lots),
+                fees=_fees_of(command.fees),
+            )
+        case commands.Interest():
+            return InterestRequest(
+                type="interest",
+                account_id=command.account_id,
+                asset_id=command.asset_id,
+                net_amount=command.net_amount,
+                booked_on=command.booked_on,
+                components=_components_of(command.components),
+                related_asset_id=command.related_asset_id,
+            )
+        case commands.Dividend():
+            return DividendRequest(
+                type="dividend",
+                account_id=command.account_id,
+                asset_id=command.asset_id,
+                net_amount=command.net_amount,
+                booked_on=command.booked_on,
+                components=_components_of(command.components),
+                related_asset_id=command.related_asset_id,
+            )
+        case commands.Fee():
+            return FeeRequest(
+                type="fee",
+                account_id=command.account_id,
+                asset_id=command.asset_id,
+                amount=command.amount,
+                booked_on=command.booked_on,
+                related_operation_id=command.related_operation_id,
+            )
+        case commands.TaxWithheld():
+            return TaxWithheldRequest(
+                type="tax_withheld",
+                account_id=command.account_id,
+                asset_id=command.asset_id,
+                amount=command.amount,
+                booked_on=command.booked_on,
+                related_operation_id=command.related_operation_id,
+            )
+        case commands.Restrict():
+            return RestrictRequest(
+                type="restrict",
+                account_id=command.account_id,
+                asset_id=command.asset_id,
+                quantity=command.quantity,
+                on=command.on,
+                evidence=command.evidence,
+            )
+        case commands.Release():
+            return ReleaseRequest(
+                type="release",
+                account_id=command.account_id,
+                asset_id=command.asset_id,
+                quantity=command.quantity,
+                on=command.on,
+                evidence=command.evidence,
+            )
+
+
+def _lots_of(portions: Iterable[commands.LotPortion]) -> list[LotPortion]:
+    return [
+        LotPortion(lot_id=portion.lot_id, quantity=portion.quantity)
+        for portion in portions
+    ]
+
+
+def _fees_of(fees: Iterable[commands.ItemisedFee]) -> list[ItemisedFee]:
+    return [
+        ItemisedFee(
+            account_id=fee.account_id,
+            asset_id=fee.asset_id,
+            quantity=fee.quantity,
+            booked_on=fee.booked_on,
+            lots=_lots_of(fee.lots),
+        )
+        for fee in fees
+    ]
+
+
+def _leg_of(leg: commands.FxLeg) -> FxLeg:
+    return FxLeg(
+        account_id=leg.account_id,
+        asset_id=leg.asset_id,
+        amount=leg.amount,
+        booked_on=leg.booked_on,
+    )
+
+
+def _components_of(components: commands.IncomeComponents) -> IncomeComponents:
+    gross = components.gross
+    return IncomeComponents(
+        gross=None if gross is None else _disclosed_of(gross),
+        withholding=[_disclosed_of(amount) for amount in components.withholding],
+        fees=[_disclosed_of(amount) for amount in components.fees],
+    )
+
+
+def _disclosed_of(disclosed: commands.DisclosedAmount) -> DisclosedAmount:
+    return DisclosedAmount(
+        asset_id=disclosed.asset_id,
+        amount=disclosed.amount,
+        account_id=disclosed.account_id,
+    )
+
+
 class OperationFilters(RequestModel):
     """The query string of the operation list. A filter left out matches every
     operation. An account or an asset matches through the operation's legs, so
@@ -595,6 +772,13 @@ class OperationDetail(Operation):
 
     revisions: list[Revision]
     evidence: list[RecordEvidence] = Field(default_factory=list[RecordEvidence])
+    # Optional in the contract only (api.openapi.publish_facts_as_optional).
+    facts: OperationRequest = Field(
+        description="The operation in the form that POST /operations takes, to send"
+        " back as a correction's replace with what should change. A voided"
+        " operation has the facts it stated last. A reply that an Idempotency-Key"
+        " replays from before this field existed has none."
+    )
 
 
 class CorrectionRequest(RequestModel):
